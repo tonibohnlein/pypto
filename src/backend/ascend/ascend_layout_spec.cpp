@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <any>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -21,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_cross_core_plan.h"
 #include "pypto/backend/ascend/vec_to_mat_boundary.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/vec_to_mat_handoff.h"
@@ -31,6 +33,7 @@
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/tile_view_semantics.h"
+#include "pypto/ir/transforms/utils/scalar_offset_facts.h"
 #include "pypto/ir/type.h"
 
 namespace pypto::backend {
@@ -44,11 +47,133 @@ bool IsNZ(const ir::TileView& view) {
 
 }  // namespace
 
-bool IsNativeVecToMatHandoff(const AscendLayoutSpec& spec, const ir::TileType& source,
-                             const ir::TileType& target) {
-  if (!spec.supports_vec_to_mat_handoff || source.memory_space_ != ir::MemorySpace::Vec ||
+RhsTransposeSupport CheckMxRightTransposeView(const AscendLayoutSpec& spec, const ir::TileType& source,
+                                              const ir::TileType& right, const ir::Call& consumer) {
+  using namespace ir;
+  using namespace ir::tile_view_semantics;
+  using Support = RhsTransposeSupport;
+  if (!spec.supports_mx_right_transpose_view) return Support::UnsupportedTarget;
+  if (source.GetMemorySpace() != MemorySpace::Vec || right.GetMemorySpace() != MemorySpace::Right ||
+      source.dtype_ != DataType::FP8E4M3FN || right.dtype_ != source.dtype_) {
+    return Support::UnsupportedPayloadOrLayout;
+  }
+  const auto source_view = GetEffectiveTileView(source);
+  const auto right_view = GetEffectiveTileView(right);
+  const auto is_full_dense = [](const TileType& tile, const TileView& view) {
+    return view.stride.empty() && (!view.start_offset || IsConstValue(view.start_offset, 0)) &&
+           view.compact == CompactMode::null && view.pad == PadValue::null &&
+           ShapeExprListsEquivalent(view.valid_shape, tile.shape_);
+  };
+  if (!is_full_dense(source, source_view) || !is_full_dense(right, right_view) ||
+      source_view.blayout != TileLayout::row_major || source_view.slayout != TileLayout::none_box ||
+      source_view.fractal != 512 || right_view.blayout != TileLayout::row_major ||
+      right_view.slayout != TileLayout::col_major || right_view.fractal != 512) {
+    return Support::UnsupportedPayloadOrLayout;
+  }
+  if (source.shape_.size() != 2 || right.shape_.size() != 2) return Support::UnsupportedGeometry;
+  const auto n = As<ConstInt>(source.shape_[0]);
+  const auto k = As<ConstInt>(source.shape_[1]);
+  // The pack writes whole 16-by-32 FP8 NZ boxes, and the full unsplit
+  // TINSERT uses the same box and pitch at the Mat destination. Its extents
+  // and DMA parameters use uint16_t fields.
+  TileView nz = source_view;
+  nz.blayout = TileLayout::col_major;
+  nz.slayout = TileLayout::row_major;
+  const auto nz_box = GetBoxedTileAlignment(nz, source.dtype_);
+  const auto zn_box = GetBoxedTileAlignment(right_view, right.dtype_);
+  constexpr int64_t kMxKAlignment = 64;
+  if (!n || !k || !nz_box || !zn_box || n->value_ <= 0 || k->value_ <= 0 || n->value_ > UINT16_MAX ||
+      k->value_ > UINT16_MAX || !IsConstValue(right.shape_[0], k->value_) ||
+      !IsConstValue(right.shape_[1], n->value_) || n->value_ % nz_box->rows || k->value_ % nz_box->cols ||
+      k->value_ % zn_box->rows || n->value_ % zn_box->cols || n->value_ % nz_box->cols ||
+      k->value_ % kMxKAlignment) {
+    return Support::UnsupportedGeometry;
+  }
+  // The view swaps the outer extents and both box axes. Right loads this
+  // ZN Mat descriptor through TExtractToB without transpose. The load
+  // instruction represents N/16 and K/32 in separate uint8_t step fields.
+  if (n->value_ / zn_box->cols > UINT8_MAX || k->value_ / zn_box->rows > UINT8_MAX) {
+    return Support::UnsupportedGeometry;
+  }
+
+  if (!IsOp(consumer.op_, "tile.matmul_mx") || consumer.args_.size() != 4) {
+    return Support::IncompatibleMxConsumer;
+  }
+  const auto mx_right = As<TileType>(consumer.args_[2]->GetType());
+  if (!mx_right || mx_right->dtype_ != right.dtype_ || mx_right->GetMemorySpace() != MemorySpace::Right ||
+      !ShapeExprListsEquivalent(mx_right->shape_, right.shape_)) {
+    return Support::IncompatibleMxConsumer;
+  }
+  const auto mx_right_view = GetEffectiveTileView(*mx_right);
+  if (!is_full_dense(*mx_right, mx_right_view) || mx_right_view.blayout != right_view.blayout ||
+      mx_right_view.slayout != right_view.slayout || mx_right_view.fractal != right_view.fractal) {
+    return Support::IncompatibleMxConsumer;
+  }
+  const auto lhs = As<TileType>(consumer.args_[0]->GetType());
+  const auto rhs_scale = As<TileType>(consumer.args_[3]->GetType());
+  const auto m = lhs && lhs->shape_.size() == 2 ? As<ConstInt>(lhs->shape_[0]) : nullptr;
+  if (!m || m->value_ <= 0 || m->value_ % 16 || !IsConstValue(lhs->shape_[1], k->value_) || !rhs_scale ||
+      rhs_scale->GetMemorySpace() != MemorySpace::RightScale || rhs_scale->shape_.size() != 2 ||
+      !IsMxScaleView(*rhs_scale) || !IsConstValue(rhs_scale->shape_[0], k->value_ / kMXGroupSize) ||
+      !IsConstValue(rhs_scale->shape_[1], n->value_) ||
+      !ShapeExprListsEquivalent(GetEffectiveTileView(*rhs_scale).valid_shape, rhs_scale->shape_)) {
+    return Support::IncompatibleMxConsumer;
+  }
+  return Support::Supported;
+}
+
+bool NzHandoffPitches::Supports(ir::CompactMode pitch) const {
+  return (pitch == ir::CompactMode::null && plain) ||
+         (pitch == ir::CompactMode::row_plus_one && row_plus_one);
+}
+
+void NzHandoffPitches::Add(ir::CompactMode pitch) {
+  INTERNAL_CHECK(pitch == ir::CompactMode::null || pitch == ir::CompactMode::row_plus_one)
+      << "Unexpected Vec-to-Mat pitch";
+  if (pitch == ir::CompactMode::null)
+    plain = true;
+  else
+    row_plus_one = true;
+}
+
+VecToMatTransferSupport VecToMatCapabilities::Transfer(VecToMatTransfer transfer) const {
+  switch (transfer) {
+    case VecToMatTransfer::AivInsert:
+      return aiv_insert;
+    case VecToMatTransfer::UnsplitFifo:
+      return unsplit_fifo;
+    case VecToMatTransfer::SplitFifo:
+      return split_fifo;
+    case VecToMatTransfer::SplitGather:
+      // Gather creates an up/down FIFO. Its selected source must also be
+      // accepted by the physical split push checked during PTO emission.
+      return {false,
+              {split_gather.nz.plain && split_fifo.nz.plain,
+               split_gather.nz.row_plus_one && split_fifo.nz.row_plus_one}};
+  }
+  return {};
+}
+
+bool VecToMatCapabilities::Available() const {
+  return aiv_insert.Available() || unsplit_fifo.Available() || split_fifo.Available();
+}
+
+std::optional<int64_t> NativeVecToMatPanelColumns(DataType dtype) {
+  // These are the validated payload types for the native transfer family.
+  // MX FP8 staging uses its own capability and lowering.
+  if (dtype != DataType::FP16 && dtype != DataType::BF16) return std::nullopt;
+  return 32 / dtype.GetByte();
+}
+
+bool SupportsVecToMatRegisterProducer(const AscendLayoutSpec& spec, DataType dtype) {
+  return spec.vec_to_mat.register_producer && NativeVecToMatPanelColumns(dtype).has_value();
+}
+
+bool SupportsVecToMatEndpoint(const AscendLayoutSpec& spec, VecToMatTransfer transfer,
+                              const ir::TileType& source, const ir::TileType& target) {
+  if (!spec.vec_to_mat.Transfer(transfer).Available() || source.memory_space_ != ir::MemorySpace::Vec ||
       target.memory_space_ != ir::MemorySpace::Mat || source.dtype_ != target.dtype_ ||
-      (source.dtype_ != DataType::FP16 && source.dtype_ != DataType::BF16)) {
+      !NativeVecToMatPanelColumns(source.dtype_)) {
     return false;
   }
   const auto source_view = ir::tile_view_semantics::GetEffectiveTileView(source);
@@ -58,26 +183,34 @@ bool IsNativeVecToMatHandoff(const AscendLayoutSpec& spec, const ir::TileType& s
           source_view.compact == ir::CompactMode::row_plus_one);
 }
 
+bool IsNativeVecToMatHandoff(const AscendLayoutSpec& spec, const ir::TileType& source,
+                             const ir::TileType& target) {
+  return SupportsVecToMatEndpoint(spec, VecToMatTransfer::AivInsert, source, target);
+}
+
 namespace {
 VecToMatHandoff ClassifyInsertWindow(const AscendLayoutSpec& spec, const ir::TileType& source,
                                      const ir::TileType& target, const ir::MakeTuple& offsets,
-                                     bool full_fifo) {
+                                     VecToMatTransfer transfer) {
   using ir::As;
   using ir::ConstInt;
   using ir::tile_view_semantics::GetEffectiveTileView;
-  constexpr int64_t kPanelCols = 16;
-  constexpr int64_t kPanelRows = 16;
   // TInsertNDImpl / ComputeNZBlockParams use uint16_t arguments for DMA
   // lengths, counts and gaps in 32-byte blocks, and for indices and validity.
   constexpr int64_t kMaxField = UINT16_MAX;
   const auto unsupported = VecToMatHandoff::Unsupported;
-  if (!IsNativeVecToMatHandoff(spec, source, target) || source.shape_.size() != 2 ||
+  if (!SupportsVecToMatEndpoint(spec, transfer, source, target) || source.shape_.size() != 2 ||
       target.shape_.size() != 2 || offsets.elements_.size() != 2) {
     return unsupported;
   }
 
   const auto src_view = GetEffectiveTileView(source);
   const auto dst_view = GetEffectiveTileView(target);
+  const auto box = ir::tile_view_semantics::GetBoxedTileAlignment(dst_view, target.dtype_);
+  if (!box) return unsupported;
+  const auto [panel_rows, panel_cols] = *box;
+  const auto support = spec.vec_to_mat.Transfer(transfer);
+  const bool full_fifo = transfer == VecToMatTransfer::UnsplitFifo;
   // The unsplit FIFO caller has already proved equal, fully valid source
   // and slot shapes. Its repack and push transport only logical lanes, so
   // values specified for out-of-window reads have no effect.
@@ -104,9 +237,9 @@ VecToMatHandoff ClassifyInsertWindow(const AscendLayoutSpec& spec, const ir::Til
   const int64_t width = valid_cols->value_;
   const int64_t col = col_offset->value_;
   if (rows <= 0 || rows > kMaxField || parent_rows <= 0 || parent_rows > kMaxField ||
-      parent_rows % kPanelRows != 0 || cols <= 0 || cols > kMaxField || parent_cols <= 0 ||
-      parent_cols > kMaxField || parent_cols % kPanelCols != 0 || width <= 0 || width > cols ||
-      width % kPanelCols != 0 || col < 0 || col > parent_cols - width || col % kPanelCols != 0 ||
+      parent_rows % panel_rows != 0 || cols <= 0 || cols > kMaxField || parent_cols <= 0 ||
+      parent_cols > kMaxField || parent_cols % panel_cols != 0 || width <= 0 || width > cols ||
+      width % panel_cols != 0 || col < 0 || col > parent_cols - width || col % panel_cols != 0 ||
       (valid_rows && (valid_rows->value_ <= 0 || valid_rows->value_ > rows)) ||
       (row_offset && (row_offset->value_ < 0 ||
                       row_offset->value_ > parent_rows - (valid_rows ? valid_rows->value_ : 1)))) {
@@ -115,12 +248,12 @@ VecToMatHandoff ClassifyInsertWindow(const AscendLayoutSpec& spec, const ir::Til
 
   const bool full_source = valid_rows && rows == valid_rows->value_ && width == cols;
   const bool full_static_window = row_offset && full_source;
-  if (IsNZ(src_view) &&
-      (src_view.compact == ir::CompactMode::null || src_view.compact == ir::CompactMode::row_plus_one)) {
+  if (IsNZ(src_view)) {
+    if (!support.nz.Supports(src_view.compact)) return unsupported;
     // Plain BF16 permits a partial source. The padded writer and reader agree
     // on a full source panel pitch; the destination row can still be dynamic.
     if (src_view.compact == ir::CompactMode::row_plus_one && !full_source) return unsupported;
-    return cols % kPanelCols == 0 && rows % kPanelRows == 0 &&
+    return cols % panel_cols == 0 && rows % panel_rows == 0 &&
                    (source.dtype_ == DataType::BF16 || full_static_window)
                ? VecToMatHandoff::DirectNZ
                : unsupported;
@@ -137,24 +270,25 @@ VecToMatHandoff ClassifyInsertWindow(const AscendLayoutSpec& spec, const ir::Til
   }
   // TInsertNDImpl uses indexRow * parentCols + indexCol and never repacks.
   // ND and NZ have identical addresses across complete rows of a single panel.
-  // Here the single burst's length is rows * 16 * 2 / 32 == rows, so the
-  // uint16_t row bound also prevents truncating the DMA length in blocks.
-  if (cols == kPanelCols && parent_cols == kPanelCols) return VecToMatHandoff::DirectND;
-  return rows % kPanelRows == 0 ? VecToMatHandoff::RepackNZ : unsupported;
+  // A single panel is one 32-byte block per row. The uint16_t row bound
+  // therefore also prevents truncating the DMA length in blocks.
+  if (support.direct_nd && cols == panel_cols && parent_cols == panel_cols) return VecToMatHandoff::DirectND;
+  return rows % panel_rows == 0 && (support.nz.plain || support.nz.row_plus_one) ? VecToMatHandoff::RepackNZ
+                                                                                 : unsupported;
 }
 
 }  // namespace
 
 VecToMatHandoff ClassifyVecToMatHandoff(const AscendLayoutSpec& spec, const ir::TileType& source,
                                         const ir::TileType& target, const ir::MakeTuple& offsets) {
-  return ClassifyInsertWindow(spec, source, target, offsets, false);
+  return ClassifyInsertWindow(spec, source, target, offsets, VecToMatTransfer::AivInsert);
 }
 
 VecToMatHandoff ClassifyVecToMatFifoHandoff(const AscendLayoutSpec& spec, const ir::TileType& source,
                                             const ir::TileType& target) {
   using ir::tile_view_semantics::GetEffectiveTileView;
   using ir::tile_view_semantics::ShapeExprListsEquivalent;
-  if (!IsNativeVecToMatHandoff(spec, source, target) ||
+  if (!SupportsVecToMatEndpoint(spec, VecToMatTransfer::UnsplitFifo, source, target) ||
       !ShapeExprListsEquivalent(source.shape_, target.shape_) ||
       !ShapeExprListsEquivalent(source.shape_, GetEffectiveTileView(source).valid_shape) ||
       !ShapeExprListsEquivalent(target.shape_, GetEffectiveTileView(target).valid_shape)) {
@@ -162,14 +296,16 @@ VecToMatHandoff ClassifyVecToMatFifoHandoff(const AscendLayoutSpec& spec, const 
   }
   auto zero = std::make_shared<ir::ConstInt>(0, DataType::INDEX, ir::Span::unknown());
   ir::MakeTuple offsets({zero, zero}, ir::Span::unknown());
-  return ClassifyInsertWindow(spec, source, target, offsets, true);
+  return ClassifyInsertWindow(spec, source, target, offsets, VecToMatTransfer::UnsplitFifo);
 }
 
-bool AcceptsSplitFifoSource(const AscendLayoutSpec& spec, const ir::TileType& source,
-                            const ir::TileType& joined) {
+bool AcceptsSplitFifoSource(const AscendLayoutSpec& spec, VecToMatTransfer transfer,
+                            const ir::TileType& source, const ir::TileType& joined) {
   using ir::tile_view_semantics::GetEffectiveTileView;
   using ir::tile_view_semantics::ShapeExprListsEquivalent;
-  if (source.shape_.size() != 2 || joined.shape_.size() != 2 ||
+  if ((transfer != VecToMatTransfer::SplitFifo && transfer != VecToMatTransfer::SplitGather) ||
+      !SupportsVecToMatEndpoint(spec, transfer, source, joined) || source.shape_.size() != 2 ||
+      joined.shape_.size() != 2 ||
       !ShapeExprListsEquivalent(GetEffectiveTileView(source).valid_shape, source.shape_) ||
       !ShapeExprListsEquivalent(GetEffectiveTileView(joined).valid_shape, joined.shape_))
     return false;
@@ -183,7 +319,8 @@ bool AcceptsSplitFifoSource(const AscendLayoutSpec& spec, const ir::TileType& so
     ir::MakeTuple offsets(
         {ir::MakeIndexConst(row, ir::Span::unknown()), ir::MakeIndexConst(0, ir::Span::unknown())},
         ir::Span::unknown());
-    if (ClassifyVecToMatHandoff(spec, source, joined, offsets) != VecToMatHandoff::DirectNZ) return false;
+    if (ClassifyInsertWindow(spec, source, joined, offsets, transfer) != VecToMatHandoff::DirectNZ)
+      return false;
   }
   return true;
 }
@@ -193,12 +330,73 @@ VecToMatHandoff VecToMatBoundary::Classify(const ir::TileType& source) const {
                  : ClassifyVecToMatFifoHandoff(spec, source, *slot);
 }
 
+bool IsA5PartialWindowRepackSource(const ir::TileType& source,
+                                   const ir::scalar_offset_facts::ScalarOffsetFacts& facts) {
+  using namespace ir;
+  using namespace ir::tile_view_semantics;
+  if (source.dtype_ != DataType::BF16 || source.memory_space_ != MemorySpace::Vec ||
+      source.shape_.size() != 2) {
+    return false;
+  }
+  const auto view = GetEffectiveTileView(source);
+  const auto box = GetBoxedTileAlignment(MatFifoView(view), source.dtype_);
+  if (!box || view.valid_shape.size() != 2 || view.blayout != TileLayout::row_major ||
+      view.slayout != TileLayout::none_box || view.fractal != 512 || view.compact != CompactMode::null ||
+      view.pad != PadValue::null || (view.start_offset && !IsConstValue(view.start_offset, 0))) {
+    return false;
+  }
+  const auto rows = As<ConstInt>(source.shape_[0]);
+  const auto cols = As<ConstInt>(source.shape_[1]);
+  const auto valid_cols = As<ConstInt>(view.valid_shape[1]);
+  if (!rows || !cols || !valid_cols || rows->value_ <= 0 || rows->value_ > UINT16_MAX ||
+      rows->value_ % box->rows != 0 || cols->value_ <= 0 || cols->value_ > UINT16_MAX ||
+      cols->value_ % box->cols != 0 || valid_cols->value_ <= 0 || valid_cols->value_ > cols->value_ ||
+      !IsValidA5NZInsertWindow(view.valid_shape, box->cols)) {
+    return false;
+  }
+  if (IsConstValue(view.valid_shape[0], rows->value_)) {
+    if (valid_cols->value_ == cols->value_) return false;
+  } else if (valid_cols->value_ != box->cols || !scalar_offset_facts::IsProvableBoundedExtent(
+                                                    view.valid_shape[0], box->rows, rows->value_, facts)) {
+    // TMOV may lay out successive panels using the rounded valid row
+    // count. TINSERT steps by the physical pitch. A single valid panel
+    // uses only the common first-panel address.
+    return false;
+  }
+  return view.stride.empty() || (view.stride.size() == 2 && IsConstValue(view.stride[0], cols->value_) &&
+                                 IsConstValue(view.stride[1], 1));
+}
+
+bool VecToMatBoundary::CanRepackPartialWindow(const ir::TileType& source,
+                                              const ir::scalar_offset_facts::ScalarOffsetFacts& facts) const {
+  using namespace ir;
+  using namespace ir::tile_view_semantics;
+  if (!offsets || offsets->elements_.size() != 2 || slot->shape_.size() != 2 ||
+      !IsA5PartialWindowRepackSource(source, facts) ||
+      !ShapeExprListsEquivalent(GetEffectiveTileView(*slot).valid_shape, slot->shape_)) {
+    return false;
+  }
+  // The assemble type still requires the physical source box to fit. The
+  // native instruction copies only the valid panels of that same box.
+  for (size_t i = 0; i < source.shape_.size(); ++i) {
+    const auto offset = As<ConstInt>(offsets->elements_[i]);
+    const auto parent = As<ConstInt>(slot->shape_[i]);
+    const auto physical = As<ConstInt>(source.shape_[i]);
+    if (!offset || !parent || parent->value_ < physical->value_ || offset->value_ < 0 ||
+        offset->value_ > parent->value_ - physical->value_)
+      return false;
+  }
+  auto view = MatFifoView(GetEffectiveTileView(source));
+  view.stride.clear();
+  return Classify(TileType(source.shape_, source.dtype_, std::nullopt, view, MemorySpace::Vec)) ==
+         VecToMatHandoff::DirectNZ;
+}
+
 std::optional<VecToMatBoundary> ResolveVecToMatBoundary(const AscendLayoutSpec& spec,
                                                         const ir::TileTypePtr& source,
                                                         const ir::TileTypePtr& destination,
                                                         const ir::MakeTuplePtr& offsets) {
-  if (!spec.supports_vec_to_mat_handoff || !source || !destination ||
-      source->memory_space_ != ir::MemorySpace::Vec) {
+  if (!source || !destination || source->memory_space_ != ir::MemorySpace::Vec) {
     return std::nullopt;
   }
   auto slot = destination;
@@ -208,7 +406,8 @@ std::optional<VecToMatBoundary> ResolveVecToMatBoundary(const AscendLayoutSpec& 
     slot = std::make_shared<ir::TileType>(destination->shape_, destination->dtype_, std::nullopt, view,
                                           ir::MemorySpace::Mat);
   }
-  if (!IsNativeVecToMatHandoff(spec, *source, *slot)) return std::nullopt;
+  const auto transfer = offsets ? VecToMatTransfer::AivInsert : VecToMatTransfer::UnsplitFifo;
+  if (!SupportsVecToMatEndpoint(spec, transfer, *source, *slot)) return std::nullopt;
   return VecToMatBoundary{spec, slot, offsets};
 }
 
@@ -341,6 +540,15 @@ std::optional<RepackRank> VecToMatDeviceRanking::Ordinary(VecToMatProtocol proto
       (dtype != DataType::BF16 && dtype != DataType::FP16))
     return std::nullopt;
   if (epochs <= 0) return RepackRank::Tie;
+
+  // The AIV leaf cannot see Cube credits or the final reuse fences.
+  // On 950PR, serializing the next load flips the 64x64 per-slot winner.
+  // At 48x64 the group result is unresolved and per-slot favors plain.
+  // Do not extrapolate a padded win from these disputed loop lengths.
+  if (protocol == kInsert && dtype == DataType::BF16 && cols == 64 && fanout == 4 &&
+      ((rows == 64 && epochs >= 16) || (rows == 48 && epochs >= 64))) {
+    return RepackRank::Tie;
+  }
 
   // Use the most specific physical evidence. For an unmeasured fanout or
   // geometry require agreement across the available comparison groups.
@@ -496,6 +704,24 @@ std::optional<RepackRank> VecToMatDeviceRanking::SplitNativeRepack(const ir::Cal
   return RepackRank::Padded;
 }
 
+std::optional<NativeProducerContrast> LookupNativeProducerContrast(const ir::OpPtr& producer, DataType dtype,
+                                                                   int64_t rows, int64_t cols, int64_t epochs,
+                                                                   bool matched_split_cast) {
+  // Physical 950PR, emitted helpers, preloaded inputs. These dimensionless
+  // ratios share a reference across pitches. System ticks are not cycles.
+  // See the producer calibration in a5-vec-to-mat-calibration.md.
+  if (!producer || dtype != DataType::FP16 || cols != 128) return std::nullopt;
+  if (matched_split_cast && rows == 64 && ir::IsOp(producer, "tile.cast")) {
+    // (Direct - native cast) / (padded native route - native cast).
+    return NativeProducerContrast{8.19, 6.17};
+  }
+  if (!matched_split_cast && rows == 128 && epochs == 48 && ir::IsOp(producer, "tile.col_expand_mul")) {
+    // (Direct - same-pitch native route) / (plain native - padded native).
+    return NativeProducerContrast{-0.84, -0.84};
+  }
+  return std::nullopt;
+}
+
 const AscendLayoutSpec& GetAscend910LayoutSpec() {
   static constexpr AscendLayoutSpec spec{NzMatLoadEncoding::Gap16WithSplit};
   return spec;
@@ -508,12 +734,19 @@ const AscendLayoutSpec& GetAscend950LayoutSpec() {
       /*supports_strided_vec_relayout=*/true,
       /*vec_broadcast_costs=*/std::nullopt,
       /*models_acc_to_nd_drain_overhead=*/true,
-      /*supports_vec_to_mat_handoff=*/true,
+      /*vec_to_mat=*/VecToMatCapabilities{
+          /*aiv_insert=*/{true, {true, true}},
+          /*unsplit_fifo=*/{true, {true, true}},
+          /*split_fifo=*/{false, {true, true}},
+          /*split_gather=*/{false, {true, true}},
+          /*register_producer=*/true,
+      },
       /*vec_to_mat_costs=*/{},
       // FP16/BF16, explicit and FIFO, 950PR_9599 camodel. See the training
       // contrasts and experiment scope in a5-vec-to-mat-calibration.md.
       /*single_use_vec_to_mat=*/VecToMatSingleUseModel{18.17, 1.072, 0.501},
       /*has_device_repack_ranking=*/true,
+      /*supports_mx_right_transpose_view=*/true,
   };
   return spec;
 }

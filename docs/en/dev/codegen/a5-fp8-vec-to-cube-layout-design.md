@@ -1,5 +1,45 @@
 # A5 AutoLayout design for FP8 vector-to-Cube handoffs
 
+## MX Right transpose on Ascend950
+
+For an unsplit E4M3FN N×K right payload, the solver can choose **where the transpose happens**. It follows the SSA definitions of an INT8 bit view, scratch allocation, physical transpose over axes 0 and 1, reverse bit view and Right move feeding `tile.matmul_mx`. The input is a full, dense, row-major Vec tile. The four intermediate values and the Right result must each have one use. A shared intermediate, partial or sliced input, explicit pipe, split region or pending multistage pipeline excludes the new route.
+
+| Solver probe route | Implementation | Additional peak UB for 128×128 |
+| --- | --- | --- |
+| `vec-transpose` | Transpose in Vec, pack K×N into NZ, transfer and load Right | 32 KiB |
+| `mat-view` | Pack N×K into NZ, transfer, apply a Mat transpose view, load Right | 16 KiB |
+
+Both choices retain the same logical K×N Right tile and E8M0 scale at `(k // 32, n)`. The second keeps the FP8 NZ repack and removes the Vector `TTRANS`. The model charges the pack, transfer and Right load in each route, plus the physical transpose where present. The transpose result overlaps first its workspace and then the NZ pack. The table excludes the common source. Whole-kernel allocation peaks depend on reuse elsewhere.
+
+The backend declares this capability separately from native FP16/BF16 inserts and producer stores. A 32-byte panel spans 32 FP8 columns or 16 BF16 columns. The 16-column padding rules and measured rankings remain scoped to the validated routes. The backend requires complete 16×32 FP8 NZ boxes and a compatible transposed ZN descriptor. Matrix MX requires N divisible by 32 and K divisible by 64. The generated Right load has 8-bit step fields for N/16 and K/32. The consumer must use a full FP8E8M0 RightScale tile of shape (K/32)×N. Allocation feasibility is checked separately. The left operand decision below is unchanged.
+
+### Independent work inside the pattern
+
+The chain stays within one block. Independent loads and scale calculations can appear between its definitions. The writer leaves them in place, and removes the private chain only when the Mat view is selected. A source or alias write, a validity change, a barrier, an opaque effect or a crossed control-flow region keeps the physical route. A write to a distinct backing proceeds when the compiler proves it is independent. An unresolved alias keeps the physical route.
+
+The capacity check uses the original positions for the physical route. Scratch is live from its definition through `TTRANS`, the transpose result from `TTRANS` through packing, and the packed copy at the Right move. The physical route can release a proven independent source after its last read at `TTRANS`. The Mat view route holds the source through packing. The lifetime of an unresolved or shared backing stays conservative.
+
+On the standalone reordered DeepSeek 128×128 case, automatic selection and a forced physical route used the same instruction order in the source. Effective time fell from 1,791 to 1,061 µs, a **40.73%** reduction with a paired 95% interval of **[40.65%, 40.80%]**. Both matched the independent scores exactly over two seeds and six paired blocks per seed. The Ascend950PR reported compatibility `NOK`. In the earlier geometry check, the same-order N=32, 64 and 96 cases saved 34.22%, 58.86% and 43.71% respectively.
+
+### Geometry replay
+
+Use `tests/benchmarks/a5_vec_to_mat/mx_right.py` to compile the original pooled scorer for N=32, 64, 96 or 128 with `--pypto-lib CHECKOUT --n N`. Omit `--pypto-lib` and pass `--k 64` or `--k 256` for the independent MX fixture. Set `--solver` to the build's `auto_layout_solver` and give each compilation a separate output directory. Pass `--interleave-scale` to insert an independent RightScale move into the MX fixture. The driver saves the pass input and lowered IR. Use `--force vec-transpose` and `--force mat-view` to inspect both emitted routes.
+
+### Physical validation
+
+The original PyPTO-Lib DeepSeek V4.1 Flash `_prefill_index_scores` at `77d40edbc` compiled with AutoLayout, Ascend950 ONBOARD and the PYPTO memory planner. Both pooled cases ran 1,024 tokens with shuffled pages and groups. These times cover standalone planning, clearing, cache decoding and scoring. They exclude projection, selection and the rest of the model.
+
+| Queries per tile | Forced Vec transpose (µs) | AutoLayout (µs) | Effective time reduction, paired 95% interval |
+| --- | ---: | ---: | ---: |
+| 4 | 1,788.164 | 1,059.242 | 40.76% [40.64%, 40.89%] |
+| 1 | 5,742.210 | 2,805.691 | 51.14% [50.96%, 51.32%] |
+
+For each case, all five unforced kernel binaries matched the forced Mat view and the hand-authored Mat view byte for byte. The forced Vec route reproduced the original binaries. Every FP32 score matched an independent CPU reference exactly, including masks and varying scales. Each of two seeds used all six orders of the two routes and an identical baseline control. Times are means of 12 block medians with 10 warmups and 100 timed dispatches per arm. Paired Fieller intervals cover repeatability on this board. The paired time savings exceeded the control bands of ±0.73 and ±2.59 µs respectively. These measurements validate the ranking only.
+
+The build used PyPTO `c9d561216` plus the working tree changes, runtime `9302b0346`, PTO-ISA `01439aa71` and PTOAS 0.80. The Ascend950PR 957b reported software 25.9.0, firmware 9.2.0.103.201 and compatibility `NOK`. To audit an extracted site, use `auto_layout_solver list-vec-to-mat INPUT`, then `force-vec-to-mat-sites INPUT OUTPUT OP_ID=vec-transpose` or `OP_ID=mat-view`. The regression `TestMxRightTranspose` checks selection, writeback, capacity and exclusions.
+
+## MX Left payload on Ascend950
+
 **Decision.** Keep the existing payload repack for a full static, unsplit MX left operand. At the pinned versions it is the only one of the three proposed implementations that delivers the bytes the Cube instruction expects. The compiler change constrains the solver’s left operand to its inferred NZ representation. The public input program, generated transfer and scale representation stay the same.
 
 **Scope and versions.** The compiler and PTOAS probes used `native-auto-layout-a5-calibration` at `2fe30e974` with the extractor change described below, PTOAS 0.79, PTO-ISA `45435c06`, the Ascend950 target and the PyPTO memory planner. The results cover a vector-side FP32 or BF16 activation quantized along K to E4M3 FP8, with an E8M0 scale per 32 values, and a Cube-side MX matmul in the same kernel. [Mixed-kernel fixture](https://github.com/tonibohnlein/pypto/blob/2fe30e974aa0663bc2554e05ddcc9bdb13aa7ebe/tests/st/runtime/ops/test_quantized_matmul_mx.py#L170-L190)

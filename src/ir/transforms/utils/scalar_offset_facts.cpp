@@ -413,6 +413,12 @@ class OffsetProof {
     return upper && *upper <= limit;
   }
 
+  bool BoundedExtent(const ExprPtr& expr, int64_t alignment, int64_t limit) {
+    arith::ConstIntBoundAnalyzer bounds;
+    const auto range = TryFiniteBound(expr, bounds);
+    return range && range->min_value > 0 && range->max_value <= limit && MultipleOf(expr, alignment);
+  }
+
   bool WindowWithin(const ExprPtr& offset, const ExprPtr& extent, const ExprPtr& parent) {
     if (!NonNegative(offset) || !NonNegative(extent)) return false;
     if (auto limit = LiteralValue(parent)) {
@@ -426,6 +432,70 @@ class OffsetProof {
   }
 
  private:
+  using Bound = arith::ConstIntBound;
+
+  static bool Fits(const Bound& bound, DataType dtype) {
+    return bound.min_value <= bound.max_value && bound.min_value > Bound::kNegInf &&
+           bound.max_value < Bound::kPosInf && arith::detail::ConstIntFitsDtype(bound.min_value, dtype) &&
+           arith::detail::ConstIntFitsDtype(bound.max_value, dtype);
+  }
+
+  std::optional<Bound> TryFiniteLoopBound(const VarPtr& var, arith::ConstIntBoundAnalyzer& bounds) {
+    const auto range = facts_.loop_range ? facts_.loop_range(var) : LoopRange{};
+    if (!range.start) return std::nullopt;
+    const auto start = TryFiniteBound(range.start, bounds);
+    const auto stop = TryFiniteBound(range.stop, bounds);
+    const auto step = TryFiniteBound(range.step, bounds);
+    if (!start || !stop || !step || !start->is_const() || !stop->is_const() || !step->is_const() ||
+        start->min_value < 0 || stop->min_value <= start->min_value || step->min_value <= 0)
+      return std::nullopt;
+    const int64_t distance = stop->min_value - 1 - start->min_value;
+    const int64_t last = stop->min_value - 1 - distance % step->min_value;
+    int64_t next;
+    const auto dtype = GetScalarDtype(var);
+    if (!Fits(*stop, dtype) || !Fits(*step, dtype) || __builtin_add_overflow(last, step->min_value, &next) ||
+        !Fits({start->min_value, next}, dtype))
+      return std::nullopt;
+    return Bound{start->min_value, last};
+  }
+
+  std::optional<Bound> TryFiniteBound(const ExprPtr& expr, arith::ConstIntBoundAnalyzer& bounds) {
+    if (!expr || --budget_ < 0) return std::nullopt;
+    const auto dtype = GetScalarDtype(expr);
+    if (const auto literal = LiteralValue(expr)) {
+      const Bound bound{*literal, *literal};
+      return Fits(bound, dtype) ? std::optional<Bound>(bound) : std::nullopt;
+    }
+    if (auto var = As<Var>(expr)) {
+      const auto definition = facts_.definition ? facts_.definition(var) : nullptr;
+      const auto bound = definition ? TryFiniteBound(definition, bounds) : TryFiniteLoopBound(var, bounds);
+      if (!bound || !Fits(*bound, dtype)) return std::nullopt;
+      bounds.Update(var, *bound);
+      return bound;
+    }
+    const auto bin = As<BinaryExpr>(expr);
+    if (!bin || !dtype.IsInt()) return std::nullopt;
+    const auto lhs = TryFiniteBound(bin->left_, bounds);
+    const auto rhs = TryFiniteBound(bin->right_, bounds);
+    if (!lhs || !rhs || !Fits(*lhs, dtype) || !Fits(*rhs, dtype)) return std::nullopt;
+    switch (bin->GetKind()) {
+      case ObjectKind::Add:
+      case ObjectKind::Sub:
+      case ObjectKind::Mul:
+      case ObjectKind::Min:
+      case ObjectKind::Max:
+        break;
+      case ObjectKind::FloorDiv:
+      case ObjectKind::FloorMod:
+        if (lhs->min_value < 0 || !rhs->is_const() || rhs->min_value <= 0) return std::nullopt;
+        break;
+      default:
+        return std::nullopt;
+    }
+    const auto bound = bounds(expr);
+    return Fits(bound, dtype) ? std::optional<Bound>(bound) : std::nullopt;
+  }
+
   bool SameBound(const ExprPtr& expr, const ExprPtr& limit) {
     if (!expr || !limit || --budget_ < 0) return false;
     if (AreExprsEqual(expr, limit)) return true;
@@ -601,6 +671,14 @@ bool IsProvableMultipleOf(const ExprPtr& expr, int64_t divisor, const ScalarOffs
 bool IsProvableAtMost(const ExprPtr& expr, int64_t limit, const ScalarOffsetFacts& facts, int* budget) {
   INTERNAL_CHECK(budget != nullptr) << "Internal error: offset upper bound proof requires a step budget";
   return OffsetProof(facts, budget).AtMost(expr, limit);
+}
+
+bool IsProvableBoundedExtent(const ExprPtr& expr, int64_t alignment, int64_t limit,
+                             const ScalarOffsetFacts& facts) {
+  INTERNAL_CHECK(IsPowerOfTwo(alignment))
+      << "Internal error: extent alignment requires a power-of-two divisor, got " << alignment;
+  int budget = kScalarOffsetProofStepBudget;
+  return OffsetProof(facts, &budget).BoundedExtent(expr, alignment, limit);
 }
 
 bool IsProvableWindowWithin(const ExprPtr& offset, const ExprPtr& extent, const ExprPtr& parent,

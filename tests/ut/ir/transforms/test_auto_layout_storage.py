@@ -19,6 +19,7 @@ import pytest
 from pypto import backend, ir
 from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.backend.pto_backend import generate
+from pypto.language.diagnostics import ParserError
 from pypto.pypto_core import passes
 from pypto.runtime import runner
 
@@ -640,6 +641,132 @@ def test_loader_permission_requires_read_only_entry_input(tmp_path, ascend_backe
             _matmul() + _ENTRY + "    return self.mm(x, w, dst)\n",
             input_layout_policy=ir.InputLayoutPolicy((name,)),
         )
+
+
+def _projected_weight_program(shape, *, matrix_rows=64, control=None):
+    dtype = "pl.FP32"
+    strides = (
+        ", pl.TensorView(stride=[6400, 100, 1], layout=pl.TensorLayout.ND)" if control == "stride" else ""
+    )
+    weight_type = f"pl.Tensor[{list(shape)}, {dtype}{strides}]"
+    offset = [0] * len(shape)
+    if control == "stride" or matrix_rows != 64 or shape[-2:] != (64, 96):
+        projection = f"""    matrix = pl.tensor.view(w, [{matrix_rows},96])
+    tw = pl.load(matrix, [0,0], [64,96], target_memory=pl.Mem.Mat)
+"""
+    elif len(shape) > 2:
+        projection = f"""    raw = pl.load(w, {offset}, {list(shape)}, target_memory=pl.Mem.Mat)
+    tw = pl.tile.reshape(raw, [64,96])
+"""
+    else:
+        projection = f"    tw = pl.load(w, {offset}, {list(shape)}, target_memory=pl.Mem.Mat)\n"
+    inspect = ""
+    inspect_call = ""
+    final_write = ""
+    if control == "opaque":
+        fixture = (
+            Path(__file__).resolve().parents[3] / "st/runtime/external_kernel/kernels/aiv/spmd_write.cpp"
+        )
+        inspect = f"""
+@pl.function(type=pl.FunctionType.AIV, external_source={str(fixture)!r})
+def inspect(self, input: {weight_type}): ...
+"""
+        inspect_call = "    self.inspect(w)\n"
+    elif control == "write":
+        inspect = f"""
+@pl.function(type=pl.FunctionType.InCore)
+def overwrite(self, w: pl.InOut[{weight_type}]):
+    matrix = pl.tensor.view(w, [64,96])
+    zero = pl.tile.full([64,96], dtype=pl.FP32, value=0.0)
+    pl.store(zero, [0,0], matrix)
+"""
+        final_write = "    self.overwrite(w)\n"
+    return f"""
+@pl.function(type=pl.FunctionType.InCore)
+def mm(self, a: pl.Tensor[[64,64], pl.FP32], w: {weight_type},
+       dst: pl.Out[pl.Tensor[[64,96], pl.FP32]]) -> pl.Tensor[[64,96], pl.FP32]:
+    ta = pl.load(a, [0,0], [64,64], target_memory=pl.Mem.Mat)
+{projection}    return pl.store(pl.matmul(ta, tw), [0,0], dst)
+{inspect}
+@pl.function(type=pl.FunctionType.Orchestration)
+def main(self, a: pl.Tensor[[64,64], pl.FP32], w: {weight_type},
+         dst: pl.Out[pl.Tensor[[64,96], pl.FP32]]) -> pl.Tensor[[64,96], pl.FP32]:
+{inspect_call}    for i in pl.range(128):
+        dst = self.mm(a, w, dst)
+{final_write}    return dst
+"""
+
+
+@pytest.mark.parametrize(
+    ("shape", "offered", "matrix_rows", "control", "expected"),
+    [
+        ((64, 96), True, 64, None, "NZ"),
+        ((1, 64, 96), True, 64, None, "NZ"),
+        ((1, 1, 64, 96), True, 64, None, "NZ"),
+        ((1, 1, 1, 64, 96), True, 64, None, "NZ"),
+        ((1, 64, 96), False, 64, None, "ND"),
+        ((2, 64, 96), True, 128, None, "ND"),
+        ((1, 32, 192), True, 64, None, "ND"),
+        ((1, 64, 96), True, 64, "opaque", "ND"),
+    ],
+)
+def test_named_weight_through_singleton_matrix_view(
+    tmp_path, ascend_backend, shape, offered, matrix_rows, control, expected
+):
+    policy = ir.InputLayoutPolicy(("w",) if offered else (), ("w",))
+    dump = _compile(
+        tmp_path,
+        _projected_weight_program(shape, matrix_rows=matrix_rows, control=control),
+        input_layout_policy=policy,
+        target=ascend_backend,
+    )
+    meta = json.loads((tmp_path / "compiled_meta.json").read_text())
+    assert meta["params"][1]["layout"] == "ND"
+    assert meta["params"][1]["shape"] == list(shape)
+    assert meta["lowered_params"][1]["layout"] == expected
+    assert meta["lowered_params"][1]["shape"] == ([1, 12, 4, 16, 8] if expected == "NZ" else list(shape))
+    if expected == "NZ":
+        if len(shape) > 2:
+            assert "pl.tensor.view(" in dump
+        blocked = next((tmp_path / "passes_dump").glob("*_after_BlockNzTensorViews.py")).read_text()
+        assert "pl.tensor.view(" not in blocked
+        assert "pl.tensor.slice(" not in blocked
+        (view,) = (
+            line
+            for line in (tmp_path / "kernels" / "aic" / "mm.pto").read_text().splitlines()
+            if "pto.make_tensor_view %arg1" in line
+        )
+        assert "#pto.layout<nz>" in view
+
+
+def test_strided_weight_cannot_form_singleton_matrix_view(tmp_path, ascend_backend):
+    functions = _projected_weight_program((1, 64, 96), control="stride")
+    policy = ir.InputLayoutPolicy(("w",), ("w",))
+    with pytest.raises((ParserError, ValueError, RuntimeError), match="packed source|read-only logical ND"):
+        _compile(tmp_path, functions, input_layout_policy=policy, target=ascend_backend)
+
+
+def test_write_alias_rejects_projected_weight_permission(tmp_path, ascend_backend):
+    functions = _projected_weight_program((1, 64, 96), control="write")
+    policy = ir.InputLayoutPolicy(("w",), ("w",))
+    with pytest.raises(ValueError, match="must be a read-only logical ND entry tensor"):
+        _compile(tmp_path, functions, input_layout_policy=policy, target=ascend_backend)
+
+
+def test_prepare_projected_weight_keeps_public_shape_and_packs_columns(tmp_path, ascend_backend):
+    torch = pytest.importorskip("torch")
+    shape = (1, 1, 64, 96)
+    _compile(
+        tmp_path,
+        _projected_weight_program(shape),
+        input_layout_policy=ir.InputLayoutPolicy(("w",), ("w",)),
+        target=ascend_backend,
+    )
+    compiled = ir.CompiledProgram.from_dir(tmp_path)
+    logical = torch.arange(64 * 96, dtype=torch.float32).reshape(shape)
+    packed = compiled.prepare_inputs({"w": logical})["w"]
+    expected = torch.cat([panel.flatten() for panel in logical.split(8, dim=-1)]).reshape(shape)
+    torch.testing.assert_close(packed, expected, atol=0, rtol=0)
 
 
 def test_prepare_weight_with_inferred_output(tmp_path, ascend_backend):

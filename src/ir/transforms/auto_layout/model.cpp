@@ -276,7 +276,14 @@ bool OperatorConfig::operator==(const OperatorConfig& other) const {
          vec_to_mat_source == other.vec_to_mat_source &&
          vec_to_mat_register_producer == other.vec_to_mat_register_producer &&
          register_padding_begin == other.register_padding_begin && issue_cycles == other.issue_cycles &&
-         required_source_input == other.required_source_input;
+         required_source_input == other.required_source_input && rhs_transpose == other.rhs_transpose &&
+         private_vec_bytes == other.private_vec_bytes &&
+         required_source_layout == other.required_source_layout;
+}
+
+std::optional<LayoutSpec> OperatorConfig::RequiredSourceLayout() const {
+  if (!required_source_input) return std::nullopt;
+  return required_source_layout.value_or(input_layouts.at(*required_source_input));
 }
 
 double OperatorConfig::RepeatedCost(int64_t invocations, double effective_invocations) const {
@@ -290,21 +297,25 @@ LayoutSpec OperatorConfig::ExecutionInputLayout(size_t index) const {
   return conversion != local_vec_conversions.end() ? conversion->second : input_layouts.at(index);
 }
 
-bool LayoutCostModel::PlansVecToMat(backend::VecToMatProtocol protocol) const {
-  return layout_spec_->supports_vec_to_mat_handoff &&
-         (!vec_to_mat_force || vec_to_mat_force->protocol == protocol);
+bool LayoutCostModel::PlansVecToMat(backend::VecToMatTransfer transfer) const {
+  using backend::VecToMatProtocol;
+  using backend::VecToMatTransfer;
+  const auto price_protocol =
+      transfer == VecToMatTransfer::AivInsert ? VecToMatProtocol::AivInsert : VecToMatProtocol::MixedFifo;
+  return layout_spec_->vec_to_mat.Transfer(transfer).Available() &&
+         (!vec_to_mat_force || vec_to_mat_force->protocol == price_protocol);
 }
 
-bool LayoutCostModel::HasVecToMatPrices() const {
-  return layout_spec_->supports_vec_to_mat_handoff &&
-         (vec_to_mat_override ? !vec_to_mat_override->inserts.empty()
-                              : layout_spec_->vec_to_mat_costs.num_inserts != 0);
+bool LayoutCostModel::PlansAnyVecToMat() const {
+  using backend::VecToMatTransfer;
+  return PlansVecToMat(VecToMatTransfer::AivInsert) || PlansVecToMat(VecToMatTransfer::UnsplitFifo) ||
+         PlansVecToMat(VecToMatTransfer::SplitFifo) || PlansVecToMat(VecToMatTransfer::SplitGather);
 }
 
 const backend::VecToMatInsertCosts* LayoutCostModel::FindVecToMatInsertCosts(
     backend::VecToMatProtocol protocol, const ValueNode& source, const ValueNode& target, int64_t row_offset,
     int64_t col_offset) const {
-  if (!HasVecToMatPrices() || source.shape.size() != 2 || target.shape.size() != 2) return nullptr;
+  if (!layout_spec_->vec_to_mat.Available() || source.shape.size() != 2 || target.shape.size() != 2) return nullptr;
   auto table = layout_spec_->vec_to_mat_costs;
   if (vec_to_mat_override) {
     table.inserts = vec_to_mat_override->inserts.data();
@@ -324,7 +335,7 @@ const backend::VecToMatInsertCosts* LayoutCostModel::FindVecToMatInsertCosts(
 
 std::optional<double> LayoutCostModel::FindVecToMatRepackCost(const ValueNode& source,
                                                               const LayoutSpec& target) const {
-  if (!layout_spec_->supports_vec_to_mat_handoff || source.shape.size() != 2) return std::nullopt;
+  if (!layout_spec_->vec_to_mat.Available() || source.shape.size() != 2) return std::nullopt;
   auto table = layout_spec_->vec_to_mat_costs;
   if (vec_to_mat_override) {
     table.repacks = vec_to_mat_override->repacks.data();
@@ -343,14 +354,6 @@ double LayoutCostModel::EstimateVecToMatRepackCost(const ValueNode& source, cons
   // A separate repack reads the source and writes a new UB tile.
   return FindVecToMatRepackCost(source, target)
       .value_or(2.0 * source.ByteSize() / onchip_relayout_bytes_per_cycle);
-}
-
-bool LayoutCostModel::PlansVecToMatRegisterProducer() const {
-  if (!layout_spec_->supports_vec_to_mat_handoff) return false;
-  if (vec_to_mat_force) return vec_to_mat_force->register_producer;
-  return HasVecToMatPrices() &&
-         (vec_to_mat_override ? !vec_to_mat_override->register_stores.empty()
-                              : layout_spec_->vec_to_mat_costs.num_register_stores != 0);
 }
 
 std::optional<double> LayoutCostModel::FindVecToMatRegisterStoreCost(int64_t lanes,
@@ -722,10 +725,13 @@ std::optional<VecConversionStorage> LayoutCostModel::GetVecConversionStorage(
   if (val_node.is_strided_subview && !SupportsStridedVecRelayout()) {
     return std::nullopt;
   }
-  if (layout_spec_->supports_vec_to_mat_handoff && val_node.allows_vec_to_mat_repack &&
-      src_layout == LayoutSpec::RowMajorFlat() && dst_layout.IsVecToMatNz() &&
+  // Extraction records the supported pitches after checking the backend
+  // payload, geometry and endpoint. Layout changes can shorten the source
+  // lifetime, so keep the storage check separate from that transfer proof.
+  if (layout_spec_->vec_to_mat.Available() && src_layout == LayoutSpec::RowMajorFlat() &&
+      dst_layout.IsVecToMatNz() && val_node.vec_to_mat_repack_pitches.Supports(dst_layout.compact) &&
       (val_node.has_dense_vec_span || val_node.has_full_fifo_repack_span) && !val_node.is_strided_subview &&
-      !val_node.is_vec_slice && (val_node.dtype == DataType::FP16 || val_node.dtype == DataType::BF16) &&
+      !val_node.is_vec_slice && backend::NativeVecToMatPanelColumns(val_node.dtype) &&
       val_node.shape.size() == 2 && IsNzCompatibleShape(val_node.shape, val_node.dtype)) {
     return VecConversionStorage{static_cast<uint64_t>(val_node.PhysicalVecByteSize(dst_layout)), 0};
   }
@@ -1024,7 +1030,11 @@ static CostBreakdown EvaluateAssignmentImpl(const LayoutProblemInstance& instanc
       const std::string& inp_name = op.inputs[i];
       const LayoutSpec& req_layout = chosen_cfg->input_layouts[i];
       consumer_invocations[inp_name][req_layout].insert(op.invocations);
-      if (chosen_cfg->required_source_input == i) required_source_layouts[inp_name].insert(req_layout);
+      if (chosen_cfg->required_source_input == i) {
+        const auto source = *chosen_cfg->RequiredSourceLayout();
+        consumer_invocations[inp_name][source].insert(op.invocations);
+        required_source_layouts[inp_name].insert(source);
+      }
     }
   }
 

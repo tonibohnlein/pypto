@@ -458,8 +458,10 @@ int main() {
     TestTargetSpec(Backend950::Instance(), GetAscend950TargetSpec(), "950", "a5", "a5", "a5sim", false);
     assert(Backend910::Instance().GetExtension<AscendLayoutSpec>() == &GetAscend910LayoutSpec());
     assert(Backend950::Instance().GetExtension<AscendLayoutSpec>() == &GetAscend950LayoutSpec());
-    assert(!GetAscend910LayoutSpec().supports_vec_to_mat_handoff);
-    assert(GetAscend950LayoutSpec().supports_vec_to_mat_handoff);
+    assert(!GetAscend910LayoutSpec().vec_to_mat.Available());
+    assert(GetAscend950LayoutSpec().vec_to_mat.Available());
+    assert(!GetAscend910LayoutSpec().supports_mx_right_transpose_view);
+    assert(GetAscend950LayoutSpec().supports_mx_right_transpose_view);
   } catch (const std::exception& error) {
     std::cerr << "Backend extension test failed: " << error.what() << '\n';
     return 1;

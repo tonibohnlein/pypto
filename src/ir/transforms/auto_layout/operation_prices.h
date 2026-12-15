@@ -42,9 +42,11 @@ class OperationPriceExtraction {
   void RecordTile(const std::string& key, const TileTypePtr& type);
   void RecordCore(const std::string& op_id, const CallPtr& call, std::vector<size_t> runtime_tile_slots,
                   double cycles, bool validity_lowering_known = true);
-  size_t RecordHandoff(LayoutSpec execution, bool split, double route_cycles,
-                       std::optional<double> transfer_cycles, bool direct_register);
+  size_t RecordHandoff(LayoutSpec execution, bool split, const VecToMatCost& cost, bool direct_register);
+  void PrivatizeHandoffRepack(size_t index, double cycles);
   void Freeze(LayoutProblemInstance& instance) const;
+  void RecordSharedNativeProducer(LayoutProblemInstance& instance, const OperationNode& op,
+                                  size_t config_index) const;
 
  private:
   struct Core {
@@ -56,8 +58,7 @@ class OperationPriceExtraction {
   struct Handoff {
     LayoutSpec execution;
     bool split;
-    double route_cycles;
-    std::optional<double> transfer_cycles;
+    VecToMatCost cost;
     bool direct_register;
   };
   void FreezeOperator(LayoutProblemInstance& instance, OperationNode& op,

@@ -17,14 +17,17 @@
 // build/tests/ut/cpp/auto_layout_solver <pre-layout-program.msgpack>
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <exception>
 #include <iomanip>
 #include <iostream>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -106,11 +109,14 @@ void PrintOperationCostOperands(const std::vector<pypto::backend::OperationCostO
 }
 
 void PrintOperationCostDiagnostics(const al::LayoutProblemInstance& instance) {
-  std::cout << "arch\tkey\tconfig\tsource_layout\tdestination_layout\toperand\towner\topcode\trecipe"
-               "\tinputs\toutputs\tbroadcast_axis\trounding\tsaturation\trow_loop\tsplit_fifo\tinvocations"
-               "\tproducer_invocations\tlegacy_scope\tlegacy_cycles\tlegacy_issue_cycles"
-               "\tattempt\tsource\tscope\tprofile\trevision\tcomparison_basis"
-               "\tshadow_cycles\tshadow_issue_cycles\tactive_cycles\n";
+  std::cout
+      << "arch\tkey\tconfig\tsource_layout\tdestination_layout\toperand\towner\topcode\trecipe"
+         "\tinputs\toutputs\tbroadcast_axis\trounding\tsaturation\trow_loop\tsplit_fifo\tinvocations"
+         "\tproducer_invocations\tlegacy_scope\tlegacy_cycles\tlegacy_issue_cycles"
+         "\tattempt\tsource\tscope\tprofile\trevision\tcomparison_basis"
+         "\tshadow_cycles\tshadow_issue_cycles\tactive_cycles"
+         "\trepack_scope\tstore_cycles\ttransfer_cycles\trepack_cycles\tbaseline_cycles\tpost_move_cycles"
+         "\tproducer_cycles\n";
   auto print_optional = [](const auto& value) {
     if (value) std::cout << *value;
     std::cout << '\t';
@@ -156,7 +162,20 @@ void PrintOperationCostDiagnostics(const al::LayoutProblemInstance& instance) {
     } else {
       std::cout << "\t\t\t\t\t\t\t";
     }
-    std::cout << record.active_cycles << '\n';
+    std::cout << record.active_cycles;
+    if (record.vec_to_mat_cost) {
+      const auto& cost = *record.vec_to_mat_cost;
+      using Repack = al::VecToMatCost::Repack;
+      const auto scope = cost.repack == Repack::Shared    ? "shared"
+                         : cost.repack == Repack::Private ? "private"
+                                                          : "none";
+      std::cout << '\t' << scope << '\t' << cost.store_cycles << '\t' << cost.transfer_cycles << '\t'
+                << cost.repack_cycles << '\t' << cost.baseline_cycles << '\t' << cost.post_move_cycles << '\t'
+                << cost.producer_cycles;
+    } else {
+      std::cout << "\t\t\t\t\t\t\t";
+    }
+    std::cout << '\n';
   }
 }
 
@@ -292,6 +311,8 @@ constexpr std::array<std::string_view, 5> kVecToMatRoutes = {"direct", "plain", 
                                                              "register-row-plus-one"};
 
 std::string_view VecToMatRoute(const al::OperatorConfig& config) {
+  if (config.rhs_transpose == al::RhsTransposeRoute::VecTranspose) return "vec-transpose";
+  if (config.rhs_transpose == al::RhsTransposeRoute::MatView) return "mat-view";
   if (!config.vec_to_mat_source) return "backend";
   if (config.vec_to_mat_register_producer)
     return config.register_padding_begin ? "register-row-plus-one" : "register-nz";
@@ -349,18 +370,40 @@ std::string_view PriceSourceName(al::VecToMatPriceSource source) {
       return "estimated-transfer+repack";
     case Pricing::SamePitchNativeEstimate:
       return "same-pitch-native-estimate";
-    case Pricing::SamePitchNativeDeviceRanking:
-      return "same-pitch-native-device-ranking";
-    case Pricing::InterpolatedNativeDeviceRanking:
-      return "same-pitch-native-interpolated-width";
     case Pricing::CalibratedInsertRegisterStore:
       return "calibrated-insert+register-store";
     case Pricing::ProbePriceOverride:
       return "probe-price-override";
-    case Pricing::SplitFifoRepackDeviceRanking:
-      return "split-fifo-repack-device-ranking";
+    case Pricing::CalibratedProducerContrast:
+      return "calibrated-producer-contrast";
   }
   throw pypto::ValueError("Unknown Vec-to-Mat pricing source");
+}
+
+// Keep the existing pricing label for TSV consumers. The two extra columns
+// distinguish the underlying estimate from the secondary device preference.
+struct SitePricing {
+  std::string_view label;
+  std::string_view preference;
+};
+
+SitePricing DescribePricing(const al::OperatorConfig& config) {
+  using Tie = al::VecToMatTieBreak;
+  switch (config.vec_to_mat_tie_break) {
+    case Tie::None:
+      return {PriceSourceName(config.vec_to_mat_price_source), ""};
+    case Tie::PaddedSplitRepack:
+      return {"split-fifo-repack-device-ranking", "padded-repack"};
+    case Tie::SamePitchRegister:
+      return {"same-pitch-native-device-ranking", "register"};
+    case Tie::SamePitchNative:
+      return {"same-pitch-native-device-ranking", "native"};
+    case Tie::InterpolatedRegister:
+      return {"same-pitch-native-interpolated-width", "register"};
+    case Tie::InterpolatedNative:
+      return {"same-pitch-native-interpolated-width", "native"};
+  }
+  throw pypto::ValueError("Unknown Vec-to-Mat tie break");
 }
 
 using SiteConfigs = std::unordered_map<std::string, std::vector<al::OperatorConfig>>;
@@ -369,7 +412,7 @@ void PrintVecToMatSites(const al::LayoutProblemInstance& instance, const al::Lay
                         const al::LayoutAssignment& ordinary, const SiteConfigs& before_filter) {
   std::cout << "op_id\top_name\tsource\ttarget\troute\tselected\tordinary_selected\tproducer\tpitch\tcycles_"
                "per_invocation"
-               "\tpricing\tdetail\n";
+               "\tpricing\tdetail\tprice_basis\ttie_preference\n";
   for (const auto& op : instance.operations) {
     const auto* source = FindVecToMatSource(instance, op);
     if (!source) continue;
@@ -397,11 +440,11 @@ void PrintVecToMatSites(const al::LayoutProblemInstance& instance, const al::Lay
       // active fallback, alongside the native routes that can be requested.
       if (route == "backend" && config != selected && config != original) continue;
       const bool padded = route == "row-plus-one" || route == "register-row-plus-one";
-      const bool nz = route != "direct" && route != "backend";
+      const bool nz = config.vec_to_mat_source && route != "direct";
       std::string_view producer = "existing";
       if (config.vec_to_mat_register_producer) {
         producer = "register";
-      } else if (route == "backend") {
+      } else if (!config.vec_to_mat_source) {
         producer = "backend";
       } else if (nz && config.ExecutionInputLayout(*config.vec_to_mat_source) != source->current_layout) {
         producer = "repack";
@@ -411,10 +454,12 @@ void PrintVecToMatSites(const al::LayoutProblemInstance& instance, const al::Lay
       std::cout << route << '\t' << (config == selected ? "yes" : "no") << '\t'
                 << (route == VecToMatRoute(original) ? "yes" : "no") << '\t' << producer << '\t';
       if (nz) std::cout << source->shape.front() + static_cast<int>(padded);
-      std::cout << '\t' << std::setprecision(10) << config.op_cost_cycles << '\t'
-                << PriceSourceName(config.vec_to_mat_price_source) << '\t' << config.notes;
+      const auto pricing = DescribePricing(config);
+      std::cout << '\t' << std::setprecision(10) << config.op_cost_cycles << '\t' << pricing.label << '\t'
+                << config.notes;
       if (filtered) std::cout << " (excluded by probe request)";
-      std::cout << '\n';
+      std::cout << '\t' << PriceSourceName(config.vec_to_mat_price_source) << '\t' << pricing.preference
+                << '\n';
     }
     for (const auto route : kVecToMatRoutes) {
       if (std::any_of(configs.begin(), configs.end(),
@@ -424,17 +469,244 @@ void PrintVecToMatSites(const al::LayoutProblemInstance& instance, const al::Lay
       std::cout << route << "\tno\tno\t\t\t\tunavailable\t"
                 << (unsplit_gather ? "Unsplit gather uses the backend transport"
                                    : "No solver configuration for this route at the site")
-                << '\n';
+                << "\t\t\n";
     }
   }
 }
 
+std::string_view RejectionName(al::VecToMatRejection reason) {
+  using Reason = al::VecToMatRejection;
+  switch (reason) {
+    case Reason::None:
+      return "no-configuration";
+    case Reason::UnsupportedTarget:
+      return "unsupported-target";
+    case Reason::UnsupportedPayloadOrLayout:
+      return "unsupported-payload-or-layout";
+    case Reason::UnsupportedGeometry:
+      return "unsupported-geometry";
+    case Reason::IncompatibleMxConsumer:
+      return "incompatible-mx-consumer";
+    case Reason::ManualFlags:
+      return "manual-sync-on-affected-core";
+    case Reason::ExplicitPipeOrSplit:
+      return "explicit-pipe-or-split";
+    case Reason::OutsideSupportedRegion:
+      return "outside-supported-region";
+    case Reason::UntrackedOperand:
+      return "untracked-operand";
+    case Reason::UnprovedSource:
+      return "unproved-source-window";
+    case Reason::NoProducerImplementation:
+      return "no-producer-implementation";
+    case Reason::PitchRejected:
+      return "no-legal-candidate-for-pitch";
+    case Reason::SourceValidityChanged:
+      return "source-validity-changed";
+    case Reason::SourceMayAlias:
+      return "source-alias-or-write";
+    case Reason::EffectBoundary:
+      return "effect-boundary";
+    case Reason::MissingPrivateChain:
+      return "missing-private-transpose-chain";
+  }
+  throw pypto::ValueError("Unknown Vec-to-Mat rejection");
+}
+
+class WrittenHandoffIR : public ir::IRVisitor {
+ public:
+  bool Verifies(const al::VecToMatWrittenSite& site, const al::OperatorConfig& config) const {
+    const auto& call = site.handoff;
+    if (!call || !calls_.count(call.get()) || site.source_argument >= call->args_.size()) return false;
+    const auto& source = call->args_[site.source_argument];
+    if (config.rhs_transpose == al::RhsTransposeRoute::MatView) {
+      const auto& mat = site.mat_move;
+      const auto& view = site.transpose_view;
+      const auto from = mat ? ir::As<ir::TileType>(mat->GetType()) : nullptr;
+      const auto to = ir::As<ir::TileType>(call->GetType());
+      return from && from->GetMemorySpace() == ir::MemorySpace::Mat && to &&
+             to->GetMemorySpace() == ir::MemorySpace::Right && ir::IsOp(mat, "tile.move") &&
+             ir::IsOp(view, "tile.transpose_view") && ir::IsOp(call, "tile.move") &&
+             ReadDefinition(source) == view.get() && !view->args_.empty() &&
+             ReadDefinition(view->args_.front()) == mat.get() &&
+             al::EffectiveTileLayout(ir::As<ir::TileType>(source->GetType())) == al::LayoutSpec::FractalZN();
+    }
+    if (!config.vec_to_mat_source || !call->GetAttr<bool>(pypto::backend::kVecToMatSourceSelectedAttr, false))
+      return false;
+    const auto tile = ir::As<ir::TileType>(source->GetType());
+    if (!tile) return false;
+    const auto pitch = config.vec_to_mat_register_producer
+                           ? (config.register_padding_begin ? al::LayoutSpec::FractalNZRowPlusOne()
+                                                            : al::LayoutSpec::FractalNZ())
+                           : config.ExecutionInputLayout(*config.vec_to_mat_source);
+    return al::EffectiveTileLayout(tile) == pitch;
+  }
+
+ private:
+  void VisitStmt_(const ir::AssignStmtPtr& stmt) override {
+    if (const auto call = ir::As<ir::Call>(stmt->value_)) definitions_.emplace(stmt->var_.get(), call.get());
+    IRVisitor::VisitStmt_(stmt);
+  }
+
+  void VisitExpr_(const ir::CallPtr& call) override {
+    calls_.insert(call.get());
+    IRVisitor::VisitExpr_(call);
+  }
+
+  const ir::Call* ReadDefinition(const ir::ExprPtr& expr) const {
+    const auto var = ir::AsVarLike(expr);
+    const auto it = definitions_.find(var.get());
+    return it != definitions_.end() ? it->second : nullptr;
+  }
+
+  std::unordered_set<const ir::Call*> calls_;
+  std::unordered_map<const ir::Var*, const ir::Call*> definitions_;
+};
+
+std::string_view CompareHandoffWithPeers(const al::LayoutProblemInstance& instance,
+                                         const al::LayoutSolverResult& solved, const al::OperationNode& op,
+                                         const al::OperatorConfig& candidate) {
+  auto trial = solved.Assignment();
+  trial.op_configs.at(op.op_id) = candidate;
+  trial.value_layouts.at(op.output) = candidate.output_layout;
+  try {
+    if (!al::CheckVecConversionCapacity(instance, trial).empty()) return "capacity-with-current-peers";
+    const auto difference =
+        al::EvaluateAssignment(instance, trial).total_cost_cycles - solved.breakdown.total_cost_cycles;
+    const auto tolerance = al::LayoutSolverConfig{}.tolerance;
+    if (difference > tolerance) return "higher-cost-with-current-peers";
+    if (difference >= -tolerance) return "cost-tie-with-current-peers";
+    return "lower-cost-with-current-peers";
+  } catch (const pypto::ValueError&) {
+    return "incompatible-with-current-peers";
+  }
+}
+
+bool UsesUncalibratedEstimate(const al::OperatorConfig& config) {
+  using Source = al::VecToMatPriceSource;
+  const auto price = config.vec_to_mat_price_source;
+  return price == Source::Unspecified || price == Source::SamePitchNativeEstimate ||
+         price == Source::UnpricedRegisterTie || price == Source::ExtrapolatedSingleUseModel ||
+         price == Source::EstimatedTransfer || price == Source::EstimatedTransferRepack ||
+         price == Source::DeviceRegisterRanking || price == Source::DeviceRepackRanking;
+}
+
+int ExplainVecToMat(const al::LayoutProblemInstance& instance, al::LayoutWritebackBindings bindings,
+                    const al::LayoutSolverResult& solved, const std::string& output) {
+  std::unordered_map<std::string, const al::OperationNode*> operations;
+  for (const auto& op : instance.operations) operations.emplace(op.op_id, &op);
+  const auto& assignment = solved.Assignment();
+  std::unordered_map<std::string, al::VecToMatWrittenSite> written;
+  WrittenHandoffIR observed;
+  std::string_view writeback_issue;
+  ir::ProgramPtr program;
+  if (!solved.writeback_issues.empty() || !al::CheckVecConversionCapacity(instance, assignment).empty()) {
+    writeback_issue = "blocked";
+  } else {
+    bindings.written_vec_to_mat_sites = &written;
+    // Preserve the diagnostic identities while inspecting the rewritten program.
+    program = al::detail::ApplySolvedLayout(instance, bindings, assignment);
+    observed.VisitProgram(program);
+  }
+  if (program && !output.empty()) ir::serialization::SerializeToFile(program, output);
+
+  std::cout << "site\top_id\top_name\troute\tavailability\tselection\treason\tprice_source"
+               "\tobjective_tiebreak\twriteback\n";
+  for (const auto& diag : bindings.vec_to_mat_diagnostics) {
+    const auto op_it = operations.find(diag.operation);
+    const auto* op = op_it == operations.end() ? nullptr : op_it->second;
+    const auto print_site = [&]() {
+      std::cout << diag.site << '\t' << diag.operation << '\t' << diag.op_name << '\t';
+    };
+    std::unordered_set<std::string_view> available_routes;
+    if (op) {
+      const auto& selected = assignment.op_configs.at(op->op_id);
+      for (const auto& config : op->configs) {
+        const auto route = VecToMatRoute(config);
+        if (route == "backend" && config != selected) continue;
+        available_routes.insert(route);
+        const bool chosen = config == selected;
+        const auto result = written.find(op->op_id);
+        std::string_view emission;
+        if (chosen) {
+          if (!writeback_issue.empty()) {
+            emission = writeback_issue;
+          } else if (config.vec_to_mat_source || config.rhs_transpose == al::RhsTransposeRoute::MatView) {
+            emission = result != written.end() && observed.Verifies(result->second, config) ? "verified-ir"
+                                                                                            : "unverified-ir";
+          } else {
+            emission = "backend-or-baseline";
+          }
+        }
+        const auto pricing = DescribePricing(config);
+        print_site();
+        std::cout << route << '\t' << (UsesUncalibratedEstimate(config) ? "legal-estimate" : "legal-priced")
+                  << '\t' << (chosen ? "selected" : "alternative") << '\t'
+                  << (chosen ? "" : CompareHandoffWithPeers(instance, solved, *op, config)) << '\t'
+                  << PriceSourceName(config.vec_to_mat_price_source) << '\t' << pricing.preference << '\t'
+                  << emission << '\n';
+      }
+    }
+    const auto print_missing = [&](std::string_view route) {
+      if (available_routes.count(route)) return;
+      const auto override = diag.route_rejections.find(std::string(route));
+      const auto reason = override == diag.route_rejections.end() ? diag.reason : override->second;
+      print_site();
+      std::cout << route << "\tmissing\t\t" << RejectionName(reason) << "\t\t\t\n";
+    };
+    if (diag.mx_right) {
+      print_missing("mat-view");
+    } else {
+      for (const auto route : kVecToMatRoutes) print_missing(route);
+    }
+  }
+  return !output.empty() && !program ? 2 : 0;
+}
+
+void ExplainVecPipe(const al::LayoutProblemInstance& instance, const al::LayoutSolverResult& solved) {
+  const auto peaks = al::EstimateVecPeaks(instance, solved.Assignment());
+  using Kind = al::VecMemoryRegion::PipeStorageKind;
+  std::cout << "region\tfunction\tstorage\tdir_mask\tslot_bytes\tdepth\tlocal_depth\tvec_reserved_bytes"
+               "\tmat_reserved_bytes\tvec_capacity_bytes\tvec_peak_bytes\tvec_min_bytes\tdecision\n";
+  for (size_t i = 0; i < instance.vec_memory_regions.size(); ++i) {
+    const auto& region = instance.vec_memory_regions[i];
+    const auto& pipe = region.pipe_storage;
+    std::cout << i << '\t' << pipe.function << '\t';
+    if (pipe.kind == Kind::Unknown) {
+      std::cout << "unknown\t?\t?\t?\t?\t?\t?\t" << region.capacity << "\t?\t?\tunknown\n";
+      continue;
+    }
+    const auto label = pipe.kind == Kind::Automatic  ? "automatic"
+                       : pipe.kind == Kind::Authored ? "authored"
+                                                     : "none";
+    std::cout << label << '\t' << pipe.direction_mask << '\t' << pipe.slot_size_bytes << '\t' << pipe.depth
+              << '\t' << pipe.local_depth << '\t' << pipe.vec_bytes << '\t' << pipe.mat_bytes << '\t'
+              << region.capacity << '\t';
+    if (peaks[i])
+      std::cout << *peaks[i];
+    else
+      std::cout << '?';
+    std::cout << '\t' << pipe.mandatory_vec_bytes << '\t'
+              << (pipe.mandatory_vec_bytes > region.capacity ? "proven-overflow"
+                  : !peaks[i]                                ? "unknown"
+                  : *peaks[i] > region.capacity              ? "modeled-overflow"
+                                                             : "modeled-fit")
+              << '\n';
+  }
+}
+
 int VecToMatSites(std::string_view command, int argc, char** argv) {
-  const bool list = command == "list-vec-to-mat";
+  const bool explain_pipe = command == "explain-vec-pipe";
+  const bool explain = command == "explain-vec-to-mat" || explain_pipe;
+  const bool list = command == "list-vec-to-mat" || explain;
   const bool price = command == "price-vec-to-mat-sites";
   if (list ? argc < 3 : argc < 5) {
     std::cerr << "Usage: auto_layout_solver list-vec-to-mat INPUT [--apply-comparable-operation-costs]"
                  " [--dump-operation-costs] [--write-priced-ir OUTPUT]\n"
+                 "       auto_layout_solver explain-vec-to-mat INPUT [--apply-comparable-operation-costs]"
+                 " [--write-priced-ir OUTPUT] [--vec-capacity-bytes BYTES]\n"
+                 "       auto_layout_solver explain-vec-pipe INPUT [--apply-comparable-operation-costs]"
+                 " [--vec-capacity-bytes BYTES]\n"
                  "       auto_layout_solver force-vec-to-mat-sites INPUT OUTPUT OP_ID=ROUTE [...]\n"
                  "       auto_layout_solver price-vec-to-mat-sites INPUT OUTPUT OP_ID=ROUTE=CYCLES [...]\n";
     return 2;
@@ -445,13 +717,36 @@ int VecToMatSites(std::string_view command, int argc, char** argv) {
     if (!program) throw pypto::ValueError("Expected serialized Program");
     pypto::backend::BackendConfig::SetBackendType(pypto::backend::BackendType::Ascend950);
     OperationCostProbeOptions probe;
+    uint64_t capacity = 0;
     if (list) {
       for (int i = 3; i < argc; ++i) {
-        if (!probe.Consume(argc, argv, i)) throw pypto::ValueError("Unknown option " + std::string(argv[i]));
+        if (explain && std::string_view(argv[i]) == "--vec-capacity-bytes") {
+          if (++i == argc) throw pypto::ValueError("--vec-capacity-bytes requires a positive byte count");
+          const std::string_view value(argv[i]);
+          const auto result = std::from_chars(value.data(), value.data() + value.size(), capacity);
+          if (result.ec != std::errc{} || result.ptr != value.data() + value.size() || capacity == 0)
+            throw pypto::ValueError("Expected a positive Vec capacity in bytes");
+        } else if (!probe.Consume(argc, argv, i) || (explain && probe.dump)) {
+          throw pypto::ValueError("Unknown option " + std::string(argv[i]));
+        }
       }
     }
     al::LayoutWritebackBindings bindings;
+    bindings.collect_vec_to_mat_diagnostics = explain && !explain_pipe;
     auto instance = al::ExtractLayoutInstance(program, probe.model, {}, {}, &bindings);
+    if (explain) {
+      if (capacity > 0) {
+        for (auto& region : instance.vec_memory_regions)
+          region.capacity = std::min(region.capacity, capacity);
+      }
+      const auto solved = al::SolveAutoLayout(instance);
+      if (explain_pipe) {
+        if (!probe.output.empty()) throw pypto::ValueError("explain-vec-pipe emits a TSV report");
+        ExplainVecPipe(instance, solved);
+        return 0;
+      }
+      return ExplainVecToMat(instance, std::move(bindings), solved, probe.output);
+    }
     std::unordered_map<std::string, al::OperationNode*> sites;
     for (auto& op : instance.operations) {
       if (FindVecToMatSource(instance, op)) sites.emplace(op.op_id, &op);
@@ -472,7 +767,8 @@ int VecToMatSites(std::string_view command, int argc, char** argv) {
           argument.substr(separator + 1, price ? price_separator - separator - 1 : std::string::npos);
       const auto site = sites.find(id);
       if (site == sites.end()) throw pypto::ValueError("Unknown Vec-to-Mat site: " + id);
-      if (std::find(kVecToMatRoutes.begin(), kVecToMatRoutes.end(), route) == kVecToMatRoutes.end()) {
+      if (route != "vec-transpose" && route != "mat-view" &&
+          std::find(kVecToMatRoutes.begin(), kVecToMatRoutes.end(), route) == kVecToMatRoutes.end()) {
         throw pypto::ValueError("Unknown Vec-to-Mat route: " + route);
       }
       if (price) {
@@ -508,10 +804,13 @@ int VecToMatSites(std::string_view command, int argc, char** argv) {
         if (it == route_prices.end()) continue;
         config.op_cost_cycles = it->second;
         config.vec_to_mat_price_source = al::VecToMatPriceSource::ProbePriceOverride;
+        config.vec_to_mat_tie_break = al::VecToMatTieBreak::None;
       }
     }
     const auto solved = forced.empty() && prices.empty() ? ordinary : al::SolveAutoLayout(instance);
-    const auto& assignment = solved.WritebackAssignment();
+    const bool inspect_blocked =
+        list && probe.output.empty() && solved.stats.termination_reason == "vec_pipe_capacity";
+    const auto& assignment = inspect_blocked ? solved.Assignment() : solved.WritebackAssignment();
     for (const auto& [id, route] : forced) {
       if (VecToMatRoute(assignment.op_configs.at(id)) != route) {
         throw pypto::ValueError("Solver did not select '" + route + "' at '" + id + "'");
@@ -541,8 +840,8 @@ int main(int argc, char** argv) {
   if (argc >= 2 && std::string(argv[1]) == "force-vec-to-mat") return ForceVecToMat(argc, argv);
   if (argc >= 2) {
     const std::string_view command(argv[1]);
-    if (command == "list-vec-to-mat" || command == "force-vec-to-mat-sites" ||
-        command == "price-vec-to-mat-sites")
+    if (command == "list-vec-to-mat" || command == "explain-vec-to-mat" || command == "explain-vec-pipe" ||
+        command == "force-vec-to-mat-sites" || command == "price-vec-to-mat-sites")
       return VecToMatSites(command, argc, argv);
   }
   using pypto::backend::BackendType;

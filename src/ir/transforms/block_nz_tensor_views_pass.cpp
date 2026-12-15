@@ -54,6 +54,7 @@
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/passes.h"
+#include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/acc_nz_store.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/scalar_offset_facts.h"
@@ -249,6 +250,18 @@ class BlockNzMutator : public IRMutator {
     // params are blocked when that function is transformed.
     const bool is_function_call = static_cast<bool>(As<GlobalVar>(op->op_));
     if (!nz_args.empty() && !is_function_call) {
+      if (IsOp(op, "tensor.view") && nz_args.size() == 1 && nz_args[0] == 0 &&
+          IsNzTensorType(op->GetType())) {
+        // Type inference permits a same-layout view only for a complete
+        // logical NZ matrix with leading singleton dimensions removed.
+        const auto logical = As<TensorType>(op->GetType());
+        const auto type = types_.Rewrite(op->GetType(), op->span_);
+        CHECK_SPAN(new_args.size() == 2 && logical && logical->shape_.size() == 2 && AsVarLike(new_args[0]) &&
+                       structural_equal(type, new_args[0]->GetType()),
+                   op->span_)
+            << "A logical NZ matrix projection must have the same physical type as its source";
+        return new_args[0];
+      }
       const bool is_store = IsOp(op, "tile.store") && nz_args.size() == 1 && nz_args[0] == 2;
       const bool is_load = IsOp(op, "tile.load");
       const bool is_slice = IsOp(op, "tensor.slice");
@@ -325,6 +338,12 @@ class BlockNzMutator : public IRMutator {
     auto new_value = IRMutator::VisitExpr(op->value_);
     auto new_var = As<Var>(new_var_expr);
     INTERNAL_CHECK(new_var) << "Internal error: BlockNzTensorViews visited an AssignStmt LHS to a non-Var";
+    if (IsOp(As<Call>(op->value_), "tensor.view")) {
+      if (auto source = AsVarLike(new_value)) {
+        var_cache_[op->var_] = source;
+        return std::make_shared<SeqStmts>(std::vector<StmtPtr>{}, op->span_);
+      }
+    }
     if (new_var.get() == op->var_.get() && new_value.get() == op->value_.get()) return op;
     return std::make_shared<AssignStmt>(new_var, new_value, op->span_);
   }

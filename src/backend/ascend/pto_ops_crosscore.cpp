@@ -355,9 +355,9 @@ static std::string MakeTpushCodegenPTO(const char* target, const CallPtr& op,
         << "Selected split FIFO requires two full AIV lane windows";
     ir::TileType joined({ir::MakeIndexConst(2 * rows->value_, op->span_), source->shape_[1]}, source->dtype_,
                         std::nullopt, std::nullopt, ir::MemorySpace::Mat);
-    INTERNAL_CHECK_SPAN(
-        AcceptsSplitFifoSource(codegen.GetBackend().RequireExtension<AscendLayoutSpec>(), *source, joined),
-        op->span_)
+    INTERNAL_CHECK_SPAN(AcceptsSplitFifoSource(codegen.GetBackend().RequireExtension<AscendLayoutSpec>(),
+                                               VecToMatTransfer::SplitFifo, *source, joined),
+                        op->span_)
         << "Selected source cannot populate both halves of the Mat slot";
     codegen.RequireFullHandoffSource(tile_buf, *source, op->span_, /*synthesized_repack=*/false);
   }

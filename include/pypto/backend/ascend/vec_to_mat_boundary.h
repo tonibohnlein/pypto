@@ -18,15 +18,37 @@
 #include "pypto/ir/expr.h"
 #include "pypto/ir/type.h"
 
+namespace pypto::ir::scalar_offset_facts {
+struct ScalarOffsetFacts;
+}
+
 namespace pypto::backend {
+
+/// Relative costs for an exclusive native producer with both NZ routes.
+/// Split coefficients multiply the padded repack estimate. Unsplit
+/// coefficients multiply the single-use model's plain-minus-padded gap.
+struct NativeProducerContrast {
+  double plain;
+  double padded;
+};
+
+[[nodiscard]] std::optional<NativeProducerContrast> LookupNativeProducerContrast(const ir::OpPtr& producer,
+                                                                                 DataType dtype, int64_t rows,
+                                                                                 int64_t cols, int64_t epochs,
+                                                                                 bool matched_split_cast);
 
 /// Physical layout at the Cube end of a Vec-to-Cube FIFO. Left and Right
 /// operands are populated by a separate move from this NZ Mat slot.
 [[nodiscard]] ir::TileView MatFifoView(ir::TileView view);
 
 /// True when both halves of an even up/down FIFO accept this NZ source pitch.
-[[nodiscard]] bool AcceptsSplitFifoSource(const AscendLayoutSpec& spec, const ir::TileType& source,
-                                          const ir::TileType& joined);
+[[nodiscard]] bool AcceptsSplitFifoSource(const AscendLayoutSpec& spec, VecToMatTransfer transfer,
+                                          const ir::TileType& source, const ir::TileType& joined);
+
+/// A flat BF16 source with full rows and a short, whole-panel valid width,
+/// or with one valid panel and provably bounded, aligned valid rows.
+[[nodiscard]] bool IsA5PartialWindowRepackSource(const ir::TileType& source,
+                                                 const ir::scalar_offset_facts::ScalarOffsetFacts& facts);
 
 /// An A5 transfer ends in Mat. The caller retains the final operand type
 /// for any subsequent Mat-to-Left/Right move. Producer alternatives can
@@ -40,6 +62,8 @@ struct VecToMatBoundary {
     return offsets ? VecToMatProtocol::AivInsert : VecToMatProtocol::MixedFifo;
   }
   [[nodiscard]] VecToMatHandoff Classify(const ir::TileType& source) const;
+  [[nodiscard]] bool CanRepackPartialWindow(const ir::TileType& source,
+                                            const ir::scalar_offset_facts::ScalarOffsetFacts& facts) const;
   /// A flat FIFO operand must additionally have an independently proven dense backing.
   [[nodiscard]] bool CanTransferWithoutRepack(VecToMatHandoff route, bool packed_fifo_source) const {
     return route == VecToMatHandoff::DirectNZ ||

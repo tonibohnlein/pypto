@@ -150,13 +150,15 @@ struct ValueNode {
   bool has_mutable_vec_backing = false;
 
   // An eligible Vec-to-Mat consumer can materialize a separate NZ copy of this backing.
-  bool allows_vec_to_mat_repack = false;
+  backend::NzHandoffPitches vec_to_mat_repack_pitches{};
   // Fresh, full FIFO storage can be repacked even when its pad value
   // prevents changing the descriptor of a generic Vec transpose.
   bool has_full_fifo_repack_span = false;
   // All consumers in this handoff group share one copy. The ranking compares complete
   // routes and supplies no independent cycle price for this common repack.
   std::optional<CompactMode> preferred_shared_repack;
+  // All readers belong to the same native producer group, when proven.
+  size_t shared_vec_to_mat_readers = 0;
   // A set_validshape may have changed the active descriptor through this backing.
   bool has_mutated_vec_validity = false;
 
@@ -183,12 +185,23 @@ enum class VecToMatPriceSource : uint8_t {
   EstimatedTransferCalibratedRepack,
   EstimatedTransferRepack,
   SamePitchNativeEstimate,
-  SamePitchNativeDeviceRanking,
-  InterpolatedNativeDeviceRanking,
   CalibratedInsertRegisterStore,
   ProbePriceOverride,
-  SplitFifoRepackDeviceRanking,
+  CalibratedProducerContrast,
 };
+
+// Secondary evidence orders equal-price recipes. It never supplies cycles
+// and can be outweighed by a different layout assignment or UB capacity.
+enum class VecToMatTieBreak : uint8_t {
+  None,
+  PaddedSplitRepack,
+  SamePitchRegister,
+  SamePitchNative,
+  InterpolatedRegister,
+  InterpolatedNative,
+};
+
+enum class RhsTransposeRoute { None, VecTranspose, MatView };
 
 /// One legal input/output layout configuration for an IR operation.
 struct OperatorConfig {
@@ -220,10 +233,19 @@ struct OperatorConfig {
   // Fusing this consumer with its producer requires the input's actual source
   // layout. A conversion between the operations cannot implement this recipe.
   std::optional<size_t> required_source_input = std::nullopt;
-  // Provenance for the route's operator cost or ordering when prices tie.
+  // Preserve the original route estimate when device evidence orders a tie.
   VecToMatPriceSource vec_to_mat_price_source = VecToMatPriceSource::Unspecified;
+  VecToMatTieBreak vec_to_mat_tie_break = VecToMatTieBreak::None;
   // Temporary extraction-only binding. Cleared once this recipe's costs are frozen.
   std::optional<size_t> handoff_price_index = std::nullopt;
+  // A physical Vec transpose and a Mat view can have identical external layouts.
+  RhsTransposeRoute rhs_transpose = RhsTransposeRoute::None;
+  // Peak additional UB storage private to this implementation of the operation.
+  uint64_t private_vec_bytes = 0;
+  // Some consumers require a physical source layout before a conversion.
+  // Defaults to the demanded input layout when required_source_input is set.
+  std::optional<LayoutSpec> required_source_layout = std::nullopt;
+  [[nodiscard]] std::optional<LayoutSpec> RequiredSourceLayout() const;
   [[nodiscard]] double RepeatedCost(int64_t invocations, double effective_invocations) const;
   [[nodiscard]] LayoutSpec ExecutionInputLayout(size_t index) const;
 
@@ -288,15 +310,14 @@ struct LayoutCostModel {
     bool register_producer = false;
   };
   std::optional<VecToMatForce> vec_to_mat_force;
-  [[nodiscard]] bool PlansVecToMat(backend::VecToMatProtocol protocol) const;
-  [[nodiscard]] bool HasVecToMatPrices() const;
+  [[nodiscard]] bool PlansVecToMat(backend::VecToMatTransfer transfer) const;
+  [[nodiscard]] bool PlansAnyVecToMat() const;
   [[nodiscard]] const backend::VecToMatInsertCosts* FindVecToMatInsertCosts(
       backend::VecToMatProtocol protocol, const ValueNode& source, const ValueNode& target,
       int64_t row_offset, int64_t col_offset) const;
   [[nodiscard]] std::optional<double> FindVecToMatRepackCost(const ValueNode& source,
                                                              const LayoutSpec& target) const;
   [[nodiscard]] double EstimateVecToMatRepackCost(const ValueNode& source, const LayoutSpec& target) const;
-  [[nodiscard]] bool PlansVecToMatRegisterProducer() const;
   [[nodiscard]] std::optional<double> FindVecToMatRegisterStoreCost(int64_t lanes,
                                                                     int64_t block_stride) const;
 
@@ -395,6 +416,27 @@ using CustomConversionCostMap =
     std::unordered_map<std::string,
                        std::unordered_map<std::pair<LayoutSpec, LayoutSpec>, double, LayoutPairHash>>;
 
+/// Per-invocation charges before any operation-registry adjustment. An
+/// indivisible estimate or a proxy for a missing producer price stays in
+/// baseline. It is never interpreted as a measured store or repack.
+struct VecToMatCost {
+  enum class Repack { None, Private, Shared };
+  Repack repack = Repack::None;
+  double store_cycles = 0;
+  double transfer_cycles = 0;
+  double repack_cycles = 0;  // Private copies only. Shared copies belong to the conversion graph.
+  double baseline_cycles = 0;
+  double post_move_cycles = 0;
+  // Relative producer cost on the site's comparison scale. Neither a
+  // standalone instruction price nor an additional materialized copy.
+  double producer_cycles = 0;
+
+  [[nodiscard]] double RouteCycles() const {
+    return store_cycles + transfer_cycles + repack_cycles + baseline_cycles + producer_cycles;
+  }
+  [[nodiscard]] double TotalCycles() const { return RouteCycles() + post_move_cycles; }
+};
+
 /// A pricing attempt retained independently of solver and writeback identity.
 /// A configuration index refers to the final candidate list. Conversion endpoints
 /// are in the original value's coordinates, even when the instruction swaps axes.
@@ -409,6 +451,9 @@ struct OperationCostDiagnostic {
   double legacy_issue_cycles;
   double active_cycles;
   backend::OperationPriceAttempt attempt;
+  // Only on the handoff record. Split transfer and producer diagnostics
+  // describe separate components of this same operator charge.
+  std::optional<VecToMatCost> vec_to_mat_cost = std::nullopt;
 };
 
 /// Vec pressure events for one kernel call site, indexed by operation and value.
@@ -417,6 +462,21 @@ struct VecMemoryRegion {
     size_t begin;
     size_t end;
     std::optional<size_t> parent;
+  };
+
+  // Only authored reservations with resolved ownership and static automatic
+  // transports contribute bytes. An unresolved transport never guesses a size.
+  enum class PipeStorageKind { None, Unknown, Authored, Automatic };
+  struct PipeStorage {
+    PipeStorageKind kind = PipeStorageKind::None;
+    std::string function;
+    int direction_mask = 0;
+    int slot_size_bytes = 0;
+    int depth = 0;
+    int local_depth = 0;
+    uint64_t vec_bytes = 0;
+    uint64_t mat_bytes = 0;
+    uint64_t mandatory_vec_bytes = 0;  // Includes the exact reservation.
   };
 
   size_t first_operation;
@@ -431,6 +491,14 @@ struct VecMemoryRegion {
   std::unordered_map<std::string, size_t> allocation_definitions;
   std::unordered_map<std::string, size_t> other_uses;
   std::vector<LoopScope> loops;  // In increasing order of body entry.
+  PipeStorage pipe_storage;
+
+  struct RhsTransposeLifetime {
+    size_t scratch_begin;  // Definition of the private transpose workspace.
+    size_t transpose;      // Workspace last use and transposed destination definition.
+  };
+  // Keyed by local operation index. The Right move is the final pack event.
+  std::unordered_map<size_t, RhsTransposeLifetime> rhs_transpose_lifetimes;
 
   /// A value defined before a loop and read inside it is live through the backedge.
   [[nodiscard]] size_t EffectiveLastUse(size_t definition, size_t last_use) const;

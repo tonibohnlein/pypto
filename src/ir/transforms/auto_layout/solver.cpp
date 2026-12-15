@@ -481,7 +481,7 @@ std::pair<std::vector<LayoutConversion>, std::vector<std::string>> BuildConversi
             const auto& op = instance.operations[p];
             const auto& cfg = op.configs[q];
             if (cfg.required_source_input && op.inputs[*cfg.required_source_input] == v_info.name &&
-                cfg.input_layouts[*cfg.required_source_input] == dst_spec) {
+                cfg.RequiredSourceLayout() == dst_spec) {
               source_required = true;
             }
             consumer_indices.push_back(p);
@@ -655,6 +655,7 @@ struct VecCapacityConflicts {
   std::vector<std::string> issues;
   std::vector<VecCopy> copies;
   std::vector<std::pair<size_t, OperatorConfig>> operation_configs;
+  bool fixed_pipe_failure = false;
 };
 
 bool FitsVecCapacity(int64_t occupied, uint64_t capacity, uint64_t extra) {
@@ -662,13 +663,13 @@ bool FitsVecCapacity(int64_t occupied, uint64_t capacity, uint64_t extra) {
   return used <= capacity && extra <= capacity - used;
 }
 
-void ReleaseRepackedSources(const LayoutProblemInstance& instance, const LayoutAssignment& assignment,
-                            const VecMemoryRegion& region,
-                            const std::unordered_map<std::string, LayoutSpec>& produced,
-                            std::vector<int64_t>& pressure) {
+void ShortenHandoffSourceLifetimes(const LayoutProblemInstance& instance, const LayoutAssignment& assignment,
+                                   const VecMemoryRegion& region,
+                                   const std::unordered_map<std::string, LayoutSpec>& produced,
+                                   std::vector<int64_t>& pressure) {
   if (region.allocation_definitions.empty()) return;
   std::unordered_map<std::string, size_t> last_use = region.other_uses;
-  std::unordered_set<std::string> repacked;
+  std::unordered_set<std::string> shortened;
   for (size_t i = 0; i < region.operation_positions.size(); ++i) {
     const auto& op = instance.operations[region.first_operation + i];
     const auto selected = assignment.op_configs.find(op.op_id);
@@ -685,19 +686,27 @@ void ReleaseRepackedSources(const LayoutProblemInstance& instance, const LayoutA
         if (required.IsVecToMatNz() && instance.cost_model.GetVecConversionStorage(value, source, required)) {
           // The shared TMOV is the remaining read of the original buffer.
           use = region.copy_positions.at(name);
-          repacked.insert(name);
+          shortened.insert(name);
+        }
+      }
+      if (slot == 0 && selected != assignment.op_configs.end() &&
+          selected->second.rhs_transpose == RhsTransposeRoute::VecTranspose) {
+        if (const auto lifetime = region.rhs_transpose_lifetimes.find(i);
+            lifetime != region.rhs_transpose_lifetimes.end()) {
+          use = lifetime->second.transpose;
+          shortened.insert(name);
         }
       }
       auto& last = last_use[name];
       last = std::max(last, use);
     }
   }
-  if (repacked.empty()) return;
+  if (shortened.empty()) return;
   for (const auto& [_, bases] : region.backings) {
-    for (const auto& base : bases) repacked.erase(base);
+    for (const auto& base : bases) shortened.erase(base);
   }
   std::vector<int64_t> released(pressure.size() + 1, 0);
-  for (const auto& name : repacked) {
+  for (const auto& name : shortened) {
     const size_t original_last = region.last_uses.at(name);
     const size_t updated_last =
         region.EffectiveLastUse(region.allocation_definitions.at(name), last_use.at(name));
@@ -714,8 +723,52 @@ void ReleaseRepackedSources(const LayoutProblemInstance& instance, const LayoutA
   }
 }
 
+// Apply the private ranges before checking any other conversion. Several
+// selected transposes and local adapters can overlap on the timeline.
+std::vector<size_t> ChargeRhsTransposeLifetimes(const LayoutProblemInstance& instance,
+                                                const LayoutAssignment& assignment,
+                                                const VecMemoryRegion& region,
+                                                std::vector<int64_t>& pressure) {
+  if (region.rhs_transpose_lifetimes.empty()) return {};
+  std::vector<size_t> physical;
+  std::vector<int64_t> delta(pressure.size() + 1);
+  const auto add = [&](size_t first, size_t last, int64_t bytes) {
+    delta[first] += bytes;
+    delta[last + 1] -= bytes;
+  };
+  for (const auto& [i, lifetime] : region.rhs_transpose_lifetimes) {
+    const auto& op = instance.operations.at(region.first_operation + i);
+    const auto selected = assignment.op_configs.find(op.op_id);
+    if (selected == assignment.op_configs.end() ||
+        selected->second.rhs_transpose != RhsTransposeRoute::VecTranspose) {
+      continue;
+    }
+    const auto [first, transpose] = lifetime;
+    const auto pack = region.operation_positions.at(i);
+    if (first > transpose || transpose >= pack || pack >= pressure.size()) {
+      throw pypto::ValueError("MX Right transpose has an invalid allocation lifetime");
+    }
+    const auto& source = instance.values.at(op.inputs.at(0));
+    const auto& right = instance.values.at(op.output);
+    // Scratch and result overlap at TTRANS. The K×N result is still live
+    // when the independent packed copy is produced at the Right move.
+    add(first, transpose, source.ByteSize());
+    add(transpose, pack, right.ByteSize());
+    add(pack, pack, right.PhysicalVecByteSize(LayoutSpec::FractalNZ()));
+    physical.push_back(i);
+  }
+  int64_t live_bytes = 0;
+  for (size_t i = 0; i < pressure.size(); ++i) {
+    live_bytes += delta[i];
+    pressure[i] += live_bytes;
+  }
+  std::sort(physical.begin(), physical.end());
+  return physical;
+}
+
 VecCapacityConflicts FindVecCapacityConflicts(const LayoutProblemInstance& instance,
-                                              const LayoutAssignment& assignment) {
+                                              const LayoutAssignment& assignment,
+                                              std::vector<std::optional<uint64_t>>* peaks = nullptr) {
   VecCapacityConflicts conflicts;
   if (instance.vec_memory_regions.empty()) return conflicts;
   std::unordered_map<std::string, LayoutSpec> produced;
@@ -723,11 +776,26 @@ VecCapacityConflicts FindVecCapacityConflicts(const LayoutProblemInstance& insta
   for (const auto& op : instance.operations) {
     const auto config = assignment.op_configs.find(op.op_id);
     if (config == assignment.op_configs.end()) continue;
-    has_handoff |= config->second.vec_to_mat_source.has_value();
+    has_handoff |= config->second.vec_to_mat_source.has_value() ||
+                   config->second.rhs_transpose == RhsTransposeRoute::VecTranspose;
     produced.emplace(op.output, config->second.output_layout);
   }
   for (const auto& region : instance.vec_memory_regions) {
-    if (region.operation_positions.empty()) continue;
+    auto* peak = peaks ? &peaks->emplace_back(std::nullopt) : nullptr;
+    const auto& pipe = region.pipe_storage;
+    using Kind = VecMemoryRegion::PipeStorageKind;
+    if (pipe.kind == Kind::Unknown) peak = nullptr;
+    if (pipe.mandatory_vec_bytes > region.capacity) {
+      conflicts.fixed_pipe_failure = true;
+      conflicts.issues.push_back(
+          "Vec capacity exceeded in '" + pipe.function + "': " + std::to_string(pipe.mandatory_vec_bytes) +
+          " bytes required including " + std::to_string(pipe.vec_bytes) +
+          " bytes reserved by the C2V pipe; " + std::to_string(region.capacity) + " bytes available");
+      // This lower bound is independent of any layout configuration, so it
+      // supplies no exclusion for a capacity repair to try.
+      if (!peaks) continue;
+    }
+    if (region.original_bytes.empty()) continue;
     if (region.first_operation > instance.operations.size() ||
         region.operation_positions.size() > instance.operations.size() - region.first_operation) {
       throw pypto::ValueError("Vec pressure region has operations outside the layout instance");
@@ -736,7 +804,11 @@ VecCapacityConflicts FindVecCapacityConflicts(const LayoutProblemInstance& insta
     std::vector<VecCopy> copies;
     std::vector<size_t> padded_producers;
     auto original = region.original_bytes;
-    if (has_handoff) ReleaseRepackedSources(instance, assignment, region, produced, original);
+    if (pipe.kind == Kind::Automatic && pipe.vec_bytes) {
+      for (auto& occupied : original) occupied += static_cast<int64_t>(pipe.vec_bytes);
+    }
+    if (has_handoff) ShortenHandoffSourceLifetimes(instance, assignment, region, produced, original);
+    const auto physical_rhs_transposes = ChargeRhsTransposeLifetimes(instance, assignment, region, original);
     for (size_t i = 0; i < region.operation_positions.size(); ++i) {
       const auto& op = instance.operations[region.first_operation + i];
       auto selected = assignment.op_configs.find(op.op_id);
@@ -748,8 +820,11 @@ VecCapacityConflicts FindVecCapacityConflicts(const LayoutProblemInstance& insta
       }
       // Private copies live through this read only. Their destinations can
       // overlap, and each conversion may release its scratch before the next.
-      uint64_t local_destinations = 0;
+      uint64_t local_destinations = cfg.private_vec_bytes;
       uint64_t local_scratch = 0;
+      if (cfg.rhs_transpose == RhsTransposeRoute::VecTranspose && region.rhs_transpose_lifetimes.count(i)) {
+        local_destinations = 0;
+      }
       if (cfg.local_vec_load_layout) {
         const auto& value = instance.values.at(op.output);
         const auto storage =
@@ -820,28 +895,67 @@ VecCapacityConflicts FindVecCapacityConflicts(const LayoutProblemInstance& insta
         original[position] += static_cast<int64_t>(operation_bytes);
       }
     }
-    if (copies.empty() && padded_producers.empty()) continue;
+    if (copies.empty() && padded_producers.empty() && physical_rhs_transposes.empty()) {
+      if (peak) {
+        *peak = std::max(pipe.mandatory_vec_bytes,
+                         static_cast<uint64_t>(*std::max_element(original.begin(), original.end())));
+      }
+      continue;
+    }
     VecPressure pressure(original);
+    for (size_t i : physical_rhs_transposes) {
+      const auto& op = instance.operations[region.first_operation + i];
+      const auto& cfg = assignment.op_configs.at(op.op_id);
+      const auto first = region.rhs_transpose_lifetimes.at(i).scratch_begin;
+      const auto pack = region.operation_positions[i];
+      if (!FitsVecCapacity(pressure.Peak(first, pack), region.capacity, 0)) {
+        conflicts.issues.push_back("Vec capacity exceeded by MX Right transpose at '" + op.op_id + "'");
+        conflicts.operation_configs.emplace_back(region.first_operation + i, cfg);
+      }
+    }
+    std::unordered_set<std::string> charged_padding;
     for (size_t i : padded_producers) {
       const auto& op = instance.operations[region.first_operation + i];
       const auto& cfg = assignment.op_configs.at(op.op_id);
       const auto& value = instance.values.at(op.inputs.at(*cfg.vec_to_mat_source));
+      const bool shared = value.shared_vec_to_mat_readers > 1;
+      if (shared && !charged_padding.insert(value.name).second) continue;
       const size_t first = *cfg.register_padding_begin;
-      const size_t last = region.EffectiveLastUse(first, region.operation_positions[i]);
+      const size_t consumer = shared ? region.last_uses.at(value.name) : region.operation_positions[i];
+      const size_t last = region.EffectiveLastUse(first, consumer);
       if (first > last || last >= original.size())
         throw pypto::ValueError("Direct register allocation has an invalid lifetime");
       const int64_t bytes = value.PhysicalVecByteSize(LayoutSpec::FractalNZRowPlusOne()) - value.ByteSize();
       if (!FitsVecCapacity(pressure.Peak(first, last), region.capacity, bytes)) {
         conflicts.issues.push_back("Vec capacity exceeded by register panel padding at '" + op.op_id + "'");
         conflicts.operation_configs.emplace_back(region.first_operation + i, cfg);
+        if (shared && value.producer_op_id) {
+          // Remove the padded producer choice when repairing a group
+          // conflict. All its readers require the same representation.
+          for (size_t j = 0; j < region.operation_positions.size(); ++j) {
+            const auto index = region.first_operation + j;
+            if (instance.operations[index].op_id == *value.producer_op_id) {
+              conflicts.operation_configs.emplace_back(index,
+                                                       assignment.op_configs.at(*value.producer_op_id));
+              break;
+            }
+          }
+        }
       }
       pressure.Add(first, last, bytes);
     }
-    if (copies.empty()) continue;
+    if (copies.empty()) {
+      if (peak) {
+        *peak =
+            std::max(pipe.mandatory_vec_bytes, static_cast<uint64_t>(pressure.Peak(0, original.size() - 1)));
+      }
+      continue;
+    }
     std::stable_sort(copies.begin(), copies.end(),
                      [](const VecCopy& a, const VecCopy& b) { return a.first < b.first; });
     size_t insertion = copies.front().first;
     uint64_t insertion_scratch = 0;
+    uint64_t scratch_high_water = 0;
     for (const auto& copy : copies) {
       if (copy.first > copy.last || copy.last >= original.size()) {
         throw pypto::ValueError("Vec conversion of '" + copy.value->name + "' has an invalid lifetime");
@@ -857,16 +971,25 @@ VecCapacityConflicts FindVecCapacityConflicts(const LayoutProblemInstance& insta
       const bool fits_scratch =
           destination <= region.capacity &&
           FitsVecCapacity(pressure.Peak(copy.first, copy.first), region.capacity - destination, scratch_peak);
-      if (fits_lifetime && fits_scratch) {
+      if ((fits_lifetime && fits_scratch) || peak) {
         pressure.Add(copy.first, copy.last, static_cast<int64_t>(destination));
         // Several prologue conversions can share an insertion point. Reserve
         // space for the largest scratch allocation regardless of their order.
         insertion_scratch = scratch_peak;
-      } else {
+        if (peak) {
+          scratch_high_water = std::max(
+              scratch_high_water, static_cast<uint64_t>(pressure.Peak(insertion, insertion)) + scratch_peak);
+        }
+      }
+      if (!fits_lifetime || !fits_scratch) {
         conflicts.issues.push_back("Vec capacity exceeded by conversion of '" + copy.value->name + "' " +
                                    copy.source.ShortName() + " -> " + copy.target.ShortName());
         conflicts.copies.push_back(copy);
       }
+    }
+    if (peak) {
+      *peak = std::max({pipe.mandatory_vec_bytes, scratch_high_water,
+                        static_cast<uint64_t>(pressure.Peak(0, original.size() - 1))});
     }
   }
   return conflicts;
@@ -2257,6 +2380,7 @@ const LayoutAssignment& LayoutSolverResult::WritebackAssignment() const {
       if (i > 0) joined += "; ";
       joined += writeback_issues[i];
     }
+    if (stats.termination_reason == "vec_pipe_capacity") throw pypto::ValueError(joined);
     throw pypto::ValueError("Layout solution requires conversion materialization: " + joined);
   }
   return breakdown.assignment;
@@ -2385,6 +2509,10 @@ IndexedProblem::IndexedProblem(const LayoutProblemInstance& instance) : instance
       if (cfg.required_source_input && *cfg.required_source_input >= op.inputs.size()) {
         throw pypto::ValueError("Configuration of '" + op.op_id + "' has invalid required source slot");
       }
+      if (cfg.required_source_layout && !cfg.required_source_input) {
+        throw pypto::ValueError("Configuration of '" + op.op_id +
+                                "' requires a source layout without an operand");
+      }
       RequireFiniteNonNegative(cfg.op_cost_cycles, "Configuration cost of '" + op.op_id + "'");
 
       // Validate admissible layouts.
@@ -2408,6 +2536,8 @@ IndexedProblem::IndexedProblem(const LayoutProblemInstance& instance) : instance
         }
       }
       check_admissible(op.output, cfg.output_layout);
+      if (const auto layout = cfg.RequiredSourceLayout())
+        check_admissible(op.inputs.at(*cfg.required_source_input), *layout);
 
       op_info.costs.push_back(RequireFiniteNonNegative(cfg.RepeatedCost(op.invocations, cost_mult),
                                                        "Cost of '" + op.op_id + "'"));
@@ -2421,25 +2551,20 @@ IndexedProblem::IndexedProblem(const LayoutProblemInstance& instance) : instance
 
       // Aggregate per-value layout counts for this config.
       std::vector<OpConfigUse> uses;
-      for (size_t i = 0; i < op.inputs.size(); ++i) {
-        const ValueId vid = input_ids[i];
-        const int lay_idx = values_[vid].FindLayoutIndex(cfg.input_layouts[i]);
-        if (lay_idx < 0) {
-          throw pypto::ValueError("Internal layout indexing failure for '" + op.inputs[i] + "'");
-        }
+      const auto record_demand = [&](ValueId vid, uint16_t lay_idx, bool physical_source) {
         auto it = std::find_if(uses.begin(), uses.end(),
                                [&](const OpConfigUse& u_entry) { return u_entry.value_id == vid; });
         if (it == uses.end()) {
           OpConfigUse u_entry;
           u_entry.value_id = vid;
           u_entry.demand_mask = uint64_t{1} << lay_idx;
-          if (cfg.required_source_input == i) u_entry.incompatible_mask = u_entry.demand_mask;
+          if (physical_source) u_entry.incompatible_mask = u_entry.demand_mask;
           u_entry.layout_counts.emplace_back(static_cast<uint16_t>(lay_idx), 1);
           uses.push_back(std::move(u_entry));
         } else {
           values_[vid].has_repeated_operand = true;
           it->demand_mask |= (uint64_t{1} << lay_idx);
-          if (cfg.required_source_input == i) it->incompatible_mask |= uint64_t{1} << lay_idx;
+          if (physical_source) it->incompatible_mask |= uint64_t{1} << lay_idx;
           auto c_it = std::find_if(it->layout_counts.begin(), it->layout_counts.end(), [&](const auto& pair) {
             return pair.first == static_cast<uint16_t>(lay_idx);
           });
@@ -2448,6 +2573,19 @@ IndexedProblem::IndexedProblem(const LayoutProblemInstance& instance) : instance
           } else {
             ++c_it->second;
           }
+        }
+      };
+      for (size_t i = 0; i < op.inputs.size(); ++i) {
+        const ValueId vid = input_ids[i];
+        const int lay_idx = values_[vid].FindLayoutIndex(cfg.input_layouts[i]);
+        if (lay_idx < 0) {
+          throw pypto::ValueError("Internal layout indexing failure for '" + op.inputs[i] + "'");
+        }
+        const auto required = cfg.required_source_input == i ? cfg.RequiredSourceLayout() : std::nullopt;
+        record_demand(vid, static_cast<uint16_t>(lay_idx), required == cfg.input_layouts[i]);
+        if (required && *required != cfg.input_layouts[i]) {
+          const auto source_idx = values_[vid].FindLayoutIndex(*required);
+          record_demand(vid, static_cast<uint16_t>(source_idx), true);
         }
       }
       if (q == 0) single_layouts_by_input.resize(uses.size());
@@ -2920,6 +3058,14 @@ std::vector<std::string> CheckVecConversionCapacity(const LayoutProblemInstance&
   return FindVecCapacityConflicts(instance, assignment).issues;
 }
 
+std::vector<std::optional<uint64_t>> EstimateVecPeaks(const LayoutProblemInstance& instance,
+                                                      const LayoutAssignment& assignment) {
+  std::vector<std::optional<uint64_t>> peaks;
+  peaks.reserve(instance.vec_memory_regions.size());
+  FindVecCapacityConflicts(instance, assignment, &peaks);
+  return peaks;
+}
+
 static LayoutSolverResult SolveLocalSearch(const LayoutProblemInstance& instance,
                                            const std::optional<LayoutAssignment>& initial,
                                            const LayoutSolverConfig& config, bool refine_with_fm) {
@@ -3117,6 +3263,12 @@ LayoutSolverResult SolveWithVecCapacity(const LayoutProblemInstance& instance,
                                         const std::optional<LayoutAssignment>& initial, Solve solve) {
   auto result = solve(instance, config, false);
   const auto original_conflicts = FindVecCapacityConflicts(instance, result.Assignment());
+  if (original_conflicts.fixed_pipe_failure) {
+    result.stats.termination_reason = "vec_pipe_capacity";
+    result.writeback_issues.insert(result.writeback_issues.end(), original_conflicts.issues.begin(),
+                                   original_conflicts.issues.end());
+    return result;
+  }
   const bool capacity_conflict = !original_conflicts.issues.empty();
   if (!capacity_conflict &&
       (!instance.forbid_unmaterializable_gm_conversions || result.writeback_issues.empty())) {

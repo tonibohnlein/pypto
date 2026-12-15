@@ -479,6 +479,7 @@ class LayoutAssignmentWriter : public IRMutator {
   LayoutAssignmentWriter(const LayoutProblemInstance& instance, LayoutWritebackBindings& bindings,
                          const LayoutAssignment& assignment, LayoutAssignment* inferred = nullptr)
       : op_configs_(assignment.op_configs), instance_(instance), bindings_(bindings), inferred_(inferred) {
+    std::unordered_map<const NzRegisterProducerPlan*, size_t> selected_shared_producers;
     for (const auto& [id, config] : op_configs_) {
       if (!config.vec_to_mat_register_producer) continue;
       const auto it = bindings.nz_register_producers.find(id);
@@ -487,6 +488,11 @@ class LayoutAssignmentWriter : public IRMutator {
       const auto& plan = *it->second;
       const auto& type = config.register_padding_begin ? plan.padded_type : plan.nz_type;
       INTERNAL_CHECK(type) << "Selected Vec-to-Mat register producer lacks target type for " << id;
+      if (plan.shared_readers && ++selected_shared_producers[&plan] > 1) {
+        CHECK(nz_register_allocations_.at(plan.allocation.get()) == type)
+            << "Shared Vec-to-Mat readers require a common producer pitch";
+        continue;
+      }
       const auto bind_allocation = [&](const VarPtr& backing) {
         INTERNAL_CHECK(nz_register_allocations_.emplace(backing.get(), type).second)
             << "Conflicting Vec-to-Mat backing assignment for " << id;
@@ -496,7 +502,7 @@ class LayoutAssignmentWriter : public IRMutator {
           [&](const auto& recipe) {
             using T = std::decay_t<decltype(recipe)>;
             if constexpr (std::is_same_v<T, NativeTileRecipe>) {
-              nz_tile_producers_.insert(recipe.tile_producer.get());
+              nz_tile_producers_.emplace(recipe.tile_producer.get(), plan.shared_readers != 0);
             } else {
               if constexpr (std::is_same_v<T, FlatCastVfRecipe>) {
                 bind_allocation(recipe.returned);
@@ -512,6 +518,9 @@ class LayoutAssignmentWriter : public IRMutator {
             }
           },
           plan.recipe);
+    }
+    for (const auto& [plan, readers] : selected_shared_producers) {
+      CHECK(readers == plan->shared_readers) << "Shared Vec-to-Mat rewrite requires every reader";
     }
     if (inferred_) {
       for (const auto& op : instance_.operations) {
@@ -1080,7 +1089,51 @@ class LayoutAssignmentWriter : public IRMutator {
     return std::make_shared<SeqStmts>(std::move(prefix), op->span_);
   }
 
+  StmtPtr RewriteRhsTranspose(const AssignStmtPtr& op, const VarPtr& source) {
+    const auto& span = op->span_;
+    const auto rhs = As<Call>(op->value_);
+    std::vector<StmtPtr> stmts;
+    auto bind = [&](const CallPtr& call, const char* suffix) {
+      auto var = std::make_shared<Var>(op->var_->name_hint_ + suffix, call->GetType(), span);
+      stmts.push_back(std::make_shared<AssignStmt>(var, call, span));
+      return var;
+    };
+    // Let ordinary mixed lowering implement the FP8 NZ FIFO. Transpose only
+    // the popped Mat descriptor, preserving the inferred Right result verbatim.
+    const auto mat_move = CreateOpCallWithAttrs(kOpTileMove, {VisitExpr(source)},
+                                                {{"target_memory", MemorySpace::Mat},
+                                                 {"blayout", TileLayout::col_major},
+                                                 {"slayout", TileLayout::row_major}},
+                                                {}, span);
+    const auto mat = bind(mat_move, "_mat");
+    const auto transpose_view = CreateOpCallWithAttrs(kOpTileTransposeView, {mat}, {}, {}, span);
+    const auto view = bind(transpose_view, "_view");
+    const auto view_type = As<TileType>(view->GetType());
+    const auto right_type = As<TileType>(op->var_->GetType());
+    INTERNAL_CHECK_SPAN(
+        view_type && right_type && EffectiveTileLayout(view_type) == LayoutSpec::FractalZN() &&
+            view_type->dtype_ == right_type->dtype_ &&
+            tile_view_semantics::ShapeExprListsEquivalent(view_type->shape_, right_type->shape_),
+        span)
+        << "MX Mat transpose view must match the original Right payload";
+    const auto move = CreateOpCallWithAttrs(kOpTileMove, {view}, rhs->kwargs_, rhs->attrs_, span);
+    const auto written = WithCallType(move, op->var_->GetType());
+    stmts.push_back(std::make_shared<AssignStmt>(op->var_, written, span));
+    if (bindings_.written_vec_to_mat_sites) {
+      const auto& id = assign_op_cfg_.at(op->var_.get()).op_id;
+      bindings_.written_vec_to_mat_sites->insert_or_assign(
+          id, VecToMatWrittenSite{written, 0, mat_move, transpose_view});
+    }
+    return std::make_shared<SeqStmts>(std::move(stmts), span);
+  }
+
   StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
+    if (elided_rhs_vars_.count(op->var_.get())) {
+      return std::make_shared<SeqStmts>(std::vector<StmtPtr>{}, op->span_);
+    }
+    if (const auto source = rhs_sources_.find(op->var_.get()); source != rhs_sources_.end()) {
+      return RewriteRhsTranspose(op, source->second);
+    }
     std::optional<LayoutSpec> target_tile_desc = LookupTileDesc(op->var_);
     const auto target_tensor_layout = LookupTensorLayout(op->var_);
 
@@ -1126,6 +1179,16 @@ class LayoutAssignmentWriter : public IRMutator {
         local_var_remap_[op->var_.get()] = new_var;
         return std::make_shared<AssignStmt>(std::move(new_var), std::move(new_call), op->span_);
       }
+    }
+    if (target_tensor_layout == TensorLayout::NZ && detail::IsDenseSingletonMatrixView(rhs)) {
+      const auto source = VisitExpr(rhs->args_[0]);
+      INTERNAL_CHECK_SPAN(detail::TensorTypeLayout(As<TensorType>(source->GetType())) == TensorLayout::NZ,
+                          rhs->span_)
+          << "A matrix projection must share the selected NZ backing";
+      const auto kw = ReplaceOrInsertKwarg(rhs->kwargs_, "layout", TensorLayout::NZ);
+      const auto view =
+          CreateOpCallWithAttrs(kOpTensorView, {source, rhs->args_[1]}, kw, rhs->attrs_, rhs->span_);
+      return FinishVecAssign(op->var_, view, std::nullopt, op->span_, op);
     }
 
     auto cfg_it = assign_op_cfg_.find(op->var_.get());
@@ -1530,6 +1593,8 @@ class LayoutAssignmentWriter : public IRMutator {
   }
 
   void ClearPrescanState() {
+    elided_rhs_vars_.clear();
+    rhs_sources_.clear();
     assign_op_cfg_.clear();
     if_join_cfgs_.clear();
     standalone_op_cfgs_.clear();
@@ -2014,6 +2079,12 @@ class LayoutAssignmentWriter : public IRMutator {
       }
       const auto* modeled = take_op(op_name, lhs_var, rhs);
       auto cfg = selected(modeled);
+      // A value-only request cannot specify which implementation to use.
+      // Preserve the physical transpose and account for its workspace.
+      if (!cfg && modeled && !modeled->configs.empty() &&
+          modeled->configs.front().rhs_transpose == RhsTransposeRoute::VecTranspose) {
+        cfg = modeled->configs.front();
+      }
       if (inferred_) {
         cfg = ResolveRequestedVecOutput(modeled, rhs, lhs_var, std::move(cfg), var_tensor_lays);
       }
@@ -2035,6 +2106,13 @@ class LayoutAssignmentWriter : public IRMutator {
       }
       remember(modeled, *cfg);
       RecordPrescanCallOutputs(stmt, rhs, lhs_var, result_index, *cfg, var_tensor_lays);
+      if (cfg->rhs_transpose == RhsTransposeRoute::MatView) {
+        const auto& chain = bindings_.rhs_transposes.at(cfg->op_id);
+        for (const auto& var : chain.intermediates) elided_rhs_vars_.insert(var.get());
+        rhs_sources_.emplace(lhs_var.get(), chain.source);
+        RecordVecDemand(chain.source, cfg->input_layouts.front());
+        return;
+      }
       RecordPrescanCallDemands(rhs, lhs_var, *cfg);
     };
 
@@ -2428,7 +2506,12 @@ class LayoutAssignmentWriter : public IRMutator {
     // The Mat result keeps its original descriptor and backing. Only the
     // source operand changes, and mixed expansion inspects its real Vec type.
     auto rebuilt = CreateOpCallWithAttrs(call->op_->name_, args, call->kwargs_, attrs, call->span_);
-    return WithCallType(rebuilt, RemapTypeViaVisitor(call->GetType()));
+    auto written = WithCallType(rebuilt, RemapTypeViaVisitor(call->GetType()));
+    if (bindings_.written_vec_to_mat_sites) {
+      bindings_.written_vec_to_mat_sites->insert_or_assign(config.op_id,
+                                                           VecToMatWrittenSite{written, argument, {}, {}});
+    }
+    return written;
   }
 
   static StmtPtr WithVecOperandSetup(std::vector<StmtPtr> setup, StmtPtr statement, const Span& span) {
@@ -2963,9 +3046,11 @@ class LayoutAssignmentWriter : public IRMutator {
     const auto span = op->span_;
     std::vector<StmtPtr> setup;
     const auto& cfg = assign_op_cfg_.at(op->var_.get());
-    INTERNAL_CHECK_SPAN(cfg.output_layout == LayoutSpec::RowMajorFlat(), span)
-        << "Direct NZ tile producer requires a row-major producer assignment";
-    const std::string stem = IsOp(rhs, "tile.cast") ? "cast" : "col_expand_mul";
+    const auto layout =
+        nz_tile_producers_.at(rhs.get()) ? EffectiveTileLayout(dest) : LayoutSpec::RowMajorFlat();
+    CHECK_SPAN(cfg.output_layout == layout, span) << "Direct NZ tile producer has an incompatible assignment";
+    const auto& op_name = rhs->op_->name_;
+    const std::string stem = op_name.substr(op_name.find('.') + 1);
     std::vector<ExprPtr> args;
     std::vector<VarPtr> params;
     for (size_t i = 0; i < rhs->args_.size(); ++i) {
@@ -3076,7 +3161,9 @@ class LayoutAssignmentWriter : public IRMutator {
   std::unordered_map<const Var*, VarPtr> local_var_remap_;
   std::unordered_map<std::string, std::vector<TypePtr>> func_return_types_;
   std::unordered_map<const Function*, std::vector<std::optional<size_t>>> wrapper_returns_;
-  std::unordered_set<const Call*> nz_tile_producers_;
+  std::unordered_set<const Var*> elided_rhs_vars_;
+  std::unordered_map<const Var*, VarPtr> rhs_sources_;
+  std::unordered_map<const Call*, bool> nz_tile_producers_;
   std::unordered_map<const Var*, TileTypePtr> nz_register_allocations_;
   std::unordered_map<std::string, FunctionPtr> nz_register_helpers_;
   std::unordered_set<std::string> function_names_;

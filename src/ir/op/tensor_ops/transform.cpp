@@ -614,8 +614,8 @@ TypePtr DeduceTensorViewType(const std::vector<ExprPtr>& args,
   // NZ is a legal TensorType layout (in its blocked form), but tensor.view
   // reinterprets shape/strides, and a blocked NZ view's dims are a fractal
   // decomposition rather than free axes — re-viewing them would break the
-  // addressing. Milestone 1 therefore keeps NZ out of tensor.view except for
-  // explicit backing-memory aliases between NZ and 2D ND ([B*(C/c0), R*c0]).
+  // addressing. The supported cases retain the same physical shape or alias
+  // the explicit ND backing plane ([B*(C/c0), R*c0]).
   // Source first: when the source is NZ, ``new_layout`` defaults to it, so
   // checking the destination first would report the derived symptom instead of
   // the annotation the user actually wrote.
@@ -623,7 +623,9 @@ TypePtr DeduceTensorViewType(const std::vector<ExprPtr>& args,
       has_shape && requested_layout.has_value() &&
       ((src_layout == TensorLayout::NZ && new_layout == TensorLayout::ND) ||
        (src_layout == TensorLayout::ND && new_layout == TensorLayout::NZ));
-  if (!is_nz_backing_alias_candidate) {
+  const bool is_nz_singleton_projection =
+      has_shape && src_layout == TensorLayout::NZ && new_layout == TensorLayout::NZ;
+  if (!is_nz_backing_alias_candidate && !is_nz_singleton_projection) {
     CHECK(src_layout != TensorLayout::NZ)
         << "tensor.view does not support an NZ source: its dims are a fractal decomposition, "
         << "so re-viewing them would break the fractal addressing. Slice the NZ tensor directly.";
@@ -702,6 +704,26 @@ TypePtr DeduceTensorViewType(const std::vector<ExprPtr>& args,
       << "tensor.view: DN layout requires rank >= 2, got " << new_shape.size();
 
   bool result_nz_blocked = false;
+  if (is_nz_singleton_projection) {
+    const auto& source_shape = src_type->shape_;
+    const auto& source_view = *src_type->tensor_view_;
+    const auto c0 = tensor_view_semantics::NzC0Elems(src_type->dtype_);
+    const auto rows = new_shape.size() == 2 ? As<ConstInt>(new_shape[0]) : nullptr;
+    const auto cols = new_shape.size() == 2 ? As<ConstInt>(new_shape[1]) : nullptr;
+    // Both logical descriptors block to the same rank-five physical shape.
+    CHECK_SPAN(args.size() == 2 && !IsA<DistributedTensorType>(args[0]->GetType()) &&
+                   !tensor_view_semantics::IsNzBlocked(*src_type) && source_view.stride.empty() &&
+                   source_view.valid_shape.empty() && !source_view.c0 && source_view.pad == PadValue::null &&
+                   source_shape.size() > 2 && rows && cols && rows->value_ > 0 && cols->value_ > 0 &&
+                   rows->value_ % tensor_view_semantics::kNzFractalRow == 0 && cols->value_ % c0 == 0 &&
+                   IsConstValue(source_shape[source_shape.size() - 2], rows->value_) &&
+                   IsConstValue(source_shape.back(), cols->value_) &&
+                   std::all_of(source_shape.begin(), source_shape.end() - 2,
+                               [](const ExprPtr& extent) { return IsConstValue(extent, 1); }),
+               args[0]->span_)
+        << "tensor.view does not support an NZ source unless the view drops only leading singleton axes "
+           "of a full logical NZ matrix or explicitly aliases the 2-D ND backing";
+  }
   if (is_nz_backing_alias_candidate) {
     const auto c0_override = src_type->tensor_view_ ? src_type->tensor_view_->c0 : std::nullopt;
     const int64_t c0 = tensor_view_semantics::NzC0Elems(src_type->dtype_, c0_override);

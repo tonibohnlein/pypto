@@ -50,10 +50,11 @@ class VecFifoSourceFacts {
     size_t join_nodes = 0;
   };
 
-  void Analyze(const StmtPtr& body, Counts* counts = nullptr) {
+  void Analyze(const StmtPtr& body, Counts* counts = nullptr, bool track_insert_windows = false) {
     VecFifoSourceFacts analysis;
     if (counts) *counts = {};
     analysis.counts_ = counts;
+    analysis.track_insert_windows_ = track_insert_windows;
     BackingCount bound;
     bound.VisitStmt(body);
     if (bound.has_control_flow) {
@@ -65,11 +66,20 @@ class VecFifoSourceFacts {
     analysis.RemoveCarriedProofs();
     full_dense_sources_ = std::move(analysis.full_dense_sources_);
     for (const auto* call : analysis.unproven_uses_) full_dense_sources_.erase(call);
+    initialized_insert_sources_.clear();
+    for (const auto& [call, owner] : analysis.insert_uses_) {
+      if (!analysis.unproven_uses_.count(call) && !analysis.unstable_insert_owners_.count(owner))
+        initialized_insert_sources_.insert(call);
+    }
     if (counts) counts->full_dense_uses = full_dense_sources_.size();
   }
 
   [[nodiscard]] bool HasFullDenseSource(const CallPtr& use) const {
     return full_dense_sources_.count(use.get()) != 0;
+  }
+
+  [[nodiscard]] bool HasStableInitializedInsertSource(const CallPtr& use) const {
+    return initialized_insert_sources_.count(use.get()) != 0;
   }
 
   [[nodiscard]] const std::unordered_set<const Call*>& FullDenseSources() const {
@@ -314,12 +324,17 @@ class VecFifoSourceFacts {
 
   void Forget(const ExprPtr& expr) {
     if (const auto handle = FindHandle(expr)) {
+      MarkInsertBackingUnstable(*handle);
       SetStorage(handle->storage, {});
     } else if (const auto tuple = As<MakeTuple>(expr)) {
       for (const auto& element : tuple->elements_) Forget(element);
     } else if (const auto item = As<TupleGetItemExpr>(expr)) {
       Forget(item->tuple_);
     }
+  }
+
+  void MarkInsertBackingUnstable(const Handle& handle) {
+    if (track_insert_windows_) unstable_insert_owners_.insert(handle.owner);
   }
 
   static bool Contains(const Window& outer, const Window& inner) {
@@ -399,12 +414,31 @@ class VecFifoSourceFacts {
     }
   }
 
+  void RecordInsertUse(const CallPtr& call) {
+    if (!track_insert_windows_ || !IsOp(call, "tile.assemble") || call->args_.size() != 3) return;
+    const auto& source = call->args_[1];
+    const auto var = AsVarLike(source);
+    const auto type = As<TileType>(source->GetType());
+    const auto state = FindStorage(source);
+    if (!type || type->memory_space_ != MemorySpace::Vec) return;
+    if (!state || !state->owns_backing || state->owner != var.get() || type->memref_ ||
+        !HasDenseAddresses(*type) || !HasInitializedWindow(source)) {
+      unproven_uses_.insert(call.get());
+      return;
+    }
+    insert_uses_.emplace(call.get(), state->owner);
+    if (loop_) loop_uses_.push_back({call.get(), state->owner, position_});
+  }
+
   void RecordEffects(const CallPtr& call) {
     const auto& registry = OpRegistry::GetInstance();
     const auto* entry =
         registry.IsRegistered(call->op_->name_) ? &registry.GetEntry(call->op_->name_) : nullptr;
     for (size_t arg = 0; arg < call->args_.size(); ++arg) {
       const auto& operand = call->args_[arg];
+      // The insert reads its Vec source. Only destination argument zero
+      // changes. The general op registry records the destination effect.
+      if (track_insert_windows_ && arg == 1 && IsOp(call, "tile.assemble")) continue;
       if (entry && entry->GetIRStage() == OpIRStage::Functional && entry->HasDeclaredArgEffect(arg)) {
         if (ArgEffectWrites(entry->GetArgEffect(arg, call->kwargs_))) Forget(operand);
       } else if (!entry ||
@@ -420,6 +454,7 @@ class VecFifoSourceFacts {
 
   void RecordCall(const CallPtr& call, const VarPtr& result = nullptr) {
     RecordUse(call);
+    RecordInsertUse(call);
     const auto type = result ? As<TileType>(result->GetType()) : nullptr;
     const auto alias_index = ResultAliasedArgIndex(call);
     const bool view = op_predicates::IsBufferAliasingViewOp(call->op_->name_);
@@ -428,6 +463,7 @@ class VecFifoSourceFacts {
         IsOp(call, "tile.fillpad") && !call->args_.empty() && HasInitializedWindow(call->args_[0]);
     if (update && call->args_.size() == 3) {
       const auto handle = FindHandle(call->args_[0]);
+      if (handle) MarkInsertBackingUnstable(*handle);
       if (const auto old = FindStorage(call->args_[0], /*allow_outer_loop=*/true)) {
         auto state = *old;
         state.valid = {call->args_[1], call->args_[2]};
@@ -444,6 +480,7 @@ class VecFifoSourceFacts {
       if (index >= call->args_.size()) return;
       if (const auto alias = FindHandle(call->args_[index])) {
         const auto previous = *alias;
+        MarkInsertBackingUnstable(previous);
         // An in-place fill may present the result through a distinct live
         // descriptor. Keep its alias effects, without giving the old
         // descriptor the result's updated extents.
@@ -533,6 +570,7 @@ class VecFifoSourceFacts {
         RecordCall(call, assign->var_);
       } else if (const auto alias = FindHandle(assign->value_)) {
         const auto handle = *alias;
+        MarkInsertBackingUnstable(handle);
         handles_.emplace(assign->var_.get(), handle);
       } else {
         Forget(assign->value_);
@@ -557,6 +595,7 @@ class VecFifoSourceFacts {
         const auto a = FindHandle(branch->then_body_->yield_values_[i]);
         const auto b = FindHandle(branch->else_body_->yield_values_[i]);
         if (a && b && a->storage == b->storage && a->owner == b->owner) {
+          MarkInsertBackingUnstable(*a);
           handles_.emplace(branch->return_vars_[i].get(),
                            Handle{a->storage, a->owner, a->identity && b->identity});
         } else {
@@ -576,6 +615,7 @@ class VecFifoSourceFacts {
   }
 
   Counts* counts_ = nullptr;
+  bool track_insert_windows_ = false;
   const Stmt* loop_ = nullptr;
   std::optional<size_t> loop_exits_;
   size_t state_ = 0;
@@ -590,6 +630,9 @@ class VecFifoSourceFacts {
   std::vector<Storage> storage_{{}};
   std::unordered_map<MeetKey, size_t, MeetHash> meets_;
   std::unordered_set<const Call*> full_dense_sources_;
+  std::unordered_set<const Call*> initialized_insert_sources_;
+  std::unordered_map<const Call*, const Var*> insert_uses_;
+  std::unordered_set<const Var*> unstable_insert_owners_;
   std::unordered_set<const Call*> unproven_uses_;
 };
 

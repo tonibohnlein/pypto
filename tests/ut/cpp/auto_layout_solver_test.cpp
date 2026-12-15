@@ -1133,7 +1133,7 @@ void TestVecToMatFanoutAndPhysicalFootprint() {
   instance.cost_model.vec_to_mat_override = al::LayoutCostModel::VecToMatCalibration{
       {{DataType::FP16, 16, 16, 8, 10}, {DataType::FP16, 32, 32, 8, 10}}, {}};
   auto source = MakeValue("source", std::nullopt, MemorySpace::Vec, false, false, {row});
-  source.allows_vec_to_mat_repack = true;
+  source.vec_to_mat_repack_pitches = {true, true};
   instance.AddValue(source);
   for (int i = 0; i < 3; ++i) {
     const std::string id = "insert" + std::to_string(i);
@@ -1188,6 +1188,31 @@ void TestVecToMatFanoutAndPhysicalFootprint() {
   instance.vec_memory_regions.front().original_bytes.back() += 2048;
   Require(al::CheckVecConversionCapacity(instance, repaired.Assignment()).empty(),
           "After the repack, the original source dies and a later tile can reuse its bytes");
+
+  // A shared automatic slot serves both directions. Only the C2V ring
+  // occupies Vec space, over the entire lifetime of each ordinary copy.
+  auto& with_pipe = instance.vec_memory_regions.front();
+  with_pipe.original_bytes.back() -= 2048;
+  with_pipe.pipe_storage = {
+      al::VecMemoryRegion::PipeStorageKind::Automatic, "mixed", 3, 2048, 2, 2, 4096, 4096, 4096};
+  with_pipe.capacity = 8255;
+  Require(al::EstimateVecPeaks(instance, exact.Assignment()).front() == 8256,
+          "Prediction includes one C2V ring and the full padded copy");
+  const auto pipe_repaired = al::SolveTreewidthDP(instance);
+  Require(pipe_repaired.writeback_issues.empty() && pipe_repaired.conversions.size() == 1 &&
+              pipe_repaired.conversions.front().target_layout == plain &&
+              al::EstimateVecPeaks(instance, pipe_repaired.Assignment()).front() == 8192,
+          "Pipe pressure excludes only the more expensive storage choice");
+  with_pipe.capacity = 4095;
+  const auto overflow = al::SolveTreewidthDP(instance);
+  Require(
+      overflow.stats.termination_reason == "vec_pipe_capacity" &&
+          overflow.writeback_issues.front().find("4096 bytes reserved by the C2V pipe") != std::string::npos,
+      "A ring larger than Vec is an assignment-independent failure");
+  with_pipe.pipe_storage = {};
+  with_pipe.pipe_storage.kind = al::VecMemoryRegion::PipeStorageKind::Unknown;
+  Require(!al::EstimateVecPeaks(instance, repaired.Assignment()).front(),
+          "An unresolved pipe cannot produce a total peak estimate");
 }
 
 void TestDirectRegisterPaddingLifetime() {
@@ -1232,7 +1257,7 @@ void TestDirectCapacityRepairRequiresMatchingProducerLayout() {
   al::LayoutProblemInstance instance;
   instance.cost_model.SetBackend(*pypto::backend::GetBackendInstance(BackendType::Ascend950));
   auto value = MakeValue("cast", "producer", MemorySpace::Vec, false, false, {row, col});
-  value.allows_vec_to_mat_repack = true;
+  value.vec_to_mat_repack_pitches = {true, true};
   instance.AddValue(value);
   instance.AddValue(MakeValue("slot", "push", MemorySpace::Mat, false, false, {nz}));
   auto push = MakeOp("push", {"cast"}, "slot", {{{row}, nz, 1}, {{row}, nz, 0}}, 1, "tile.move");

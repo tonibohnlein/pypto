@@ -379,13 +379,20 @@ never be silently mis-addressed.
 | `tensor.reshape` flattening the whole tensor to `[N]` | kept as written — see [Flattening an NZ tensor](#flattening-an-nz-tensor) |
 | `tensor.reshape` to any other shape | rejected — it reinterprets coordinates the blocked form does not carry |
 | `tile.store` to an NZ destination | supported under [Accumulator stores](#accumulator-stores) or [NZ DMA stores](#nz-dma-stores) |
-| consumer other than a supported load, store, slice, or whole-tensor flatten | rejected — unsupported NZ coordinates must not pass through unchanged |
+| consumer outside the supported load, store, slice, flatten and view forms | rejected at blocking |
 | explicit tensor stride or partial tensor `valid_shape` | rejected |
 | `tile.load` dynamic `valid_shape[-2]` provably a multiple of 16 (a ragged last tile) | blocked — the row-fractal count becomes `FloorDiv(rows, 16)` |
 | `tile.load` dynamic `valid_shape[-2]` that may end inside a fractal | rejected — a partial fractal has no blocked form |
 | distributed tensor | rejected — `remote_load` has no NZ blocking |
-| `tensor.view` / `tensor.reinterpret_view` of NZ | rejected at op construction |
+| `tensor.view` of a complete aligned logical NZ matrix that drops only leading singleton axes | folded after both logical types block to the same physical descriptor. Partial validity and explicit stride or C0 are excluded. |
+| `tensor.view` of the NZ backing as an explicit 2-D ND plane | keeps the verified backing alias |
+| other `tensor.view` or `tensor.reinterpret_view` of NZ | rejected at op construction |
 | GM row gap above 65535 blocks on a multi-column-block Mat load | Ascend910 splits the transfer into single bursts. Ascend950 uses a byte stride between burst starts. |
+
+Removing singleton axes from an authored logical NZ tensor keeps its packed
+bytes, including the existing byte carriers of FP4×2. AutoLayout still
+requires an independent layout conversion and input-packing proof before
+selecting NZ for an ND argument.
 
 ### GM row gap on NZ loads
 

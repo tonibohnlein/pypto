@@ -21,6 +21,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
@@ -37,6 +38,7 @@
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/memref.h"
 #include "pypto/ir/op_registry.h"
+#include "pypto/ir/pipe.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/transforms/auto_layout/extractor.h"
 #include "pypto/ir/transforms/auto_layout/solver.h"
@@ -44,13 +46,17 @@
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/passes.h"
+#include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/core_affinity.h"
+#include "pypto/ir/transforms/utils/cross_core_pipe.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
+#include "pypto/ir/transforms/utils/reserve_buffer_utils.h"
 #include "pypto/ir/type.h"
 #include "src/ir/transforms/auto_layout/nz_register_producer.h"
 #include "src/ir/transforms/auto_layout/operation_prices.h"
+#include "src/ir/transforms/auto_layout/vec_to_mat_cost.h"
 #include "src/ir/transforms/utils/vec_fifo_source_facts.h"
 
 namespace ir = pypto::ir;
@@ -350,6 +356,125 @@ void TestIncomparableOperationCosts() {
   assert(instance.operation_cost_diagnostics[1].attempt.miss == backend::OperationCostMiss::ProfileMismatch);
 }
 
+void TestNativeHandoffPrices() {
+  using Kind = al::detail::VecToMatRecipe;
+  using Repack = al::VecToMatCost::Repack;
+  using Tie = al::VecToMatTieBreak;
+  const auto row = al::LayoutSpec::RowMajorFlat();
+  const auto plain = al::LayoutSpec::FractalNZ();
+  const auto padded = al::LayoutSpec::FractalNZRowPlusOne();
+  const std::vector<int64_t> dims{128, 128};
+  al::ValueNode input{"a", dims, DataType::FP16, ir::MemorySpace::Vec, row, {row}};
+  al::ValueNode output{"b", dims, DataType::FP16, ir::MemorySpace::Mat, plain, {plain}};
+  al::LayoutCostModel model;
+  model.SetBackend(*backend::GetBackendInstance(backend::BackendType::Ascend950));
+  al::detail::VecToMatSite site{input, output, backend::GetAscend950LayoutSpec(),
+                                backend::VecToMatProtocol::MixedFifo};
+  site.offset = std::make_pair(0, 0);
+  site.has_producer = true;
+  site.native_producer = ir::OpRegistry::GetInstance().GetOp("tile.col_expand_mul");
+  site.reads = 1;
+  site.same_domain = true;
+  const std::vector<al::detail::VecToMatCandidate> candidates{
+      {Kind::Repack, plain}, {Kind::Repack, padded}, {Kind::Register, plain}, {Kind::Register, padded}};
+  // Only the measured wy_fast loop receives a numerical producer price.
+  // The adjacent case retains ordinal evidence, and 15 is outside both fits.
+  for (const int epochs : {48, 47, 15}) {
+    site.epochs = epochs;
+    const auto prices = al::detail::PriceVecToMatRoutes(model, site, candidates);
+    assert(prices.routes.size() == 4 && !prices.shared_pitch);
+    assert(prices.routes.front().recipe == (epochs == 47 ? Kind::Register : Kind::Repack));
+    for (size_t i : {0U, 1U}) {
+      const auto& first = prices.routes[i];
+      const auto& second = prices.routes[i + 2];
+      assert(first.pitch == second.pitch && first.recipe != second.recipe);
+      assert(first.tie_break == (epochs == 47 ? Tie::SamePitchRegister : Tie::None));
+      assert(second.tie_break == first.tie_break);
+      if (epochs == 48) {
+        assert(first.source == al::VecToMatPriceSource::CalibratedProducerContrast);
+        assert(second.source == first.source);
+        assert(second.cost.producer_cycles == 0);
+        assert(std::abs(first.cost.producer_cycles - 448.896 * 0.84) < 1e-8);
+        assert(first.cost.TotalCycles() > second.cost.TotalCycles());
+      } else {
+        assert(first.cost.TotalCycles() == second.cost.TotalCycles());
+      }
+      for (const auto* route : {&first, &second}) {
+        assert(route->cost.TotalCycles() == route->cost.baseline_cycles + route->cost.producer_cycles);
+        assert(route->cost.repack == (route->recipe == Kind::Register ? Repack::None : Repack::Private));
+      }
+    }
+    assert(prices.routes[1].cost.TotalCycles() < prices.routes[0].cost.TotalCycles());
+  }
+  site.epochs = 48;
+  auto incomplete = candidates;
+  incomplete.pop_back();
+  for (const auto& route : al::detail::PriceVecToMatRoutes(model, site, incomplete).routes) {
+    assert(route.cost.producer_cycles == 0);
+  }
+  // With no component prices or whole-route fit, the conversion graph
+  // owns a shared copy. The register fallback has no physical copy.
+  model.vec_to_mat_override = al::LayoutCostModel::VecToMatCalibration{};
+  site.epochs = 48;
+  const auto unpriced = al::detail::PriceVecToMatRoutes(model, site, candidates);
+  assert(unpriced.routes.size() == 4);
+  const auto& native = unpriced.routes[0];
+  const auto& direct = unpriced.routes[2];
+  assert(native.tie_break == Tie::None && direct.tie_break == Tie::None);
+  assert(native.cost.repack == Repack::Shared && native.cost.repack_cycles == 0);
+  assert(direct.cost.repack == Repack::None && direct.cost.repack_cycles == 0);
+  assert(direct.cost.TotalCycles() ==
+         native.cost.TotalCycles() + model.EstimateVecToMatRepackCost(input, plain));
+}
+
+void TestNativeHandoffProfileBoundaries() {
+  using Kind = al::detail::VecToMatRecipe;
+  using Source = al::VecToMatPriceSource;
+  using Tie = al::VecToMatTieBreak;
+  const auto row = al::LayoutSpec::RowMajorFlat();
+  const auto plain = al::LayoutSpec::FractalNZ();
+  const auto padded = al::LayoutSpec::FractalNZRowPlusOne();
+  const std::vector<al::detail::VecToMatCandidate> candidates{
+      {Kind::Repack, plain}, {Kind::Repack, padded}, {Kind::Register, plain}, {Kind::Register, padded}};
+  al::LayoutCostModel model;
+  model.SetBackend(*backend::GetBackendInstance(backend::BackendType::Ascend950));
+  const std::tuple<int64_t, int64_t, bool> cases[] = {{64, 0, false},  {64, 15, false}, {64, 16, true},
+                                                      {64, 64, true},  {64, 65, false}, {144, 48, true},
+                                                      {160, 48, false}};
+  for (const auto& [cols, epochs, ranked] : cases) {
+    const std::vector<int64_t> dims{64, cols};
+    al::ValueNode input{"a", dims, DataType::FP16, ir::MemorySpace::Vec, row, {row}};
+    al::ValueNode output{"b", dims, DataType::FP16, ir::MemorySpace::Mat, plain, {plain}};
+    al::detail::VecToMatSite site{input, output, backend::GetAscend950LayoutSpec(),
+                                  backend::VecToMatProtocol::MixedFifo};
+    site.offset = std::make_pair(0, 0);
+    site.epochs = epochs;
+    site.has_producer = true;
+    site.native_producer = ir::OpRegistry::GetInstance().GetOp("tile.col_expand_mul");
+    site.reads = 1;
+    site.same_domain = true;
+    const auto prices = al::detail::PriceVecToMatRoutes(model, site, candidates);
+    assert(prices.routes.size() == candidates.size());
+    for (const auto& pitch : {plain, padded}) {
+      const auto find = [&](Kind kind) {
+        const auto route = std::find_if(prices.routes.begin(), prices.routes.end(),
+                                        [&](const auto& p) { return p.recipe == kind && p.pitch == pitch; });
+        assert(route != prices.routes.end());
+        return route;
+      };
+      const auto repack = find(Kind::Repack);
+      const auto direct = find(Kind::Register);
+      const auto tie = ranked ? Tie::SamePitchRegister : Tie::None;
+      assert(repack->tie_break == tie && direct->tie_break == tie);
+      assert(direct->cost.TotalCycles() == repack->cost.TotalCycles());
+      if (!ranked) {
+        assert(direct->source == Source::SamePitchNativeEstimate);
+        assert(repack < direct);
+      }
+    }
+  }
+}
+
 void TestHandoffDelta(double difference, int64_t producer_invocations, double expected) {
   using Ranking = backend::OperationRelativeRanking;
   const auto row = al::LayoutSpec::RowMajorFlat();
@@ -381,10 +506,12 @@ void TestHandoffDelta(double difference, int64_t producer_invocations, double ex
   al::OperatorConfig repack{"push", "tile.move", {row}, nz, 10.0, ""};
   repack.vec_to_mat_source = 0;
   repack.issue_cycles = 2.0;
-  repack.handoff_price_index = facts.RecordHandoff(nz, false, 10.0, std::nullopt, false);
+  al::VecToMatCost cost;
+  cost.baseline_cycles = 10.0;
+  repack.handoff_price_index = facts.RecordHandoff(nz, false, cost, false);
   auto direct = repack;
   direct.vec_to_mat_register_producer = true;
-  direct.handoff_price_index = facts.RecordHandoff(nz, false, 10.0, std::nullopt, true);
+  direct.handoff_price_index = facts.RecordHandoff(nz, false, cost, true);
   instance.operations.push_back({"push", "tile.move", {"src"}, "dst", 2, {repack, direct}});
   facts.Freeze(instance);
   const auto& configs = instance.operations.back().configs;
@@ -1337,6 +1464,11 @@ void TestVecCopyLifetime(int64_t a_columns, int64_t b_columns, bool overlap, boo
              return SyntheticOperationPrice(12.0);
            }}});
   auto instance = al::ExtractLayoutInstance(program, price_model);
+  if (scope == VecPressureScope::Reserved) {
+    const auto& pipe = instance.vec_memory_regions.at(0).pipe_storage;
+    assert(pipe.kind == al::VecMemoryRegion::PipeStorageKind::Authored && pipe.vec_bytes == 24 * 1024);
+    assert(pipe.mat_bytes == 0);
+  }
   const auto extraction_calls = provider_calls;
   assert(extraction_calls >= 2);
   if (scope == VecPressureScope::UnmodeledGenerator) {
@@ -1894,6 +2026,173 @@ enum class VecToMatFixture {
   ExplicitPaddedStride
 };
 
+enum class PartialInsertSource { Load, Formal, Alias, ValidityEdit };
+
+struct PartialInsertLoop {
+  ir::VarPtr induction;
+  ir::ExprPtr start;
+  ir::ExprPtr stop;
+  ir::ExprPtr step;
+};
+
+void TestPartialInsertWindow(const ir::ExprPtr& valid_rows, int64_t cols, DataType dtype, int64_t col_offset,
+                             PartialInsertSource source_kind, bool expected, int64_t rows = 64,
+                             const std::optional<PartialInsertLoop>& loop = std::nullopt) {
+  const auto span = ir::Span::unknown();
+  const auto& registry = ir::OpRegistry::GetInstance();
+  const auto k = [](int64_t n) { return ir::MakeIndexConst(n); };
+  const auto tuple = [&](int64_t a, int64_t b) {
+    return std::make_shared<ir::MakeTuple>(std::vector<ir::ExprPtr>{k(a), k(b)}, span);
+  };
+  const auto tensor = std::make_shared<ir::TensorType>(std::vector<int64_t>{rows, 64}, dtype, std::nullopt);
+  const auto input = std::make_shared<ir::Var>("input", tensor, span);
+  const int64_t parent_cols = col_offset == 16 ? 80 : 64;
+  const auto target = std::make_shared<ir::Var>(
+      "target",
+      std::make_shared<ir::TileType>(std::vector<int64_t>{rows, parent_cols}, dtype, std::nullopt,
+                                     std::nullopt, ir::MemorySpace::Mat),
+      span);
+  const auto validity = std::make_shared<ir::MakeTuple>(std::vector<ir::ExprPtr>{valid_rows, k(cols)}, span);
+  const auto load = registry.Create("tile.load", {input, tuple(0, 0), tuple(rows, 64), validity},
+                                    {{"target_memory", ir::MemorySpace::Vec}}, span);
+  const auto source = std::make_shared<ir::Var>("source", load->GetType(), span);
+  std::vector<ir::StmtPtr> body;
+  std::vector<ir::VarPtr> params{target, source_kind == PartialInsertSource::Formal ? source : input};
+  if (source_kind != PartialInsertSource::Formal)
+    body.push_back(std::make_shared<ir::AssignStmt>(source, load, span));
+  const auto insert = [&](const ir::VarPtr& dst) -> ir::CallPtr {
+    std::vector<ir::ExprPtr> args{dst, source, tuple(0, col_offset)};
+    if (col_offset + 64 > parent_cols) {
+      // Exercise the route gate on pretyped IR as well as the ordinary
+      // frontend, which rejects this window before extraction.
+      return std::make_shared<ir::Call>(registry.GetOp("tile.assemble"), std::move(args), dst->GetType(),
+                                        span);
+    }
+    return registry.Create("tile.assemble", args, span);
+  };
+  const auto first = insert(target);
+  const auto next = std::make_shared<ir::Var>("next", first->GetType(), span);
+  body.push_back(std::make_shared<ir::AssignStmt>(next, first, span));
+  if (source_kind == PartialInsertSource::Alias) {
+    const auto alias = std::make_shared<ir::Var>("alias", source->GetType(), span);
+    body.push_back(std::make_shared<ir::AssignStmt>(alias, source, span));
+  } else if (source_kind == PartialInsertSource::ValidityEdit) {
+    body.push_back(std::make_shared<ir::EvalStmt>(
+        registry.Create("tile.set_validshape", {source, valid_rows, k(cols)}, span), span));
+  }
+  body.push_back(std::make_shared<ir::EvalStmt>(insert(next), span));
+  std::vector directions{ir::ParamDirection::InOut, ir::ParamDirection::In};
+  ir::StmtPtr func_body;
+  if (loop) {
+    if (auto unknown_stop = ir::As<ir::Var>(loop->stop)) {
+      params.push_back(unknown_stop);
+      directions.push_back(ir::ParamDirection::In);
+    }
+    const auto loop_body =
+        std::make_shared<ir::ControlFlowBody>(std::move(body), std::vector<ir::ExprPtr>{}, span);
+    func_body = std::make_shared<ir::ForStmt>(loop->induction, loop->start, loop->stop, loop->step,
+                                              std::vector<ir::IterArgPtr>{}, loop_body,
+                                              std::vector<ir::VarPtr>{}, span);
+  } else {
+    func_body = std::make_shared<ir::SeqStmts>(std::move(body), span);
+  }
+  const auto func =
+      std::make_shared<ir::Function>("insert", std::move(params), std::move(directions),
+                                     std::vector<ir::TypePtr>{}, func_body, span, ir::FunctionType::AIV);
+  const auto program =
+      std::make_shared<ir::Program>(std::vector<ir::FunctionPtr>{func}, "short_insert", span);
+  al::LayoutCostModel model;
+  model.SetBackend(*backend::GetBackendInstance(backend::BackendType::Ascend950));
+  al::LayoutWritebackBindings bindings;
+  const auto instance = al::ExtractLayoutInstance(program, model, {}, {}, &bindings);
+  size_t modeled = 0;
+  for (const auto& op : instance.operations) {
+    for (const auto& cfg : op.configs) {
+      if (!cfg.vec_to_mat_source) continue;
+      ++modeled;
+      assert(!cfg.vec_to_mat_register_producer && cfg.local_vec_conversions.empty());
+      assert(cfg.ExecutionInputLayout(*cfg.vec_to_mat_source) == al::LayoutSpec::FractalNZ());
+      assert(cfg.vec_to_mat_price_source == al::VecToMatPriceSource::EstimatedTransfer);
+    }
+  }
+  assert(modeled == (expected ? 2U : 0U));
+  if (!expected) return;
+  const auto solved = al::SolveAutoLayout(instance);
+  assert(solved.conversions.size() == 1 && solved.conversions.front().consumer_op_ids.size() == 2);
+  assert(al::EstimateVecPeaks(instance, solved.Assignment()).front() == 2 * rows * 64 * sizeof(uint16_t));
+  const auto rewritten =
+      al::detail::ApplySolvedLayout(instance, std::move(bindings), solved.WritebackAssignment());
+  const auto written_body = rewritten->GetFunction("insert")->body_;
+  const auto& stmts = loop ? ir::As<ir::ForStmt>(written_body)->body_->stmts_->stmts_
+                           : ir::As<ir::SeqStmts>(written_body)->stmts_;
+  ir::VarPtr packed;
+  size_t handoffs = 0;
+  for (const auto& stmt : stmts) {
+    const auto assign = ir::As<ir::AssignStmt>(stmt);
+    const auto eval = ir::As<ir::EvalStmt>(stmt);
+    const auto call = assign ? ir::As<ir::Call>(assign->value_)
+                      : eval ? ir::As<ir::Call>(eval->expr_)
+                             : nullptr;
+    if (call && call->HasAttr(backend::kVecToMatRepackAttr)) {
+      assert(assign && !packed);
+      packed = assign->var_;
+      const auto type = ir::As<ir::TileType>(packed->GetType());
+      const auto view = ir::tile_view_semantics::GetEffectiveTileView(*type);
+      assert(al::EffectiveTileLayout(type) == al::LayoutSpec::FractalNZ());
+      assert(ir::IsConstValue(type->shape_[0], rows) && ir::IsConstValue(type->shape_[1], 64));
+      const auto move_input = ir::As<ir::TileType>(call->args_[0]->GetType());
+      assert(ir::tile_view_semantics::ShapeExprListsEquivalent(
+          view.valid_shape, ir::tile_view_semantics::GetEffectiveTileView(*move_input).valid_shape));
+      assert(ir::IsConstValue(view.valid_shape[1], cols));
+    }
+    if (ir::IsOp(call, "tile.assemble")) {
+      assert(packed && call->args_.at(1) == packed);
+      ++handoffs;
+    }
+  }
+  assert(handoffs == 2);
+}
+
+void TestPartialColumnInsert(int64_t rows, int64_t cols, DataType dtype, int64_t col_offset,
+                             PartialInsertSource source_kind, bool expected) {
+  TestPartialInsertWindow(ir::MakeIndexConst(rows), cols, dtype, col_offset, source_kind, expected);
+}
+
+void TestBoundedRowInserts() {
+  using Source = PartialInsertSource;
+  const auto span = ir::Span::unknown();
+  const auto k = [](int64_t value) { return ir::MakeIndexConst(value); };
+  const auto epoch = std::make_shared<ir::Var>("epoch", k(0)->GetType(), span);
+  const auto q = std::make_shared<ir::Var>("q", k(0)->GetType(), span);
+  const PartialInsertLoop known{epoch, k(0), k(64), k(1)};
+  const auto mod = ir::MakeFloorMod(epoch, k(4), span);
+  const auto phase = ir::MakeAdd(mod, k(1), span);
+  const auto extent = [&](const ir::ExprPtr& count, int64_t block) {
+    return ir::MakeMul(count, k(block), span);
+  };
+  const auto check = [&](const ir::ExprPtr& window, int64_t cols, int64_t rows, const PartialInsertLoop& loop,
+                         bool expected, Source source = Source::Load) {
+    TestPartialInsertWindow(window, cols, DataType::BF16, 0, source, expected, rows, loop);
+  };
+
+  TestPartialColumnInsert(32, 16, DataType::BF16, 0, Source::Load, true);
+  const auto valid = extent(phase, 16);
+  check(valid, 16, 64, known, true);
+  check(extent(phase, 32), 16, 128, known, true);
+  check(valid, 32, 64, known, false);
+  check(valid, 17, 64, known, false);
+  check(valid, 16, 64, {epoch, k(0), q, k(1)}, false);
+  check(extent(ir::MakeAdd(ir::MakeFloorMod(q, k(4), span), k(1), span), 16), 16, 64, {epoch, k(0), q, k(1)},
+        false);
+  check(valid, 16, 64, {epoch, k(-2), k(64), k(1)}, false);
+  check(extent(mod, 16), 16, 64, known, false);
+  check(extent(phase, 8), 16, 64, known, false);
+  check(ir::MakeAdd(valid, k(16), span), 16, 64, known, false);
+  const auto overflow = ir::MakeAdd(epoch, k(std::numeric_limits<int64_t>::max() - 1), span);
+  check(extent(ir::MakeAdd(ir::MakeFloorMod(overflow, k(4), span), k(1), span), 16), 16, 64, known, false);
+  check(valid, 16, 64, known, false, Source::ValidityEdit);
+}
+
 void TestVecToMatRoutes(int64_t width, int64_t parent_width, VecToMatFixture fixture,
                         int64_t source_rows = 32) {
   const bool single = fixture == VecToMatFixture::SingleConsumer;
@@ -1975,6 +2274,7 @@ void TestVecToMatRoutes(int64_t width, int64_t parent_width, VecToMatFixture fix
 
   al::LayoutCostModel model;
   model.SetBackend(*pypto::backend::GetBackendInstance(pypto::backend::BackendType::Ascend950));
+  model.record_operation_costs = true;
   if (calibrated) {
     model.vec_to_mat_override = al::LayoutCostModel::VecToMatCalibration{
         {{DataType::BF16, source_rows, width, 8, 3}},
@@ -2025,6 +2325,21 @@ void TestVecToMatRoutes(int64_t width, int64_t parent_width, VecToMatFixture fix
     assert(selected.vec_to_mat_source == 1);
     assert(selected.ExecutionInputLayout(1) == chosen);
     assert(selected.local_vec_conversions.size() == (private_copy ? 1 : 0));
+    using Repack = al::VecToMatCost::Repack;
+    size_t receipts = 0;
+    for (const auto& r : instance.operation_cost_diagnostics) {
+      if (r.key != op.op_id || !r.vec_to_mat_cost) continue;
+      ++receipts;
+      const auto& cfg = op.configs.at(*r.config_index);
+      const auto& cost = *r.vec_to_mat_cost;
+      const auto placement = !cfg.ExecutionInputLayout(1).IsVecToMatNz() ? Repack::None
+                             : cfg.local_vec_conversions.empty()         ? Repack::Shared
+                                                                         : Repack::Private;
+      assert(cost.repack == placement);
+      assert(cost.TotalCycles() == cfg.op_cost_cycles);
+      if (placement == Repack::Shared) assert(cost.repack_cycles == 0);
+    }
+    assert(receipts == op.configs.size());
   }
   assert(handoffs == destinations);
   const size_t shared_copies = chosen.IsVecToMatNz() && !private_copy ? 1 : 0;
@@ -2134,8 +2449,65 @@ void TestAuthoredFp8RowPlusOnePressure() {
   const auto instance = al::ExtractLayoutInstance(program, model);
   const auto& source = instance.values.at(instance.operations.front().inputs.front());
   assert(source.PhysicalVecByteSize(source.current_layout) == 1056);
-  assert(!source.allows_vec_to_mat_repack);
+  assert(!source.vec_to_mat_repack_pitches.plain && !source.vec_to_mat_repack_pitches.row_plus_one);
   assert(!instance.vec_memory_regions.empty());
+}
+
+void TestIndependentVecToMatCapabilities() {
+  using Memory = ir::MemorySpace;
+  using Transfer = backend::VecToMatTransfer;
+  using Handoff = backend::VecToMatHandoff;
+  auto spec = backend::GetAscend950LayoutSpec();
+  spec.vec_to_mat = {};
+  spec.vec_to_mat.unsplit_fifo.nz.plain = true;
+
+  ir::TileView nz = backend::MatFifoView(ir::TileView{});
+  auto padded = nz;
+  padded.compact = ir::CompactMode::row_plus_one;
+  const std::vector<int64_t> shape{32, 64};
+  const ir::TileType vec(shape, DataType::BF16, std::nullopt, nz, Memory::Vec);
+  const ir::TileType vec_padded(shape, DataType::BF16, std::nullopt, padded, Memory::Vec);
+  const ir::TileType mat(shape, DataType::BF16, std::nullopt, nz, Memory::Mat);
+  const ir::TileType joined(std::vector<int64_t>{64, 64}, DataType::BF16, std::nullopt, nz, Memory::Mat);
+  const ir::TileType fp8_vec(shape, DataType::FP8E4M3FN, std::nullopt, nz, Memory::Vec);
+  const ir::TileType fp8_mat(shape, DataType::FP8E4M3FN, std::nullopt, nz, Memory::Mat);
+  const auto zero = ir::MakeIndexConst(0);
+  const ir::MakeTuple offsets({zero, zero}, ir::Span::unknown());
+
+  assert(backend::ClassifyVecToMatFifoHandoff(spec, vec, mat) == Handoff::DirectNZ);
+  assert(backend::ClassifyVecToMatFifoHandoff(spec, vec_padded, mat) == Handoff::Unsupported);
+  assert(backend::ClassifyVecToMatFifoHandoff(spec, fp8_vec, fp8_mat) == Handoff::Unsupported);
+  assert(backend::ClassifyVecToMatHandoff(spec, vec, mat, offsets) == Handoff::Unsupported);
+  spec.vec_to_mat.aiv_insert.nz.row_plus_one = true;
+  assert(backend::ClassifyVecToMatHandoff(spec, vec_padded, mat, offsets) == Handoff::DirectNZ);
+  assert(backend::ClassifyVecToMatHandoff(spec, vec, mat, offsets) == Handoff::Unsupported);
+  assert(!backend::SupportsVecToMatRegisterProducer(spec, DataType::BF16));
+  spec.vec_to_mat.register_producer = true;
+  assert(backend::SupportsVecToMatRegisterProducer(spec, DataType::BF16));
+  assert(!backend::SupportsVecToMatRegisterProducer(spec, DataType::FP8E4M3FN));
+
+  const auto accepts = [&](Transfer transfer, const ir::TileType& src) {
+    return backend::AcceptsSplitFifoSource(spec, transfer, src, joined);
+  };
+  spec.vec_to_mat.split_gather.nz.row_plus_one = true;
+  spec.vec_to_mat.split_fifo.nz.plain = true;
+  assert(accepts(Transfer::SplitFifo, vec));
+  assert(!accepts(Transfer::SplitGather, vec));
+  assert(!accepts(Transfer::SplitGather, vec_padded));
+  spec.vec_to_mat.split_fifo.nz.row_plus_one = true;
+  assert(accepts(Transfer::SplitFifo, vec_padded));
+  assert(accepts(Transfer::SplitGather, vec_padded));
+
+  al::LayoutCostModel model;
+  model.SetBackend(*backend::GetBackendInstance(backend::BackendType::Ascend950));
+  const auto flat = al::LayoutSpec::RowMajorFlat();
+  al::ValueNode value{"a", shape, DataType::BF16, Memory::Vec, flat, {flat}};
+  value.vec_to_mat_repack_pitches.plain = true;
+  for (bool remove_prices : {false, true}) {
+    if (remove_prices) model.vec_to_mat_override = al::LayoutCostModel::VecToMatCalibration{};
+    assert(model.SupportsVecTileConversion(value, flat, al::LayoutSpec::FractalNZ()));
+    assert(!model.SupportsVecTileConversion(value, flat, al::LayoutSpec::FractalNZRowPlusOne()));
+  }
 }
 
 // A pad value is immaterial only when every lane in a single flat FIFO panel is valid.
@@ -2194,9 +2566,11 @@ void TestFullPanelFifoPadding() {
 }
 
 enum class FifoSourceUse { SingleReader, SharedFlat, SharedNZ };
+enum class FifoFlags { None, IsolatedCube, IsolatedVector, InlineCube, UnbalancedCube };
 
 double TestMixedVecToMatRoute(int64_t width, bool forced, ir::MemorySpace operand, bool explicit_mat,
-                              FifoSourceUse use = FifoSourceUse::SingleReader) {
+                              FifoSourceUse use = FifoSourceUse::SingleReader,
+                              FifoFlags flags = FifoFlags::None) {
   const bool local_reader = use != FifoSourceUse::SingleReader;
   const auto span = ir::Span::unknown();
   const auto& registry = ir::OpRegistry::GetInstance();
@@ -2225,8 +2599,40 @@ double TestMixedVecToMatRoute(int64_t width, bool forced, ir::MemorySpace operan
     return registry.Create("tile.load", {input, offsets, shape, shape}, {{"target_memory", space}}, span);
   };
   const auto move = [&](const ir::VarPtr& tile, ir::MemorySpace space) {
+    if (flags == FifoFlags::IsolatedCube && explicit_mat && space == ir::MemorySpace::Left) {
+      return registry.Create("tile.move", {tile},
+                             {{"target_memory", space},
+                              {"blayout", ir::TileLayout::col_major},
+                              {"slayout", ir::TileLayout::row_major}},
+                             span);
+    }
     return registry.Create("tile.move", {tile}, {{"target_memory", space}}, span);
   };
+  const auto flag_pair = [&]() {
+    std::vector<ir::StmtPtr> stmts;
+    for (const auto* name : {"system.set_flag", "system.wait_flag"}) {
+      const auto core = flags == FifoFlags::IsolatedVector ? "aiv" : "aic";
+      const int dst_pipe = flags == FifoFlags::IsolatedVector ? ir::PipeType::V : ir::PipeType::MTE1;
+      const bool mismatch =
+          flags == FifoFlags::UnbalancedCube && std::string_view(name) == "system.wait_flag";
+      const auto call = registry.Create(name, {},
+                                        {{"src_pipe", static_cast<int>(ir::PipeType::MTE2)},
+                                         {"dst_pipe", dst_pipe},
+                                         {"event_id", mismatch ? 1 : 0},
+                                         {"core_type", std::string(core)}},
+                                        span);
+      stmts.push_back(std::make_shared<ir::EvalStmt>(call, span));
+    }
+    return stmts;
+  };
+  if (flags != FifoFlags::None && flags != FifoFlags::InlineCube) {
+    const auto loop_body = std::make_shared<ir::ControlFlowBody>(
+        std::make_shared<ir::SeqStmts>(flag_pair(), span), std::vector<ir::ExprPtr>{}, span);
+    const auto i = std::make_shared<ir::Var>("i", zero->GetType(), span);
+    body.push_back(std::make_shared<ir::ForStmt>(i, zero, ir::MakeIndexConst(2, span),
+                                                 ir::MakeIndexConst(1, span), std::vector<ir::IterArgPtr>{},
+                                                 loop_body, std::vector<ir::VarPtr>{}, span));
+  }
   auto a_vec = bind("a_vec", load(a, ir::MemorySpace::Vec));
   if (use == FifoSourceUse::SharedFlat) {
     a_vec =
@@ -2236,6 +2642,10 @@ double TestMixedVecToMatRoute(int64_t width, bool forced, ir::MemorySpace operan
     a_vec = bind("boxed", pypto::backend::BuildVecToMatRepack(a_vec, ir::CompactMode::null, span));
   }
   if (local_reader) bind("side_store", registry.Create("tile.store", {a_vec, offsets, side}, span));
+  if (flags == FifoFlags::InlineCube) {
+    const auto stmts = flag_pair();
+    body.insert(body.end(), stmts.begin(), stmts.end());
+  }
   auto a_source = explicit_mat ? bind("a_mat", move(a_vec, ir::MemorySpace::Mat)) : a_vec;
   auto a_operand = bind("a_operand", move(a_source, operand));
   auto b_mat = bind("b_mat", load(b, ir::MemorySpace::Mat));
@@ -2257,6 +2667,7 @@ double TestMixedVecToMatRoute(int64_t width, bool forced, ir::MemorySpace operan
     std::vector<int> slot_sizes;
     ir::CallPtr push;
     ir::CallPtr pop;
+    ir::FunctionPtr cube;
     void VisitExpr_(const ir::CallPtr& call) override {
       if (ir::IsOp(call, "system.aiv_initialize_pipe") || ir::IsOp(call, "system.aic_initialize_pipe")) {
         slot_sizes.push_back(call->GetKwarg<int>("slot_size", -1));
@@ -2271,8 +2682,11 @@ double TestMixedVecToMatRoute(int64_t width, bool forced, ir::MemorySpace operan
   const auto inspect = [&](const ir::ProgramPtr& candidate) {
     PipeShape transport;
     const auto split = ir::pass::ExpandMixedKernel()(candidate);
-    for (const auto& [_, function] : split->functions_) transport.VisitStmt(function->body_);
-    assert(transport.push && transport.pop && !transport.slot_sizes.empty());
+    for (const auto& [_, function] : split->functions_) {
+      if (function->func_type_ == ir::FunctionType::AIC) transport.cube = function;
+      transport.VisitStmt(function->body_);
+    }
+    assert(transport.push && transport.pop && transport.cube && !transport.slot_sizes.empty());
     std::sort(transport.slot_sizes.begin(), transport.slot_sizes.end());
     return transport;
   };
@@ -2292,7 +2706,24 @@ double TestMixedVecToMatRoute(int64_t width, bool forced, ir::MemorySpace operan
                                     : al::LayoutSpec::FractalNZ();
   if (forced) model.vec_to_mat_force = {pypto::backend::VecToMatProtocol::MixedFifo, expected};
   al::LayoutWritebackBindings bindings;
+  std::unordered_map<std::string, al::VecToMatWrittenSite> written;
+  bindings.collect_vec_to_mat_diagnostics = flags != FifoFlags::None;
+  if (bindings.collect_vec_to_mat_diagnostics) bindings.written_vec_to_mat_sites = &written;
   const auto instance = al::ExtractLayoutInstance(program, model, {}, {}, &bindings);
+  const auto& pipe = instance.vec_memory_regions.front().pipe_storage;
+  assert(pipe.kind == al::VecMemoryRegion::PipeStorageKind::Automatic);
+  assert(pipe.direction_mask == ir::core_affinity::kDirMaskV2C && pipe.vec_bytes == 0);
+  assert(pipe.slot_size_bytes == baseline.slot_sizes.front());
+  assert(pipe.mat_bytes == static_cast<uint64_t>(pipe.slot_size_bytes * pipe.local_depth));
+  if (flags != FifoFlags::None && !(flags == FifoFlags::IsolatedCube && explicit_mat && !local_reader)) {
+    assert(bindings.vec_to_mat_diagnostics.size() == 1);
+    assert(bindings.vec_to_mat_diagnostics.front().reason == al::VecToMatRejection::ManualFlags);
+    for (const auto& op : instance.operations) {
+      for (const auto& config : op.configs) assert(!config.vec_to_mat_source);
+    }
+    context.ExitContext();
+    return 0.0;
+  }
   if (!forced && use == FifoSourceUse::SharedFlat) {
     size_t handoffs = 0;
     for (const auto& op : instance.operations) {
@@ -2316,6 +2747,8 @@ double TestMixedVecToMatRoute(int64_t width, bool forced, ir::MemorySpace operan
     assert(region.original_bytes.at(at_push + 1) == 0);
   }
   const auto selected = al::SolveTreewidthDP(instance);
+  const auto diagnostic_id =
+      bindings.collect_vec_to_mat_diagnostics ? bindings.vec_to_mat_diagnostics.at(0).operation : "";
   const auto rewritten =
       al::detail::ApplySolvedLayout(instance, std::move(bindings), selected.WritebackAssignment());
   const auto planned = inspect(rewritten);
@@ -2327,7 +2760,89 @@ double TestMixedVecToMatRoute(int64_t width, bool forced, ir::MemorySpace operan
   const auto pop_type = ir::As<ir::TileType>(planned.pop->GetType());
   assert(al::EffectiveTileLayout(pop_type) == al::LayoutSpec::FractalNZ());
   assert(planned.slot_sizes == baseline.slot_sizes);
+  if (flags == FifoFlags::IsolatedCube) {
+    // The flag executes on Cube. The entire expanded Cube function includes
+    // the same pop, descriptor, credits and pipe reservation as the baseline.
+    ir::assert_structural_equal(baseline.cube, planned.cube, true);
+    assert(written.size() == 1);
+    const auto& record = written.at(diagnostic_id);
+    assert(record.handoff->HasAttr(backend::kVecToMatSourceSelectedAttr));
+    assert(al::EffectiveTileLayout(ir::As<ir::TileType>(
+               record.handoff->args_.at(record.source_argument)->GetType())) == expected);
+  }
   return selected.TotalCostCycles();
+}
+
+void TestC2VVecStorage(int64_t n, int depth, bool with_load = false) {
+  const auto span = ir::Span::unknown();
+  const auto& registry = ir::OpRegistry::GetInstance();
+  const auto* target = backend::GetBackendInstance(backend::BackendType::Ascend950);
+  const auto out_type =
+      std::make_shared<ir::TensorType>(std::vector<int64_t>{128, n}, DataType::FP32, std::nullopt);
+  const auto out = std::make_shared<ir::Var>("out", out_type, span);
+  const auto shape = std::make_shared<ir::MakeTuple>(out_type->shape_, span);
+  const auto zero = ir::MakeIndexConst(0, span);
+  const auto offsets = std::make_shared<ir::MakeTuple>(std::vector<ir::ExprPtr>{zero, zero}, span);
+  std::vector<ir::StmtPtr> body;
+  const auto bind = [&](const char* name, const ir::CallPtr& call) {
+    const auto var = std::make_shared<ir::Var>(name, call->GetType(), span);
+    body.push_back(std::make_shared<ir::AssignStmt>(var, call, span));
+    return var;
+  };
+  const auto acc = bind(
+      "acc", registry.Create("tile.create", {shape},
+                             {{"target_memory", ir::MemorySpace::Acc}, {"dtype", DataType::FP32}}, span));
+  const auto pop =
+      bind("received", registry.Create("tile.move", {acc}, {{"target_memory", ir::MemorySpace::Vec}}, span));
+  const auto produce = [&]() {
+    if (with_load) {
+      const auto loaded = bind("loaded", registry.Create("tile.load", {out, offsets, shape, shape},
+                                                         {{"target_memory", ir::MemorySpace::Vec}}, span));
+      return bind("sum", registry.Create("tile.add", {pop, loaded}, {}, span));
+    }
+    const auto half = bind(
+        "bf16", registry.Create("tile.cast", {pop}, {{"target_type", DataType::BF16}, {"mode", 1}}, span));
+    return bind("fp32",
+                registry.Create("tile.cast", {half}, {{"target_type", DataType::FP32}, {"mode", 2}}, span));
+  };
+  const auto stored = bind("stored", registry.Create("tile.store", {produce(), offsets, out}, {}, span));
+  body.push_back(std::make_shared<ir::ReturnStmt>(std::vector<ir::ExprPtr>{stored}, span));
+  const auto function = std::make_shared<ir::Function>(
+      "mixed", std::vector<ir::VarPtr>{out}, std::vector<ir::ParamDirection>{ir::ParamDirection::InOut},
+      std::vector<ir::TypePtr>{out->GetType()}, std::make_shared<ir::SeqStmts>(std::move(body), span), span,
+      ir::FunctionType::InCore, std::nullopt, std::nullopt,
+      std::vector<std::pair<std::string, std::any>>{{"slot_num", depth}});
+  const auto program =
+      std::make_shared<ir::Program>(std::vector<ir::FunctionPtr>{function}, "pipe_test", span);
+  al::LayoutCostModel model;
+  model.SetBackend(*target);
+  auto instance = al::ExtractLayoutInstance(program, model);
+  const auto& region = instance.vec_memory_regions.front();
+  const auto& pipe = region.pipe_storage;
+  const auto box = static_cast<uint64_t>(128 * n * sizeof(float));
+  assert(pipe.kind == al::VecMemoryRegion::PipeStorageKind::Automatic && pipe.mat_bytes == 0);
+  assert(pipe.vec_bytes == box * depth && pipe.depth == depth);
+  assert(pipe.mandatory_vec_bytes == pipe.vec_bytes + box + (with_load ? 0 : box / 2));
+  const auto result = al::SolveAutoLayout(instance);
+  assert(result.writeback_issues.empty() == (pipe.mandatory_vec_bytes <= region.capacity));
+  if (with_load) {
+    instance.vec_memory_regions.front().capacity = pipe.mandatory_vec_bytes - 1;
+    assert(al::SolveAutoLayout(instance).stats.termination_reason == "vec_pipe_capacity");
+  } else {
+    assert(al::EstimateVecPeaks(instance, result.Assignment()).front() == pipe.mandatory_vec_bytes);
+  }
+
+  ir::PassContext context({}, ir::VerificationLevel::Basic, ir::DiagnosticPhase::PrePipeline, {},
+                          ir::MemoryPlanner::PyPTO, false, ir::kDefaultRuntimeKind, true, false, false,
+                          ir::AutoSyncStrategy::Event, target);
+  context.EnterContext();
+  const auto split = ir::pass::ExpandMixedKernel()(program);
+  context.ExitContext();
+  const auto aiv = split->GetFunction("mixed_aiv");
+  ir::ReserveBufferCollector collector;
+  collector.VisitStmt(aiv->body_);
+  assert(collector.GetReserveBuffers().size() == 1);
+  assert(collector.GetReserveBuffers().front().size == static_cast<int64_t>(pipe.vec_bytes));
 }
 
 void TestPhysicalFifoRank(int64_t epochs, size_t fanout, bool padded, bool use_fm = false,
@@ -2507,6 +3022,7 @@ void TestNzRegisterProducerScoring(double strided_cycles, bool tight_ub, bool ex
   auto& model = options.cost_model;
   model.SetBackend(*pypto::backend::GetBackendInstance(pypto::backend::BackendType::Ascend950));
   // Synthetic prices isolate the accounting for 64 stores and one copy.
+  model.record_operation_costs = true;
   model.vec_to_mat_override =
       al::LayoutCostModel::VecToMatCalibration{{{DataType::BF16, 32, 128, 8.0, 3.0}},
                                                {{pypto::backend::VecToMatProtocol::AivInsert, DataType::BF16,
@@ -2566,6 +3082,17 @@ void TestNzRegisterProducerScoring(double strided_cycles, bool tight_ub, bool ex
   assert(solution.conversions.empty());
   assert(selected.local_vec_conversions.size() == (expect_direct ? 0 : 1));
   assert(selected.op_cost_cycles == (expect_direct ? 6.0 + 64.0 * strided_cycles : 64.0 + 3.0 + 2.0));
+  const auto& records = instance.operation_cost_diagnostics;
+  const auto chosen = std::find_if(records.begin(), records.end(), [&](const auto& r) {
+    return r.vec_to_mat_cost && r.key == selected.op_id && r.config_index &&
+           instance.operations.front().configs.at(*r.config_index) == selected;
+  });
+  assert(chosen != records.end());
+  const auto& cost = *chosen->vec_to_mat_cost;
+  assert(cost.TotalCycles() == selected.op_cost_cycles && cost.baseline_cycles == 0);
+  assert(cost.store_cycles == (expect_direct ? 64.0 * strided_cycles : 64.0));
+  assert(cost.transfer_cycles == (expect_direct ? 6.0 : 2.0));
+  assert(cost.repack_cycles == (expect_direct ? 0.0 : 3.0));
   const auto rewritten =
       tight_ub ? al::detail::ApplySolvedLayout(instance, std::move(bindings), solution.WritebackAssignment())
                : ir::pass::AutoLayout(options)(program);
@@ -2584,6 +3111,250 @@ void TestNzRegisterProducerScoring(double strided_cycles, bool tight_ub, bool ex
     assert(!unpriced_sel.vec_to_mat_register_producer);
     assert(unpriced_sol.TotalCostCycles() == 3.0 + 2.0);
     assert(unpriced_sel.op_cost_cycles == 3.0 + 2.0);
+  }
+}
+
+enum class MxRightTransposeCase {
+  Supported,
+  SharedData,
+  Split,
+  OtherFp8,
+  PartialSource,
+  InvalidGeometry,
+  RightLoadFieldOverflow,
+  OtherTarget,
+  IndependentWorkBeforeTranspose,
+  IndependentWorkAfterTranspose,
+  SourceAliasWrite,
+  PriorAliasValidity,
+  ScratchEscape,
+  OpaqueCall,
+  NestedOpaqueCall,
+  Barrier,
+};
+
+void TestMxRightTranspose(int64_t n, int64_t k, MxRightTransposeCase testcase) {
+  using Memory = ir::MemorySpace;
+  using Route = al::RhsTransposeRoute;
+  const auto span = ir::Span::unknown();
+  const auto& registry = ir::OpRegistry::GetInstance();
+  const auto tile = [&](const char* name, int64_t rows, int64_t cols, DataType dtype, Memory space,
+                        std::optional<ir::TileView> view = std::nullopt) {
+    const auto type =
+        std::make_shared<ir::TileType>(std::vector<int64_t>{rows, cols}, dtype, std::nullopt, view, space);
+    return std::make_shared<ir::Var>(name, type, span);
+  };
+  using Case = MxRightTransposeCase;
+  const auto dtype = DataType::FP8E4M3FN;
+  std::optional<ir::TileView> source_view;
+  if (testcase == Case::PartialSource) {
+    source_view.emplace();
+    source_view->valid_shape = {ir::MakeIndexConst(n - 1, span), ir::MakeIndexConst(k, span)};
+  }
+  const auto payload = tile("payload", n, k, dtype, Memory::Vec, source_view);
+  const auto left = tile("left", 32, k, DataType::FP8E4M3FN, Memory::Left);
+  const auto sa = tile("sa", 32, k / 32, DataType::FP8E8M0, Memory::LeftScale);
+  const auto sb = tile("sb", k / 32, n, DataType::FP8E8M0, Memory::RightScale);
+  std::vector<ir::StmtPtr> body;
+  auto bind = [&](const char* name, const ir::CallPtr& call) {
+    const auto var = std::make_shared<ir::Var>(name, call->GetType(), span);
+    body.push_back(std::make_shared<ir::AssignStmt>(var, call, span));
+    return var;
+  };
+  const auto shape = std::make_shared<ir::MakeTuple>(
+      std::vector<ir::ExprPtr>{ir::MakeIndexConst(n, span), ir::MakeIndexConst(k, span)}, span);
+  const auto create = [&](const char* name, DataType type) {
+    return bind(name, registry.Create("tile.create", {shape},
+                                      {{"dtype", type}, {"target_memory", Memory::Vec}}, span));
+  };
+  const auto alias_needed = testcase == Case::SourceAliasWrite || testcase == Case::PriorAliasValidity;
+  const auto alias = alias_needed ? bind("alias", registry.Create("tile.reinterpret_view", {payload},
+                                                                  {{"dtype", DataType::INT8}}, span))
+                                  : nullptr;
+  if (testcase == Case::PriorAliasValidity) {
+    bind("narrowed",
+         registry.Create("tile.set_validshape",
+                         {alias, ir::MakeIndexConst(n - 1, span), ir::MakeIndexConst(k, span)}, {}, span));
+  }
+  const auto bytes =
+      bind("bytes", registry.Create("tile.reinterpret_view", {payload}, {{"dtype", DataType::INT8}}, span));
+  const auto tmp = create("tmp", DataType::INT8);
+  std::vector<ir::StmtPtr> preserved_work;
+  const auto add_independent_work = [&]() {
+    const auto independent = create("independent", DataType::INT8);
+    preserved_work.push_back(body.back());
+    bind("independent_add", registry.Create("tile.add", {independent, independent}, span));
+    preserved_work.push_back(body.back());
+  };
+  if (testcase == Case::IndependentWorkBeforeTranspose) add_independent_work();
+  const auto transposed =
+      bind("transposed",
+           registry.Create("tile.transpose",
+                           {bytes, ir::MakeIndexConst(0, span), ir::MakeIndexConst(1, span), tmp}, {}, span));
+  const auto data =
+      bind("data", registry.Create("tile.reinterpret_view", {transposed}, {{"dtype", dtype}}, span));
+  if (testcase == Case::IndependentWorkAfterTranspose) add_independent_work();
+  if (testcase == Case::SourceAliasWrite) {
+    const auto patch = create("patch", DataType::INT8);
+    const auto zero = ir::MakeIndexConst(0, span);
+    const auto offsets = std::make_shared<ir::MakeTuple>(std::vector<ir::ExprPtr>{zero, zero}, span);
+    bind("write", registry.Create("tile.assemble", {alias, patch, offsets}, span));
+  }
+  if (testcase == Case::ScratchEscape) {
+    bind("scratch_user", registry.Create("tile.add", {tmp, tmp}, span));
+  }
+  if (testcase == Case::OpaqueCall || testcase == Case::NestedOpaqueCall) {
+    const auto call = std::make_shared<ir::Call>(std::make_shared<ir::GlobalVar>("opaque"),
+                                                 std::vector<ir::ExprPtr>{}, span);
+    const auto eval = std::make_shared<ir::EvalStmt>(call, span);
+    if (testcase == Case::NestedOpaqueCall) {
+      const auto nested = std::make_shared<ir::ControlFlowBody>(std::vector<ir::StmtPtr>{eval},
+                                                                std::vector<ir::ExprPtr>{}, span);
+      const auto empty =
+          std::make_shared<ir::ControlFlowBody>(std::vector<ir::StmtPtr>{}, std::vector<ir::ExprPtr>{}, span);
+      const auto condition = std::make_shared<ir::ConstBool>(true, span);
+      body.push_back(std::make_shared<ir::IfStmt>(condition, nested, empty, std::vector<ir::VarPtr>{}, span));
+    } else {
+      body.push_back(eval);
+    }
+  }
+  if (testcase == Case::Barrier) {
+    body.push_back(std::make_shared<ir::EvalStmt>(registry.Create("system.syncall", {}, span), span));
+  }
+  const auto right =
+      bind("right", registry.Create("tile.move", {data}, {{"target_memory", Memory::Right}}, span));
+  if (testcase == Case::InvalidGeometry) {
+    try {
+      (void)registry.Create("tile.matmul_mx", {left, sa, right, sb}, span);
+      assert(false && "Invalid FP8 MX matrix extent must fail type deduction");
+    } catch (const pypto::ValueError& error) {
+      const std::string expected = n % 32 ? "physical N divisible by 32" : "physical K divisible by 64";
+      assert(std::string(error.what()).find(expected) != std::string::npos);
+    }
+    return;
+  }
+  const auto mx = registry.Create("tile.matmul_mx", {left, sa, right, sb}, span);
+  bind("acc", mx);
+  if (testcase == Case::OtherFp8) {
+    // The INT8 bit view does not support FP8E5M2. Test that the route
+    // independently rejects this type using a regular MX consumer.
+    const auto other_source = tile("other", n, k, DataType::FP8E5M2, Memory::Vec);
+    const auto other_right = tile("other_right", k, n, DataType::FP8E5M2, Memory::Right);
+    const auto other_mx = registry.Create("tile.matmul_mx", {left, sa, other_right, sb}, span);
+    assert(backend::CheckMxRightTransposeView(backend::GetAscend950LayoutSpec(),
+                                              *ir::As<ir::TileType>(other_source->GetType()),
+                                              *ir::As<ir::TileType>(other_right->GetType()), *other_mx) ==
+           backend::RhsTransposeSupport::UnsupportedPayloadOrLayout);
+    return;
+  }
+  const auto query = backend::CheckMxRightTransposeView(backend::GetAscend950LayoutSpec(),
+                                                        *ir::As<ir::TileType>(payload->GetType()),
+                                                        *ir::As<ir::TileType>(right->GetType()), *mx);
+  if (testcase == Case::RightLoadFieldOverflow) {
+    assert(query == backend::RhsTransposeSupport::UnsupportedGeometry);
+  } else if (testcase == Case::PartialSource) {
+    assert(query == backend::RhsTransposeSupport::UnsupportedPayloadOrLayout);
+  } else {
+    assert(query == backend::RhsTransposeSupport::Supported);
+  }
+  if (testcase == Case::SharedData) {
+    bind("other", registry.Create("tile.move", {data}, {{"target_memory", Memory::Right}}, span));
+  }
+  std::vector<std::pair<std::string, std::any>> attrs;
+  if (testcase == Case::Split) attrs.emplace_back(ir::kAttrSplitAiv, true);
+  const auto kernel = std::make_shared<ir::Function>(
+      "kernel", std::vector<ir::VarPtr>{payload, left, sa, sb},
+      std::vector<ir::ParamDirection>(4, ir::ParamDirection::In), std::vector<ir::TypePtr>{},
+      std::make_shared<ir::SeqStmts>(body, span), span, ir::FunctionType::InCore, std::nullopt, std::nullopt,
+      std::move(attrs));
+  const auto program = std::make_shared<ir::Program>(std::vector<ir::FunctionPtr>{kernel}, "mx", span);
+  al::LayoutCostModel model;
+  const auto target =
+      testcase == Case::OtherTarget ? backend::BackendType::Ascend910 : backend::BackendType::Ascend950;
+  model.SetBackend(*backend::GetBackendInstance(target));
+  al::LayoutWritebackBindings bindings;
+  auto instance = al::ExtractLayoutInstance(program, model, {}, {}, &bindings);
+  const auto rhs_op =
+      std::find_if(instance.operations.begin(), instance.operations.end(), [](const auto& op) {
+        return std::any_of(op.configs.begin(), op.configs.end(),
+                           [](const auto& cfg) { return cfg.rhs_transpose == Route::VecTranspose; });
+      });
+  const bool eligible = testcase == Case::Supported || testcase == Case::IndependentWorkBeforeTranspose ||
+                        testcase == Case::IndependentWorkAfterTranspose;
+  if (!eligible) {
+    for (const auto& op : instance.operations)
+      for (const auto& cfg : op.configs) assert(cfg.rhs_transpose != Route::MatView);
+    if (rhs_op != instance.operations.end()) {
+      assert(rhs_op->configs.size() == 1 && rhs_op->configs.front().rhs_transpose == Route::VecTranspose);
+    }
+    return;
+  }
+  assert(rhs_op != instance.operations.end() && bindings.rhs_transposes.size() == 1);
+  auto& op = *rhs_op;
+  assert(op.configs.size() == 2);
+  const auto payload_bytes = static_cast<uint64_t>(n * k);
+  assert(op.configs[0].rhs_transpose == Route::VecTranspose &&
+         op.configs[0].private_vec_bytes == 2 * payload_bytes);
+  assert(op.configs[1].rhs_transpose == Route::MatView && op.configs[1].private_vec_bytes == payload_bytes);
+  const auto assignment = al::SolveAutoLayout(instance).WritebackAssignment();
+  assert(assignment.op_configs.at(op.op_id).rhs_transpose == Route::MatView);
+  const auto written = al::detail::ApplySolvedLayout(instance, bindings, assignment);
+  const auto seq = ir::As<ir::SeqStmts>(written->GetFunction("kernel")->body_);
+  assert(seq && seq->stmts_.size() == 4 + preserved_work.size());
+  for (size_t i = 0; i < preserved_work.size(); ++i) {
+    const auto old = ir::As<ir::AssignStmt>(preserved_work[i]);
+    const auto keep = ir::As<ir::AssignStmt>(seq->stmts_[i]);
+    assert(old && keep && old->var_->name_hint_ == keep->var_->name_hint_);
+  }
+  const auto call = [&](size_t i) {
+    return ir::As<ir::Call>(ir::As<ir::AssignStmt>(seq->stmts_[i + preserved_work.size()])->value_);
+  };
+  assert(ir::IsOp(call(0), "tile.move") && call(0)->args_[0] == payload);
+  assert(ir::As<ir::TileType>(call(0)->GetType())->GetMemorySpace() == Memory::Mat);
+  assert(ir::IsOp(call(1), "tile.transpose_view"));
+  const auto view_type = ir::As<ir::TileType>(call(1)->GetType());
+  assert(ir::IsConstValue(view_type->shape_.at(0), k) && ir::IsConstValue(view_type->shape_.at(1), n));
+  assert(al::EffectiveTileLayout(view_type) == al::LayoutSpec::FractalZN());
+  assert(ir::IsOp(call(2), "tile.move") &&
+         ir::As<ir::TileType>(call(2)->GetType())->GetMemorySpace() == Memory::Right);
+  assert(call(3)->args_ == mx->args_);
+  assert(call(3)->args_[1] == sa && call(3)->args_[2] == right && call(3)->args_[3] == sb);
+
+  // Changing only the price must restore the original instructions.
+  op.configs[0].op_cost_cycles = 0;
+  const auto original = al::SolveAutoLayout(instance).WritebackAssignment();
+  assert(original.op_configs.at(op.op_id).rhs_transpose == Route::VecTranspose);
+  const auto fallback = al::detail::ApplySolvedLayout(instance, std::move(bindings), original);
+  const auto preserved = ir::As<ir::SeqStmts>(fallback->GetFunction("kernel")->body_);
+  assert(preserved && preserved->stmts_.size() == body.size());
+  assert(std::any_of(preserved->stmts_.begin(), preserved->stmts_.end(), [](const auto& stmt) {
+    const auto assign = ir::As<ir::AssignStmt>(stmt);
+    return assign && ir::IsOp(ir::As<ir::Call>(assign->value_), "tile.transpose");
+  }));
+  auto& region = instance.vec_memory_regions.front();
+  const size_t relative_rhs =
+      static_cast<size_t>(rhs_op - instance.operations.begin()) - region.first_operation;
+  const auto [first, transpose] = region.rhs_transpose_lifetimes.at(relative_rhs);
+  const auto pack = region.operation_positions.at(relative_rhs);
+  assert(first < transpose && transpose < pack);
+  if (testcase == Case::IndependentWorkBeforeTranspose) {
+    // The unrelated tile's last use is before TTRANS. The physical route
+    // keeps its scratch live during that work. An estimate at pack alone
+    // would miss the overcommit.
+    region.capacity = *std::max_element(region.original_bytes.begin(), region.original_bytes.end());
+    assert(region.capacity >= region.original_bytes.at(pack) + 2 * payload_bytes);
+    assert(!al::CheckVecConversionCapacity(instance, original).empty());
+    assert(al::CheckVecConversionCapacity(instance, assignment).empty());
+  } else if (testcase == Case::IndependentWorkAfterTranspose) {
+    // The private destination replaces the source backing across the gap.
+    // Charging both through the pack would make this legal assignment fail.
+    region.capacity = *std::max_element(region.original_bytes.begin(), region.original_bytes.end());
+    assert(al::CheckVecConversionCapacity(instance, original).empty());
+    assert(al::CheckVecConversionCapacity(instance, assignment).empty());
+  } else if (testcase == Case::Supported) {
+    region.capacity = region.original_bytes.at(pack) + payload_bytes;
+    assert(!al::CheckVecConversionCapacity(instance, original).empty());
+    assert(al::CheckVecConversionCapacity(instance, assignment).empty());
   }
 }
 
@@ -2838,6 +3609,22 @@ void TestSplitGatherWithSharedCast(bool manual_sync = false, bool narrow_lane = 
                    record.query.split_fifo == true && record.config_index < op.configs.size();
           });
       assert(static_cast<size_t>(receipts) == op.configs.size());
+      for (const auto& record : instance.operation_cost_diagnostics) {
+        if (record.key != op.op_id || !record.vec_to_mat_cost) continue;
+        const auto& cfg = op.configs.at(*record.config_index);
+        const auto& cost = *record.vec_to_mat_cost;
+        assert(record.legacy_cycles == cost.transfer_cycles);
+        assert(cost.TotalCycles() == cfg.op_cost_cycles);
+        if (cfg.vec_to_mat_register_producer) {
+          assert(cost.repack == al::VecToMatCost::Repack::None && cost.repack_cycles == 0);
+          assert(cost.baseline_cycles == 0 && cfg.vec_to_mat_tie_break == al::VecToMatTieBreak::None);
+          assert(cfg.vec_to_mat_price_source == al::VecToMatPriceSource::CalibratedProducerContrast);
+          assert(cost.producer_cycles == 128.0 * (cfg.register_padding_begin ? 6.17 : 8.19));
+        } else {
+          assert(cost.repack == al::VecToMatCost::Repack::Private && cost.repack_cycles > 0);
+          assert(cost.baseline_cycles == 0 && cost.producer_cycles == 0);
+        }
+      }
     }
     check_fallback_adapter(instance, 64 * 64 * 2);
     if (!direct) {
@@ -2852,8 +3639,11 @@ void TestSplitGatherWithSharedCast(bool manual_sync = false, bool narrow_lane = 
       assert(shared->configs.front().ExecutionInputLayout(0) == padded);
       assert(shared->configs.back().ExecutionInputLayout(0) == plain);
       assert(shared->configs.front().op_cost_cycles == shared->configs.back().op_cost_cycles);
-      assert(shared->configs.front().vec_to_mat_price_source ==
-             al::VecToMatPriceSource::SplitFifoRepackDeviceRanking);
+      for (const auto& cfg : shared->configs) {
+        assert(cfg.vec_to_mat_tie_break == al::VecToMatTieBreak::PaddedSplitRepack);
+        assert(cfg.vec_to_mat_price_source == al::VecToMatPriceSource::EstimatedTransferRepack ||
+               cfg.vec_to_mat_price_source == al::VecToMatPriceSource::EstimatedTransferCalibratedRepack);
+      }
       const auto ordinary = al::SolveAutoLayout(instance);
       assert(ordinary.WritebackAssignment().op_configs.at(shared->op_id).ExecutionInputLayout(0) == padded);
 
@@ -2869,7 +3659,13 @@ void TestSplitGatherWithSharedCast(bool manual_sync = false, bool narrow_lane = 
       auto overridden = model;
       overridden.vec_to_mat_override = al::LayoutCostModel::VecToMatCalibration{};
       const auto overridden_instance = al::ExtractLayoutInstance(program, overridden);
+      for (const auto& record : overridden_instance.operation_cost_diagnostics) {
+        if (record.vec_to_mat_cost) assert(record.vec_to_mat_cost->producer_cycles == 0);
+      }
       assert(first_ranked(overridden_instance)->configs.front().ExecutionInputLayout(0) == plain);
+      for (const auto& cfg : first_ranked(overridden_instance)->configs) {
+        assert(cfg.vec_to_mat_tie_break == al::VecToMatTieBreak::None);
+      }
 
       // Model co-resident usage at the first gather with room for one plain
       // copy. Only the extra row of the padded allocation exceeds capacity.
@@ -2931,7 +3727,233 @@ void TestSplitGatherWithSharedCast(bool manual_sync = false, bool narrow_lane = 
   }
 }
 
-void TestNativeTileRecipeRoutes(bool multiply) {
+enum class SharedNativeCase { Shared, FlatReader, AliasValidity, SeparateBlock, Split };
+
+void TestSharedNativeProducer(SharedNativeCase testcase) {
+  const auto span = ir::Span::unknown();
+  const auto& ops = ir::OpRegistry::GetInstance();
+  const auto* target = backend::GetBackendInstance(backend::BackendType::Ascend950);
+  const auto tensor = [&](const char* name, int64_t rows) {
+    auto type =
+        std::make_shared<ir::TensorType>(std::vector<int64_t>{rows, 144}, DataType::FP16, std::nullopt);
+    return std::make_shared<ir::Var>(name, type, span);
+  };
+  const auto x = tensor("x", 64);
+  const auto scale = tensor("scale", 1);
+  const auto k = [](int64_t n) { return ir::MakeIndexConst(n); };
+  const auto offsets = std::make_shared<ir::MakeTuple>(std::vector<ir::ExprPtr>{k(0), k(0)}, span);
+  std::vector<ir::StmtPtr> body;
+  const auto assign = [&](const char* name, const ir::CallPtr& call) {
+    const auto v = std::make_shared<ir::Var>(name, call->GetType(), span);
+    return std::make_shared<ir::AssignStmt>(v, call, span);
+  };
+  const auto load = [&](const char* name, const ir::VarPtr& arg) {
+    const auto shape = std::make_shared<ir::MakeTuple>(ir::As<ir::TensorType>(arg->GetType())->shape_, span);
+    const auto stmt = assign(name, ops.Create("tile.load", {arg, offsets, shape, shape},
+                                              {{"target_memory", ir::MemorySpace::Vec}}, span));
+    body.push_back(stmt);
+    return stmt->var_;
+  };
+  const auto lhs = load("lhs", x);
+  const auto rhs = load("rhs", scale);
+  const auto producer = assign("product", ops.Create("tile.col_expand_mul", {lhs, rhs}, span));
+  body.push_back(producer);
+  const auto to_mat =
+      ops.Create("tile.move", {producer->var_}, {{"target_memory", ir::MemorySpace::Mat}}, span);
+  body.push_back(assign("first", to_mat));
+  if (testcase == SharedNativeCase::FlatReader) {
+    body.push_back(assign("flat_reader", ops.Create("tile.col_sum", {producer->var_}, span)));
+  } else if (testcase == SharedNativeCase::AliasValidity) {
+    const auto alias = std::make_shared<ir::Var>("alias", producer->var_->GetType(), span);
+    body.push_back(std::make_shared<ir::AssignStmt>(alias, producer->var_, span));
+    body.push_back(assign("narrowed", ops.Create("tile.set_validshape", {alias, k(64), k(128)}, span)));
+  }
+  const auto second = assign(
+      "second", ops.Create("tile.move", {producer->var_}, {{"target_memory", ir::MemorySpace::Mat}}, span));
+  if (testcase == SharedNativeCase::SeparateBlock) {
+    const auto i = std::make_shared<ir::Var>("i", k(0)->GetType(), span);
+    const auto loop_body = std::make_shared<ir::ControlFlowBody>(std::vector<ir::StmtPtr>{second},
+                                                                 std::vector<ir::ExprPtr>{}, span);
+    body.push_back(std::make_shared<ir::ForStmt>(i, k(0), k(2), k(1), std::vector<ir::IterArgPtr>{},
+                                                 loop_body, std::vector<ir::VarPtr>{}, span));
+  } else {
+    body.push_back(second);
+  }
+  body.push_back(std::make_shared<ir::ReturnStmt>(span));
+  std::vector<std::pair<std::string, std::any>> attrs;
+  if (testcase == SharedNativeCase::Split)
+    attrs.emplace_back("split", static_cast<int>(ir::SplitMode::UpDown));
+  const auto func = std::make_shared<ir::Function>(
+      "producer", std::vector<ir::VarPtr>{x, scale},
+      std::vector<ir::ParamDirection>{ir::ParamDirection::In, ir::ParamDirection::In},
+      std::vector<ir::TypePtr>{}, std::make_shared<ir::SeqStmts>(std::move(body), span), span,
+      ir::FunctionType::InCore, std::nullopt, std::nullopt, std::move(attrs));
+  const auto program =
+      std::make_shared<ir::Program>(std::vector<ir::FunctionPtr>{func}, "shared_producer", span);
+  al::LayoutCostModel model;
+  model.SetBackend(*target);
+  al::LayoutWritebackBindings bindings;
+  const auto instance = al::ExtractLayoutInstance(program, model, {}, {}, &bindings);
+  if (testcase != SharedNativeCase::Shared) {
+    assert(bindings.nz_register_producers.empty());
+    return;
+  }
+  assert(bindings.nz_register_producers.size() == 2);
+  const auto& group = bindings.nz_register_producers.begin()->second;
+  for (const auto& [_, plan] : bindings.nz_register_producers) assert(plan == group);
+  assert(group->shared_readers == 2);
+  const auto flat = al::LayoutSpec::RowMajorFlat();
+  const auto plain = al::LayoutSpec::FractalNZ();
+  const auto padded = al::LayoutSpec::FractalNZRowPlusOne();
+  const auto source = bindings.sites.begin()->second.value_names.at(producer->var_.get());
+  const auto producer_id = *instance.values.at(source).producer_op_id;
+  const auto force = [&](al::LayoutProblemInstance& problem, bool direct, const al::LayoutSpec& pitch,
+                         bool second_direct, const al::LayoutSpec& second_pitch) {
+    int readers = 0;
+    for (auto& op : problem.operations) {
+      if (!bindings.nz_register_producers.count(op.op_id)) continue;
+      const bool is_direct = readers == 0 ? direct : second_direct;
+      const auto& requested = readers++ == 0 ? pitch : second_pitch;
+      auto& configs = op.configs;
+      configs.erase(std::remove_if(configs.begin(), configs.end(),
+                                   [&](const auto& cfg) {
+                                     return cfg.vec_to_mat_register_producer != is_direct ||
+                                            cfg.ExecutionInputLayout(*cfg.vec_to_mat_source) != requested;
+                                   }),
+                    configs.end());
+      assert(configs.size() == 1);
+    }
+    assert(readers == 2);
+  };
+  for (const auto& pitch : {plain, padded}) {
+    std::array<double, 2> totals{};
+    for (const bool direct : {false, true}) {
+      auto trial = instance;
+      force(trial, direct, pitch, direct, pitch);
+      const auto solved = al::SolveAutoLayout(trial);
+      const auto& assignment = solved.WritebackAssignment();
+      assert(assignment.op_configs.at(producer_id).output_layout == (direct ? pitch : flat));
+      const auto copies =
+          std::count_if(solved.conversions.begin(), solved.conversions.end(),
+                        [&](const auto& conversion) { return conversion.value_name == source; });
+      assert(copies == (direct ? 0 : 1));
+      totals[direct] = solved.TotalCostCycles();
+      const auto written = al::detail::ApplySolvedLayout(trial, bindings, assignment);
+      assert(written->functions_.size() == (direct ? 2U : 1U));
+      std::vector<ir::ExprPtr> forwarded;
+      const auto seq = ir::As<ir::SeqStmts>(written->GetFunction("producer")->body_);
+      for (const auto& stmt : seq->stmts_) {
+        const auto assign = ir::As<ir::AssignStmt>(stmt);
+        const auto call = assign ? ir::As<ir::Call>(assign->value_) : nullptr;
+        if (call && call->HasAttr(backend::kVecToMatFifoHandoffAttr))
+          forwarded.push_back(call->args_.front());
+      }
+      assert(forwarded.size() == 2 && forwarded[0] == forwarded[1]);
+      assert(al::EffectiveTileLayout(ir::As<ir::TileType>(forwarded[0]->GetType())) == pitch);
+    }
+    assert(std::abs(totals[0] - totals[1]) < 1e-8);
+  }
+  for (const bool second_direct : {false, true}) {
+    auto trial = instance;
+    force(trial, true, plain, second_direct, padded);
+    const auto result = al::SolveAutoLayout(trial);
+    assert(!result.writeback_issues.empty());
+  }
+
+  auto plain_only = instance;
+  force(plain_only, true, plain, true, plain);
+  auto padded_only = instance;
+  force(padded_only, true, padded, true, padded);
+  const auto plain_peak =
+      al::EstimateVecPeaks(plain_only, al::SolveAutoLayout(plain_only).Assignment()).front();
+  const auto padded_result = al::SolveAutoLayout(padded_only);
+  const auto padded_peak = al::EstimateVecPeaks(padded_only, padded_result.Assignment()).front();
+  assert(plain_peak && padded_peak && *padded_peak - *plain_peak == 9 * 32);
+  padded_only.vec_memory_regions.front().capacity = *padded_peak - 1;
+  assert(!al::CheckVecConversionCapacity(padded_only, padded_result.Assignment()).empty());
+}
+
+enum class NativeTileCase { Cast, Multiply, Add, AddBF16, AddPartialPanel, AddPartialValidity };
+
+void AssertColExpandAddHelper(const ir::ProgramPtr& program, bool padded) {
+  ir::FunctionPtr helper;
+  for (const auto& [_, func] : program->functions_) {
+    if (func->func_type_ != ir::FunctionType::VF) continue;
+    assert(!helper);
+    helper = func;
+  }
+  assert(helper && helper->params_.size() == 3 && helper->return_types_.size() == 1);
+  const auto& dest = helper->params_.back();
+  assert(helper->param_directions_.back() == ir::ParamDirection::InOut);
+  const auto expected = padded ? al::LayoutSpec::FractalNZRowPlusOne() : al::LayoutSpec::FractalNZ();
+  assert(al::EffectiveTileLayout(ir::As<ir::TileType>(dest->GetType())) == expected);
+  assert(al::EffectiveTileLayout(ir::As<ir::TileType>(helper->return_types_.front())) == expected);
+
+  const auto body = ir::As<ir::SeqStmts>(helper->body_);
+  const auto scope = ir::As<ir::RegScopeStmt>(body->stmts_.front());
+  const auto reg_body = ir::As<ir::SeqStmts>(scope->body_);
+  const auto loop = ir::As<ir::ForStmt>(reg_body->stmts_.back());
+  assert(loop && ir::IsConstValue(loop->start_, 0) && ir::IsConstValue(loop->stop_, 32) &&
+         ir::IsConstValue(loop->step_, 1));
+  const auto span = loop->span_;
+  const auto offset = [&](int64_t row_stride, int64_t chunk) {
+    return ir::MakeAdd(ir::MakeMul(loop->loop_var_, ir::MakeIndexConst(row_stride), span),
+                       ir::MakeIndexConst(chunk), span);
+  };
+  const auto k = [](int64_t number) { return ir::MakeIndexConst(number); };
+  std::unordered_map<const ir::Var*, ir::CallPtr> defs;
+  const auto remember = [&](const ir::StmtPtr& stmt) {
+    if (const auto assign = ir::As<ir::AssignStmt>(stmt)) {
+      if (const auto call = ir::As<ir::Call>(assign->value_)) defs.emplace(assign->var_.get(), call);
+    }
+  };
+  for (const auto& stmt : reg_body->stmts_) remember(stmt);
+  for (const auto& stmt : loop->body_->stmts_->stmts_) remember(stmt);
+  const auto operand = [&](const ir::ExprPtr& expr) { return defs.at(ir::AsVarLike(expr).get()); };
+  int stores = 0;
+  const int pitch = padded ? 33 : 32;
+  for (const auto& stmt : loop->body_->stmts_->stmts_) {
+    const auto call = ir::As<ir::Call>(ir::As<ir::AssignStmt>(stmt)->value_);
+    if (!ir::IsOp(call, "reg.store")) continue;
+    const bool tail = stores != 0;
+    const int chunk = 128 * stores++;
+    const auto add = operand(call->args_.at(2));
+    const auto& mask = call->args_.at(3);
+    assert(ir::IsOp(add, "reg.add") && add->args_.at(2) == mask);
+    assert(add->GetKwarg<std::string>("pmode") == "zero");
+    assert(ir::As<ir::RegType>(mask->GetType())->GetShape() == (tail ? 16 : 128));
+    assert(call->args_.at(0) == dest && call->GetKwarg<int>("block_stride") == pitch);
+    ir::assert_structural_equal(call->args_.at(1), offset(16, chunk * pitch));
+    const auto lhs = operand(add->args_.at(0));
+    const auto rhs = operand(add->args_.at(1));
+    assert(ir::IsOp(lhs, tail ? "reg.gather" : "reg.load"));
+    assert(ir::IsOp(rhs, tail ? "reg.gather" : "reg.load"));
+    assert(lhs->args_.front() == helper->params_[0] && rhs->args_.front() == helper->params_[1]);
+    ir::assert_structural_equal(lhs->args_.back(), offset(144, chunk));
+    ir::assert_structural_equal(rhs->args_.back(), k(chunk));
+    if (tail) assert(lhs->args_.at(2) == mask && rhs->args_.at(2) == mask);
+  }
+  assert(stores == 2);
+
+  struct Copies : ir::IRVisitor {
+    size_t creates = 0;
+    void VisitExpr_(const ir::CallPtr& op) override {
+      assert(!op->HasAttr(backend::kVecToMatRepackAttr));
+      assert(!ir::IsOp(op, "tile.col_expand_add"));
+      if (ir::IsOp(op, "tile.create")) ++creates;
+      IRVisitor::VisitExpr_(op);
+    }
+  } copies;
+  copies.VisitStmt(program->GetFunction("native_tile_fifo")->body_);
+  assert(copies.creates == 1);
+}
+
+void TestNativeTileRecipeRoutes(NativeTileCase testcase) {
+  const bool cast = testcase == NativeTileCase::Cast;
+  const bool add = !cast && testcase != NativeTileCase::Multiply;
+  const bool supported = !add || testcase == NativeTileCase::Add;
+  const int64_t width = testcase == NativeTileCase::AddPartialPanel ? 136 : add ? 144 : 64;
+  const auto dtype = add && testcase != NativeTileCase::AddBF16 ? DataType::FP16 : DataType::BF16;
   const auto span = ir::Span::unknown();
   const auto& registry = ir::OpRegistry::GetInstance();
   const auto* backend = pypto::backend::GetBackendInstance(pypto::backend::BackendType::Ascend950);
@@ -2942,9 +3964,9 @@ void TestNativeTileRecipeRoutes(bool multiply) {
     return std::make_shared<ir::Var>(
         name, std::make_shared<ir::TensorType>(std::vector<int64_t>{rows, cols}, dtype, std::nullopt), span);
   };
-  const auto a = make_tensor("a", 32, 64, multiply ? DataType::BF16 : DataType::FP32);
-  const auto scale = make_tensor("scale", 1, 64, DataType::BF16);
-  const auto b = make_tensor("b", 64, 32, DataType::BF16);
+  const auto a = make_tensor("a", 32, width, cast ? DataType::FP32 : dtype);
+  const auto scale = make_tensor("scale", 1, width, dtype);
+  const auto b = make_tensor("b", width, 32, dtype);
   const auto out = make_tensor("out", 32, 32, DataType::FP32);
   std::vector<ir::StmtPtr> body;
   const auto bind = [&](const std::string& name, const ir::CallPtr& call) {
@@ -2955,16 +3977,22 @@ void TestNativeTileRecipeRoutes(bool multiply) {
   const auto load = [&](const ir::VarPtr& input, ir::MemorySpace space) {
     const auto type = ir::As<ir::TensorType>(input->GetType());
     const auto shape = std::make_shared<ir::MakeTuple>(type->shape_, span);
-    return registry.Create("tile.load", {input, offsets, shape, shape}, {{"target_memory", space}}, span);
+    const auto valid =
+        input == a && testcase == NativeTileCase::AddPartialValidity
+            ? std::make_shared<ir::MakeTuple>(
+                  std::vector<ir::ExprPtr>{ir::MakeIndexConst(32), ir::MakeIndexConst(width - 16)}, span)
+            : shape;
+    return registry.Create("tile.load", {input, offsets, shape, valid}, {{"target_memory", space}}, span);
   };
   const auto move = [&](const ir::VarPtr& tile, ir::MemorySpace space) {
     return registry.Create("tile.move", {tile}, {{"target_memory", space}}, span);
   };
   const auto a_vec = bind("a_vec", load(a, ir::MemorySpace::Vec));
   ir::VarPtr produced;
-  if (multiply) {
+  if (!cast) {
     const auto scale_vec = bind("scale_vec", load(scale, ir::MemorySpace::Vec));
-    produced = bind("scaled", registry.Create("tile.col_expand_mul", {a_vec, scale_vec}, span));
+    produced = bind("scaled", registry.Create(add ? "tile.col_expand_add" : "tile.col_expand_mul",
+                                              {a_vec, scale_vec}, span));
   } else {
     produced =
         bind("casted",
@@ -2973,33 +4001,43 @@ void TestNativeTileRecipeRoutes(bool multiply) {
   }
   const auto handoff_call = move(produced, ir::MemorySpace::Mat);
   const auto a_mat = bind("a_mat", handoff_call);
-  const auto a_left = bind("a_left", move(a_mat, ir::MemorySpace::Left));
-  const auto b_mat = bind("b_mat", load(b, ir::MemorySpace::Mat));
-  const auto b_right = bind("b_right", move(b_mat, ir::MemorySpace::Right));
-  const auto acc = bind("acc", registry.Create("tile.matmul", {a_left, b_right}, span));
-  const auto stored = bind("stored", registry.Create("tile.store", {acc, offsets, out}, span));
-  body.push_back(std::make_shared<ir::ReturnStmt>(std::vector<ir::ExprPtr>{stored}, span));
+  std::vector<ir::TypePtr> return_types;
+  if (supported) {
+    const auto a_left = bind("a_left", move(a_mat, ir::MemorySpace::Left));
+    const auto b_mat = bind("b_mat", load(b, ir::MemorySpace::Mat));
+    const auto b_right = bind("b_right", move(b_mat, ir::MemorySpace::Right));
+    const auto acc = bind("acc", registry.Create("tile.matmul", {a_left, b_right}, span));
+    const auto stored = bind("stored", registry.Create("tile.store", {acc, offsets, out}, span));
+    body.push_back(std::make_shared<ir::ReturnStmt>(std::vector<ir::ExprPtr>{stored}, span));
+    return_types.push_back(out->GetType());
+  } else {
+    body.push_back(std::make_shared<ir::ReturnStmt>(span));
+  }
   std::vector<ir::VarPtr> params{a, b, out};
   std::vector<ir::ParamDirection> dirs{ir::ParamDirection::In, ir::ParamDirection::In,
                                        ir::ParamDirection::Out};
-  if (multiply) {
+  if (!cast) {
     params.insert(params.begin() + 1, scale);
     dirs.insert(dirs.begin() + 1, ir::ParamDirection::In);
   }
   const auto kernel = std::make_shared<ir::Function>(
-      "native_tile_fifo", std::move(params), std::move(dirs), std::vector<ir::TypePtr>{out->GetType()},
+      "native_tile_fifo", std::move(params), std::move(dirs), std::move(return_types),
       std::make_shared<ir::SeqStmts>(std::move(body), span), span, ir::FunctionType::InCore);
   const auto program =
       std::make_shared<ir::Program>(std::vector<ir::FunctionPtr>{kernel}, "native_tile_fifo", span);
 
   const auto plans = al::FindNzRegisterProducers(program, spec, ir::FindSplitFifoSlots(program));
+  if (!supported) {
+    assert(plans.size() == 0);
+    return;
+  }
   assert(plans.size() == 1U);
   const auto caps = plans.CapabilitiesFor(handoff_call);
   assert(caps.has_value());
   assert(caps->requires_row_major_producer);
   assert(caps->requires_single_use_whole_tile);
   assert(!caps->supports_register_cast_ranking);
-  assert(caps->native_op_name == (multiply ? "tile.col_expand_mul" : "tile.cast"));
+  assert(caps->native_op_name == (cast ? "tile.cast" : add ? "tile.col_expand_add" : "tile.col_expand_mul"));
   assert(caps->implementations.size() == 2U);
   assert(caps->FindImplementation(al::LayoutSpec::FractalNZ()) != nullptr);
   assert(caps->FindImplementation(al::LayoutSpec::FractalNZRowPlusOne()) != nullptr);
@@ -3030,6 +4068,7 @@ void TestNativeTileRecipeRoutes(bool multiply) {
     assert(solution.conversions.size() == (register_producer ? 0U : 1U));
     const auto rewritten = al::detail::ApplySolvedLayout(instance, std::move(bindings), assignment);
     assert(rewritten->functions_.size() == (register_producer ? 2U : 1U));
+    if (add && register_producer) AssertColExpandAddHelper(rewritten, false);
   }
 
   // Give each route a unique optimum in the ordinary extracted problem.
@@ -3055,6 +4094,12 @@ void TestNativeTileRecipeRoutes(bool multiply) {
           if (op.op_id != handoff_id) continue;
           assert(op.configs.size() == 4);
           for (auto& cfg : op.configs) {
+            if (add) {
+              assert(cfg.vec_to_mat_tie_break == al::VecToMatTieBreak::None);
+              if (cfg.vec_to_mat_register_producer) {
+                assert(cfg.vec_to_mat_price_source == al::VecToMatPriceSource::SamePitchNativeEstimate);
+              }
+            }
             assert(cfg.required_source_input.has_value() == cfg.vec_to_mat_register_producer);
             if (cfg.required_source_input) assert(cfg.required_source_input == cfg.vec_to_mat_source);
             const bool cfg_padded = cfg.vec_to_mat_register_producer
@@ -3080,6 +4125,7 @@ void TestNativeTileRecipeRoutes(bool multiply) {
                   al::LayoutSpec::FractalNZRowPlusOne()) == padded);
         const auto rewritten = al::detail::ApplySolvedLayout(instance, std::move(bindings), assignment);
         assert(rewritten->functions_.size() == (direct ? 2U : 1U));
+        if (add && direct) AssertColExpandAddHelper(rewritten, padded);
       }
     }
   }
@@ -4126,6 +5172,8 @@ int main() {
   TestUncertainNativeGeometry(false);
   TestUncertainNativeGeometry(true);
   TestIncomparableOperationCosts();
+  TestNativeHandoffPrices();
+  TestNativeHandoffProfileBoundaries();
   TestHandoffDelta(-4.0, 2, 6.0);
   TestHandoffDelta(-40.0, 2, 10.0);  // The saving cannot be represented by the charged route.
   TestHandoffDelta(-4.0, 3, 10.0);   // The producer and the push have different scopes.
@@ -4143,8 +5191,16 @@ int main() {
   TestSplitGatherWithSharedCast(true);
   for (int delta : {-1, 0, 1}) TestSplitGatherWithSharedCast(true, false, delta);
   TestSplitGatherWithSharedCast(false, true);
-  TestNativeTileRecipeRoutes(false);
-  TestNativeTileRecipeRoutes(true);
+  for (const auto testcase :
+       {NativeTileCase::Cast, NativeTileCase::Multiply, NativeTileCase::Add, NativeTileCase::AddBF16,
+        NativeTileCase::AddPartialPanel, NativeTileCase::AddPartialValidity}) {
+    TestNativeTileRecipeRoutes(testcase);
+  }
+  for (const auto testcase :
+       {SharedNativeCase::Shared, SharedNativeCase::FlatReader, SharedNativeCase::AliasValidity,
+        SharedNativeCase::SeparateBlock, SharedNativeCase::Split}) {
+    TestSharedNativeProducer(testcase);
+  }
   TestSplitFifoDiscoveryAcrossStatements(SplitFifoIntervening::IndependentScalarAndTile);
   for (const auto form :
        {SplitStoreForm::FoldedOffset, SplitStoreForm::FoldedLoop, SplitStoreForm::OpaqueOffset})
@@ -4159,6 +5215,25 @@ int main() {
   TestSingleDirectLayoutKeepsBothRepacks(true, true);
   TestSingleDirectLayoutKeepsBothRepacks(false, true);
   TestFp8MxLeftMoveLayouts();
+  for (int64_t n : {32, 64, 96, 128, 160}) TestMxRightTranspose(n, 128, MxRightTransposeCase::Supported);
+  TestMxRightTranspose(64, 64, MxRightTransposeCase::Supported);
+  TestMxRightTranspose(64, 256, MxRightTransposeCase::Supported);
+  TestMxRightTranspose(48, 128, MxRightTransposeCase::InvalidGeometry);
+  TestMxRightTranspose(64, 96, MxRightTransposeCase::InvalidGeometry);
+  TestMxRightTranspose(4096, 64, MxRightTransposeCase::RightLoadFieldOverflow);
+  TestMxRightTranspose(128, 128, MxRightTransposeCase::SharedData);
+  TestMxRightTranspose(128, 128, MxRightTransposeCase::Split);
+  TestMxRightTranspose(128, 128, MxRightTransposeCase::OtherFp8);
+  TestMxRightTranspose(128, 128, MxRightTransposeCase::PartialSource);
+  TestMxRightTranspose(128, 128, MxRightTransposeCase::OtherTarget);
+  TestMxRightTranspose(128, 128, MxRightTransposeCase::IndependentWorkBeforeTranspose);
+  TestMxRightTranspose(128, 128, MxRightTransposeCase::IndependentWorkAfterTranspose);
+  TestMxRightTranspose(128, 128, MxRightTransposeCase::SourceAliasWrite);
+  TestMxRightTranspose(128, 128, MxRightTransposeCase::PriorAliasValidity);
+  TestMxRightTranspose(128, 128, MxRightTransposeCase::ScratchEscape);
+  TestMxRightTranspose(128, 128, MxRightTransposeCase::OpaqueCall);
+  TestMxRightTranspose(128, 128, MxRightTransposeCase::NestedOpaqueCall);
+  TestMxRightTranspose(128, 128, MxRightTransposeCase::Barrier);
   TestGmMxScaleViewRetainsFlatBacking();
   TestVecToMatRoutes(16, 16, VecToMatFixture::Unpriced);
   TestVecToMatRoutes(16, 16, VecToMatFixture::Unpriced, 8);
@@ -4176,6 +5251,17 @@ int main() {
   TestVecToMatRoutes(32, 32, VecToMatFixture::ExplicitDenseStride);
   TestVecToMatRoutes(32, 32, VecToMatFixture::ExplicitNonzeroOffset);
   TestVecToMatRoutes(32, 32, VecToMatFixture::ExplicitPaddedStride);
+  for (int cols : {16, 32, 48})
+    TestPartialColumnInsert(64, cols, DataType::BF16, 0, PartialInsertSource::Load, true);
+  TestPartialColumnInsert(64, 48, DataType::BF16, 16, PartialInsertSource::Load, true);
+  TestPartialColumnInsert(64, 48, DataType::BF16, 32, PartialInsertSource::Load, false);
+  TestPartialColumnInsert(64, 49, DataType::BF16, 0, PartialInsertSource::Load, false);
+  TestPartialColumnInsert(32, 48, DataType::BF16, 0, PartialInsertSource::Load, false);
+  TestPartialColumnInsert(64, 48, DataType::FP16, 0, PartialInsertSource::Load, false);
+  for (const auto source :
+       {PartialInsertSource::Formal, PartialInsertSource::Alias, PartialInsertSource::ValidityEdit})
+    TestPartialColumnInsert(64, 48, DataType::BF16, 0, source, false);
+  TestBoundedRowInserts();
   TestAuthoredFp8RowPlusOnePressure();
   TestVecToMatRoutes(16, 16, VecToMatFixture::SingleConsumer);
   TestVecToMatRoutes(32, 32, VecToMatFixture::SingleConsumer);
@@ -4250,7 +5336,31 @@ int main() {
   assert(Rank::Ordinary(Protocol::MixedFifo, DataType::BF16, 32, 64, 2, 16) == Choice::Padded);
   assert(Rank::Ordinary(Protocol::MixedFifo, DataType::BF16, 32, 64, 1, 6) == Choice::Tie);
   assert(Rank::Ordinary(Protocol::AivInsert, DataType::FP16, 64, 64, 1, 16) == Choice::Padded);
+  // The credit schedule is external to the AIV leaf. Only the disputed
+  // four-reader profiles lose their preference, including extrapolation.
+  for (int epochs : {16, 32, 64, 65}) {
+    assert(Rank::Ordinary(Protocol::AivInsert, DataType::BF16, 64, 64, 4, epochs) == Choice::Tie);
+    assert(Rank::Ordinary(Protocol::MixedFifo, DataType::BF16, 64, 64, 4, epochs) == Choice::Padded);
+    assert(Rank::Ordinary(Protocol::AivInsert, DataType::BF16, 64, 64, 1, epochs) == Choice::Padded);
+  }
+  assert(Rank::Ordinary(Protocol::AivInsert, DataType::BF16, 64, 64, 4, 15) == Choice::Padded);
+  assert(Rank::Ordinary(Protocol::AivInsert, DataType::BF16, 48, 64, 4, 63) == Choice::Padded);
+  assert(Rank::Ordinary(Protocol::AivInsert, DataType::BF16, 48, 64, 4, 64) == Choice::Tie);
+  assert(Rank::Ordinary(Protocol::AivInsert, DataType::BF16, 32, 64, 4, 64) == Choice::Padded);
+  assert(Rank::Ordinary(Protocol::AivInsert, DataType::BF16, 64, 128, 4, 64) == Choice::Padded);
+  assert(Rank::Ordinary(Protocol::AivInsert, DataType::FP16, 64, 64, 4, 64) == Choice::Padded);
   TestFullPanelFifoPadding();
+  TestIndependentVecToMatCapabilities();
+  TestC2VVecStorage(128, 2);
+  TestC2VVecStorage(160, 2);
+  TestC2VVecStorage(160, 1);
+  TestC2VVecStorage(64, 2, true);
+  for (const auto flags : {FifoFlags::IsolatedCube, FifoFlags::IsolatedVector, FifoFlags::InlineCube,
+                           FifoFlags::UnbalancedCube}) {
+    TestMixedVecToMatRoute(32, false, ir::MemorySpace::Left, true, FifoSourceUse::SingleReader, flags);
+  }
+  TestMixedVecToMatRoute(32, false, ir::MemorySpace::Left, false, FifoSourceUse::SingleReader,
+                         FifoFlags::IsolatedCube);
   // A second flat reader preserves the backing; both FIFO spellings can read it directly.
   for (const bool forced : {false, true}) {
     const auto explicit_cost =

@@ -258,6 +258,11 @@ class IncrementalState {
 std::vector<std::string> CheckVecConversionCapacity(const LayoutProblemInstance& instance,
                                                     const LayoutAssignment& assignment);
 
+/// Modeled Vec high-water marks in the order of instance.vec_memory_regions.
+/// Unknown pipe geometry prevents a total estimate for that region.
+std::vector<std::optional<uint64_t>> EstimateVecPeaks(const LayoutProblemInstance& instance,
+                                                      const LayoutAssignment& assignment);
+
 /// Solve via topological initialization followed by coordinate-descent refinement.
 LayoutSolverResult SolveGreedy(const LayoutProblemInstance& instance,
                                const std::optional<LayoutAssignment>& initial = std::nullopt,

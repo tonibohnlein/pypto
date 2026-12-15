@@ -3541,6 +3541,23 @@ def test_rejects_tensor_view_of_nz():
                 return out
 
 
+def test_folds_authored_nz_singleton_view_of_packed_fp4(ascend_backend):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(self, weight: pl.Tensor[[1, 64, 96], pl.FP4E2M1X2, pl.NZ]):
+            matrix = pl.tensor.view(weight, [64, 96])
+            return matrix
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(self, weight: pl.Tensor[[1, 3, 4, 16, 32], pl.FP4E2M1X2, _BLOCKED_NZ]):
+            return weight
+
+    ir.assert_structural_equal(passes.block_nz_tensor_views()(Before), Expected)
+
+
 # -- A sliced shard handed to a separate kernel -------------------------------
 #
 # `BlockNzTensorViews` blocks a leading-axis slice, but the driver shape that

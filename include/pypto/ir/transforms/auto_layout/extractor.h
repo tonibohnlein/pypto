@@ -51,6 +51,9 @@ std::optional<std::vector<int64_t>> StaticShape(const std::vector<ExprPtr>& expr
 /// Return the physical GM TensorLayout of a TensorType (defaults to ND when unannotated).
 TensorLayout TensorTypeLayout(const TensorTypePtr& tensor_type);
 
+/// True for a dense logical ND view that removes only leading unit axes from a whole matrix.
+bool IsDenseSingletonMatrixView(const CallPtr& call);
+
 /// Return immediate child statements of compound statements (SeqStmts, IfStmt, ForStmt, WhileStmt,
 /// ScopeStmt).
 std::vector<StmtPtr> IterChildStmts(const StmtPtr& stmt);
@@ -124,8 +127,50 @@ struct OrchCallAnalysis {
 
 struct NzRegisterProducerPlan;
 
+/// First missing proof for a candidate, collected only for the diagnostic probe.
+enum class VecToMatRejection {
+  None,
+  UnsupportedTarget,
+  UnsupportedPayloadOrLayout,
+  UnsupportedGeometry,
+  IncompatibleMxConsumer,
+  ManualFlags,
+  ExplicitPipeOrSplit,
+  OutsideSupportedRegion,
+  UntrackedOperand,
+  UnprovedSource,
+  NoProducerImplementation,
+  PitchRejected,
+  SourceValidityChanged,
+  SourceMayAlias,
+  EffectBoundary,
+  MissingPrivateChain,
+};
+
+struct VecToMatSiteDiagnostic {
+  std::string site;
+  std::string operation;
+  std::string op_name;
+  VecToMatRejection reason = VecToMatRejection::None;
+  std::map<std::string, VecToMatRejection> route_rejections;
+  bool mx_right = false;
+};
+
+/// Actual written IR identities. The probe verifies their presence and types.
+struct VecToMatWrittenSite {
+  CallPtr handoff;
+  size_t source_argument = 0;
+  CallPtr mat_move;
+  CallPtr transpose_view;
+};
+
 /// IR identities used to write a solved instance back to the same normalized program.
 struct LayoutWritebackBindings {
+  struct RhsTranspose {
+    VarPtr source;
+    std::vector<VarPtr> intermediates;
+  };
+  std::unordered_map<std::string, RhsTranspose> rhs_transposes;
   struct Site {
     std::unordered_map<const Var*, std::string> value_names;
     std::unordered_map<const Call*, std::string> standalone_handoffs;
@@ -139,6 +184,9 @@ struct LayoutWritebackBindings {
   std::map<size_t, std::string> host_input_roots;
   std::unordered_map<std::string, Site> sites;  // Indexed by TileLayoutPrefix.
   std::unordered_map<std::string, std::shared_ptr<const NzRegisterProducerPlan>> nz_register_producers;
+  bool collect_vec_to_mat_diagnostics = false;
+  std::vector<VecToMatSiteDiagnostic> vec_to_mat_diagnostics;
+  std::unordered_map<std::string, VecToMatWrittenSite>* written_vec_to_mat_sites = nullptr;
 };
 
 /// Analyze Orchestration functions in `program` for static call multiplicities and GM aliases.

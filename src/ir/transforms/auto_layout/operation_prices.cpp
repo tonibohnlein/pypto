@@ -24,6 +24,7 @@
 
 #include "pypto/backend/common/operation_cost.h"
 #include "pypto/backend/common/pto_native_ops.h"
+#include "pypto/core/logging.h"
 #include "pypto/ir/cast_saturation.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/op_registry.h"
@@ -219,10 +220,17 @@ void OperationPriceExtraction::RecordCore(const std::string& op_id, const CallPt
   cores_.try_emplace(op_id, Core{call, std::move(runtime_tile_slots), cycles, validity_lowering_known});
 }
 
-size_t OperationPriceExtraction::RecordHandoff(LayoutSpec execution, bool split, double route_cycles,
-                                               std::optional<double> transfer_cycles, bool direct_register) {
-  handoffs_.push_back({std::move(execution), split, route_cycles, transfer_cycles, direct_register});
+size_t OperationPriceExtraction::RecordHandoff(LayoutSpec execution, bool split, const VecToMatCost& cost,
+                                               bool direct_register) {
+  handoffs_.push_back({std::move(execution), split, cost, direct_register});
   return handoffs_.size() - 1;
+}
+
+void OperationPriceExtraction::PrivatizeHandoffRepack(size_t index, double cycles) {
+  auto& cost = handoffs_.at(index).cost;
+  INTERNAL_CHECK(cost.repack == VecToMatCost::Repack::Shared);
+  cost.repack = VecToMatCost::Repack::Private;
+  cost.repack_cycles = cycles;
 }
 
 void OperationPriceExtraction::FreezeOperator(
@@ -241,7 +249,9 @@ void OperationPriceExtraction::FreezeOperator(
   };
   for (size_t i = 0; i < op.configs.size(); ++i) {
     auto& cfg = op.configs[i];
-    if (core != cores_.end() && !cfg.handoff_price_index) {
+    const bool shared_producer = output.shared_vec_to_mat_readers &&
+                                 cfg.vec_to_mat_price_source == VecToMatPriceSource::SamePitchNativeEstimate;
+    if (core != cores_.end() && !cfg.handoff_price_index && !shared_producer) {
       auto query = CoreQuery(core->second.call, op.invocations);
       if (query.recipe == OperationCostRecipe::NativeTile) {
         query.lowering_known &= core->second.validity_lowering_known && !output.has_mutated_vec_validity;
@@ -291,8 +301,11 @@ void OperationPriceExtraction::FreezeOperator(
     const auto& handoff = handoffs_.at(*cfg.handoff_price_index);
     const auto slot = *cfg.vec_to_mat_source;
     const auto& input = instance.values.at(op.inputs[slot]);
+    const bool shared = input.shared_vec_to_mat_readers && cfg.required_source_layout.has_value();
     OperationCostQuery query;
-    query.opcode = handoff.split ? "vec-to-mat-split-fifo" : "vec-to-mat";
+    query.opcode = shared          ? "vec-to-mat-shared-transfer"
+                   : handoff.split ? "vec-to-mat-split-fifo"
+                                   : "vec-to-mat";
     query.family = OperationCostFamily::Handoff;
     query.recipe = OperationCostRecipe::Handoff;
     query.owner = OperationCostOwner::Handoff;
@@ -304,12 +317,14 @@ void OperationPriceExtraction::FreezeOperator(
                                     handoff.execution != input.current_layout)};
     query.outputs = {DescribeOperand(output, tile_for(output), cfg.output_layout)};
     const auto scope =
-        handoff.transfer_cycles ? OperationCostScope::Component : OperationCostScope::WholeRoute;
-    const auto record =
-        RecordDiagnostic(instance, op.op_id, i, std::nullopt, slot, query,
-                         handoff.transfer_cycles.value_or(cfg.op_cost_cycles), cfg.issue_cycles, scope);
+        handoff.split || shared ? OperationCostScope::Component : OperationCostScope::WholeRoute;
+    const auto record = RecordDiagnostic(
+        instance, op.op_id, i, std::nullopt, slot, query,
+        handoff.split || shared ? handoff.cost.transfer_cycles : cfg.op_cost_cycles, cfg.issue_cycles, scope);
+    instance.operation_cost_diagnostics[record].vec_to_mat_cost = handoff.cost;
     handoff_records.emplace_back(i, record);
-    if (handoff.direct_register || (handoff.split && handoff.execution != input.current_layout)) {
+    if (!shared &&
+        (handoff.direct_register || (handoff.split && handoff.execution != input.current_layout))) {
       query.opcode = handoff.direct_register ? "vec-to-mat-register-producer" : "vec-to-mat-repack";
       query.family = OperationCostFamily::Repack;
       query.recipe =
@@ -318,7 +333,9 @@ void OperationPriceExtraction::FreezeOperator(
           handoff.direct_register ? OperationCostOwner::RegisterProducer : OperationCostOwner::PrivateInput;
       query.outputs = std::move(query.inputs);
       query.inputs = {DescribeOperand(input, tile_for(input), input.current_layout)};
-      const double cycles = handoff.route_cycles - handoff.transfer_cycles.value_or(0.0);
+      const double cycles = handoff.split ? handoff.cost.repack_cycles + handoff.cost.baseline_cycles +
+                                                handoff.cost.producer_cycles
+                                          : handoff.cost.RouteCycles();
       RecordDiagnostic(instance, op.op_id, i, std::nullopt, slot, std::move(query), cycles, 0.0, scope);
     }
   }
@@ -354,7 +371,7 @@ void OperationPriceExtraction::FreezeOperator(
         const auto& ranking = record.attempt.ranking;
         // Only cycle differences can update a tied route. A split transfer
         // recorded on its own cannot absorb a producer delta.
-        if (!handoff.direct_register || handoff.split || !ranking ||
+        if (!handoff.direct_register || handoff.split || cfg.required_source_layout || !ranking ||
             ranking->units != backend::OperationRelativeRanking::Units::Cycles ||
             ranking->evidence.scope != OperationCostScope::WholeRoute ||
             ranking->evidence.comparison_basis.empty() ||
@@ -373,7 +390,7 @@ void OperationPriceExtraction::FreezeOperator(
                      peer_cfg.issue_cycles == cfg.issue_cycles;
             });
         const double adjusted = cfg.op_cost_cycles + ranking->difference;
-        const double adjusted_route = handoff.route_cycles + ranking->difference;
+        const double adjusted_route = handoff.cost.RouteCycles() + ranking->difference;
         if (has_common_baseline && std::isfinite(adjusted) && adjusted >= cfg.issue_cycles &&
             std::isfinite(adjusted_route) && adjusted_route >= 0.0) {
           cfg.op_cost_cycles = adjusted;
@@ -455,6 +472,31 @@ void OperationPriceExtraction::Freeze(LayoutProblemInstance& instance) const {
   }
   for (auto& op : instance.operations) FreezeOperator(instance, op, op_by_id, fused_cores);
   FreezeConversions(instance, op_by_id);
+}
+
+void OperationPriceExtraction::RecordSharedNativeProducer(LayoutProblemInstance& instance,
+                                                          const OperationNode& op,
+                                                          size_t config_index) const {
+  const auto core = cores_.find(op.op_id);
+  auto query = core == cores_.end() ? OperationCostQuery{} : CoreQuery(core->second.call, op.invocations);
+  // A fused helper owns several VMI operations. It needs its own matching
+  // estimate rather than the profile for the native tile instruction.
+  query.opcode = "vec-to-mat-shared-register:" + op.op_name;
+  query.family = OperationCostFamily::Repack;
+  query.recipe = OperationCostRecipe::RegisterProducer;
+  query.owner = OperationCostOwner::RegisterProducer;
+  query.invocations = op.invocations;
+  query.row_loop = true;
+  const auto& cfg = op.configs.at(config_index);
+  const auto describe = [&](const std::string& name, const LayoutSpec& layout) {
+    const auto tile = tiles_.find(name);
+    return DescribeOperand(instance.values.at(name), tile == tiles_.end() ? nullptr : tile->second, layout);
+  };
+  for (size_t i = 0; i < op.inputs.size(); ++i)
+    query.inputs.push_back(describe(op.inputs[i], cfg.input_layouts[i]));
+  query.outputs = {describe(op.output, cfg.output_layout)};
+  RecordDiagnostic(instance, op.op_id, config_index, std::nullopt, std::nullopt, std::move(query),
+                   cfg.op_cost_cycles, cfg.issue_cycles);
 }
 
 }  // namespace pypto::ir::auto_layout::detail

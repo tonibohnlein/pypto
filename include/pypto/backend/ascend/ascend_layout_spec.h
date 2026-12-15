@@ -65,7 +65,36 @@ struct VecBroadcastCosts {
   double cycles_per_row;
 };
 
+// Calibration keys. The mixed profiles may describe several physical paths.
 enum class VecToMatProtocol { AivInsert, MixedFifo };
+
+enum class VecToMatTransfer { AivInsert, UnsplitFifo, SplitFifo, SplitGather };
+
+struct NzHandoffPitches {
+  bool plain = false;
+  bool row_plus_one = false;
+
+  [[nodiscard]] bool Supports(ir::CompactMode pitch) const;
+  void Add(ir::CompactMode pitch);
+};
+
+struct VecToMatTransferSupport {
+  bool direct_nd = false;
+  NzHandoffPitches nz{};
+
+  [[nodiscard]] constexpr bool Available() const { return direct_nd || nz.plain || nz.row_plus_one; }
+};
+
+struct VecToMatCapabilities {
+  VecToMatTransferSupport aiv_insert{};
+  VecToMatTransferSupport unsplit_fifo{};
+  VecToMatTransferSupport split_fifo{};
+  VecToMatTransferSupport split_gather{};
+  bool register_producer = false;
+
+  [[nodiscard]] VecToMatTransferSupport Transfer(VecToMatTransfer transfer) const;
+  [[nodiscard]] bool Available() const;
+};
 
 struct VecToMatRepackCosts {
   DataType dtype;
@@ -149,6 +178,15 @@ struct VecToMatCostTable {
   size_t num_register_stores = 0;
 };
 
+/// Identify the first backend requirement that excludes the Mat transpose view.
+enum class RhsTransposeSupport {
+  Supported,
+  UnsupportedTarget,
+  UnsupportedPayloadOrLayout,
+  UnsupportedGeometry,
+  IncompatibleMxConsumer,
+};
+
 struct AscendLayoutSpec {
   NzMatLoadEncoding nz_mat_load_encoding = NzMatLoadEncoding::Gap16;
   GmToMatCostModel gm_to_mat_costs{};
@@ -158,13 +196,30 @@ struct AscendLayoutSpec {
   std::optional<VecBroadcastCosts> vec_broadcast_costs = VecBroadcastCosts{4.0, 0.5};
   /// Include the L0 drain's fixed cost and narrow-row floor in Acc-to-ND estimates.
   bool models_acc_to_nd_drain_overhead = false;
-  /// Native AIV MTE3 insert into a canonical NZ Mat tile.
-  bool supports_vec_to_mat_handoff = false;
+  /// Native transfer and producer implementations independent of calibration.
+  VecToMatCapabilities vec_to_mat{};
   /// Optional measured component prices for the legal handoff routes.
   VecToMatCostTable vec_to_mat_costs = {};
   std::optional<VecToMatSingleUseModel> single_use_vec_to_mat = std::nullopt;
   bool has_device_repack_ranking = false;
+  /// E4M3FN NZ FIFO followed by a Mat transpose view and a Right load.
+  bool supports_mx_right_transpose_view = false;
 };
+
+/// Query a Mat transpose view from a dense Vec N×K payload to a K×N Right operand.
+[[nodiscard]] RhsTransposeSupport CheckMxRightTransposeView(const AscendLayoutSpec& spec,
+                                                            const ir::TileType& source,
+                                                            const ir::TileType& right,
+                                                            const ir::Call& consumer);
+
+/// Check the protocol, payload and canonical Mat endpoint before proving a transfer window.
+[[nodiscard]] bool SupportsVecToMatEndpoint(const AscendLayoutSpec& spec, VecToMatTransfer transfer,
+                                            const ir::TileType& source, const ir::TileType& target);
+
+/// Element count in one 32-byte NZ panel of a supported native handoff payload.
+[[nodiscard]] std::optional<int64_t> NativeVecToMatPanelColumns(DataType dtype);
+
+[[nodiscard]] bool SupportsVecToMatRegisterProducer(const AscendLayoutSpec& spec, DataType dtype);
 
 /// The AIV-only FP16/BF16 insertion family handled by native MTE3. Callers
 /// separately enforce core placement, in-place Mat storage and source alignment.

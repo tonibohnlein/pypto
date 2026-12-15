@@ -81,6 +81,7 @@ struct NzRegisterProducerPlan {
   std::map<int64_t, double> stores;
   bool all_lanes_active = true;
   ProducerRecipe recipe;
+  size_t shared_readers = 0;
 };
 
 /// One executable physical output representation advertised for a producer.
@@ -119,6 +120,8 @@ struct ProducerCapabilities {
 class NzRegisterProducerPlans {
  public:
   void Bind(const CallPtr& writer, const CallPtr& handoff,
+            std::shared_ptr<const NzRegisterProducerPlan> plan);
+  void Bind(const CallPtr& writer, const std::vector<CallPtr>& handoffs,
             std::shared_ptr<const NzRegisterProducerPlan> plan);
 
   [[nodiscard]] std::optional<ProducerCapabilities> CapabilitiesFor(const CallPtr& handoff) const;

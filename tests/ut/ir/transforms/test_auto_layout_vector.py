@@ -9,15 +9,121 @@
 
 """Check logical element and axis mappings after native layout selection."""
 
+import csv
+import subprocess
+from pathlib import Path
+
 import pypto.language as pl
 import pytest
-from pypto import backend, ir
+from pypto import backend, ir, passes
 from pypto.debug import torch_codegen
+from pypto.pypto_core import ir as core_ir
 
 from .auto_layout_test_utils import run_through_auto_layout
 
 _TILE_RESHAPE = ir.get_op("tile.reshape").name
 _TILE_SELS = ir.get_op("tile.sels").name
+
+
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
+def test_explain_vec_to_mat_probe(tmp_path, ascend_backend):
+    probe = Path(__file__).resolve().parents[4] / "build/tests/ut/cpp/auto_layout_solver"
+    if not probe.is_file():
+        pytest.skip("Build the standalone auto_layout_solver target for the probe test")
+
+    @pl.program
+    class Producer:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(
+            self,
+            x: pl.Tensor[[128, 64], pl.FP16],
+            scale: pl.Tensor[[1, 64], pl.FP16],
+            b: pl.Tensor[[64, 16], pl.FP16],
+            y: pl.InOut[pl.Tensor[[4160, 16], pl.FP32]],
+            trips: pl.Scalar[pl.INDEX],
+        ):
+            with pl.spmd(1, name_hint="producer_fifo"):
+                block = pl.tile.get_block_idx()
+                rhs = pl.load(b, [0, block * 16], [64, 16], target_memory=pl.Mem.Mat)
+                for e in pl.range(trips):
+                    a = pl.load(x, [(e % 2) * 64, 0], [64, 64], target_memory=pl.Mem.Vec)
+                    s = pl.load(scale, [0, 0], [1, 64], target_memory=pl.Mem.Vec)
+                    v = pl.col_expand_mul(a, s)
+                    m = pl.move(v, pl.Mem.Mat)
+                    pl.store(pl.matmul(m, rhs), [e * 64, 0], y)
+            return y
+
+    prefix = passes.PassPipeline()
+    for step in ir.PassManager.get_strategy(ir.OptimizationStrategy.AutoLayout).passes:
+        if step.get_name() == "AutoLayout":
+            break
+        prefix.add_pass(step)
+    else:
+        pytest.fail("AutoLayout is missing from the pipeline")
+    capture = tmp_path / "before.msgpack"
+    capture.write_bytes(core_ir.serialize(prefix.run(Producer)))
+
+    def explain(*args):
+        return subprocess.check_output([str(probe), "explain-vec-to-mat", str(capture), *args], text=True)
+
+    def routes(output):
+        rows = csv.DictReader(output.splitlines(), delimiter="\t")
+        return {
+            row["route"]: (row["availability"], row["selection"], row["reason"], row["writeback"])
+            for row in rows
+        }
+
+    ordinary = explain()
+    assert ordinary == explain()
+    choices = routes(ordinary)
+    assert choices["direct"] == ("missing", "", "no-legal-candidate-for-pitch", "")
+    assert choices["register-nz"] == ("legal-estimate", "alternative", "higher-cost-with-current-peers", "")
+    assert choices["plain"] == ("legal-priced", "alternative", "higher-cost-with-current-peers", "")
+    assert choices["row-plus-one"] == ("legal-priced", "selected", "", "verified-ir")
+    limited = routes(explain("--vec-capacity-bytes", "16500"))
+    assert limited["row-plus-one"] == ("legal-priced", "alternative", "capacity-with-current-peers", "")
+    assert limited["plain"] == ("legal-priced", "selected", "", "verified-ir")
+
+
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize(("epochs", "padded"), [(15, True), (16, False), (64, False)])
+def test_explicit_shared_repack_pitch(tmp_path, ascend_backend, epochs, padded):
+    # A standalone AIV cannot know the Cube credit schedule. The unresolved
+    # rank must emit a single plain copy shared across all four Mat writes.
+    body = f"""
+@pl.program
+class Probe:
+    @pl.function(type=pl.FunctionType.AIV)
+    def insert(self, x: pl.Tensor[[128, 64], pl.BF16]):
+        for epoch in pl.range({epochs}):
+            src = pl.tile.load(x, [(epoch % 2) * 64, 0], [64, 64], target_memory=pl.Mem.Vec)
+"""
+    for slot in range(4):
+        tile = (
+            f'pl.Tile[[64, 64], pl.BF16, pl.MemRef("slots", slots=4)[{slot}], pl.Mem.Mat, '
+            "pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512)]"
+        )
+        body += f"""
+            dst{slot}: {tile} = pl.tile.create([64, 64], dtype=pl.BF16, target_memory=pl.Mem.Mat)
+            write{slot}: {tile} = pl.tile.assemble(dst{slot}, src, [0, 0])
+"""
+    ir.compile(
+        pl.parse_program(body),
+        backend_type=ascend_backend,
+        strategy=ir.OptimizationStrategy.AutoLayout,
+        output_dir=str(tmp_path),
+        skip_ptoas=True,
+    )
+    lines = next(tmp_path.rglob("*.pto")).read_text().splitlines()
+    (move,) = [line for line in lines if "pto.tmov " in line]
+    value, descriptor = move.split("outs(", 1)[1].split(" :", 1)
+    assert ("compact=2" in descriptor) == padded
+    inserts = [line for line in lines if "pto.tinsert " in line]
+    assert len(inserts) == 4
+    for line in inserts:
+        source = line.split("outs(", 1)[0]
+        assert f"ins({value}," in source
+        assert ("compact=2" in source) == padded
 
 
 def test_each_store_uses_its_own_destination_layout(ascend_backend):

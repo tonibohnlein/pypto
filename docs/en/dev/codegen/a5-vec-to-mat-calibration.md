@@ -102,7 +102,10 @@ For a full-window load into Vec, the solver can compare plain and padded repacki
 | BF16 32×64 | FIFO | 1 | tie / padded / plain |
 | BF16 32×64 | Explicit insert | 1 | tie / padded / padded |
 | BF16 32×64 | Both | 4 | padded / padded / padded |
-| BF16 64×64 | Both | 1 or 4 | padded / padded / padded |
+| BF16 64×64 | FIFO | 1 or 4 | padded / padded / padded |
+| BF16 64×64 | Explicit insert | 1 | padded / padded / padded |
+| BF16 64×64 | Explicit insert | 4 | padded / tie / tie |
+| BF16 48×64 | Explicit insert | 4 | padded / padded / tie |
 | FP16 64×64 | FIFO | 1 or 4 | padded / padded / padded |
 
 The physical model uses the paired full-route samples from the December 5 archives `40cb83d256e18eb614b38b09a33fdf9eb167558a77db38461f1825c2dc5a9c62` and `704e0ca1c6f6c64faa9192ebf4b13872805aa0ab14980c9965ac270f891e96c8`. For each length (1, 16 and 64), take the median per arm within each accepted block, then average the eight paired plain-minus-padded differences in ns. The uncertainty is the paired 95% t half-width plus the absolute mean and 95% half-width of the same-binary control. Values are rounded to 0.1 ns.
@@ -115,6 +118,108 @@ For an exclusive, fully overwritten destination the compiler also offers plain a
 
 The device model orders equivalent legal repack configurations, with plain first on a tie. For a shared handoff group, the solver selects one common repack before checking UB capacity. Capacity repair can switch the whole group to plain NZ if the padded copy does not fit. Both retain their allocation requirements. These local contrasts add no absolute cycles to the global objective. FP8, unmeasured fanouts and dynamic trip counts have no device price from this campaign.
 
+### Four explicit BF16 inserts on 950PR
+
+The December 14, 2026 comparison found an interaction between Cube credit returns and Vector scheduling. Changing GM reuse alone preserved the winner at 64×64 and 64 epochs. A group credit follows all four Cube consumers. Per-slot credits follow each consumer and allow earlier reuse. In both modes the last epoch returns no credits. Each epoch loads one BF16 tile, shares one ND-to-NZ TMOV across four TINSERTs and multiplies each Mat slot by the same identity matrix with FP32 output.
+
+In the handwritten loop, MTE3 completes all inserts before MTE2 begins the next load. Reuse alternates two input addresses and overwrites each output. Streaming gives every epoch distinct input and output addresses with the same alternating data. Separate checks captured every output and packed image, including padding, and checked final Mat bytes and guards. The shortened loop produced the expected distinct result for one fewer epoch.
+
+Each entry is the mean paired **plain minus RowPlusOne** time in ns per mixed dispatch, with a 95% t interval (11 degrees of freedom). Each seed (3181 and 9241) contributed six alternating AB/BA blocks. Each arm used five warmups and the median of 21 individual ACL event timings. An interleaved plain/plain pair used the same binary and loop length. The predeclared symmetric band has radius equal to the absolute control mean plus its 95% half-width. A winner requires the whole interval beyond that band. Positive favors padding. We crossed the GM and credit settings after the two 64-epoch endpoints disagreed. Before testing 48 rows we predicted padded for reuse/group and plain for stream/slot. Only the second prediction resolved.
+
+| Rows | GM | Credit | Epochs | Plain ns | Padded ns | Δ ns [95% CI] | Band ±ns | Winner |
+| ---- | --- | ------ | ------ | -------- | --------- | ------------- | -------- | ------ |
+| 64 | reuse | group | 16 | 27584.0 | 27506.3 | 77.7 [43.3, 112.0] | 61.7 | unresolved |
+| 64 | reuse | group | 64 | 100555.2 | 100433.7 | 121.6 [93.8, 149.3] | 53.2 | padded |
+| 64 | reuse | slot | 16 | 27060.6 | 27222.8 | -162.2 [-191.9, -132.6] | 27.9 | plain |
+| 64 | reuse | slot | 64 | 97674.4 | 98560.4 | -886.0 [-998.5, -773.5] | 27.0 | plain |
+| 64 | stream | group | 16 | 27466.0 | 27347.8 | 118.2 [29.0, 207.5] | 66.2 | unresolved |
+| 64 | stream | group | 64 | 100591.5 | 100481.8 | 109.7 [84.9, 134.4] | 50.3 | padded |
+| 64 | stream | slot | 16 | 27032.6 | 27204.7 | -172.1 [-203.7, -140.4] | 39.1 | plain |
+| 64 | stream | slot | 64 | 97175.7 | 98232.5 | -1056.8 [-1120.8, -992.7] | 51.8 | plain |
+| 48 | reuse | group | 64 | 90370.7 | 90308.6 | 62.1 [33.7, 90.4] | 76.7 | unresolved |
+| 48 | stream | slot | 64 | 87851.2 | 88347.3 | -496.1 [-533.4, -458.7] | 48.3 | plain |
+
+#### Replay of the emitted loop
+
+For fresh seeds 17011 and 50951 we wrapped the 64×64, 64-epoch compiler AIV loop with the same Cube protocol and checks. Unforced C++ matched forced plain exactly. Forced padding changed only pitch types and corresponding names. The emitted loop protects the packed buffer with MTE3 → V and the input with V → MTE2, allowing the next load to overlap inserts. Contrary to our per-slot prediction, padding won all four comparisons. Adding only the handwritten MTE3 → MTE2 fence to both arms restored both per-slot reversals as predicted. The table gives mean times in ns, the selected time divided by the fastest mean, and the paired 95% Fieller interval for plain/padded. The serial rows are a scheduling sensitivity check.
+
+| Loop | GM | Credit | Plain | Padded | Δ ns [95% CI] | Band ±ns | Winner | Selected/fastest | Plain/padded 95% CI |
+| ---- | --- | ------ | ----- | ------ | ------------- | -------- | ------ | ---------------- | ------------------- |
+| emitted | reuse | group | 101419.3 | 101336.3 | 83.0 [51.7, 114.3] | 33.3 | padded | 1.000819 | [1.000511, 1.001127] |
+| emitted | reuse | slot | 98322.7 | 98187.3 | 135.3 [103.5, 167.2] | 40.7 | padded | 1.001378 | [1.001054, 1.001703] |
+| emitted | stream | group | 100630.2 | 100550.6 | 79.6 [44.4, 114.8] | 24.8 | padded | 1.000791 | [1.000441, 1.001142] |
+| emitted | stream | slot | 98747.7 | 98564.4 | 183.3 [147.1, 219.4] | 42.0 | padded | 1.001859 | [1.001491, 1.002227] |
+| serial | reuse | group | 100606.2 | 100500.6 | 105.7 [81.8, 129.5] | 42.1 | padded | 1.001051 | [1.000815, 1.001287] |
+| serial | reuse | slot | 97980.1 | 98990.7 | -1010.6 [-1041.0, -980.2] | 71.1 | plain | 1.000000 | [0.989464, 0.990117] |
+| serial | stream | group | 100819.3 | 100727.8 | 91.4 [27.0, 155.9] | 226.7 | unresolved | 1.000908 | [1.000268, 1.001548] |
+| serial | stream | slot | 97474.3 | 98509.9 | -1035.7 [-1079.9, -991.5] | 54.6 | plain | 1.000000 | [0.989049, 0.989925] |
+
+#### Compiler decision
+
+`extractor.cpp` proves full-window loads and distinct same-block readers. It passes protocol, dtype, geometry, fanout and epochs to `VecToMatDeviceRanking::Ordinary`. The external Cube credits and later PTOAS fences are unavailable there. A GM access pattern cannot distinguish the outcomes. For ordinary BF16 explicit inserts with four readers, tie at 64×64 from 16 epochs and 48×64 from 64 epochs. This conservatively extends uncertainty between and beyond disputed samples. Shorter lengths retain the previous fit. FIFO, register producers, other geometries and fanouts keep their existing rules.
+
+Plain wins the stable tie. On the measured emitted schedule this costs 0.08–0.19% versus padding. On serialized per-slot replay it avoids about 1% overhead. Both pitches remain feasible. The 64×64 source occupies 8192 bytes of UB and the single shared packed copy costs 8192 or 8320 bytes (pitch 64 or 65). For 48 rows those sizes are 6144 and 6144 or 6272 bytes (pitch 48 or 49). Four transfers remain. A schedule-aware preference would require proving both dependencies before selection.
+
+#### Comparable operation costs
+
+With pypto-lib `77d40edbc69c5d20232ec5f0c590e5fb41a4e16f`, the off-card probe compared 16 Qwen specializations at T_DYN=1024 and one MTP block in separate processes. Across 1545 component records, `--apply-comparable-operation-costs` changed 65 prices, all in single-configuration domains. All site selections and serialized writebacks matched the ordinary pass. These inputs overlap. The Qwen anchors retained two direct padded register writes in `wy_fast` and the padded split-gather repack in `chunk_o`. Their emitted code matched the baseline.
+
+The 32×128 FP32 to BF16 MTP cast emits RINT with saturation off (unknown lowering, fitted BF16 profile requires saturation on). Forcing native padded repacks in `wy_fast` exposes two multirow FP16 TCOLEXPANDMUL operations with a row loop absent from the pinned profile. Keep both gaps unpriced. Find competing configurations with matched lowering and a changed assignment before measuring another operation cost on hardware.
+
+#### Reproduction on hardware
+
+The task-local build used compiler baseline `0e7619ae3` plus the documentation handoff `c9d561216` and the ranking change above, runtime `9302b0346`, PTO-ISA `01439aa71`, PTOAS 0.80, CANN 9.3.0-beta.1 and BiSheng 15.0.5. Compiles used Ascend950, ONBOARD, AutoLayout and the PYPTO planner. All five queued jobs ran on physical card 0, Ascend950PR_957b, PCIe `0000:07:00.0`, software 25.9.0 and firmware 9.2.0.103.201. The board reported `Compatibility NOK` despite passing the checks. Revalidate on a matched stack before generalizing.
+
+From the checkout with the CANN environment, TaskQueue, pinned PTO-ISA and local compiler configured, use a fresh directory. Build both shapes off-card and verify ACL linkage. Only the queued command accesses a device.
+
+```bash
+source .claude/skills/testing/load-env.sh
+kit=tests/benchmarks/a5_vec_to_mat/onboard
+out="$PWD/build_output/v2m-new"
+solver="$PWD/build/tests/ut/cpp/auto_layout_solver"
+build_v2m() {
+  cmake -S "$kit" -B "$out/$1" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_CXX_COMPILER="$(command -v bisheng)" -DPTOISA="$PTO_ISA_ROOT" \
+    -DOBJDUMP="$(command -v llvm-objdump)" -DROWS="$2" "${@:3}" &&
+  cmake --build "$out/$1" --parallel "$PYPTO_BUILD_JOBS" &&
+  ldd "$out/$1/v2m"
+}
+build_v2m b64 64
+build_v2m b48 48
+measure_v2m() {
+  python "$kit/experiment.py" prepare "$out" "$@" &&
+  task-submit --device auto --run "source .claude/skills/testing/load-env.sh && python $kit/experiment.py run '$out' $*" &&
+  python "$kit/experiment.py" report "$out" "$@"
+}
+measure_v2m diagonal
+```
+
+After checking the endpoints, use `measure_v2m cross` and record a prediction before `measure_v2m holdout`. For the replay, stage both GM patterns and inspect `replay.inc`, `cube.asm` and `vec.asm` before booking. Compare the Cube instructions through termination and the Vector caller and ND-to-NZ helper, including the VSSTB.b16 stride. Preserve each binary and SHA-256 digest alongside the logs. To probe production cases, use `python "$kit/emit.py" "$out/wy_fast" "$solver" --model wy_fast` with pypto-lib under `build_output/pypto-lib`. Change the model and output directory together.
+
+```bash
+for gm in reuse stream
+do
+  opts=()
+  if [ "$gm" = stream ]; then opts+=(--streamed); fi
+  python "$kit/emit.py" "$out/$gm-selected" "$solver" "${opts[@]}"
+  for route in plain row-plus-one
+  do
+    python "$kit/emit.py" "$out/$gm-$route" "$solver" "${opts[@]}" --force "$route"
+  done
+done
+python "$kit/stage.py" "$out"
+python "$kit/stage.py" "$out" --serial
+for v in replay serial
+do
+  for i in 0 1
+  do
+    build_v2m "$v$i" 64 -DREPLAY="$out/$v$i" -DSTREAMED="$i"
+  done
+done
+```
+
+Run `measure_v2m diagonal --variant replay --seeds 17011 50951` and repeat for `cross`. Freeze the sensitivity prediction before repeating both phases with `--variant serial`. The comparison covers the explicit AIV leaf inside a mixed harness. It does not time a complete model.
+
 ### Proving an existing FIFO source
 
 An unsplit one-panel A5 push may use the existing flat Vec allocation when the live descriptor spans the whole tile, the backing has dense aligned rows, and every lane has been initialized. The analysis follows bare aliases and descriptor updates separately from storage writes. A fresh fillpad covers its destination when the source's current data window is initialized and the fill establishes the fringe. Widening a descriptor by itself leaves the initialization footprint unchanged. Unknown views and slot geometry can exclude direct reads while the ordinary backend transfer remains available.
@@ -122,6 +227,100 @@ An unsplit one-panel A5 push may use the existing flat Vec allocation when the l
 Extraction, mixed expansion, and PTO emission verify the current IR. The analysis tracks descriptor validity and initialized storage separately. A write through a flattened alias invalidates the same backing. Straight-line code uses a hash table. Branches share unchanged storage states and retain the initialized rectangle and descriptor information common to both exits. Loop analysis visits the body once and accounts for aliases carried across iterations. For an explicit BF16 NZ insert, a symbolic destination row can reach lowering. The offset-specific calibration table requires known coordinates.
 
 Register pricing uses the same alternatives with and without calibration. When a device comparison supplies only an ordering, the compared routes share the analytical transfer plus plain repack estimate. Device order resolves the tie. The score is in estimated cycles, and the ranking retains its ordinal provenance.
+
+### Partial windows in explicit Vec-to-Mat inserts
+
+An explicit A5 AIV BF16 insert can share a plain NZ repack when the source
+has a proved initialized dense backing, full valid rows, and a shorter
+static valid width in complete 32-byte panels. The source must have
+aligned physical rows and columns. The static Mat offset must fit the
+source's physical box inside the full target. The proof excludes backing
+aliases, validity edits and transfers with a split or explicit pipe
+protocol. The compiler prices this path analytically and charges one
+shared repack plus each transfer.
+
+The generated Vec move preserves both the physical dimensions and the
+shorter valid width. For 64×64 storage with [64, 48] validity, TMOV writes
+three panels with a physical pitch of 64 blocks and TINSERT reads those
+same panels. The fourth panel remains outside the transfer window. The
+original Vec allocation and the shared NZ copy use 16,384 bytes in the
+fixture. With multiple panels,
+ND-to-NZ TMOV can use the rounded valid row count as its pitch, while plain
+NZ TINSERT advances by the physical row count. The shorter-row hardware
+control read poison in the second panel. Masked or symbolic columns,
+partial FP16 sources, RowPlusOne and partial MX payloads retain their existing
+lowering.
+
+The 64×64 reference used one authored plain NZ move for [64, 48] validity
+and four Mat destinations. TaskQueue job
+`task_20261215_115721_2161636095` used Ascend950PR physical card 2.
+All four seed and credit-order combinations passed exact checks of packed
+UB bytes, unused panel poison, untouched Mat columns, guards and Cube
+outputs across 64 epochs. Compiler-generated width 16, 32, and 48 controls
+emit one repack and four inserts with the expected static descriptors.
+The compiler-generated 48-column case passed all four exact checks in
+job `task_20261215_125225_25989820413` on physical card 2. The mixed
+device binary's SHA-256 matched the authored reference in
+`build_output/accept-layout/pre23/hand/`.
+These checks establish correctness for the tested window and supply no
+new timing coefficients.
+
+When exactly one 16-column BF16 panel is valid, TMOV and TINSERT use the
+same first-panel address even if the valid row count is shorter than the
+physical tile. Static rows or a symbolic row expression qualify when the
+compiler proves a positive multiple of 16 within the physical row count.
+The integer proof follows actual scalar definitions and loop indices with
+known nonnegative bounds and a positive step. It checks each intermediate
+for overflow and excludes unknown parameters and mutable descriptor
+windows. PTO code generation checks the final emitted row expression
+against the same proof. The NZ copy keeps the static physical dimensions,
+and peak Vec storage includes both physical allocations. For example, the
+compiler can use `16 * ((epoch % 4) + 1)` valid rows on 64×64 storage
+and `32 * ((epoch % 4) + 1)` on 128×64 storage. These cases require
+16,384 and 32,768 bytes respectively regardless of the loop iteration.
+
+Authored one-panel references passed exact packed-byte, guard and output
+checks in TaskQueue jobs `task_20261215_120623_22124727128` (physical
+card 1, 64×64) and `task_20261215_123010_24017628144` (physical card 0,
+128×64). Archives are under
+`build_output/accept-layout/pre24one/partial_hand/` and
+`build_output/accept-layout/pre24big/hand/`. The multi-panel reference
+in `build_output/accept-layout/pre24/partial_hand/` failed at epoch 0,
+column 16, in job `task_20261215_120529_22039320274` on physical card 3.
+These geometry controls use the analytical model without a measured ranking.
+Compiler-generated versions of both one-panel cases ran in TaskQueue job
+`task_20261215_125716_26412330293` on physical card 2. Both device libraries
+matched their respective authored references byte for byte. All eight
+geometry, seed and credit-order combinations passed exact checks through
+64 epochs.
+
+### GM matrix views with leading singleton axes
+
+An ordinary read-only input offered under `InputLayoutPolicy` can select
+NZ through an in-core view that drops only leading singleton axes. The
+input and view must describe the same complete aligned trailing matrix
+with dense storage and the same dtype. All uses share one storage decision.
+Blocking folds the logical prefix to a single physical batch and removes
+the identity view. The public input retains its original rank and shape.
+The existing input-preparation path packs its trailing matrix if the
+selected device representation is NZ. Strided windows, changed matrix
+coordinates, opaque consumers and mutable aliases retain their existing
+restrictions. Distributed layout selection keeps its existing policy.
+
+Off-card Ascend910 and Ascend950 compiles covered logical ranks 2–5,
+non-square matrices, and the opt-in and layout exclusions. For 64×64 FP32,
+the four promoted Ascend950 ranks emitted identical AIC binaries. TaskQueue
+job `task_20261215_130539_27179817284` on physical card 0 passed all ten
+exact GEMM comparisons against CPU results for the original rank-3 ND arm
+and the four NZ ranks with seeds 54373 and 92339.
+
+The original input shape was [1, 64, 64], and each dispatch reused the weight
+128 times. The device wall-time comparison excluded input preparation and
+used 12 balanced paired blocks, 25 timed samples and 10 warmups per arm.
+Original ND took 686.584 µs and selected NZ took 688.272 µs, a ratio of
+1.00246 to the fastest measured route. The paired NZ-minus-ND difference
+was 1.687 µs [0.572, 2.803] with a symmetric 2.016 µs control band. The
+timings were unresolved. Evidence is in `build_output/accept-layout/p25b/`.
 
 ### Writing NZ in the vector producer
 
@@ -185,6 +384,18 @@ In DeepSeek MTP prefill, `staged_swa_qk_pv` starts with an ordinary 32×128 FP32
 The direct implementation requires full static windows, a dense Vec input, an independently allocated result and the supported register conversion (FP32 to BF16 or FP16, RINT, saturation off). Alignment and pitch limits come from the NZ handoff and block-strided store. The device fit for an existing register producer omits the cost of replacing TCVT with a VF. A direct handoff requires the cast to have a compatible producer configuration. The solver enforces this on the value connecting the two operations. A conversion inserted after the cast cannot satisfy that requirement. Compare all four on the same production input, including BF16 rounding, padding and the downstream PV output.
 
 A full-window `tile.col_expand_mul` can also produce the FIFO payload directly. The matrix and its single broadcast row must be dense, read-only FP16 or BF16 inputs of the same dtype, and the product must feed only the handoff. The helper reuses each scale vector across rows and writes the products into plain or RowPlusOne NZ. Inputs may have other readers. The allocator retains the matrix through its last use, including a second multiply with another scale row as in Qwen GDN `wy_fast`. Both direct writes compete with native multiply plus repack in ordinary search. Ranking a direct write ahead of its same-pitch repack on cost requires a model for replacing the native multiply with the register helper.
+
+For FP16 `tile.col_expand_add` on an unsplit FIFO, the same full-window and
+single-reader proofs admit one VF that writes either NZ pitch directly. It
+loads each broadcast chunk once and emits the same zeroing FP16 VADD as the
+native instruction. At width 144 the final chunk gathers 16 active lanes
+from each input, adds those lanes, and writes one full 32-byte panel. For
+row `r` and panel `p`, the store starts at element
+`p * pitch * 16 + r * 16`, with `pitch` equal to the row count or the row
+count plus one. Masked validity windows, partial panels, other dtypes, and
+split gathers keep their previous lowering. The register add uses the
+same-pitch analytical estimate. Measured producer rankings for multiply and
+cast do not apply.
 
 A single 16-column panel can use the flat FIFO transfer as well as either direct producer. Eligibility follows the target transfer contract and the 32-byte register-store addressing. The shapes used to fit the timing model impose no upper size limit on the producer rewrite.
 
@@ -256,6 +467,211 @@ queried the solver with literal epoch counts and matched the selected route
 labels against archived measurements of forced routes with runtime trip
 counts. It did not time the newly compiled kernels on hardware.
 
+### Runtime trip-count controls
+
+These 64×144 FP16 unsplit FIFO kernels had unknown trip counts at compile
+time. Each timed length used the same binary for a given route. The
+unforced compiler selected RowPlusOne repack for both producers. These
+measurements report device wall time for the complete mixed dispatch.
+
+The multiply replay after the capability refactor ran on Ascend950PR
+physical card 2. All four arms passed exact output comparisons. At 64
+runtime trips, padded repack took 104.948 µs and padded direct took 86.198
+µs. The selected/fastest ratio was 1.218. The paired gap was 18.750 µs
+with a 95% interval of [18.341, 19.160] µs and a 0.342 µs identical-binary
+noise band. The one-trip comparison was unresolved. At 15, 16 and 65
+trips the resolved ratios were 1.069, 1.074 and 1.223. The paired gaps
+were 4.402 [3.920, 4.883], 4.727 [4.328, 5.127], and 19.327
+[18.977, 19.676] µs respectively. The comparison used two seeds with six
+paired blocks each and 25 timed dispatches per arm per block after warmup.
+The server archive is `build_output/accept-layout/p11/mul64x144/` with
+the paired summaries in `p11/control*.txt`.
+
+The add comparison ran on physical card 0 in TaskQueue job
+`task_20261215_122411_2351516920` and passed exact output checks for all four
+routes. At 64 runtime trips, plain and padded repack took 117.252 and 103.507 µs. Plain and
+padded direct took 101.298 and 84.665 µs. The selected/fastest ratio was
+1.223. The paired gap was 18.842 µs with a 95% interval of [18.455, 19.230]
+µs and a 0.530 µs identical-binary band. See
+`build_output/accept-layout/p21/add64x144/` for the binaries, hashes, board
+report and timings. These complete-route results cover one geometry. They
+supply neither a calibrated price for register add nor a distribution of
+production trip counts. The compiler continues to use the same-pitch
+estimates when the measured ranking does not apply.
+
+A second add comparison compiled exactly 64 static epochs. On physical
+card 0 in TaskQueue job `task_20261215_122646_23782125397`, the padded
+repack took 103.694 µs and the padded direct route took 84.558 µs. The
+ratio was 1.226, and the paired gap was 19.136 [18.607, 19.666] µs with a
+0.760 µs identical-binary band. The direct route was faster at either
+pitch in this fixture. See `build_output/accept-layout/p21s/add.txt`.
+The ordering remains an open calibration case because the pass can prove
+the geometry and epoch count but cannot prove the same scheduling or
+buffer reuse across callers.
+
+### Sharing one NZ producer across handoffs
+
+A native register recipe can serve multiple unsplit Mat handoffs when all
+reads of its result occur in the producer's execution block, the endpoints
+accept a common pitch, and no intervening effect invalidates the proof.
+Each direct handoff requires the producer's actual NZ layout. A repack
+requires a flat producer and can share one conversion with other readers
+requesting the same NZ pitch. A flat reader, a descriptor edit through an
+alias, a split transport, or a transfer in another execution block prevents
+the shared direct rewrite. Forced routes that disagree on the producer's
+physical layout fail before writeback.
+
+The graph charges a direct producer once, including one analytical
+same-pitch repack proxy for its implementation cost. The extra
+RowPlusOne storage stays live from the producer until the last handoff.
+Each reader still pays its own transfer. Comparable operation pricing
+reports the two distinct producer configurations on the producer factor and
+each handoff as a transfer component. Exclusive producer rankings do not
+provide evidence for the shared case.
+
+TaskQueue job `task_20261215_123651_2436731487` ran the 64×144 FP16
+column multiply with two Mat readers and 64 runtime trips on Ascend950PR
+physical card 0. All routes passed exact output checks. The compiler retained
+the original plain repack at 122.893 µs. Padded repack, plain direct, and
+padded direct took 109.521, 99.828, and 96.925 µs respectively. The
+selected/fastest ratio was 1.268. The paired gap was 25.969 [25.669, 26.268]
+µs with a 0.434 µs identical-binary band. The probe charged 142.113 estimated
+cycles for each push and 216 estimated cycles for either direct producer
+alternative. Each repack route paid 72 estimated native cycles and
+144 estimated cycles for one shared conversion. The device
+contrast covers one geometry and execution schedule. A shared producer
+ranking remains an open calibration question.
+
+### Direct NZ writes in production stages on 950PR
+
+With the compiler and toolchain from the four-insert study above, compile
+`pypto-lib` at `77d40edbc69c5d20232ec5f0c590e5fb41a4e16f` in separate processes.
+Use the Qwen3.8 GDN stages in `models/qwen3_8_27b` with 1024 tokens and the
+32×128 MTP prefill fixture. Run Ascend950 ONBOARD with the PYPTO planner
+through TaskQueue. Cards 4 and 6 reported Ascend950PR_957b, software
+25.9.0, firmware 9.2.0.103.201 and `Compatibility NOK`. Recheck on a matched
+stack before generalizing.
+
+For each stage compare unforced AutoLayout with Default and forced site
+choices. Check the push operands, identical Cube binaries and model references.
+In each of six blocks per seed (7127, 20939), reverse the preceding random
+order every second block. Check outputs before five warmups and after 15
+timed dispatches. Average the 12 block medians of `device_wall_us`. Compare
+paired differences with a two-sided 95% t interval (11 degrees of freedom).
+Require the interval to clear a symmetric band whose radius is the larger
+absolute interval endpoint of the binary-identical forced control. Intervals
+are per comparison. Positive differences favor the compiler's selection.
+
+| Stage | AutoLayout µs | Default µs | Forced alternative | Alternative minus AutoLayout µs [95% CI] | Band ±µs |
+| --- | ---: | ---: | --- | ---: | ---: |
+| wy_fast | 128.79 | 212.96 | Both padded repacks | 27.50 [24.67, 30.34] | 6.85 |
+| wy_fast | 128.79 | 212.96 | Both plain direct writes | 37.60 [35.08, 40.12] | 6.85 |
+| chunk_o | 270.82 | 284.78 | Plain repack | 12.77 [11.81, 13.72] | 1.03 |
+| chunk_o | 270.82 | 284.78 | Padded direct write | 18.38 [17.41, 19.36] | 1.03 |
+| chunk_h | 149.68 | 148.66 | Second site direct, both padded | 2.53 [−0.71, 5.76] | 3.66 |
+| MTP | 100.18 | 100.38 | Padded direct write | 1.47 [−0.57, 3.52] | 5.50 |
+
+Fresh seeds 9611 and 46141 reproduced both directions. At equal padded pitch,
+direct writes saved 27.14 µs [24.97, 29.31] in `wy_fast` and cost 16.37 µs
+[15.08, 17.66] in `chunk_o`. The control bands were ±4.32 and ±2.59 µs.
+In `chunk_h` and MTP all comparisons remained unresolved. Retain the existing
+rankings. A stage delta cannot price a register store. In particular the
+split-gather preference only orders the two native repacks.
+
+In `wy_fast` both FP16 column multiplies store directly with a stride of
+129 blocks. Each 128×128 tile adds 256 bytes of padding and avoids a 32 KiB
+read and write for repacking. Across 48 heads and eight chunks that removes
+48 MiB of logical UB traffic. The same-pitch wins at 128 and 4096 tokens were
+29.00 and 25.31 µs. Combining the two helpers to share the input read saved
+another 12 MiB of logical reads at 1024 tokens but changed elapsed time by
+−0.30 µs [−3.05, 2.46]. Interleaving two or four rows per iteration was also
+unresolved at 128 and 1024 tokens. Both experiments kept allocation, FIFO
+order and Cube code fixed. Neither warrants a lowering change.
+
+### Producer contrasts on physical 950PR
+
+The producer-only experiment on cards 7 and 4 used the same toolchain and
+firmware as the production study above. The boards also reported
+`Compatibility NOK`. Compile the forced direct and native pitch variants
+separately. Use the emitted direct VF, the native PTO tile operation and
+the corresponding NZ `TMOV`. Keep input and scale resident in UB. For each
+pitch measure A (native operation), B (A plus repack), C (direct VF) and
+an identical repeat of B. Exclude GM copies, FIFO waits and Cube execution.
+Check the flat output or every logical lane of the panel-major packed output
+against the CPU reference after each dispatch.
+
+Read `get_sys_cnt()` around a loop with drained endpoints. Drop four
+warmups and take the median of 11 samples. For each arm subtract the 16-trip
+time from the 64-trip time and divide by 48. Use 12 paired blocks with
+mirrored order and seeds 12011 and 6473. Repeat with 32 and 96 trips,
+seeds 22409 and 3851 and UB bases shifted by 4096 bytes. The table reports
+mean slopes in system counter ticks (1 ns on this stack). A negative C−B
+favors direct NZ. All paired 95% intervals cleared the identical-B band.
+
+| Producer | Pitch | A | B | C | C−B | Held-out C−B [95% CI] |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| FP16 column multiply 128×128 | 128 | 477.05 | 1112.82 | 666.15 | −446.67 | −446.65 [−447.28, −446.02] |
+| FP16 column multiply 128×128 | 129 | 476.43 | 580.70 | 134.60 | −446.11 | −446.07 [−446.37, −445.77] |
+| FP32 to FP16 cast 64×128 | 64 | 93.33 | 429.75 | 674.30 | 244.56 | 243.83 [243.37, 244.30] |
+| FP32 to FP16 cast 64×128 | 65 | 93.35 | 164.28 | 531.00 | 366.72 | 366.46 [366.36, 366.55] |
+| FP32 to BF16 cast 32×128 | 32 | 55.15 | 226.07 | 344.59 | 118.52 | 117.63 [117.49, 117.77] |
+| FP32 to BF16 cast 32×128 | 33 | 55.16 | 97.58 | 278.82 | 181.24 | 181.21 [181.11, 181.31] |
+
+Use dimensionless contrasts and one reference per geometry. Independent
+per-pitch normalization would change the pitch preference even when the
+two producer deltas agree. Require both pitches of both implementations,
+private repacks, a proven native producer, and no force or price override.
+
+- At 48 epochs on the unsplit FP16 multiply, divide C−B by the plain minus
+  padded B gap. Both ratios round to −0.84. The single-use model is relative
+  with a zero minimum. Charge the slower native pair 0.84 times its modeled
+  pitch gap (377.07 cycles), leaving the direct pair at the common baseline.
+  Keep the existing ordinal evidence at other supported loop counts.
+- For the matched RINT/OFF split gather with 64×128 FP16 lanes, divide C−A
+  by padded B−A. The producer core is charged upstream. Replace the direct
+  proxy with 8.19 (plain) or 6.17 (padded) times the padded repack estimate.
+  Keep the lane transfer separate. The second `chunk_h` helper independently
+  reproduced C−B within 0.2% for both pitches.
+- Keep the nested MTP BF16 cast on its fallback. The local contrast is
+  reproducible, but its whole-stage comparison remains unresolved.
+
+With fresh production seeds 8273 and 32573, the same-pitch saving for two
+direct writes in `wy_fast` was 27.66 µs [25.68, 29.65]. In `chunk_o` the
+padded direct cast cost 17.33 µs more [16.25, 18.42]. Both `chunk_h` and
+MTP remained unresolved. The coefficients model local producer work.
+They cannot predict the overlap with Cube work or a stage's wall time.
+
+### How a handoff is priced
+
+1. In `extractor.cpp`, `HandoffFacts` collects the window, execution domain,
+   reader counts and producer facts. `LegalHandoffRoutes` checks each transfer
+   and pitch against the backend and the actual Vec backing. A missing price
+   never removes a legal candidate.
+2. In `vec_to_mat_cost.cpp`, `PriceVecToMatRoutes` looks up evidence once for
+   the site and prices each candidate. Keep device measurements and their
+   validity checks in the backend. A same-pitch producer tie requires equal
+   charges and matching input assignments. The split-gather comparison
+   orders only the two repacks. Neither preference imposes a cycle penalty.
+3. Extraction binds the resulting recipes to solver inputs, private copies
+   and direct-write lifetimes. The solver checks UB capacity and accounts
+   for each shared conversion once. If mutable backing forces a private
+   copy during cleanup, the operator takes its cost and the diagnostic
+   records the new placement. `operation_prices.cpp` freezes the surviving
+   candidates before applying any comparable operation prices.
+
+Run `auto_layout_solver list-vec-to-mat INPUT --dump-operation-costs` and
+inspect the handoff rows. `repack_scope` is `none`, `private` or `shared`.
+The initial operator charge per invocation is the sum of `store_cycles`,
+`transfer_cycles`, `repack_cycles`, `baseline_cycles`, `post_move_cycles`
+and `producer_cycles`. The last field holds the calibrated relative charge.
+The baseline holds an indivisible route score or a proxy for an unpriced
+producer. A zero component means no separate charge. For example, the
+direct `wy_fast` route has a baseline and no copy. Its native peer has the
+same baseline and a private copy already covered by that score. In
+`chunk_o` the split transfer and the private repack are priced separately.
+For a split handoff, `legacy_cycles` on the transfer row covers only that
+transfer. Count the breakdown once per configuration across all rows.
+
 ### Per-site compiler probe
 
 Use the `auto_layout_solver` executable with a serialized program captured
@@ -266,6 +682,12 @@ Only the specified sites are constrained. The benchmark can also inject
 `price-vec-to-mat-sites INPUT OUTPUT OP_ID=ROUTE=CYCLES [...]` while retaining
 all alternatives and running the ordinary solver on that instance. Run the
 production suffix on `OUTPUT` to inspect or compile the resulting FIFO.
+
+The TSV retains `pricing` for existing readers. For same-pitch native
+producer comparisons and split FIFO repacks, `price_basis` preserves the
+original estimate and `tie_preference` identifies the secondary device
+preference shared by the competing recipes. A blank preference means no
+such secondary comparison. Use `selected` for the solver's actual decision.
 
 ### Authored row-split FIFO
 

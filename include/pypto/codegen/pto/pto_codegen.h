@@ -601,6 +601,8 @@ class PTOCodegen : public CodegenBase {
   void RequireDirectNDFifoSource(const ir::CallPtr& push);
   void RequireFullHandoffSource(const std::string& ssa_name, const ir::TileType& type, const ir::Span& span,
                                 bool synthesized_repack);
+  void RequireVecToMatRepackSource(const std::string& ssa_name, const ir::TileType& source,
+                                   const ir::TileType& destination, const ir::Span& span);
   /// Record a FIFO-backed descriptor accepted as a local source by PTOAS >= 0.74.
   /// This does not grant user-facing mutation of arbitrary derived views.
   void RegisterTpopTileName(const std::string& ssa_name, int c2v_pipe = -1);
@@ -1352,6 +1354,7 @@ class PTOCodegen : public CodegenBase {
       ir::Span span;
       bool synthesized_repack;
       size_t position;
+      bool partial_window = false;
     };
     std::vector<FullHandoffSource> full_handoff_sources;
     /// FIFO storage is borrowed, but a TPOP descriptor can root initialized views.

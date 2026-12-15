@@ -313,6 +313,7 @@ set(PYPTO_SOURCES
     src/ir/transforms/auto_layout/operation_prices.cpp
     src/ir/transforms/auto_layout/solver.cpp
     src/ir/transforms/auto_layout/nz_register_producer.cpp
+    src/ir/transforms/auto_layout/vec_to_mat_cost.cpp
     src/ir/transforms/auto_layout/writer.cpp
     src/ir/transforms/legalize_tile_cast_pass.cpp
     src/ir/transforms/pass_context.cpp

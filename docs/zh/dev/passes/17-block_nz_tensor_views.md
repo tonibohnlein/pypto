@@ -332,13 +332,18 @@ NZ load 与 Acc store 的范围都有明确边界。范围之外一律报错并�
 | `tensor.reshape` 把整块张量展平成 `[N]` | 原样保留——见[展平 NZ 张量](#展平-nz-张量) |
 | `tensor.reshape` 成其它形状 | 拒绝——它重新解释了分块形式无法承载的坐标 |
 | 写入 NZ 目标的 `tile.store` | 在 [Accumulator 写回](#accumulator-写回) 或 [NZ DMA 写回](#nz-dma-写回) 的范围内支持 |
-| 受支持的 load、store、slice 或整块展平之外的消费者 | 拒绝——不支持的 NZ 坐标不能原样透传 |
+| 受支持的 load、store、slice、展平或视图形式之外的消费者 | 在分块阶段拒绝 |
 | 显式 tensor stride 或部分 tensor `valid_shape` | 拒绝 |
 | `tile.load` 的动态 `valid_shape[-2]` 可证明是 16 的倍数（不规则的最后一个 tile） | 分块——行 fractal 数变为 `FloorDiv(rows, 16)` |
 | `tile.load` 的动态 `valid_shape[-2]` 可能止于 fractal 内部 | 拒绝——不完整的 fractal 没有分块形式 |
 | 分布式张量 | 拒绝——`remote_load` 没有 NZ 分块 |
-| 对 NZ 做 `tensor.view` / `tensor.reinterpret_view` | 在算子构造期拒绝 |
+| `tensor.view` 只删除完整对齐逻辑 NZ 矩阵的前导单例轴 | 两个逻辑类型分块成同一物理描述符后消除视图。部分有效窗口、显式步幅或 C0 仍排除。 |
+| `tensor.view` 将 NZ 底层存储显式表示为二维 ND 平面 | 保留已验证的底层存储别名 |
+| 其他对 NZ 的 `tensor.view` 或 `tensor.reinterpret_view` | 在算子构造期拒绝 |
 | 多列块 Mat load 的 GM 行间隔超过 65535 个 block | Ascend910 按列块拆分传输。Ascend950 使用相邻突发起始地址间的字节步长。 |
+
+删除手写逻辑 NZ 张量的前导单例轴会保留打包字节，包括 FP4×2 的现有字节载体。
+AutoLayout 为 ND 参数选择 NZ 前，仍需要独立证明布局转换与输入打包的正确性。
 
 ### NZ load 的 GM 行间隔
 

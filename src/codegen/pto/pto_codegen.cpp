@@ -39,6 +39,7 @@
 #include "pypto/backend/ascend/ascend_kernel_abi.h"
 #include "pypto/backend/ascend/ascend_mx_spec.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
+#include "pypto/backend/ascend/vec_to_mat_boundary.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/backend/common/op_rules.h"
@@ -2071,7 +2072,7 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
       CHECK_SPAN(ir::tile_view_semantics::ShapeExprListsEquivalent(fs_.shape_nodes[pos].shape, source.shape),
                  source.span)
           << "A5 Vec->Mat handoff requires every valid shape update reaching the handoff to preserve the "
-             "full tile";
+          << (source.partial_window ? "verified partial window" : "full tile");
     }
     // PTOAS skips automatic synchronization with static flags. A compiler
     // inserted TMOV would need a new V->MTE3 dependency after the authored flags.
@@ -3119,6 +3120,32 @@ void PTOCodegen::RequireFullHandoffSource(const std::string& ssa_name, const ir:
   CHECK_SPAN(ir::tile_view_semantics::ShapeExprListsEquivalent(view.valid_shape, type.shape_), span)
       << "A5 Vec->Mat handoff requires a full initial source valid shape";
   fs_.full_handoff_sources.push_back({ssa_name, type.shape_, span, synthesized_repack, fs_.shape_position});
+}
+
+void PTOCodegen::RequireVecToMatRepackSource(const std::string& ssa_name, const ir::TileType& source,
+                                             const ir::TileType& destination, const ir::Span& span) {
+  using ir::tile_view_semantics::GetEffectiveTileView;
+  using ir::tile_view_semantics::ShapeExprListsEquivalent;
+  const auto source_view = GetEffectiveTileView(source);
+  if (ShapeExprListsEquivalent(source.shape_, source_view.valid_shape)) {
+    RequireFullHandoffSource(ssa_name, source, span, /*synthesized_repack=*/true);
+    return;
+  }
+  CHECK_SPAN(IsAIVFunction() && backend::IsA5PartialWindowRepackSource(source, GetScalarOffsetFacts()), span)
+      << "A5 Vec->Mat partial repack requires an explicit AIV BF16 source with full rows and whole panels "
+         "or one valid panel with positive, aligned rows bounded by the physical tile";
+  const auto dest_view = GetEffectiveTileView(destination);
+  CHECK_SPAN(destination.memory_space_ == ir::MemorySpace::Vec && destination.dtype_ == source.dtype_ &&
+                 dest_view.blayout == ir::TileLayout::col_major &&
+                 dest_view.slayout == ir::TileLayout::row_major && dest_view.fractal == 512 &&
+                 dest_view.compact == ir::CompactMode::null &&
+                 ShapeExprListsEquivalent(destination.shape_, source.shape_) &&
+                 ShapeExprListsEquivalent(dest_view.valid_shape, source_view.valid_shape),
+             span)
+      << "A5 Vec->Mat partial repack requires plain NZ with the same physical and valid shapes";
+  fs_.full_handoff_sources.push_back({ssa_name, source_view.valid_shape, span, /*synthesized_repack=*/true,
+                                      fs_.shape_position,
+                                      /*partial_window=*/true});
 }
 
 void PTOCodegen::RecordTileValidShapeUpdate(const std::string& ssa_name, const ir::ExprPtr& valid_rows,
