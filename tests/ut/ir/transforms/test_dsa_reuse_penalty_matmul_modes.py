@@ -625,7 +625,7 @@ def test_acc_handoff_caller_cache_depth(ascend_backend, depth, binding, expected
     assert reverse == singletons[::-1]
     order = [0, 1, 1, 0]
     repeated = testing.explain_dsa_reuse_penalties_batch(
-        function, [pairs[i][::-1] for i in order], reference, program
+        function, [(pairs[i][1], pairs[i][0]) for i in order], reference, program
     )
     assert repeated == [singletons[i] for i in order]
     production = testing.recognize_dsa_reuse_penalties(function, reference, program)
