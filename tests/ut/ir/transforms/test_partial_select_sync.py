@@ -25,7 +25,7 @@ def issue(name, *args, **attrs):
     return ir.EvalStmt(ir.Call(ir.get_op(name), list(args), attrs, ir.VoidType(), SPAN), SPAN)
 
 
-def placed_select(form, *, width=64, column=None, unknown=False, scratch_alias=False):
+def placed_select(form, *, width=64, column=None, unknown=False, scratch_alias=False, reshape=False):
     vec = ir.MemorySpace.Vec
     fp32 = ir.DataType.FP32
     lhs_cols = max(128, 2 * width) if form != "dense" else width
@@ -65,6 +65,11 @@ def placed_select(form, *, width=64, column=None, unknown=False, scratch_alias=F
             ir.get_op("buffer.subview"), [lhs, dims(0, width if column is None else column)], piece.type, SPAN
         )
         body.append(ir.AssignStmt(piece, view, SPAN))
+    if reshape:
+        reshaped = ir.Var("reshaped", piece.type, SPAN)
+        reshape_view = ir.Call(ir.get_op("buffer.reshape"), [piece], reshaped.type, SPAN)
+        body.append(ir.AssignStmt(reshaped, reshape_view, SPAN))
+        piece = reshaped
     body += [
         issue("buffer.cmp", rhs, rhs, mask, cmp_type=0),
         issue("buffer.sel", mask, piece, rhs, tmp, dst),
@@ -217,15 +222,43 @@ class Select:
         return pl.store(result, [0, 0], o)
 """
     original = pl.parse_program(source)
+    generator = codegen.PTOCodegen()
+    programs = []
     for enable_buffer in [False, True]:
         with passes.PassContext([], enable_buffer_ir=enable_buffer):
             manager = PassManager.get_strategy(ir.OptimizationStrategy.Default)
             program = manager.run_passes(original)
         function = next(fn for fn in program.functions.values() if fn.func_type == ir.FunctionType.AIV)
         assert (function.ir_stage == ir.FunctionIRStage.Buffer) == enable_buffer, function.attrs
-        code = codegen.PTOCodegen().generate(program, emit_tile_addr=True)
-        opcode = "pto.tsel" if form == "dense" else "pto.tpartsel"
+        programs.append(program)
+
+    # A lowered, placed select carries a real ownership decision from RealizeSync.
+    placed = placed_select(form if form != "padded" else "different")
+    input_program = ir.Program([placed], "OwnedSelect", SPAN)
+    with passes.PassContext(
+        [], enable_pypto_autosync=True, autosync_policy="conservative_prefix", autosync_disjoint_gm=True
+    ):
+        owned = passes.realize_sync()(input_program)
+    assert owned[placed.name].attrs["pypto_autosync"]
+
+    opcode = "pto.tsel" if form == "dense" else "pto.tpartsel"
+    for program in [*programs, owned, *programs]:
+        code = generator.generate(program, emit_tile_addr=True, emit_source_loc=False)
+        assert code == codegen.PTOCodegen().generate(program, emit_tile_addr=True, emit_source_loc=False)
         assert f"{opcode} ins(" in code
+
+
+def test_reused_buffer_emitter_tracks_subview_backing_through_reshape():
+    generator = codegen.PTOCodegen()
+    for form, opcode in [("subview", "tpartsel"), ("dense", "tsel"), ("subview", "tpartsel")]:
+        # The same %reshaped SSA name has a pitched ancestor in only one body.
+        # Descriptor equality alone would choose TSEL for the pitched case.
+        original = placed_select(form, reshape=True)
+        program = ir.Program([original], "ReshapedSelect", SPAN)
+        code = generator.generate(program, emit_tile_addr=True, emit_source_loc=False)
+        assert code == codegen.PTOCodegen().generate(program, emit_tile_addr=True, emit_source_loc=False)
+        assert "%reshaped = pto.treshape" in code
+        assert f"pto.{opcode} ins(" in code
 
 
 @pytest.mark.parametrize("cut", ["mask", "dst"])

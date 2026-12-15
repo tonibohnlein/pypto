@@ -245,8 +245,17 @@ def test_nested_co_live_slots_preserve_downstream_refusal():
         type=ir.FunctionType.InCore,
         ir_stage=ir.FunctionIRStage.Buffer,
     )
+    generator = codegen.PTOCodegen()
+    invalid = ir.Program([function], "NestedSlots", SPAN)
+    valid = _slot_program(integer(2), slots=3)
+    expected = codegen.PTOCodegen().generate(valid, emit_tile_addr=True, emit_source_loc=False)
+    assert generator.generate(valid, emit_tile_addr=True, emit_source_loc=False) == expected
     with pytest.raises(ValueError, match="distinct co-live loop slots"):
-        codegen.PTOCodegen().generate(ir.Program([function], "NestedSlots", SPAN), emit_tile_addr=True)
+        generator.generate(invalid, emit_tile_addr=True, emit_source_loc=False)
+    # Reuse the generator after Buffer preflight fails with a different ring.
+    assert generator.generate(valid, emit_tile_addr=True, emit_source_loc=False) == expected
+    assert expected.count("pto.multi_tile_get") == 1
+    assert "count=3" in expected
 
 
 def test_native_slot_stride_padding_is_not_silently_changed():

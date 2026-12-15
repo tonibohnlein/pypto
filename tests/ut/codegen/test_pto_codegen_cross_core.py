@@ -653,7 +653,8 @@ def test_delegated_peer_unit_uses_shared_workspace_and_reuse_fence(tmp_path, aut
     ):
         ir.compile(program, **cfg.compile_kwargs())
     if enable_buffer:
-        assert all(lowered[0].get_function(name).ir_stage == ir.FunctionIRStage.Buffer for name in ("cube", "vector"))
+        for name in ("cube", "vector"):
+            assert lowered[0].get_function(name).ir_stage == ir.FunctionIRStage.Buffer
     else:
         assert not lowered  # The pipeline omits LowerTileToBuffer entirely.
     manifest = json.loads((tmp_path / "ptoas" / "paired.sync.json").read_text())
@@ -719,6 +720,43 @@ return pl.store(total, [0, 0], out)
         assert f"pto.make_tensor_view {root[1]}" not in body
     manifest = json.loads((tmp_path / "ptoas" / "paired.sync.json").read_text())
     assert manifest["ptoas_insert_sync"] and {domain["owned"] for domain in manifest["domains"]} == {False}
+
+    full = lowered[0]
+    groups, _ = _build_group_mapping(full)
+    paired = ir.Program(groups["paired"], "PairedReplay", full.span)
+    context = codegen.GMPipeLayoutEvidence(full).bind_root(full["paired"])
+
+    # Spell an ordinary loaded tensor like the hidden workspace. Only the
+    # original managed pair may consume the raw pointer and pipe offsets.
+    span = ir.Span.unknown()
+    source = ir.Var("__gm_pipe_buffer", ir.TensorType([16, 32], ir.DataType.FP32), span)
+    descriptor = ir.BufferType([16, 32], ir.DataType.FP32, ir.MemorySpace.Vec)
+    tile = ir.Var("tile", descriptor, span)
+
+    def window(*values):
+        return ir.MakeTuple([ir.ConstInt(value, ir.DataType.INDEX, span) for value in values], span)
+
+    allocation = ir.Call(ir.get_op("buffer.alloc"), [window()], descriptor, span)
+    load = ir.Call(
+        ir.get_op("buffer.load"), [source, window(0, 0), window(16, 32), tile], ir.VoidType(), span
+    )
+    body = ir.SeqStmts([ir.AssignStmt(tile, allocation, span), ir.EvalStmt(load, span)], span)
+    vector = ir.Function(
+        "vector", [source], [], body, span, ir.FunctionType.AIV, ir_stage=ir.FunctionIRStage.Buffer
+    )
+    ordinary = ir.Program([vector], "Ordinary", span)
+
+    generator = codegen.PTOCodegen()
+    for module, workspace in [(paired, context), (ordinary, None), (paired, context)]:
+        options = {"emit_tile_addr": True, "emit_source_loc": False, "workspace": workspace}
+        replay = generator.generate(module, **options)
+        assert replay == codegen.PTOCodegen().generate(module, **options)
+        if workspace is None:
+            assert "pto.make_tensor_view %arg0," in replay
+            assert "gm_slot_buffer =" not in replay
+        else:
+            assert replay.count("pto.addptr") == 2
+            assert replay.count("gm_slot_buffer =") == 4
 
     class CorruptBorrow(ir.IRMutator):
         def __init__(self, mode):

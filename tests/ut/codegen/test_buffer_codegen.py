@@ -94,10 +94,13 @@ def test_authored_pipeline_flags_use_codegen_targets_event_bank(
 
     assert backend.get_backend_type() == ascend_backend
     selected = codegen.PTOCodegen()
+    accepted = program(7)
+    expected = codegen.PTOCodegen().generate(accepted)
     backend.reset_for_testing()
     backend.set_backend_type(process_default)
     # ID7 is reserved for automatic V -> S allocation and legal for authored flags.
-    valid = selected.generate(program(7))
+    valid = selected.generate(accepted)
+    assert valid == expected
     suffix = "_dyn" if dynamic else '["PIPE_V", "PIPE_S", "EVENT_ID7"]'
     assert f"pto.set_flag{suffix}" in valid
     assert f"pto.wait_flag{suffix}" in valid
@@ -107,6 +110,7 @@ def test_authored_pipeline_flags_use_codegen_targets_event_bank(
             ValueError, match=f"event_id {invalid} .*pipeline event bank for target '{target}'"
         ):
             selected.generate(program(invalid))
+    assert selected.generate(accepted) == expected
     assert backend.get_backend_type() == process_default
 
 
