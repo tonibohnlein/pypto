@@ -37,6 +37,6 @@ reuse and native correctness are separate obligations. Closing notifications doe
 not prove that the final asynchronous payload completed before return. No general
 native entry/return guarantee or device performance claim follows from host tests.
 
-See [architecture contracts](33-sync-architecture-contracts.md) for ownership and
+See [single-core AutoSync architecture](53-local-autosync-architecture.md) for ownership and
 [the historical physical checkpoint](https://github.com/tonibohnlein/pypto/blob/365b803a45072f1c00e8eca5da9942bd9828685f/docs/en/dev/ir/15-physical-demand-realization.md)
 for the original derivation and pinned experiments.

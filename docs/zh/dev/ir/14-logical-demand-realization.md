@@ -11,6 +11,6 @@ join 合并要求，completed token 表示已建立的空前缀。它不等于�
 编译器生成的非法 IR 仍是编译器错误。
 
 [生产 pass](../passes/60-realize_sync.md) 说明选择与所有权，
-[架构契约](33-sync-architecture-contracts.md) 说明阶段边界。
+[单核 AutoSync 架构](53-local-autosync-architecture.md) 说明阶段边界。
 早期有限诊断构造及历史验证保存在[归档检查点](https://github.com/tonibohnlein/pypto/blob/365b803a45072f1c00e8eca5da9942bd9828685f/docs/en/dev/ir/14-logical-demand-realization.md)，
 不代表当前生产覆盖范围的完整契约。

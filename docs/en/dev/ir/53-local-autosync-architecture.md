@@ -2,7 +2,7 @@
 
 AutoSync orders asynchronous operations that reuse physical storage on one A2/A3 core. A store can still be reading a tile when a later load starts overwriting it, even if the two tiles have different SSA names. AutoSync works after final placement so it can see that overlap. For each feasible execution it preserves which payloads run, their order and the programmer-authored communication. The emitted loops and guards may change.
 
-This page defines the design baseline for the branch. **Implemented** describes the current compiler. The compact and conservative analyzers implement three shared region queries: first conflicting issues, guaranteed completion at a cut, and outstanding accesses at exit. **Proposed** describes their extension to the remaining planning routes and the subsequent shared resource-plan boundary. The earlier architecture and coverage plans are historical checkpoints. [Regional architecture](39-regional-sync-architecture.md) · [Integration plan](41-general-autosync-architecture-plan.md) · [Revision plan](54-local-autosync-revision-plan.md)
+This page defines the design baseline for the branch. **Implemented** describes the current compiler. The compact and conservative analyzers implement three shared region queries: first conflicting issues, guaranteed completion at a cut, and outstanding accesses at exit. **Proposed** describes their extension to the remaining planning routes and the subsequent shared resource-plan boundary.
 
 ## Who supplies each fact
 
@@ -234,7 +234,7 @@ supports last-reader selection and incoming identity across a nested loop. Its
 qualification and consuming-event replay are separate from general regional
 composition.
 
-**Proposed common contract.** A result identifies its physical storage partition, original occurrence coordinates, admitted execution context and the order that a query describes (required payload order, selected logical order or emitted command order). A selector can return an occurrence, prove its absence or report missing evidence. Reachability between present endpoints is a separate question. Reuse the exact selectors and the conservative summaries through this interface. Return an unmet obligation when a structurally applicable route lacks a requested proof. [Regional query contracts](39-regional-sync-architecture.md)
+**Proposed common contract.** A result identifies its physical storage partition, original occurrence coordinates, admitted execution context and the order that a query describes (required payload order, selected logical order or emitted command order). A selector can return an occurrence, prove its absence or report missing evidence. Reachability between present endpoints is a separate question. Reuse the exact selectors and the conservative summaries through this interface. Return an unmet obligation when a structurally applicable route lacks a requested proof.
 
 **When an entry wrapper is legal.** The retained visit must have closed logical event matching, a legal entry cut with ready guard values, and protection for supplied non-storage prerequisites. Physical import must also establish event ownership and consumption before reuse. For example, a SET in one iteration consumed by a WAIT in the next can allow retaining the whole loop while ruling out wrapping each iteration. If the chosen boundary fails these conditions, try an enclosing qualified boundary or report the unmet obligation.
 
@@ -260,7 +260,7 @@ cut can select a different script per activation. Both use the same literal
 flag and barrier emitter. The finite-Vec binder checks the emitted scripts
 against its verified per-visit tables. Mixed endpoints also check that
 reattaching authored synchronization preserves entry and exit positions and
-respects the native event reservations. [Placement contract and supported binders](56-local-autosync-region-composition-plan.md#gate-5-implementation-and-host-acceptance)
+respects the native event reservations.
 
 Finite literal loops can prime and drain a loop-carried flag when its only
 in-loop guards suppress the first wait and the last publication. The trial

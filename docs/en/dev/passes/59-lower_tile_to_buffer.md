@@ -1095,5 +1095,5 @@ are divisible by sixteen and satisfy native stride/offset fields, and actual
 valid rows agree under a positive guard. Existing rounding, saturation and
 source/destination disjointness rules are unchanged. A2/A3 source qualification
 is separate from native/device execution. See the
-[runtime-axis qualification](../ir/41-general-autosync-runtime-axis.md) and its
+[single-core AutoSync architecture](../ir/53-local-autosync-architecture.md) and its
 receipt for bounds, independent checks and remaining mixed-valid-domain refusals.

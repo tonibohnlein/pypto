@@ -19,7 +19,7 @@ readiness or resource evidence cause a transactional refusal.
 The opt-in production route delegates an unsupported whole function unchanged
 to PTOAS; compiler-generated invalid IR remains a compiler error. See
 [RealizeSync](../passes/60-realize_sync.md) for selection and ownership, and
-[architecture contracts](33-sync-architecture-contracts.md) for stage boundaries.
+[single-core AutoSync architecture](53-local-autosync-architecture.md) for stage boundaries.
 
 The earlier finite diagnostic construction, its restrictions and historical
 qualification results remain in the [archived checkpoint](https://github.com/tonibohnlein/pypto/blob/365b803a45072f1c00e8eca5da9942bd9828685f/docs/en/dev/ir/14-logical-demand-realization.md).

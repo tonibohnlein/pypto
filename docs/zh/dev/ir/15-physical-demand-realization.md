@@ -20,5 +20,5 @@
 
 通知入口状态、匹配闭合、返回时载荷完成、物理复用和原生正确性是不同义务。
 闭合通知不证明最终异步载荷已在返回前完成。主机验证不能给出一般原生入口/返回保证或设备加速
-结论。[架构契约](33-sync-architecture-contracts.md) 记录所有权；
+结论。[单核 AutoSync 架构](53-local-autosync-architecture.md) 记录所有权；
 [历史物理检查点](https://github.com/tonibohnlein/pypto/blob/365b803a45072f1c00e8eca5da9942bd9828685f/docs/en/dev/ir/15-physical-demand-realization.md) 保留原推导和固定版本实验。
