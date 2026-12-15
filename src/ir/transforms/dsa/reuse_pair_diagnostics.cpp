@@ -22,7 +22,6 @@
 #include <utility>
 #include <vector>
 
-#include "caller_gm_disjointness.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/expr.h"
@@ -36,18 +35,20 @@
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
 #include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
 #include "pypto/ir/type.h"
-#include "reuse_access_analysis.h"
-#include "reuse_access_contracts.h"
-#include "reuse_access_facts.h"
-#include "reuse_accumulator.h"
-#include "reuse_directional.h"
-#include "reuse_execution_order.h"
-#include "reuse_execution_paths.h"
-#include "reuse_frontier.h"
-#include "reuse_handoff.h"
-#include "reuse_index_dependency.h"
-#include "reuse_recognition.h"
-#include "reuse_witness.h"
+#include "src/ir/transforms/dsa/caller_gm_disjointness.h"
+#include "src/ir/transforms/dsa/reuse_access_analysis.h"
+#include "src/ir/transforms/dsa/reuse_access_contracts.h"
+#include "src/ir/transforms/dsa/reuse_access_facts.h"
+#include "src/ir/transforms/dsa/reuse_accumulator.h"
+#include "src/ir/transforms/dsa/reuse_directional.h"
+#include "src/ir/transforms/dsa/reuse_execution_order.h"
+#include "src/ir/transforms/dsa/reuse_execution_paths.h"
+#include "src/ir/transforms/dsa/reuse_footprint.h"
+#include "src/ir/transforms/dsa/reuse_frontier.h"
+#include "src/ir/transforms/dsa/reuse_handoff.h"
+#include "src/ir/transforms/dsa/reuse_index_dependency.h"
+#include "src/ir/transforms/dsa/reuse_recognition.h"
+#include "src/ir/transforms/dsa/reuse_witness.h"
 
 namespace pypto::ir::dsa_adapter {
 
@@ -73,6 +74,11 @@ struct PairRecorder {
       output.accesses.push_back(batch.accesses[index]);
       inventory.operations.push_back(batch.operations[index]);
     }
+  }
+
+  bool IsAlternatingGatherResult(size_t record) const {
+    return record != kNoAccessRecord &&
+           inventory.operations.at(local.at(record)).proof == OperandProof::AlternatingGatherResult;
   }
 
   std::unordered_map<size_t, size_t> local;
@@ -205,12 +211,8 @@ std::vector<DirectionalAccess> DirectionalAccessesForExplanation(size_t interval
                                                                  const PairRecorder& recorder) {
   auto accesses = analysis.DirectionalAccesses(interval);
   for (auto& access : accesses) {
-    if (access.endpoint.record == kNoAccessRecord || access.endpoint.access_kind != AccessKind::Write) {
-      continue;
-    }
-    const auto& footprint =
-        recorder.explanation.accesses[recorder.local.at(access.endpoint.record)].physical_footprint;
-    if (footprint && footprint->reason == "proved_alternating_gather_result") {
+    if (access.endpoint.access_kind == AccessKind::Write &&
+        recorder.IsAlternatingGatherResult(access.endpoint.record)) {
       // The proof requires a fresh output distinct from the source allocation.
       access.bytes = ByteSpan{0, plan.intervals[interval].size};
       access.pure_write = true;
@@ -336,19 +338,13 @@ ReuseDirectionExplanation ExplainDirectionalProof(size_t old_interval, size_t ne
         // the reused old root, and its already-defined input must be stable.
         // Identical scope and no unresolved fence keep both endpoints on the
         // same visit; later consumers of the gathered value are unaffected.
-        const auto& records = recorder.explanation.accesses;
-        const auto& result_footprint =
-            next.endpoint.record != kNoAccessRecord
-                ? records[recorder.local.at(next.endpoint.record)].physical_footprint
-                : std::optional<ReusePhysicalFootprint>{};
         const bool shadow = !carried && IsOp(old_call, "tile.store") && old.pipe == PipeType::MTE3 &&
                             old.endpoint.access_kind == AccessKind::Read && old.endpoint.operand_index == 0 &&
                             IsOp(writer, "tile.gather_mask") && next.pipe == PipeType::V &&
                             next.endpoint.access_kind == AccessKind::Write &&
-                            next.endpoint.operand_position == OperandPosition::Result && result_footprint &&
-                            result_footprint->reason == "proved_alternating_gather_result" &&
-                            source_interval && *source_interval != old_interval &&
-                            *source_interval != new_interval &&
+                            next.endpoint.operand_position == OperandPosition::Result &&
+                            recorder.IsAlternatingGatherResult(next.endpoint.record) && source_interval &&
+                            *source_interval != old_interval && *source_interval != new_interval &&
                             old.endpoint.branch_path == next.endpoint.branch_path &&
                             old.endpoint.loop_stack == next.endpoint.loop_stack && !analysis.HasEarlyExit() &&
                             !analysis.HasUnmodelledSync() &&

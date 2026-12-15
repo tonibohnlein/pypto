@@ -9,13 +9,12 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
-#include "reuse_access_analysis.h"
+#include "src/ir/transforms/dsa/reuse_access_analysis.h"
 
 #include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <map>
 #include <optional>
 #include <string_view>
@@ -47,11 +46,11 @@
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
-#include "reuse_access_contracts.h"
-#include "reuse_access_facts.h"
-#include "reuse_control_flow.h"
-#include "reuse_execution_order.h"
-#include "reuse_footprint.h"
+#include "src/ir/transforms/dsa/reuse_access_contracts.h"
+#include "src/ir/transforms/dsa/reuse_access_facts.h"
+#include "src/ir/transforms/dsa/reuse_control_flow.h"
+#include "src/ir/transforms/dsa/reuse_execution_order.h"
+#include "src/ir/transforms/dsa/reuse_footprint.h"
 
 namespace pypto::ir::dsa_adapter::reuse_access {
 
@@ -65,20 +64,6 @@ std::optional<uint64_t> GetTripCount(const ForStmtPtr& loop) {
   const auto step = transform_utils::EvalConstInt(loop->step_);
   if (!start || !stop || !step || *step == 0) return std::nullopt;
   return transform_utils::ComputeUnsignedTripCount(*start, *stop, *step);
-}
-
-// Equal nonempty bounds prove the read set. Coalesce adjacent rows only,
-// so a gap can never count as a read or retire an earlier access.
-std::optional<ReuseByteRows> ExactRows(const std::optional<ReusePhysicalFootprint>& footprint) {
-  if (!footprint || !footprint->must || !footprint->may) return std::nullopt;
-  const auto& rows = *footprint->must;
-  const auto& upper = *footprint->may;
-  if (!rows.rows || !rows.width || rows.offset != upper.offset || rows.rows != upper.rows ||
-      rows.pitch != upper.pitch || rows.width != upper.width) {
-    return std::nullopt;
-  }
-  if (rows.width == rows.pitch) return ReuseByteRows{rows.offset, 1, 0, rows.rows * rows.width};
-  return rows;
 }
 
 class TupleResultCollector : public IRVisitor {
@@ -98,24 +83,6 @@ class TupleResultCollector : public IRVisitor {
  private:
   TupleResultElements elements_;
 };
-
-std::optional<ByteSpan> ExactContiguousSpan(const ReuseByteRows& rows) {
-  if (rows.rows != 1 || rows.width == 0 || rows.width > std::numeric_limits<uint64_t>::max() - rows.offset) {
-    return std::nullopt;
-  }
-  return ByteSpan{rows.offset, rows.offset + rows.width};
-}
-
-std::optional<ByteSpan> ExactContiguousSpan(const std::optional<ReusePhysicalFootprint>& footprint) {
-  if (!footprint || !footprint->must || !footprint->may) return std::nullopt;
-  const auto& lower = *footprint->must;
-  const auto& upper = *footprint->may;
-  if (lower.rows != upper.rows || lower.offset != upper.offset || lower.width != upper.width ||
-      lower.pitch != upper.pitch) {
-    return std::nullopt;
-  }
-  return ExactContiguousSpan(lower);
-}
 
 bool UsesAccumulatorPolicy(const FunctionPtr& function, const AllocationPlan& plan,
                            const backend::Backend& backend) {
@@ -376,7 +343,7 @@ class AccessAnalysis::Builder final : public IRVisitor {
           accesses.push_back({endpoint, pipe, ByteSpan{start, start + store_rows->width}});
         }
         return;
-      } else if (fact.ordinary_dma) {
+      } else if (fact.directional_dma) {
         bytes = fact.directional_bytes;
       } else if (const auto lane = facts_.footprints_.ScalarLane(call, operand)) {
         if (IsOp(call, "tile.write") && endpoint.access_kind == AccessKind::Read) {
@@ -522,12 +489,13 @@ class AccessAnalysis::Builder final : public IRVisitor {
     fact.exact = operand.index == 0 && !write && fact.store.proved();
     // Whole-root evidence and directional windows have different contracts:
     // a pitched physical footprint must not become one contiguous span.
-    if (!fact.exact && fact.supported &&
-        (IsOp(call, "tile.load") || IsOp(call, "tile.store") || IsOp(call, "tile.full"))) {
-      facts_.footprints_.Views();
-      fact.exact = facts_.footprints_.HasExactVectorFootprint(call, operand.value, fact.site.phase, pipe,
-                                                              operand.interval,
-                                                              /*allow_bf16=*/true);
+    if (!fact.metadata && (IsOp(call, "tile.load") || IsOp(call, "tile.store") || IsOp(call, "tile.full"))) {
+      const auto tile = As<TileType>(operand.value->GetType());
+      fact.native = facts_.footprints_.QualifyAccess(call, tile, fact.site, pipe);
+      if (!fact.exact && fact.supported) {
+        fact.exact = facts_.footprints_.HasExactVectorFootprint(fact.native, operand.value, operand.interval,
+                                                                /*allow_bf16=*/true);
+      }
     }
     if (!fact.exact && fact.supported) {
       fact.exact =
@@ -545,8 +513,8 @@ class AccessAnalysis::Builder final : public IRVisitor {
       const auto tile = As<TileType>(operand.value->GetType());
       const auto reference = GetDefinedMemRef(tile);
       if (reference->slot_count_ == 1 && !reference->slot_index_ && !buffer_ir_selected_ &&
-          IsExactOrdinaryDma(call, tile, fact.site.phase, pipe)) {
-        fact.ordinary_dma = true;
+          fact.native.ordinary_dma) {
+        fact.directional_dma = true;
         fact.directional_bytes = facts_.footprints_.ContiguousSlice(operand.value, operand.interval);
       }
     }
@@ -578,7 +546,7 @@ class AccessAnalysis::Builder final : public IRVisitor {
       const auto mode = GetAccumulatorMode(call, operand.position, operand.index, true);
       if (mode) {
         if (const auto rows = facts_.footprints_.MadWriteBytes(operand, call, result)) {
-          if (const auto bytes = ExactContiguousSpan(*rows)) {
+          if (const auto bytes = rows->SingleSpan(interval.size)) {
             root.first_mad.emplace(AccumulatorAccess{call, result, endpoint, *bytes, *mode});
           }
         }
@@ -591,8 +559,9 @@ class AccessAnalysis::Builder final : public IRVisitor {
     auto fix = endpoint;
     fix.memory_space = MemorySpace::Acc;
     const auto footprint = facts_.footprints_.DescribePhysicalFootprint(
-        operand, fix, call, As<TileType>(operand.value->GetType()), pipe, false);
-    if (const auto bytes = ExactContiguousSpan(footprint)) {
+        operand, fix, call, As<TileType>(operand.value->GetType()), pipe, fact);
+    const auto rows = footprint ? footprint->bounds.ExactRows(interval.size) : std::nullopt;
+    if (const auto bytes = rows ? rows->SingleSpan(interval.size) : std::nullopt) {
       root.terminal_fix.emplace(AccumulatorAccess{call, result, std::move(fix), *bytes});
     }
   }
@@ -620,12 +589,13 @@ class AccessAnalysis::Builder final : public IRVisitor {
     const auto& store_access = fact.store;
     const auto tile = As<TileType>(operand.value->GetType());
     endpoint.memory_space = plan_.intervals[fact.interval].memory_space;
-    std::optional<ReusePhysicalFootprint> footprint;
-    const bool needs_rows = fact.ordinary_dma && !fact.directional_bytes && !write;
+    std::optional<OperandFootprint> footprint;
+    const bool needs_rows = fact.directional_dma && !fact.directional_bytes && !write;
     if (!metadata && !descriptor && (record_access || needs_rows)) {
-      footprint = facts_.footprints_.DescribePhysicalFootprint(operand, endpoint, call, tile, pipe, exact);
+      footprint = facts_.footprints_.DescribePhysicalFootprint(operand, endpoint, call, tile, pipe, fact);
     }
-    const auto store_rows = needs_rows ? ExactRows(footprint) : std::nullopt;
+    const auto rows = needs_rows && footprint ? footprint->bounds.ExactRows(allocation_bytes) : std::nullopt;
+    const auto store_rows = rows ? rows->CoalesceAdjacent(allocation_bytes) : std::nullopt;
     if (!record_access) {
       RecordDirectional(operand, std::move(endpoint), call, pipe, fact, metadata || descriptor, store_rows);
       return kNoAccessRecord;
@@ -684,10 +654,10 @@ class AccessAnalysis::Builder final : public IRVisitor {
     }
     RecordDirectional(operand, endpoint, call, pipe, fact, metadata || descriptor, store_rows);
     if (!metadata && !descriptor) {
-      record.physical_footprint = std::move(footprint);
+      // Additional recorder proofs never feed production directional accesses.
       if (const auto special =
               facts_.footprints_.DescribeSpecialOperandFootprint(call, operand, result, pipe)) {
-        record.physical_footprint = special;
+        footprint = special;
       }
       if (supported &&
           facts_.footprints_.HasDenseAbsFootprint(call, operand, result, endpoint.access_kind, pipe)) {
@@ -696,13 +666,12 @@ class AccessAnalysis::Builder final : public IRVisitor {
         if (shape && pitch) {
           const ReuseByteRows bytes{0, static_cast<uint64_t>((*shape)[0]), static_cast<uint64_t>(*pitch),
                                     static_cast<uint64_t>(*pitch)};
-          record.physical_footprint = ReusePhysicalFootprint{bytes, bytes, bytes, "proved_dense_abs"};
+          footprint = OperandFootprint{{bytes, bytes, bytes}, "proved_dense_abs"};
         }
       }
       if (write && accumulator_mode && pipe == PipeType::M) {
         if (const auto bytes = facts_.footprints_.MadWriteBytes(operand, call, result)) {
-          record.physical_footprint =
-              ReusePhysicalFootprint{std::nullopt, bytes, bytes, "proved_boxed_mad_write"};
+          footprint = OperandFootprint{{std::nullopt, bytes, bytes}, "proved_boxed_mad_write"};
           if (*accumulator_mode == AccumulatorMode::Initialize && bytes->width == allocation_bytes) {
             record.first_write_coverage = "proved";
           }
@@ -717,7 +686,7 @@ class AccessAnalysis::Builder final : public IRVisitor {
           // other lanes of the result without a physical read at this op.
           const auto bytes =
               write ? ReuseByteRows{lane->begin, 1, 0, lane->end - lane->begin} : ReuseByteRows{};
-          record.physical_footprint = ReusePhysicalFootprint{bytes, bytes, bytes, "proved_scalar_lane"};
+          footprint = OperandFootprint{{bytes, bytes, bytes}, "proved_scalar_lane"};
         }
       }
     }
@@ -744,7 +713,9 @@ class AccessAnalysis::Builder final : public IRVisitor {
       record.branches.emplace_back(branch.id, branch.alternative);
     }
     record.loops = endpoint.loop_stack;
-    recorder_->operations.push_back({call, result, std::move(endpoint), accumulator_mode});
+    if (footprint) record.physical_footprint = footprint->Describe();
+    recorder_->operations.push_back({call, result, std::move(endpoint), accumulator_mode,
+                                     footprint ? footprint->proof : OperandProof::None});
     recorder_->accesses.push_back(std::move(record));
     return record_index;
   }
@@ -1202,9 +1173,10 @@ bool AccessAnalysis::IsExactOperandRoleEndpoint(const AccessEndpoint& access, si
       access.access_kind == AccessKind::Read && IsOp(call, "tile.store") && !call->args_.empty()
           ? AsVarLike(call->args_[0])
           : result;
-  return footprints_.FindInterval(value) == interval &&
-         footprints_.HasExactVectorFootprint(call, value, access.access_kind, backend_.TryInferPipe(call),
-                                             interval);
+  if (footprints_.FindInterval(value) != interval) return false;
+  const auto rule = footprints_.QualifyAccess(call, As<TileType>(value->GetType()), access.GetSite(),
+                                              backend_.TryInferPipe(call));
+  return footprints_.HasExactVectorFootprint(rule, value, interval);
 }
 
 bool AccessAnalysis::IsProvedWholeLoad(const AccessEndpoint& access, uint64_t bytes) const {
@@ -1212,10 +1184,11 @@ bool AccessAnalysis::IsProvedWholeLoad(const AccessEndpoint& access, uint64_t by
     return false;
   }
   const auto [call, result] = GetStatementCall(access.statement);
-  return result && call && IsOp(call, "tile.load") &&
-         IsExactOrdinaryDma(call, As<TileType>(result->GetType()), AccessKind::Write,
-                            backend_.TryInferPipe(call)) &&
-         IsWholeDenseVecView(result, bytes, footprints_.Views()) && footprints_.HasBlockAlignedRows(result);
+  if (!result || !IsOp(call, "tile.load")) return false;
+  const auto rule = footprints_.QualifyAccess(call, As<TileType>(result->GetType()), access.GetSite(),
+                                              backend_.TryInferPipe(call));
+  return rule.ordinary_dma && IsWholeDenseVecView(result, bytes, footprints_.Views()) &&
+         footprints_.HasBlockAlignedRows(result);
 }
 
 const char* AccessAnalysis::SharedGmBlocker(const AccessEndpoint& store, const AccessEndpoint& load) const {

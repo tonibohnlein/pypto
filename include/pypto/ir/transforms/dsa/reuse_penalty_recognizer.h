@@ -25,6 +25,7 @@
 #include "pypto/ir/span.h"
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
 #include "pypto/ir/transforms/dsa/dsa_reuse_penalty_solver.h"
+#include "pypto/ir/transforms/utils/physical_access.h"
 
 namespace pypto {
 namespace backend {
@@ -157,14 +158,7 @@ enum class ReuseEnumeration : uint8_t {
     const FunctionPtr& func, const AllocationPlan& allocation_plan, const backend::Backend& backend,
     ReuseEnumeration enumeration = ReuseEnumeration::IndexedSweep, const ProgramPtr& program = nullptr);
 
-/// `rows` half-open ranges starting at `offset + row * pitch`, each of `width`
-/// bytes. The empty set has no rows. Offsets are relative to the allocation base.
-struct ReuseByteRows {
-  uint64_t offset = 0;
-  uint64_t rows = 0;
-  uint64_t pitch = 0;
-  uint64_t width = 0;
-};
+using ReuseByteRows = physical::ByteRows;
 
 /// Diagnostic bounds hold when the operand executes. Missing bounds are unknown.
 /// For a store they describe reads, and for a fill or a supported accumulator MAD they describe writes.

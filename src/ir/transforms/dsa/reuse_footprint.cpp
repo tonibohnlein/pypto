@@ -9,7 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
-#include "reuse_footprint.h"
+#include "src/ir/transforms/dsa/reuse_footprint.h"
 
 #include <algorithm>
 #include <any>
@@ -25,9 +25,11 @@
 #include <vector>
 
 #include "pypto/backend/ascend/ascend_target_spec.h"
+#include "pypto/backend/ascend/ascend_tile_access.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/core/dtype.h"
 #include "pypto/ir/expr.h"
+#include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/op_registry.h"
@@ -40,12 +42,18 @@
 #include "pypto/ir/transforms/utils/buffer_view_analysis.h"
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
+#include "pypto/ir/transforms/utils/physical_access.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
-#include "reuse_access_contracts.h"
-#include "reuse_access_facts.h"
+#include "src/ir/transforms/dsa/reuse_access_contracts.h"
+#include "src/ir/transforms/dsa/reuse_access_facts.h"
 
 namespace pypto::ir::dsa_adapter::reuse_access {
+
+using backend::IsOrdinaryNdTensor;
+using backend::IsOrdinaryStoreControl;
+using backend::MatchesFlattenedNdShape;
+using backend::TileRowSupport;
 
 namespace {
 bool SameWindow(const std::vector<ExprPtr>& extents, const ExprPtr& tuple) {
@@ -190,108 +198,8 @@ bool IsOrdinaryVecFootprintLayout(const TileTypePtr& tile) {
   return !view.start_offset || ConstantValue(view.start_offset) == 0;
 }
 
-bool IsA2A3VecStoreDtype(DataType dtype) {
-  return dtype == DataType::FP16 || dtype == DataType::BF16 || dtype == DataType::FP32 ||
-         dtype == DataType::INT8 || dtype == DataType::UINT8 || dtype == DataType::INT16 ||
-         dtype == DataType::UINT16 || dtype == DataType::INT32 || dtype == DataType::UINT32 ||
-         dtype == DataType::INT64 || dtype == DataType::UINT64;
-}
-
-}  // namespace
-
-bool IsOrdinaryNdTensor(const TensorTypePtr& tensor) {
-  if (!tensor) return false;
-  // Materialized ND strides can have a symbolic leading extent, but every
-  // stride must still equal the row-major product of its trailing dimensions.
-  if (!tensor->tensor_view_) return true;
-  const auto& view = *tensor->tensor_view_;
-  if (view.layout != TensorLayout::ND || view.pad != PadValue::null ||
-      (!view.valid_shape.empty() && !AreExprVectorsEqual(view.valid_shape, tensor->shape_))) {
-    return false;
-  }
-  if (view.stride.empty()) return true;
-  if (view.stride.size() != tensor->shape_.size()) return false;
-  int64_t expected_stride = 1;
-  for (size_t axis = view.stride.size(); axis-- > 0;) {
-    if (ConstantValue(view.stride[axis]) != expected_stride) return false;
-    if (axis == 0) break;
-    const auto extent = ConstantValue(tensor->shape_[axis]);
-    if (!extent || *extent <= 0 || expected_stride > std::numeric_limits<int64_t>::max() / *extent) {
-      return false;
-    }
-    expected_stride *= *extent;
-  }
-  return true;
-}
-
-namespace {
 bool IsByteAddressableUnpacked(DataType dtype) {
   return dtype.GetBit() >= 8 && dtype.GetBit() % 8 == 0 && !dtype.IsPackedFp4();
-}
-
-bool IsOrdinaryStoreControl(const CallPtr& call) {
-  return !GetFixpipeScaleOperand(call) && !GetFixpipeScalarOperand(call) &&
-         !GetOptionalDoubleKwarg(call->kwargs_, "pre_quant") && !call->GetKwarg<bool>("pre_relu", false) &&
-         GetIntKwarg(call->kwargs_, "st_phase", 0) == 0;
-}
-
-}  // namespace
-
-bool MatchesFlattenedNdShape(const std::vector<ExprPtr>& extents, const std::vector<ExprPtr>& tile_shape) {
-  if (extents.size() < 2 || tile_shape.size() != 2 || !AreExprsEqual(extents.back(), tile_shape.back())) {
-    return false;
-  }
-  int64_t rows = 1;
-  for (size_t axis = 0; axis + 1 < extents.size(); ++axis) {
-    const auto size = ConstantValue(extents[axis]);
-    if (!size || *size <= 0 || rows > std::numeric_limits<int64_t>::max() / *size) return false;
-    rows *= *size;
-  }
-  return ConstantValue(tile_shape.front()) == rows;
-}
-
-bool IsExactOrdinaryDma(const CallPtr& call, const TileTypePtr& tile, AccessKind kind,
-                        std::optional<PipeType> pipe) {
-  if (!tile || !call || call->args_.size() < 3 || call->args_.size() > 4) return false;
-  const auto offsets = As<MakeTuple>(call->args_[1]);
-  if (!offsets) return false;
-  if (kind == AccessKind::Write && pipe == PipeType::MTE2 && IsOp(call, "tile.load")) {
-    const auto gm = AsTensorTypeLike(call->args_[0]->GetType());
-    const auto shape = As<MakeTuple>(call->args_[2]);
-    const auto valid = call->args_.size() == 4 ? As<MakeTuple>(call->args_[3]) : shape;
-    return IsOrdinaryNdTensor(gm) && gm->dtype_ == tile->dtype_ &&
-           offsets->elements_.size() == gm->shape_.size() && shape &&
-           shape->elements_.size() == gm->shape_.size() && valid &&
-           AreExprVectorsEqual(valid->elements_, shape->elements_) &&
-           MatchesFlattenedNdShape(shape->elements_, tile->shape_);
-  }
-  if (kind == AccessKind::Read && pipe == PipeType::MTE3 && IsOp(call, "tile.store") &&
-      call->args_.size() == 3) {
-    const auto gm = AsTensorTypeLike(call->args_[2]->GetType());
-    return IsOrdinaryNdTensor(gm) && gm->dtype_ == tile->dtype_ && gm->shape_.size() == 2 &&
-           offsets->elements_.size() == 2 && IsOrdinaryStoreControl(call) &&
-           GetIntKwarg(call->kwargs_, "atomic", 0) == 0;
-  }
-  return false;
-}
-
-namespace {
-bool IsExactVectorFill(const CallPtr& call, const TileTypePtr& tile, AccessKind kind,
-                       std::optional<PipeType> pipe, bool allow_bf16 = false) {
-  if (!tile || kind != AccessKind::Write || pipe != PipeType::V || !IsOp(call, "tile.full") ||
-      call->args_.size() != 2) {
-    return false;
-  }
-  // A2/A3 TEXPANDS writes the complete valid rectangle of these native
-  // types. The caller still has to establish that it fills the allocation.
-  if (tile->dtype_ != DataType::FP16 && tile->dtype_ != DataType::FP32 && tile->dtype_ != DataType::INT16 &&
-      tile->dtype_ != DataType::INT32 && !(allow_bf16 && tile->dtype_ == DataType::BF16)) {
-    return false;
-  }
-  const auto shape = As<MakeTuple>(call->args_[0]);
-  return shape && AreExprVectorsEqual(shape->elements_, tile->shape_) &&
-         (As<ConstInt>(call->args_[1]) || As<ConstFloat>(call->args_[1])) &&
-         call->GetKwarg<DataType>("dtype", DataType{}) == tile->dtype_;
 }
 
 bool IsDenseScalarElementwise(const CallPtr& call) {
@@ -506,14 +414,11 @@ const char* FootprintAnalysis::CheckStorePartition(const CallPtr& call, const Ti
 }
 
 const char* FootprintAnalysis::DescribeStoreFootprint(const Operand& operand, const CallPtr& call,
-                                                      const TileTypePtr& tile, std::optional<PipeType> pipe,
-                                                      ReusePhysicalFootprint& result) const {
-  if (call->args_.size() != 3 || pipe != PipeType::MTE3 || !IsOrdinaryStoreControl(call) ||
-      GetIntKwarg(call->kwargs_, "atomic", 0) != 0) {
-    return "unsupported_store_signature";
-  }
+                                                      const TileTypePtr& tile, TileRowSupport support,
+                                                      physical::AccessBounds& result) const {
+  if (support == TileRowSupport::UnsupportedSignature) return "unsupported_store_signature";
   if (!IsOrdinaryVecFootprintLayout(tile)) return "unsupported_tile_layout";
-  if (!IsA2A3VecStoreDtype(tile->dtype_)) return "unsupported_store_dtype";
+  if (support == TileRowSupport::UnsupportedDtype) return "unsupported_store_dtype";
   const auto valid_shape = tile_view_semantics::GetEffectiveTileView(*tile).valid_shape;
   // The Tile emitter elides this ordinary store before creating its partition.
   if (valid_shape.size() == 2 && tile_view_semantics::HasZeroValidExtent(valid_shape)) {
@@ -693,37 +598,36 @@ std::optional<ReuseByteRows> FootprintAnalysis::MadWriteBytes(const Operand& ope
       *acc, {m, n}, std::min<uint64_t>(GetDefinedMemRef(acc)->size_, plan_.intervals[operand.interval].size));
 }
 
-std::optional<ReusePhysicalFootprint> FootprintAnalysis::DescribePhysicalFootprint(
+std::optional<OperandFootprint> FootprintAnalysis::DescribePhysicalFootprint(
     const Operand& operand, const AccessEndpoint& endpoint, const CallPtr& call, const TileTypePtr& tile,
-    std::optional<PipeType> pipe, bool exact) const {
+    std::optional<PipeType> pipe, const Occurrence& fact) const {
   if (endpoint.memory_space == MemorySpace::Acc && operand.index == 0 &&
       endpoint.access_kind == AccessKind::Read && pipe == PipeType::FIX && IsOp(call, "tile.store")) {
     const auto* spec = backend_->GetExtension<backend::AscendTargetSpec>();
     if (!buffer_ir_selected_ && spec && spec->toolchain.pto_target_arch == "a2a3") {
       if (const auto bytes = AccStoreReadBytes(operand, call, tile)) {
-        return ReusePhysicalFootprint{std::nullopt, bytes, bytes, "proved_boxed_fix_read"};
+        return OperandFootprint{{std::nullopt, bytes, bytes}, "proved_boxed_fix_read"};
       }
     }
     return std::nullopt;
   }
-  if (endpoint.memory_space != MemorySpace::Vec || operand.index != 0) return std::nullopt;
-  const bool store = endpoint.access_kind == AccessKind::Read && IsOp(call, "tile.store");
-  const bool fill = endpoint.access_kind == AccessKind::Write && IsOp(call, "tile.full");
-  if (!store && !fill) return std::nullopt;
-  ReusePhysicalFootprint result;
-  const auto* target = backend_->GetExtension<backend::AscendTargetSpec>();
+  const auto support = fact.native.rows;
+  if (endpoint.memory_space != MemorySpace::Vec || support == TileRowSupport::NotApplicable) {
+    return std::nullopt;
+  }
+  OperandFootprint result;
   if (buffer_ir_selected_) {
-    result.reason = "buffer_ir_selected";
-  } else if (!target || target->toolchain.pto_target_arch != "a2a3") {
+    result.reason = kAttrBufferIrSelected;
+  } else if (support == TileRowSupport::UnsupportedTarget) {
     result.reason = "unsupported_target";
   } else if (endpoint.branch_path.size() + endpoint.loop_stack.size() > kDirectionalControlDepthLimit) {
     result.reason = "control_depth_limit";
-  } else if (store) {
-    result.reason = DescribeStoreFootprint(operand, call, tile, pipe, result);
+  } else if (fact.site.phase == AccessKind::Read) {
+    result.reason = DescribeStoreFootprint(operand, call, tile, support, result.bounds);
   } else {
     result.reason = "unproved_dense_fill";
     const auto memory = GetDefinedMemRef(tile);
-    if (!exact || memory->slot_count_ != 1 || memory->slot_index_ || memory->size_ == 0 ||
+    if (!fact.exact || memory->slot_count_ != 1 || memory->slot_index_ || memory->size_ == 0 ||
         memory->size_ > backend_->GetMemSize(MemorySpace::Vec)) {
       return result;
     }
@@ -731,7 +635,7 @@ std::optional<ReusePhysicalFootprint> FootprintAnalysis::DescribePhysicalFootpri
     const auto row_bytes = Views().Get(operand.value).row_bytes;
     if (!shape || !row_bytes) return result;
     const auto pitch = static_cast<uint64_t>(*row_bytes);
-    result.logical_valid_rows = result.must = result.may =
+    result.bounds.logical_valid_rows = result.bounds.must = result.bounds.may =
         ReuseByteRows{0, static_cast<uint64_t>((*shape)[0]), pitch, pitch};
     result.reason = "proved_dense_fill";
   }
@@ -817,13 +721,20 @@ bool FootprintAnalysis::SupportsDenseWrites() const {
   return !buffer_ir_selected_ && target && target->toolchain.has_dense_vec_write_contract;
 }
 
-bool FootprintAnalysis::HasExactVectorFootprint(const CallPtr& call, const VarPtr& value, AccessKind kind,
-                                                std::optional<PipeType> pipe, size_t interval,
-                                                bool allow_bf16) const {
-  const auto tile = value ? As<TileType>(value->GetType()) : nullptr;
-  return (IsExactOrdinaryDma(call, tile, kind, pipe) ||
-          (SupportsDenseWrites() && IsExactVectorFill(call, tile, kind, pipe, allow_bf16))) &&
-         IsWholeDenseVecView(value, plan_.intervals[interval].size, Views()) && HasBlockAlignedRows(value);
+backend::TileAccessRule FootprintAnalysis::QualifyAccess(const CallPtr& call, const TileTypePtr& tile,
+                                                         const Site& site,
+                                                         std::optional<PipeType> pipe) const {
+  const auto* target = buffer_ir_selected_ ? nullptr : backend_->GetExtension<backend::AscendTargetSpec>();
+  return backend::QualifyTileAccess(target, call, {site.position, site.operand, site.phase}, tile, pipe);
+}
+
+bool FootprintAnalysis::HasExactVectorFootprint(const backend::TileAccessRule& rule, const VarPtr& value,
+                                                size_t interval, bool allow_bf16) const {
+  // The historical operand-role projection excludes BF16 fills.
+  const bool fill =
+      rule.literal_fill && (allow_bf16 || As<TileType>(value->GetType())->dtype_ != DataType::BF16);
+  return (rule.ordinary_dma || fill) && IsWholeDenseVecView(value, plan_.intervals[interval].size, Views()) &&
+         HasBlockAlignedRows(value);
 }
 
 bool FootprintAnalysis::HasExactScalarElementwiseFootprint(const CallPtr& call, const Operand& operand,
@@ -925,11 +836,10 @@ std::pair<std::optional<int64_t>, std::optional<int64_t>> FootprintAnalysis::Sca
   return {lo, hi};
 }
 
-std::optional<ReusePhysicalFootprint> FootprintAnalysis::DescribeFillpadSource(const CallPtr& call,
-                                                                               const Operand& operand,
-                                                                               const VarPtr& result) {
-  ReusePhysicalFootprint unknown{std::nullopt, std::nullopt, std::nullopt,
-                                 "fillpad_source_footprint_unproved"};
+std::optional<OperandFootprint> FootprintAnalysis::DescribeFillpadSource(const CallPtr& call,
+                                                                         const Operand& operand,
+                                                                         const VarPtr& result) {
+  OperandFootprint unknown{{}, "fillpad_source_footprint_unproved"};
   if (call->args_.size() != 1 || !result || FindInterval(result) == operand.interval ||
       !FindInterval(result)) {
     return unknown;
@@ -972,7 +882,7 @@ std::optional<ReusePhysicalFootprint> FootprintAnalysis::DescribeFillpadSource(c
                           static_cast<uint64_t>(*pitch)};
   // Even a static source descriptor does not prove a read: TFILLPAD can
   // return when its destination descriptor is empty or was narrowed.
-  return ReusePhysicalFootprint{std::nullopt, std::nullopt, may, "proved_fillpad_source_rows"};
+  return OperandFootprint{{std::nullopt, std::nullopt, may}, "proved_fillpad_source_rows"};
 }
 
 std::optional<int> FootprintAnalysis::GatherMaskPattern(const CallPtr& call, const TileTypePtr& src,
@@ -1005,8 +915,9 @@ std::optional<int> FootprintAnalysis::GatherMaskPattern(const CallPtr& call, con
   return pattern;
 }
 
-std::optional<ReusePhysicalFootprint> FootprintAnalysis::DescribeAlternatingGatherResult(
-    const CallPtr& call, const Operand& operand, const VarPtr& result) {
+std::optional<OperandFootprint> FootprintAnalysis::DescribeAlternatingGatherResult(const CallPtr& call,
+                                                                                   const Operand& operand,
+                                                                                   const VarPtr& result) {
   if (call->args_.size() != 1 || !result || result != operand.value) {
     return std::nullopt;
   }
@@ -1043,18 +954,17 @@ std::optional<ReusePhysicalFootprint> FootprintAnalysis::DescribeAlternatingGath
     return std::nullopt;
   }
   const auto bytes = plan_.intervals[operand.interval].size;
-  return ReusePhysicalFootprint{std::nullopt, ReuseByteRows{0, 1, 0, bytes}, ReuseByteRows{0, 1, 0, bytes},
-                                "proved_alternating_gather_result"};
+  const ReuseByteRows rows{0, 1, 0, bytes};
+  return OperandFootprint{{std::nullopt, rows, rows}, "", OperandProof::AlternatingGatherResult};
 }
 
-std::optional<ReusePhysicalFootprint> FootprintAnalysis::DescribeRowMaxScratch(const CallPtr& call,
-                                                                               const Operand& operand,
-                                                                               const VarPtr& result) {
+std::optional<OperandFootprint> FootprintAnalysis::DescribeRowMaxScratch(const CallPtr& call,
+                                                                         const Operand& operand,
+                                                                         const VarPtr& result) {
   if (call->args_.size() != 2) {
     return std::nullopt;
   }
-  ReusePhysicalFootprint unknown{std::nullopt, std::nullopt, std::nullopt,
-                                 "row_max_scratch_geometry_unproved"};
+  OperandFootprint unknown{{}, "row_max_scratch_geometry_unproved"};
   const auto source = AsVarLike(call->args_[0]);
   const auto source_interval = FindInterval(source);
   const auto tile = As<TileType>(operand.value->GetType());
@@ -1088,10 +998,10 @@ std::optional<ReusePhysicalFootprint> FootprintAnalysis::DescribeRowMaxScratch(c
     return unknown;
   }
   const ReuseByteRows bytes{0, static_cast<uint64_t>(rows), static_cast<uint64_t>(cols) * 4, 256};
-  return ReusePhysicalFootprint{std::nullopt, bytes, bytes, "proved_row_max_scratch_rows"};
+  return OperandFootprint{{std::nullopt, bytes, bytes}, "proved_row_max_scratch_rows"};
 }
 
-std::optional<ReusePhysicalFootprint> FootprintAnalysis::DescribeSpecialOperandFootprint(
+std::optional<OperandFootprint> FootprintAnalysis::DescribeSpecialOperandFootprint(
     const CallPtr& call, const Operand& operand, const VarPtr& result, std::optional<PipeType> pipe) {
   const auto* target = backend_->GetExtension<backend::AscendTargetSpec>();
   if (buffer_ir_selected_ || !target || target->toolchain.pto_target_arch != "a2a3" || pipe != PipeType::V ||

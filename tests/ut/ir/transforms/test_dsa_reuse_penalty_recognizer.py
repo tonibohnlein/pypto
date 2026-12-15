@@ -2209,6 +2209,58 @@ def test_dsa_rp_store_footprint_uses_a2a3_tile_contract(ascend_backend, enable_b
         assert footprint["must"] is None and footprint["may"] is None
 
 
+@pytest.mark.parametrize(
+    ("rows", "buffer_ir", "priced", "fallbacks", "forward_reason"),
+    [
+        (4, True, False, 0, "no_exact_handoff"),
+        (4, False, True, 0, "candidate"),
+        (16, False, True, 0, "candidate"),
+        (17, False, False, 1, "candidate"),
+        (31, False, False, 1, "candidate"),
+        (32, False, False, 1, "access_analysis_limit"),
+    ],
+)
+def test_pitched_store_bounds_and_pricing_limits(
+    ascend_backend, rows: int, buffer_ir: bool, priced: bool, fallbacks: int, forward_reason: str
+):
+    """An exact read can exceed the fragment-pair or per-root work limit."""
+    function = _parse_function(f"""
+@pl.function(type=pl.FunctionType.AIV)
+def main(src: pl.Tensor[[32,16], pl.FP32], dst: pl.InOut[pl.Tensor[[32,8], pl.FP32]]):
+    prior = pl.load(src, [0,0], [32,16], target_memory=pl.Mem.Vec)
+    view = pl.tile.slice(prior, [{rows},8], [0,0])
+    out = pl.store(view, [0,0], dst)
+    following = pl.tile.full([32,8], dtype=pl.FP32, value=1.0)
+    return pl.store(following, [0,0], out)
+""")
+    program = ir.Program([function], "main", function.span)
+    before = _run_default_dsa_rp_to_allocation(program, enable_buffer_ir=buffer_ir, allocate=False)
+    fn = before.get_function("main")
+    assert fn is not None
+    trace, (old, new) = _explain_function_pair(fn, "prior__ssa_v0", "following__ssa_v0")
+    footprint = _store_access(trace, old)["physical_footprint"]
+    assert footprint is not None
+    bounds = None if buffer_ir else {"offset": 0, "rows": rows, "pitch": 64, "width": 32}
+    assert footprint["must"] == footprint["may"] == bounds
+    assert trace["directional_proofs"][0]["reason"] == forward_reason
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=buffer_ir):
+        decision = testing.get_dsa_allocation_decision(fn, program=before)
+    edges = decision["production_edges"]
+    assert edges is not None and edges == trace["production_edges"]
+    assert len(edges) == int(priced)
+    placement = decision["placement"]
+    work = placement["recognition_work"]
+    assert work is not None and work["bounded_analysis_fallbacks"] == fallbacks
+    offsets, objective = placement["selected_offsets"], placement["objective"]
+    assert offsets is not None and objective is not None and objective["reuse_cost"] == 0
+    # Compare the actual intervals, allowing the solver to break ties either way.
+    overlaps = any(
+        offsets[old] + 64 * row < offsets[new] + 1024 and offsets[new] < offsets[old] + 64 * row + 32
+        for row in range(rows)
+    )
+    assert overlaps != priced
+
+
 def _assert_operand_role_handoff(handoff, ids, old_op, new_op, expected):
     matching = [
         edge
@@ -2344,8 +2396,12 @@ def test_sliced_gather_explanation_preserves_production_edges(ascend_backend):
             flags = pl.tile.full([1, 32], dtype=pl.INT32, value=1)
             return stored, pl.store(flags, [0, 0], out)
 
-    # _explain_pair checks both enumerators against ordinary recognition.
-    proof, (gathered, _) = _explain_pair(Before, "gathered", "flags")
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        initialized = passes.materialize_semantic_aliases()(passes.init_mem_ref()(Before))
+    fn = next(iter(initialized.functions.values()))
+    proof, (gathered, flags) = _explain_function_pair(fn, "gathered", "flags")
+    batch = testing.explain_dsa_reuse_penalties_batch(fn, [(flags, gathered), (gathered, flags)])
+    assert batch[0] == batch[1] == proof
     assert any(
         access["interval"] == gathered
         and access["physical_footprint"]

@@ -475,6 +475,7 @@ set(PYPTO_SOURCES
     src/backend/ascend/ascend_sync_resources.cpp
     src/backend/ascend/ascend_capabilities.cpp
     src/backend/ascend/ascend_target_spec.cpp
+    src/backend/ascend/ascend_tile_access.cpp
     src/backend/ascend/ascend_urma_spec.cpp
     src/backend/ascend/isa_macro_resources.cpp
     src/backend/ascend/isa_macro_resources_validation.cpp

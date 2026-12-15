@@ -8,8 +8,8 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#ifndef PYPTO_IR_TRANSFORMS_DSA_REUSE_ACCESS_ANALYSIS_H_
-#define PYPTO_IR_TRANSFORMS_DSA_REUSE_ACCESS_ANALYSIS_H_
+#ifndef SRC_IR_TRANSFORMS_DSA_REUSE_ACCESS_ANALYSIS_H_
+#define SRC_IR_TRANSFORMS_DSA_REUSE_ACCESS_ANALYSIS_H_
 
 #include <array>
 #include <cstddef>
@@ -28,11 +28,11 @@
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
 #include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
-#include "reuse_access_contracts.h"
-#include "reuse_access_facts.h"
-#include "reuse_control_flow.h"
-#include "reuse_execution_order.h"
-#include "reuse_footprint.h"
+#include "src/ir/transforms/dsa/reuse_access_contracts.h"
+#include "src/ir/transforms/dsa/reuse_access_facts.h"
+#include "src/ir/transforms/dsa/reuse_control_flow.h"
+#include "src/ir/transforms/dsa/reuse_execution_order.h"
+#include "src/ir/transforms/dsa/reuse_footprint.h"
 
 namespace pypto::ir::dsa_adapter::reuse_access {
 
@@ -74,6 +74,7 @@ struct RecordedOperation {
   VarPtr result;
   AccessEndpoint endpoint;
   std::optional<AccumulatorMode> accumulator_mode;
+  OperandProof proof = OperandProof::None;
 };
 
 struct AccumulatorAccess {
@@ -262,4 +263,4 @@ class AccessAnalysis {
   OrderIndex order_;
 };
 }  // namespace pypto::ir::dsa_adapter::reuse_access
-#endif  // PYPTO_IR_TRANSFORMS_DSA_REUSE_ACCESS_ANALYSIS_H_
+#endif  // SRC_IR_TRANSFORMS_DSA_REUSE_ACCESS_ANALYSIS_H_

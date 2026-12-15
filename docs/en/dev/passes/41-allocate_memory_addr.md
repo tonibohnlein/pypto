@@ -238,6 +238,15 @@ apply to both initialization and accumulation. Only a proved initialization cove
 reservation establishes whole-allocation first-write coverage. Partial boxes and unresolved
 descriptors have unknown physical bounds.
 
+For each Tile operand, the Ascend backend checks the operation, operand
+position, access phase, dtype and issue pipe. Ordinary DMA, literal fills
+and pitched store rows have separate eligibility rules. DSA then resolves
+the view, validity, alignment and allocation extent. It keeps the guaranteed
+and possible byte ranges as compact rows relative to the allocation base.
+The planner and the explanation use the same bounds. Extra proofs, such as
+the result footprint of a gather from a slice, can refine the explanation
+without changing placement.
+
 The ordinary store emits `pto.partition_view` and `pto.tstore`. The diagnostic
 requires a rank-two ND destination, static source extents, a verified local
 allocation and aligned source geometry. It composes nested subview offsets
@@ -363,6 +372,12 @@ and other accesses combined per root, 16 store-fragment and writer pairs
 per allocation pair, and 32 distinct activation windows. Exceeding a limit
 discards the affected directional proof in full. Unresolved padding,
 dynamic local geometry and unknown ownership cannot establish exact rows.
+
+For example, a store that reads 32 bytes per row at a pitch of 64 bytes
+has exact bounds at both 16 and 17 rows. With one subsequent full write,
+16 rows fit the pair budget and can produce a preference. The seventeenth
+row exceeds that budget. The explanation still reports the exact rows,
+but the planner emits no directional preference for the pair.
 
 The cost models overlap of accessed bytes. Synchronization insertion can
 still depend on the enclosing tile. In the four-row example above, moving

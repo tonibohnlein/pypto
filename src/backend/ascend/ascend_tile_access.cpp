@@ -1,0 +1,169 @@
+/*
+ * Copyright (c) PyPTO Contributors.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ * -----------------------------------------------------------------------------------------------------------
+ */
+
+#include "pypto/backend/ascend/ascend_tile_access.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <optional>
+#include <vector>
+
+#include "pypto/backend/ascend/ascend_target_spec.h"
+#include "pypto/core/dtype.h"
+#include "pypto/ir/expr.h"
+#include "pypto/ir/kind_traits.h"
+#include "pypto/ir/op_registry.h"
+#include "pypto/ir/pipe.h"
+#include "pypto/ir/scalar_expr.h"
+#include "pypto/ir/transforms/utils/physical_access.h"
+#include "pypto/ir/type.h"
+#include "pypto/ir/type_inference.h"
+
+namespace pypto::backend {
+
+using ir::As;
+using ir::AsTensorTypeLike;
+using ir::CallPtr;
+using ir::ConstFloat;
+using ir::ConstInt;
+using ir::ExprPtr;
+using ir::GetConstantDimension;
+using ir::GetIntKwarg;
+using ir::GetOptionalDoubleKwarg;
+using ir::MakeTuple;
+using ir::PadValue;
+using ir::PipeType;
+using ir::TensorLayout;
+using ir::TensorTypePtr;
+using ir::TileTypePtr;
+using ir::physical::AccessKind;
+using ir::physical::OperandPosition;
+
+bool IsOrdinaryNdTensor(const TensorTypePtr& tensor) {
+  if (!tensor) return false;
+  // Materialized ND strides can have a symbolic leading extent, but every
+  // stride must still equal the row-major product of its trailing dimensions.
+  if (!tensor->tensor_view_) return true;
+  const auto& view = *tensor->tensor_view_;
+  if (view.layout != TensorLayout::ND || view.pad != PadValue::null ||
+      (!view.valid_shape.empty() && !AreExprVectorsEqual(view.valid_shape, tensor->shape_))) {
+    return false;
+  }
+  if (view.stride.empty()) return true;
+  if (view.stride.size() != tensor->shape_.size()) return false;
+  int64_t expected_stride = 1;
+  for (size_t axis = view.stride.size(); axis-- > 0;) {
+    if (GetConstantDimension(view.stride[axis]) != expected_stride) return false;
+    if (axis == 0) break;
+    const auto extent = GetConstantDimension(tensor->shape_[axis]);
+    if (!extent || *extent <= 0 || expected_stride > std::numeric_limits<int64_t>::max() / *extent) {
+      return false;
+    }
+    expected_stride *= *extent;
+  }
+  return true;
+}
+
+bool IsOrdinaryStoreControl(const CallPtr& call) {
+  return !GetFixpipeScaleOperand(call) && !GetFixpipeScalarOperand(call) &&
+         !GetOptionalDoubleKwarg(call->kwargs_, "pre_quant") && !call->GetKwarg<bool>("pre_relu", false) &&
+         GetIntKwarg(call->kwargs_, "st_phase", 0) == 0;
+}
+
+bool MatchesFlattenedNdShape(const std::vector<ExprPtr>& extents, const std::vector<ExprPtr>& tile_shape) {
+  if (extents.size() < 2 || tile_shape.size() != 2 || !AreExprsEqual(extents.back(), tile_shape.back())) {
+    return false;
+  }
+  int64_t rows = 1;
+  for (size_t axis = 0; axis + 1 < extents.size(); ++axis) {
+    const auto size = GetConstantDimension(extents[axis]);
+    if (!size || *size <= 0 || rows > std::numeric_limits<int64_t>::max() / *size) return false;
+    rows *= *size;
+  }
+  return GetConstantDimension(tile_shape.front()) == rows;
+}
+
+namespace {
+bool IsA2A3VecStoreDtype(DataType dtype) {
+  return dtype == DataType::FP16 || dtype == DataType::BF16 || dtype == DataType::FP32 ||
+         dtype == DataType::INT8 || dtype == DataType::UINT8 || dtype == DataType::INT16 ||
+         dtype == DataType::UINT16 || dtype == DataType::INT32 || dtype == DataType::UINT32 ||
+         dtype == DataType::INT64 || dtype == DataType::UINT64;
+}
+
+bool IsExactVectorFill(const CallPtr& call, const TileTypePtr& tile) {
+  if (call->args_.size() != 2) {
+    return false;
+  }
+  // A2/A3 TEXPANDS writes the complete valid rectangle of these native
+  // types. The caller still has to establish that it fills the allocation.
+  if (tile->dtype_ != DataType::FP16 && tile->dtype_ != DataType::FP32 && tile->dtype_ != DataType::INT16 &&
+      tile->dtype_ != DataType::INT32 && tile->dtype_ != DataType::BF16) {
+    return false;
+  }
+  const auto shape = As<MakeTuple>(call->args_[0]);
+  return shape && AreExprVectorsEqual(shape->elements_, tile->shape_) &&
+         (As<ConstInt>(call->args_[1]) || As<ConstFloat>(call->args_[1])) &&
+         call->GetKwarg<DataType>("dtype", DataType{}) == tile->dtype_;
+}
+
+bool OrdinaryLoad(const CallPtr& call, const TileTypePtr& tile) {
+  if (call->args_.size() < 3 || call->args_.size() > 4) return false;
+  const auto offsets = As<MakeTuple>(call->args_[1]);
+  if (!offsets) return false;
+  const auto gm = AsTensorTypeLike(call->args_[0]->GetType());
+  const auto shape = As<MakeTuple>(call->args_[2]);
+  const auto valid = call->args_.size() == 4 ? As<MakeTuple>(call->args_[3]) : shape;
+  return IsOrdinaryNdTensor(gm) && gm->dtype_ == tile->dtype_ &&
+         offsets->elements_.size() == gm->shape_.size() && shape &&
+         shape->elements_.size() == gm->shape_.size() && valid &&
+         AreExprVectorsEqual(valid->elements_, shape->elements_) &&
+         MatchesFlattenedNdShape(shape->elements_, tile->shape_);
+}
+
+}  // namespace
+
+TileAccessRule QualifyTileAccess(const AscendTargetSpec* target, const CallPtr& call, TileOperand operand,
+                                 const TileTypePtr& tile, std::optional<PipeType> pipe) {
+  TileAccessRule rule;
+  if (!call || !tile || operand.index != 0) return rule;
+  const bool result = operand.position == OperandPosition::Result && operand.phase == AccessKind::Write;
+  if (result && IsOp(call, "tile.load")) {
+    rule.ordinary_dma = pipe == PipeType::MTE2 && OrdinaryLoad(call, tile);
+    return rule;
+  }
+  const bool store = operand.position == OperandPosition::Argument && operand.phase == AccessKind::Read &&
+                     IsOp(call, "tile.store");
+  if (!store && !(result && IsOp(call, "tile.full"))) return rule;
+  rule.rows = target && target->toolchain.pto_target_arch == "a2a3" ? TileRowSupport::Eligible
+                                                                    : TileRowSupport::UnsupportedTarget;
+  if (!store) {
+    rule.literal_fill = target && target->toolchain.has_dense_vec_write_contract && pipe == PipeType::V &&
+                        IsExactVectorFill(call, tile);
+    return rule;
+  }
+  if (call->args_.size() != 3 || pipe != PipeType::MTE3 || !IsOrdinaryStoreControl(call) ||
+      GetIntKwarg(call->kwargs_, "atomic", 0) != 0) {
+    if (rule.rows == TileRowSupport::Eligible) rule.rows = TileRowSupport::UnsupportedSignature;
+    return rule;
+  }
+  if (rule.rows == TileRowSupport::Eligible && !IsA2A3VecStoreDtype(tile->dtype_)) {
+    rule.rows = TileRowSupport::UnsupportedDtype;
+  }
+  const auto offsets = As<MakeTuple>(call->args_[1]);
+  const auto gm = AsTensorTypeLike(call->args_[2]->GetType());
+  rule.ordinary_dma = offsets && offsets->elements_.size() == 2 && IsOrdinaryNdTensor(gm) &&
+                      gm->dtype_ == tile->dtype_ && gm->shape_.size() == 2;
+  return rule;
+}
+
+}  // namespace pypto::backend

@@ -8,8 +8,8 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#ifndef PYPTO_IR_TRANSFORMS_DSA_REUSE_FOOTPRINT_H_
-#define PYPTO_IR_TRANSFORMS_DSA_REUSE_FOOTPRINT_H_
+#ifndef SRC_IR_TRANSFORMS_DSA_REUSE_FOOTPRINT_H_
+#define SRC_IR_TRANSFORMS_DSA_REUSE_FOOTPRINT_H_
 
 #include <array>
 #include <cstddef>
@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_tile_access.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
@@ -31,10 +32,10 @@
 #include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
 #include "pypto/ir/transforms/utils/buffer_view_analysis.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
-#include "pypto/ir/transforms/utils/transform_utils.h"
+#include "pypto/ir/transforms/utils/physical_access.h"
 #include "pypto/ir/type.h"
-#include "reuse_access_contracts.h"
-#include "reuse_access_facts.h"
+#include "src/ir/transforms/dsa/reuse_access_contracts.h"
+#include "src/ir/transforms/dsa/reuse_access_facts.h"
 
 namespace pypto::ir::dsa_adapter::reuse_access {
 
@@ -44,12 +45,20 @@ std::vector<std::optional<int64_t>> ShapeEvidence(const std::vector<ExprPtr>& sh
 
 std::optional<StaticRectangle> GetStaticRectangle(const std::vector<ExprPtr>& shape);
 
-bool IsOrdinaryNdTensor(const TensorTypePtr& tensor);
+// Only proof kinds used by another analysis need a semantic tag. The text
+// describes the result to the user and never determines eligibility.
+enum class OperandProof : uint8_t { None, AlternatingGatherResult };
 
-bool MatchesFlattenedNdShape(const std::vector<ExprPtr>& extents, const std::vector<ExprPtr>& tile_shape);
+struct OperandFootprint {
+  physical::AccessBounds bounds;
+  const char* reason = "";
+  OperandProof proof = OperandProof::None;
 
-bool IsExactOrdinaryDma(const CallPtr& call, const TileTypePtr& tile, AccessKind kind,
-                        std::optional<PipeType> pipe);
+  [[nodiscard]] ReusePhysicalFootprint Describe() const {
+    return {bounds.logical_valid_rows, bounds.must, bounds.may,
+            proof == OperandProof::AlternatingGatherResult ? "proved_alternating_gather_result" : reason};
+  }
+};
 
 // The offset may be dynamic. Callers must still prove zero origin in
 // their own execution domain before treating the value as a whole root.
@@ -149,21 +158,24 @@ class FootprintAnalysis {
   const TransferViewAnalysis& Views() const;
   std::optional<ReuseByteRows> MadWriteBytes(const Operand& operand, const CallPtr& call,
                                              const VarPtr& result) const;
-  std::optional<ReusePhysicalFootprint> DescribePhysicalFootprint(
-      const Operand& operand, const AccessEndpoint& endpoint, const CallPtr& call, const TileTypePtr& tile,
-      std::optional<PipeType> pipe, bool exact) const;
+  std::optional<OperandFootprint> DescribePhysicalFootprint(const Operand& operand,
+                                                            const AccessEndpoint& endpoint,
+                                                            const CallPtr& call, const TileTypePtr& tile,
+                                                            std::optional<PipeType> pipe,
+                                                            const Occurrence& fact) const;
   const Var* GmRoot(VarPtr value) const;
   bool HasBlockAlignedRows(const VarPtr& value) const;
-  bool HasExactVectorFootprint(const CallPtr& call, const VarPtr& value, AccessKind kind,
-                               std::optional<PipeType> pipe, size_t interval, bool allow_bf16 = false) const;
+  backend::TileAccessRule QualifyAccess(const CallPtr& call, const TileTypePtr& tile, const Site& site,
+                                        std::optional<PipeType> pipe) const;
+  bool HasExactVectorFootprint(const backend::TileAccessRule& rule, const VarPtr& value, size_t interval,
+                               bool allow_bf16 = false) const;
   bool HasExactScalarElementwiseFootprint(const CallPtr& call, const Operand& operand, const VarPtr& result,
                                           AccessKind kind, std::optional<PipeType> pipe);
   bool HasDenseAbsFootprint(const CallPtr& call, const Operand& operand, const VarPtr& result,
                             AccessKind kind, std::optional<PipeType> pipe);
-  std::optional<ReusePhysicalFootprint> DescribeSpecialOperandFootprint(const CallPtr& call,
-                                                                        const Operand& operand,
-                                                                        const VarPtr& result,
-                                                                        std::optional<PipeType> pipe);
+  std::optional<OperandFootprint> DescribeSpecialOperandFootprint(const CallPtr& call, const Operand& operand,
+                                                                  const VarPtr& result,
+                                                                  std::optional<PipeType> pipe);
   std::optional<ByteSpan> ContiguousSlice(const VarPtr& value, size_t interval);
   std::optional<ByteSpan> ScalarLane(const CallPtr& call, const Operand& operand);
   std::optional<VectorOperandProof> ProveVectorOperandRoles(const CallPtr& call, const VarPtr& result,
@@ -183,7 +195,7 @@ class FootprintAnalysis {
   static const char* CheckStorePartition(const CallPtr& call, const TileTypePtr& tile,
                                          const std::optional<StaticRectangle>& valid);
   const char* DescribeStoreFootprint(const Operand& operand, const CallPtr& call, const TileTypePtr& tile,
-                                     std::optional<PipeType> pipe, ReusePhysicalFootprint& result) const;
+                                     backend::TileRowSupport support, physical::AccessBounds& result) const;
   std::optional<StaticRectangle> StaticOperandDescriptor(const VarPtr& value, MemorySpace space) const;
   std::optional<ReuseByteRows> AccStoreReadBytes(const Operand& operand, const CallPtr& call,
                                                  const TileTypePtr& tile) const;
@@ -191,15 +203,14 @@ class FootprintAnalysis {
   bool SupportsDenseWrites() const;
   bool UsesDenseVectorOperandContract() const;
   std::pair<std::optional<int64_t>, std::optional<int64_t>> ScalarBounds(const ExprPtr& expr, size_t& budget);
-  std::optional<ReusePhysicalFootprint> DescribeFillpadSource(const CallPtr& call, const Operand& operand,
-                                                              const VarPtr& result);
+  std::optional<OperandFootprint> DescribeFillpadSource(const CallPtr& call, const Operand& operand,
+                                                        const VarPtr& result);
   static std::optional<int> GatherMaskPattern(const CallPtr& call, const TileTypePtr& src,
                                               const TileTypePtr& dst);
-  std::optional<ReusePhysicalFootprint> DescribeAlternatingGatherResult(const CallPtr& call,
-                                                                        const Operand& operand,
-                                                                        const VarPtr& result);
-  std::optional<ReusePhysicalFootprint> DescribeRowMaxScratch(const CallPtr& call, const Operand& operand,
-                                                              const VarPtr& result);
+  std::optional<OperandFootprint> DescribeAlternatingGatherResult(const CallPtr& call, const Operand& operand,
+                                                                  const VarPtr& result);
+  std::optional<OperandFootprint> DescribeRowMaxScratch(const CallPtr& call, const Operand& operand,
+                                                        const VarPtr& result);
   bool HasDenseVecProvenance(VarPtr value, uint64_t bytes);
   static bool IsProvablyBoundScaleExtract(const CallPtr& call, const std::vector<VarPtr>& results);
 
@@ -215,4 +226,4 @@ class FootprintAnalysis {
   mutable std::unordered_map<const Var*, const Var*> gm_roots_;
 };
 }  // namespace pypto::ir::dsa_adapter::reuse_access
-#endif  // PYPTO_IR_TRANSFORMS_DSA_REUSE_FOOTPRINT_H_
+#endif  // SRC_IR_TRANSFORMS_DSA_REUSE_FOOTPRINT_H_

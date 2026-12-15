@@ -2,21 +2,28 @@
  * Copyright (c) PyPTO Contributors.
  * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
  * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
  * See LICENSE in the root of the software repository for the full text of the License.
+ * -----------------------------------------------------------------------------------------------------------
  */
-#ifndef PYPTO_IR_TRANSFORMS_DSA_REUSE_ACCESS_FACTS_H_
-#define PYPTO_IR_TRANSFORMS_DSA_REUSE_ACCESS_FACTS_H_
+
+#ifndef SRC_IR_TRANSFORMS_DSA_REUSE_ACCESS_FACTS_H_
+#define SRC_IR_TRANSFORMS_DSA_REUSE_ACCESS_FACTS_H_
 
 #include <cstddef>
 #include <cstdint>
 #include <optional>
 
+#include "pypto/backend/ascend/ascend_tile_access.h"
+#include "pypto/ir/transforms/utils/physical_access.h"
+
 namespace pypto::ir::dsa_adapter::reuse_access {
 
-enum class AccessKind : uint8_t {
-  Read,
-  Write,
-};
+using physical::AccessKind;
+using physical::ByteSpan;
+using physical::OperandPosition;
 
 // The explicit ND store proof applies to a whole allocation. Unknown or failed
 // proofs carry no byte range; the diagnostic label is rendered only at output.
@@ -44,14 +51,6 @@ struct ExplicitStoreAccess {
   [[nodiscard]] bool proved() const { return status == ExplicitStoreStatus::ProvedWholeContiguousNdStore; }
 };
 
-struct ByteSpan {
-  uint64_t begin;
-  uint64_t end;
-
-  [[nodiscard]] bool Contains(ByteSpan other) const { return begin <= other.begin && other.end <= end; }
-  [[nodiscard]] bool Overlaps(ByteSpan other) const { return begin < other.end && other.begin < end; }
-};
-
 enum class PayloadCoverage : uint8_t { Unknown, Bounded, Whole };
 
 enum class VectorOperandRole : uint8_t { Descriptor, Payload, Result };
@@ -66,7 +65,6 @@ struct VectorOperandFact {
 
 // The statement node is stable for the duration of a function analysis; it is
 // independent of the optional, pair-filtered diagnostic access vector.
-enum class OperandPosition : uint8_t { Argument, Result, Dependency };
 struct Site {
   size_t statement;
   // Distinguishes multiple executable expressions hosted by one statement.
@@ -85,11 +83,12 @@ struct Occurrence {
   std::optional<VectorOperandFact> vector_role;
   std::optional<ByteSpan> whole_bytes;
   std::optional<ByteSpan> directional_bytes;
-  bool ordinary_dma = false;
+  bool directional_dma = false;
   bool exact = false;
   bool metadata = false;
   bool supported = false;
+  backend::TileAccessRule native{};
 };
 
 }  // namespace pypto::ir::dsa_adapter::reuse_access
-#endif  // PYPTO_IR_TRANSFORMS_DSA_REUSE_ACCESS_FACTS_H_
+#endif  // SRC_IR_TRANSFORMS_DSA_REUSE_ACCESS_FACTS_H_
