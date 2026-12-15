@@ -1,5 +1,15 @@
-// Copyright (c) PyPTO Contributors. Licensed under CANN Open Software License Agreement Version 2.0.
-#include "dynamic_store_reuse.h"
+/*
+ * Copyright (c) PyPTO Contributors.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ * -----------------------------------------------------------------------------------------------------------
+ */
+
+#include "src/ir/transforms/dsa/dynamic_store_reuse.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -10,7 +20,6 @@
 #include <utility>
 #include <vector>
 
-#include "caller_gm_disjointness.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/ir/core.h"
 #include "pypto/ir/expr.h"
@@ -26,12 +35,13 @@
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
-#include "reuse_access_analysis.h"
-#include "reuse_access_facts.h"
-#include "reuse_footprint.h"
-#include "reuse_handoff.h"
-#include "reuse_penalty_policy.h"
-#include "reuse_witness.h"
+#include "src/ir/transforms/dsa/caller_gm_disjointness.h"
+#include "src/ir/transforms/dsa/reuse_access_analysis.h"
+#include "src/ir/transforms/dsa/reuse_access_facts.h"
+#include "src/ir/transforms/dsa/reuse_footprint.h"
+#include "src/ir/transforms/dsa/reuse_handoff.h"
+#include "src/ir/transforms/dsa/reuse_penalty_policy.h"
+#include "src/ir/transforms/dsa/reuse_witness.h"
 
 namespace pypto::ir::dsa_adapter {
 namespace {
@@ -47,7 +57,9 @@ Integer Value(const ExprPtr& e, const Values& env, size_t depth = 0) {
     auto it = env.find(v.get());
     return it == env.end() ? Integer{} : Integer(it->second);
   }
-  if (auto c = As<Call>(e); c && IsOp(c, "tile.get_block_idx") && c->args_.empty()) return 0;
+  if (auto c = As<Call>(e); c && IsOp(c, "tile.get_block_idx") && c->args_.empty()) {
+    return 0;
+  }
   auto b = As<BinaryExpr>(e);
   if (!b || !As<ScalarType>(e->GetType()) || As<ScalarType>(e->GetType())->dtype_ != DataType::INDEX) {
     return {};

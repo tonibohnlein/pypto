@@ -38,7 +38,7 @@
 #include <vector>
 
 #include "../module.h"
-#include "dsa_testing.h"
+#include "modules/dsa_testing.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/core/error.h"
@@ -394,7 +394,7 @@ nb::dict RenderPair(const ir::dsa_adapter::ReusePairDetails& explanation, const 
   }
   nb::dict result;
   result["target"] = explanation.target;
-  result["buffer_ir_selected"] = explanation.buffer_ir_selected;
+  result[ir::kAttrBufferIrSelected] = explanation.buffer_ir_selected;
   result["visited_by_enumerator"] = explanation.visited_by_enumerator;
   result["enumeration_reason"] = explanation.enumeration_reason;
   result["pair_gate"] = explanation.pair_gate;

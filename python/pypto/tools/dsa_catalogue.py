@@ -17,6 +17,7 @@ import json
 from pathlib import Path
 from typing import TYPE_CHECKING, TypedDict
 
+from pypto._function_attrs import BUFFER_IR_SELECTED_ATTR
 from pypto.pypto_core import ir, passes, testing
 
 if TYPE_CHECKING:
@@ -196,7 +197,7 @@ def inspect_program(
         with passes.PassContext(
             [],
             memory_planner=passes.MemoryPlanner.DSA_RP,
-            enable_buffer_ir=bool(function.attrs.get("buffer_ir_selected", False)),
+            enable_buffer_ir=bool(function.attrs.get(BUFFER_IR_SELECTED_ATTR, False)),
         ):
             decision = testing.get_dsa_allocation_decision(function, program)
     production_edges = decision["production_edges"] if decision is not None else None
