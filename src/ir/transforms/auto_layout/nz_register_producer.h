@@ -96,6 +96,8 @@ struct ProducerCapabilities {
   std::vector<ProducerImplementation> implementations;
   // True when direct lowering requires a single-use, whole-tile backing in the same execution domain.
   bool requires_single_use_whole_tile = false;
+  // A native tile write with a graph node replaces that node's production price.
+  [[nodiscard]] bool HasModeledProducer(const ValueNode& source) const;
 
   [[nodiscard]] const ProducerImplementation* FindImplementation(const LayoutSpec& layout) const {
     for (const auto& impl : implementations) {

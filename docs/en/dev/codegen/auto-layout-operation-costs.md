@@ -235,6 +235,31 @@ A supported layout still needs a valid physical window and a legal lowering.
 
 ### A5 handoffs
 
+Each handoff candidate records a demand `D` for its actual operand slot. The
+producer's output `S` satisfies that demand directly or through one legal
+shared conversion. An optional requirement `R` constrains `S` even when a
+conversion exists. A private adapter can convert `D` to the execution layout
+at the reader. For example, a column-major load can feed a shared transpose to
+flat row-major, followed by a private NZ pack.
+
+A direct producer rewrite carries an explicit plain or RowPlusOne NZ pitch.
+`PhysicalHandoffLayout()` returns that pitch for a rewrite and the execution
+input layout for other uses. A padded direct allocation also records its
+definition event for Vec capacity. Authored NZ can transfer with its original
+producer.
+
+| Handoff | Layout contract | Cost ownership |
+| --- | --- | --- |
+| Shared pack | `R` is flat and `D` is NZ | One conversion per value and target pitch, at the materialization's invocation count |
+| Private pack | `D` is flat and the adapter supplies NZ | One pack per reading invocation |
+| Modeled producer writes NZ | `S = R = D` at the selected pitch | One full NZ implementation per producer invocation |
+| Outlined VF writes NZ | The graph source and demand stay flat while the actual write supplies NZ | The handoff price includes the VF stores at the actual written pitch |
+
+Each reader pays its transfer, including any modeled move after the transfer.
+An outlined VF supplying a private pack pays for its flat stores and the
+reader's pack separately. A backend fallback includes any embedded pack and
+its scratch in the implementation's cost and capacity accounting.
+
 For a producer with two compatible readers the following are possible totals,
 in illustrative cycles per invocation.
 
@@ -284,17 +309,17 @@ between isolated costs and complete program timings.
    The flat column add or multiply uses the same estimate whether or
    not a reader permits direct NZ. A5 charges the dense row loop by rows
    and register chunks. A2/A3 retains the vector throughput estimate.
-3. A direct writer requires NZ of the matching pitch. A shared pack needs
-   a flat producer and an NZ reader. A private pack needs flat data at the
-   reader. A DN load can supply it through a shared physical transpose.
-   A single-panel transfer can also read that transpose directly when the
-   full initialized window survives through the view and TTRANS. The
-   mixed-kernel expansion checks this proof again before emitting the push.
-   Existing NZ storage can transfer without rewriting its producer.
-4. `operation_prices.cpp` adds the validated private work once. A private
-   conversion uses the local adapter helper, since shared placement can be
-   infeasible at the definition. The value's conversion cost in `model.cpp`
-   applies only to shared demands. The optional registry records diagnostics.
+3. Extraction composes candidates from accepted operand layouts, legal
+   copy placements and proven writer implementations. Native writer demands
+   stay flat during sanitation. Finalization intersects the pitches supported
+   by the producer and every reader in its group before setting `D = R = S`.
+   For a single-panel transfer reading a transpose directly, mixed-kernel
+   expansion checks that the full initialized window survives through the
+   view and TTRANS before emitting the push.
+4. `operation_prices.cpp` adds private adapter work after finalization and
+   then freezes prices. `model.cpp` prices the value's shared conversions.
+   Diagnostics use the same physical pitch as writeback and leave prices
+   and selection unchanged.
 5. The existing solver selects the assignment and checks Vec pressure.
    `writer.cpp` materializes a direct producer once or creates the required
    copies. Inspect the caller and its VF helper to verify the pitch and count

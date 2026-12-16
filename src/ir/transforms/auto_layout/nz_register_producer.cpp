@@ -1430,6 +1430,10 @@ ProducerCapabilities QueryProducerCapabilities(const std::shared_ptr<const NzReg
   return caps;
 }
 
+bool ProducerCapabilities::HasModeledProducer(const ValueNode& source) const {
+  return source.producer_op_id && std::holds_alternative<NativeTileRecipe>(plan->recipe);
+}
+
 void NzRegisterProducerPlans::Bind(const CallPtr& writer, const CallPtr& handoff,
                                    std::shared_ptr<const NzRegisterProducerPlan> plan) {
   Bind(writer, std::vector<CallPtr>{handoff}, std::move(plan));

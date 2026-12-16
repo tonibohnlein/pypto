@@ -54,6 +54,7 @@
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/reserve_buffer_utils.h"
 #include "pypto/ir/type.h"
+#include "src/ir/transforms/auto_layout/input_use.h"
 #include "src/ir/transforms/auto_layout/nz_register_producer.h"
 #include "src/ir/transforms/auto_layout/operation_prices.h"
 #include "src/ir/transforms/auto_layout/vec_to_mat_cost.h"
@@ -200,6 +201,52 @@ void TestPtoIsaOperationCostControls() {
   assert(a2a3_costs.TryPrice(query).estimate->cycles == 58.0);
   query.opcode = "pto.tadd";
   assert(a2a3_costs.TryPrice(query).miss == Miss::ProfileMismatch);
+}
+
+void TestInputUseConstraints() {
+  const auto row = al::LayoutSpec::RowMajorFlat();
+  const auto col = al::LayoutSpec::ColMajorFlat();
+  const auto nz = al::LayoutSpec::FractalNZ();
+  al::OperatorConfig config;
+  config.input_layouts = {row, row};
+  config.local_vec_load_layout = col;
+  config.required_source_input = 1;
+  al::detail::InputUseSetter uses(config);
+
+  const auto must_reject = [&](size_t slot, const al::detail::InputUse& use, std::string_view diagnostic) {
+    const auto original = config;
+    try {
+      uses.Set(slot, use);
+      assert(false && "invalid input use accepted");
+    } catch (const pypto::InternalError& error) {
+      assert(std::string_view(error.what()).find(diagnostic) != std::string_view::npos);
+      assert(config == original);
+    }
+  };
+
+  uses.Set(1, {row, config.RequiredSourceLayout(), std::nullopt});
+  assert(config.required_source_input == 1 && !config.required_source_layout);
+  must_reject(0, {row, col, std::nullopt}, "second source slot");
+  must_reject(0, {row, std::nullopt, row}, "Invalid private adapter layout");
+  must_reject(2, {row, std::nullopt, std::nullopt}, "Invalid input layout slot");
+
+  // Once the demand changes, retain the original implicit source explicitly.
+  uses.Set(1, {col, config.RequiredSourceLayout(), row});
+  uses.Set(0, {row, std::nullopt, nz});
+  assert(config.required_source_input == 1 && config.required_source_layout == row);
+  assert(config.local_vec_load_layout == col);
+  const std::vector<std::pair<size_t, al::LayoutSpec>> adapters{{1, row}, {0, nz}};
+  assert(config.local_vec_conversions == adapters);
+  must_reject(0, {row, std::nullopt, col}, "already has a private adapter");
+
+  // An explicitly constrained use keeps its raw field even when demand equals it.
+  al::OperatorConfig explicit_source;
+  explicit_source.input_layouts = {row};
+  explicit_source.required_source_input = 0;
+  explicit_source.required_source_layout = row;
+  al::detail::InputUseSetter(explicit_source)
+      .Set(0, {row, explicit_source.RequiredSourceLayout(), std::nullopt});
+  assert(explicit_source.required_source_layout == row);
 }
 
 void TestPricedCoreWithPrivateAdapters() {
@@ -394,7 +441,7 @@ void TestShadowOperationCosts() {
       priced.AddValue({"mat", dims, DataType::FP32, ir::MemorySpace::Mat, nz, {nz}});
       al::OperatorConfig handoff{"handoff", "tile.move", {nz}, nz, 20.0, ""};
       handoff.vec_to_mat_source = 0;
-      handoff.vec_to_mat_register_producer = true;
+      handoff.direct_nz_write = al::NzWritePitch::Plain;
       priced.operations.push_back({"handoff", "tile.move", {"exp"}, "mat", 1, {handoff}});
     }
     facts.Freeze(priced);
@@ -714,7 +761,7 @@ void TestFactoredVecToMatCosts(size_t readers, double register_cycles, bool tigh
     private_copy.op_cost_cycles += copy_cycles;
     auto direct = shared;
     direct.required_source_layout = packed;
-    direct.vec_to_mat_register_producer = true;
+    direct.direct_nz_write = al::NzWritePitch::RowPlusOne;
     direct.register_padding_begin = 0;
     instance.operations.push_back({id, "tile.move", {"product"}, id, 1, {shared, private_copy, direct}});
     region.operation_positions.push_back(i + 2);
@@ -770,10 +817,10 @@ void TestFactoredVecToMatCosts(size_t readers, double register_cycles, bool tigh
       const auto& cfg = assignment.op_configs.at(instance.operations[i].op_id);
       assert(cfg.RequiredSourceLayout() == writer.output_layout);
       assert(cfg.ExecutionInputLayout(0) == packed);
-      assert(cfg.vec_to_mat_register_producer == (writer.output_layout == packed));
+      assert(cfg.direct_nz_write.has_value() == (writer.output_layout == packed));
       if (!cfg.local_vec_conversions.empty()) {
         ++private_readers;
-      } else if (!cfg.vec_to_mat_register_producer) {
+      } else if (!cfg.direct_nz_write) {
         ++shared_readers;
       }
     }
@@ -2409,7 +2456,7 @@ void TestPartialInsertWindow(const ir::ExprPtr& valid_rows, int64_t cols, DataTy
     for (const auto& cfg : op.configs) {
       if (!cfg.vec_to_mat_source) continue;
       ++modeled;
-      assert(*cfg.vec_to_mat_source == 1 && !cfg.vec_to_mat_register_producer);
+      assert(*cfg.vec_to_mat_source == 1 && !cfg.direct_nz_write);
       assert(cfg.HasSharedVecToMatPack() == cfg.local_vec_conversions.empty());
       if (cfg.HasSharedVecToMatPack()) {
         assert(cfg.required_source_input == 1);
@@ -2424,6 +2471,15 @@ void TestPartialInsertWindow(const ir::ExprPtr& valid_rows, int64_t cols, DataTy
   assert(modeled == (expected ? 4U : 0U));
   assert(private_copies == (expected ? 2U : 0U));
   if (!expected) return;
+  auto forced = model;
+  forced.vec_to_mat_force = {backend::VecToMatProtocol::AivInsert, al::LayoutSpec::FractalNZRowPlusOne()};
+  try {
+    al::ExtractLayoutInstance(program, forced);
+    assert(false && "partial padded repack must be rejected");
+  } catch (const pypto::Error& error) {
+    assert(std::string_view(error.what()).find("Forced Vec-to-Mat layout is unavailable") !=
+           std::string_view::npos);
+  }
   const auto solved = al::SolveAutoLayout(instance);
   assert(solved.conversions.size() == 1 && solved.conversions.front().consumer_op_ids.size() == 2);
   assert(al::EstimateVecPeaks(instance, solved.Assignment()).front() == 2 * rows * 64 * sizeof(uint16_t));
@@ -3054,7 +3110,7 @@ double TestMixedVecToMatRoute(int64_t width, bool forced, ir::MemorySpace operan
       // directly or repack it to either plain or padded NZ.
       std::set<al::LayoutSpec> pitches;
       for (const auto& cfg : op.configs) {
-        assert(!cfg.vec_to_mat_register_producer);
+        assert(!cfg.direct_nz_write);
         const auto input = cfg.input_layouts.at(*cfg.vec_to_mat_source);
         assert(cfg.RequiredSourceLayout().value_or(input) == al::LayoutSpec::RowMajorFlat());
         pitches.insert(cfg.ExecutionInputLayout(*cfg.vec_to_mat_source));
@@ -3410,7 +3466,7 @@ void TestNzRegisterProducerScoring(bool tight_ub, bool expect_direct, bool speci
     assert(bindings.orch.call_sites.at("kernel").size() == 2);
     assert(bindings.nz_register_producers.empty());
     for (const auto& operation : problem.operations) {
-      for (const auto& cfg : operation.configs) assert(!cfg.vec_to_mat_register_producer);
+      for (const auto& cfg : operation.configs) assert(!cfg.direct_nz_write);
     }
     return;
   }
@@ -3428,13 +3484,13 @@ void TestNzRegisterProducerScoring(bool tight_ub, bool expect_direct, bool speci
   auto trial = instance;
   if (expect_direct && !tight_ub) {
     auto& configs = trial.operations.front().configs;
-    configs.erase(std::remove_if(configs.begin(), configs.end(),
-                                 [](const auto& cfg) { return !cfg.vec_to_mat_register_producer; }),
-                  configs.end());
+    configs.erase(
+        std::remove_if(configs.begin(), configs.end(), [](const auto& cfg) { return !cfg.direct_nz_write; }),
+        configs.end());
   }
   const auto solution = al::SolveAutoLayout(trial);
   const auto& selected = solution.WritebackAssignment().op_configs.at(op.op_id);
-  assert(selected.vec_to_mat_register_producer == expect_direct);
+  assert(selected.direct_nz_write.has_value() == expect_direct);
   assert(solution.conversions.empty());
   assert(selected.local_vec_conversions.size() == (expect_direct ? 0 : 1));
   const auto& records = instance.operation_cost_diagnostics;
@@ -3972,7 +4028,7 @@ void TestSplitGatherWithSharedCast(bool manual_sync = false, bool narrow_lane = 
         const auto& cost = *record.vec_to_mat_cost;
         assert(record.legacy_cycles == cost.transfer_cycles);
         assert(cost.TotalCycles() == cfg.op_cost_cycles);
-        if (cfg.vec_to_mat_register_producer) {
+        if (cfg.direct_nz_write) {
           assert(cost.repack == al::VecToMatCost::Repack::None && cost.repack_cycles == 0);
           assert(cost.store_cycles == 0);
           assert(cfg.RequiredSourceLayout() == cfg.ExecutionInputLayout(0));
@@ -4031,10 +4087,8 @@ void TestSplitGatherWithSharedCast(bool manual_sync = false, bool narrow_lane = 
       const bool sole = gathers++ == 1;
       assert(op.configs.size() == (sole ? 4U : 2U));
       for (auto& cfg : op.configs) {
-        const bool padded = cfg.vec_to_mat_register_producer
-                                ? cfg.register_padding_begin.has_value()
-                                : cfg.ExecutionInputLayout(0) == al::LayoutSpec::FractalNZRowPlusOne();
-        if (!padded || cfg.vec_to_mat_register_producer != (sole && direct)) cfg.op_cost_cycles += 1e5;
+        const bool padded = cfg.PhysicalHandoffLayout() == al::LayoutSpec::FractalNZRowPlusOne();
+        if (!padded || cfg.direct_nz_write.has_value() != (sole && direct)) cfg.op_cost_cycles += 1e5;
       }
     }
     assert(gathers == 2);
@@ -4275,7 +4329,7 @@ void TestSharedNativeProducer(SharedNativeCase testcase) {
       auto& configs = op.configs;
       configs.erase(std::remove_if(configs.begin(), configs.end(),
                                    [&](const auto& cfg) {
-                                     return cfg.vec_to_mat_register_producer != is_direct ||
+                                     return cfg.direct_nz_write.has_value() != is_direct ||
                                             !cfg.local_vec_conversions.empty() ||
                                             cfg.ExecutionInputLayout(*cfg.vec_to_mat_source) != requested;
                                    }),
@@ -4300,6 +4354,23 @@ void TestSharedNativeProducer(SharedNativeCase testcase) {
                        model, std::get<al::NativeTileRecipe>(group->recipe).tile_producer, *tile)
                  : base->op_cost_cycles;
       assert(written_producer.op_cost_cycles == writer_cycles);
+      assert(solved.breakdown.per_op_costs.at(producer_id) == writer_cycles);
+      double other_cycles = 0;
+      double transfer_cycles = 0;
+      for (const auto& op : trial.operations) {
+        if (op.op_id == producer_id) continue;
+        const auto charged = solved.breakdown.per_op_costs.at(op.op_id);
+        if (bindings.nz_register_producers.count(op.op_id)) {
+          const auto transfer = al::detail::EstimateVecToMatTransfer(model, instance.values.at(source),
+                                                                     instance.values.at(op.output), false);
+          assert(charged == transfer.TotalCycles());
+          transfer_cycles += transfer.TotalCycles();
+        } else {
+          other_cycles += charged;
+        }
+      }
+      const auto expected_total = writer_cycles + transfer_cycles + other_cycles + (direct ? 0 : copy_cycles);
+      assert(std::abs(solved.TotalCostCycles() - expected_total) < 1e-9);
       const auto copies =
           std::count_if(solved.conversions.begin(), solved.conversions.end(),
                         [&](const auto& conversion) { return conversion.value_name == source; });
@@ -4323,6 +4394,31 @@ void TestSharedNativeProducer(SharedNativeCase testcase) {
       }
       assert(forwarded.size() == 2 && forwarded[0] == forwarded[1]);
       assert(al::EffectiveTileLayout(ir::As<ir::TileType>(forwarded[0]->GetType())) == pitch);
+      if (direct && pitch == padded) {
+        const auto& reader_id = bindings.nz_register_producers.begin()->first;
+        const auto must_reject = [&](const al::LayoutAssignment& invalid, al::LayoutWritebackBindings plans,
+                                     std::string_view diagnostic) {
+          try {
+            al::detail::ApplySolvedLayout(trial, std::move(plans), invalid);
+            assert(false && "malformed direct write accepted");
+          } catch (const pypto::Error& error) {
+            assert(std::string_view(error.what()).find(diagnostic) != std::string_view::npos);
+          }
+        };
+        auto missing_plan = bindings;
+        missing_plan.nz_register_producers.erase(reader_id);
+        must_reject(assignment, std::move(missing_plan), "no writeback plan");
+
+        auto invalid = assignment;
+        auto& reader = invalid.op_configs.at(reader_id);
+        reader.required_source_layout = plain;
+        must_reject(invalid, bindings, "must use the same NZ pitch");
+
+        reader.input_layouts.at(*reader.vec_to_mat_source) = plain;
+        reader.direct_nz_write = al::NzWritePitch::Plain;
+        reader.register_padding_begin.reset();
+        must_reject(invalid, bindings, "readers require a common producer pitch");
+      }
     }
     assert(totals[0] != totals[1]);
   }
@@ -4554,6 +4650,8 @@ void TestNativeTileRecipeRoutes(NativeTileCase testcase,
                        [](const auto& cfg) { return cfg.ExecutionInputLayout(0).IsVecToMatNz(); }) == 6);
   const auto& source = instance.values.at(handoff->inputs.front());
   assert(source.has_native_fifo_writer && !source.preferred_shared_repack);
+  assert(caps->HasModeledProducer(source));
+  assert(!caps->HasModeledProducer(al::ValueNode{}));
   const auto producer = std::find_if(instance.operations.begin(), instance.operations.end(),
                                      [&](const auto& op) { return source.producer_op_id == op.op_id; });
   assert(producer != instance.operations.end() && producer->configs.size() == 3);
@@ -4563,7 +4661,7 @@ void TestNativeTileRecipeRoutes(NativeTileCase testcase,
     assert(writer != producer->configs.end());
     assert(std::abs(writer->op_cost_cycles - pricing->padded_cycles) < 1e-9);
     const auto solved = al::SolveAutoLayout(instance);
-    assert(solved.WritebackAssignment().op_configs.at(handoff_id).vec_to_mat_register_producer ==
+    assert(solved.WritebackAssignment().op_configs.at(handoff_id).direct_nz_write.has_value() ==
            pricing->register_selected);
   }
   if (single_panel) {
@@ -4592,7 +4690,7 @@ void TestNativeTileRecipeRoutes(NativeTileCase testcase,
     double transfer = -1;
     for (const auto& cfg : handoff->configs) {
       if (cfg.ExecutionInputLayout(0) != pitch) continue;
-      const bool direct = cfg.vec_to_mat_register_producer;
+      const bool direct = cfg.direct_nz_write.has_value();
       const bool private_pack = !cfg.local_vec_conversions.empty();
       assert(cfg.required_source_input == 0 && cfg.vec_to_mat_source == 0);
       assert(cfg.RequiredSourceLayout() == (direct ? pitch : flat));
@@ -4852,14 +4950,47 @@ void TestSplitFifoDiscoveryAcrossStatements(SplitFifoIntervening kind,
     assert(caps->FindImplementation(al::LayoutSpec::FractalNZRowPlusOne()) != nullptr);
     assert(caps->plan->store_count == 16.0);
     {
+      auto observed = model;
+      observed.record_operation_costs = true;
       al::LayoutWritebackBindings bindings;
-      const auto instance = al::ExtractLayoutInstance(program, model, {}, {}, &bindings);
+      const auto instance = al::ExtractLayoutInstance(program, observed, {}, {}, &bindings);
       assert(bindings.nz_register_producers.size() == 1U);
       const auto handoff_id = bindings.nz_register_producers.begin()->first;
+      const auto handoff = std::find_if(instance.operations.begin(), instance.operations.end(),
+                                        [&](const auto& op) { return op.op_id == handoff_id; });
+      assert(handoff != instance.operations.end() && handoff->configs.size() == 4);
+      const auto& input = instance.values.at(handoff->inputs.front());
+      const auto& output = instance.values.at(handoff->output);
+      const auto transfer = al::detail::EstimateVecToMatTransfer(model, input, output, true).TotalCycles();
+      size_t handoff_records = 0;
+      for (const auto& record : instance.operation_cost_diagnostics) {
+        if (record.key != handoff_id || !record.vec_to_mat_cost) continue;
+        ++handoff_records;
+        const auto& cfg = handoff->configs.at(*record.config_index);
+        const auto physical = cfg.PhysicalHandoffLayout();
+        const bool direct = cfg.direct_nz_write.has_value();
+        const bool plain = physical == al::LayoutSpec::FractalNZ();
+        const double pack_cycles = direct ? 0 : model.EstimateVecToMatPackCost(input, physical);
+        // Each row performs one store. A direct plain write addresses the
+        // remaining BF16 panels separately, with 16 elements per panel.
+        const int extra_panel_steps = 16 * (lanes / 16 - 1);
+        const double stores =
+            16 + (direct && plain
+                      ? extra_panel_steps * model.VecToMatAnalyticalCosts().unstaggered_panel_cycles
+                      : 0);
+        const auto& cost = *record.vec_to_mat_cost;
+        assert(record.query.inputs.at(0).compact == physical.compact);
+        assert(cfg.RequiredSourceLayout() == al::LayoutSpec::RowMajorFlat());
+        assert(cost.repack == (direct ? al::VecToMatCost::Repack::None : al::VecToMatCost::Repack::Private));
+        assert(cost.repack_cycles == pack_cycles);
+        assert(std::abs(cost.store_cycles - stores) < 1e-9);
+        assert(std::abs(cfg.op_cost_cycles - (transfer + stores + pack_cycles)) < 1e-9);
+      }
+      assert(handoff_records == handoff->configs.size());
       const auto solution = al::SolveAutoLayout(instance);
       assert(solution.writeback_issues.empty());
       const auto assignment = solution.WritebackAssignment();
-      assert(assignment.op_configs.at(handoff_id).vec_to_mat_register_producer);
+      assert(assignment.op_configs.at(handoff_id).direct_nz_write);
       const auto rewritten = al::detail::ApplySolvedLayout(instance, std::move(bindings), assignment);
       const auto vf_param = ir::As<ir::TileType>(rewritten->GetFunction("split_vf")->params_[0]->GetType());
       assert(al::EffectiveTileLayout(vf_param).IsVecToMatNz());
@@ -4875,7 +5006,8 @@ void TestSplitFifoDiscoveryAcrossStatements(SplitFifoIntervening kind,
       const auto solution = al::SolveAutoLayout(instance);
       const auto assignment = solution.WritebackAssignment();
       const auto& cfg = assignment.op_configs.at(bindings.nz_register_producers.begin()->first);
-      assert(cfg.vec_to_mat_register_producer);
+      assert(cfg.direct_nz_write);
+      assert(cfg.PhysicalHandoffLayout() == forced_layout);
       assert(cfg.register_padding_begin.has_value() ==
              (forced_layout == al::LayoutSpec::FractalNZRowPlusOne()));
       const auto rewritten = al::detail::ApplySolvedLayout(instance, std::move(bindings), assignment);
@@ -4911,7 +5043,7 @@ void TestSplitFifoDiscoveryAcrossStatements(SplitFifoIntervening kind,
   const auto instance = al::ExtractLayoutInstance(program, model, {}, {}, &bindings);
   assert(bindings.nz_register_producers.empty());
   for (const auto& op : instance.operations) {
-    for (const auto& cfg : op.configs) assert(!cfg.vec_to_mat_register_producer);
+    for (const auto& cfg : op.configs) assert(!cfg.direct_nz_write);
   }
 }
 
@@ -5300,7 +5432,7 @@ void TestSingleDirectLayoutKeepsBothRepacks(bool aiv_insert, bool nested = false
     bool has_plain_repack = false;
     bool has_padded_repack = false;
     for (const auto& cfg : handoff_op->configs) {
-      if (cfg.vec_to_mat_register_producer) {
+      if (cfg.direct_nz_write) {
         ++direct_count;
         assert(!cfg.register_padding_begin.has_value());
       } else if (cfg.local_vec_conversions.size() == 1) {
@@ -5329,11 +5461,19 @@ void TestSingleDirectLayoutKeepsBothRepacks(bool aiv_insert, bool nested = false
       const auto& cfg = assignment.op_configs.at(op.op_id);
       if (cfg.vec_to_mat_source.has_value()) {
         selected = &cfg;
+        if (register_producer) {
+          const auto& input = instance.values.at(op.inputs.at(*cfg.vec_to_mat_source));
+          // A force selects among eligible uses without changing the value's accepted copy targets.
+          assert(input.vec_to_mat_repack_pitches.plain && input.vec_to_mat_repack_pitches.row_plus_one);
+          auto graph_value = input;
+          graph_value.producer_op_id = op.op_id;
+          assert(!caps->HasModeledProducer(graph_value));
+        }
         break;
       }
     }
     assert(selected != nullptr);
-    assert(selected->vec_to_mat_register_producer == register_producer);
+    assert(selected->direct_nz_write.has_value() == register_producer);
     if (!register_producer) {
       assert(selected->local_vec_conversions.size() == 1U);
       assert(selected->local_vec_conversions.front().second == layout);
@@ -5676,6 +5816,7 @@ void TestVecFifoUseFacts() {
 int main() {
   TestOperationCostRegistry();
   TestPtoIsaOperationCostControls();
+  TestInputUseConstraints();
   TestPricedCoreWithPrivateAdapters();
   TestUncertainNativeGeometry(false);
   TestUncertainNativeGeometry(true);

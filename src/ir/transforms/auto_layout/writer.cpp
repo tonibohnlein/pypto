@@ -481,13 +481,24 @@ class LayoutAssignmentWriter : public IRMutator {
       : op_configs_(assignment.op_configs), instance_(instance), bindings_(bindings), inferred_(inferred) {
     std::unordered_map<const NzRegisterProducerPlan*, size_t> selected_shared_producers;
     for (const auto& [id, config] : op_configs_) {
-      if (!config.vec_to_mat_register_producer) continue;
+      config.ValidateDirectNzWrite();
+      if (!config.direct_nz_write) continue;
       const auto it = bindings.nz_register_producers.find(id);
-      INTERNAL_CHECK(it != bindings.nz_register_producers.end())
+      INTERNAL_CHECK(it != bindings.nz_register_producers.end() && it->second)
           << "Selected Vec-to-Mat register producer has no writeback plan for " << id;
       const auto& plan = *it->second;
-      const auto& type = config.register_padding_begin ? plan.padded_type : plan.nz_type;
-      INTERNAL_CHECK(type) << "Selected Vec-to-Mat register producer lacks target type for " << id;
+      const auto physical = config.PhysicalHandoffLayout();
+      const bool padded = physical == LayoutSpec::FractalNZRowPlusOne();
+      const auto& type = padded ? plan.padded_type : plan.nz_type;
+      const auto backing = plan.allocation ? As<TileType>(plan.allocation->GetType()) : nullptr;
+      INTERNAL_CHECK(type && EffectiveTileLayout(type) == physical && backing &&
+                     backing->GetMemorySpace() == MemorySpace::Vec && backing->dtype_ == type->dtype_)
+          << "Selected Vec-to-Mat register producer has incompatible type or backing for " << id;
+      const auto required = config.RequiredSourceLayout().value_or(LayoutSpec::RowMajorFlat());
+      if (std::holds_alternative<NativeTileRecipe>(plan.recipe) && required.IsVecToMatNz()) {
+        INTERNAL_CHECK(required == physical && config.input_layouts.at(*config.vec_to_mat_source) == physical)
+            << "Native FIFO reader and register writer must use the same NZ pitch";
+      }
       if (plan.shared_readers && ++selected_shared_producers[&plan] > 1) {
         CHECK(nz_register_allocations_.at(plan.allocation.get()) == type)
             << "Shared Vec-to-Mat readers require a common producer pitch";
@@ -502,12 +513,6 @@ class LayoutAssignmentWriter : public IRMutator {
           [&](const auto& recipe) {
             using T = std::decay_t<decltype(recipe)>;
             if constexpr (std::is_same_v<T, NativeTileRecipe>) {
-              const auto required = config.RequiredSourceLayout().value_or(LayoutSpec::RowMajorFlat());
-              if (required.IsVecToMatNz()) {
-                INTERNAL_CHECK(config.ExecutionInputLayout(*config.vec_to_mat_source) == required &&
-                               EffectiveTileLayout(type) == required)
-                    << "Native FIFO reader and register writer must use the same NZ pitch";
-              }
               nz_tile_producers_.emplace(recipe.tile_producer.get(), required);
             } else {
               if constexpr (std::is_same_v<T, FlatCastVfRecipe>) {
@@ -516,8 +521,7 @@ class LayoutAssignmentWriter : public IRMutator {
               } else if constexpr (std::is_same_v<T, DenseStoreVfRecipe>) {
                 bind_allocation(recipe.flat_argument);
               }
-              const auto helper =
-                  MaterializeNzRegisterProducer(plan, config.register_padding_begin.has_value());
+              const auto helper = MaterializeNzRegisterProducer(plan, padded);
               INTERNAL_CHECK(helper) << "Failed to materialize Vec-to-Mat register helper for " << id;
               INTERNAL_CHECK(nz_register_helpers_.emplace(helper->name_, helper).second)
                   << "Conflicting Vec-to-Mat helper assignment for " << id;
@@ -1899,7 +1903,7 @@ class LayoutAssignmentWriter : public IRMutator {
 
   void RecordPrescanCallDemands(const CallPtr& rhs, const VarPtr& lhs_var, const OperatorConfig& cfg) {
     if (cfg.vec_to_mat_source) {
-      if (cfg.vec_to_mat_register_producer) return;  // The VF writes the final representation.
+      if (cfg.direct_nz_write) return;  // The VF writes the final representation.
       const auto slot = *cfg.vec_to_mat_source;
       const auto operands = detail::TileOperands(rhs);
       const auto& source = operands.at(slot).second;
@@ -2490,15 +2494,12 @@ class LayoutAssignmentWriter : public IRMutator {
 
   CallPtr RewriteVecToMatCall(const CallPtr& call, const OperatorConfig& config,
                               std::vector<StmtPtr>& setup) {
+    const auto physical = config.PhysicalHandoffLayout();
     const size_t slot = *config.vec_to_mat_source;
     const auto operands = detail::TileOperands(call);
     const auto& [argument, original] = operands.at(slot);
     auto source = GetVecOperand(original, config.input_layouts.at(slot), config, slot, call->span_, setup);
     const auto type = As<TileType>(source->GetType());
-    const auto physical =
-        config.vec_to_mat_register_producer
-            ? (config.register_padding_begin ? LayoutSpec::FractalNZRowPlusOne() : LayoutSpec::FractalNZ())
-            : config.ExecutionInputLayout(slot);
     INTERNAL_CHECK_SPAN(type && EffectiveTileLayout(type) == physical, call->span_)
         << "Vec-to-Mat handoff did not receive its selected source layout";
     auto args = call->args_;

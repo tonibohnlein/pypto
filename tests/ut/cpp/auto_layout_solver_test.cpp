@@ -18,6 +18,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -835,6 +836,27 @@ void TestRequiredPhysicalSourceLayout() {
     RequireNear(result.TotalCostCycles(), 11.0, 1e-9, "The materialized conversion is charged once");
   }
 
+  auto private_pack = instance;
+  private_pack.cost_model.SetBackend(*pypto::backend::GetBackendInstance(BackendType::Ascend950));
+  const auto nz = al::LayoutSpec::FractalNZ();
+  private_pack.values.at("tile").vec_to_mat_repack_pitches.Add(nz.compact);
+  private_pack.values.at("out") = MakeValue("out", "handoff", MemorySpace::Mat, false, false, {nz});
+  auto& handoff = private_pack.operations[1];
+  handoff.op_name = "tile.move";
+  handoff.configs.resize(1);
+  auto& packing_handoff = handoff.configs.front();
+  packing_handoff.op_name = handoff.op_name;
+  packing_handoff.output_layout = nz;
+  packing_handoff.vec_to_mat_source = 0;
+  packing_handoff.local_vec_conversions.emplace_back(0, nz);
+  const auto packed = al::SolveAutoLayout(private_pack);
+  Require(packed.writeback_issues.empty() &&
+              packed.Assignment().op_configs.at("handoff").PhysicalHandoffLayout() == nz,
+          "A private pack can consume a shared transpose");
+  Require(packed.conversions.size() == 1 && packed.conversions.front().source_layout == col &&
+              packed.conversions.front().target_layout == row,
+          "The transpose is the only shared conversion upstream of the private pack");
+
   instance.operations[1].configs.erase(instance.operations[1].configs.begin());
   const auto impossible = al::SolveTreewidthDP(instance);
   Require(impossible.writeback_issues ==
@@ -1272,6 +1294,60 @@ void TestVecToMatFanoutAndPhysicalFootprint() {
           "An unresolved pipe cannot produce a total peak estimate");
 }
 
+void TestDirectNzWriteValidation() {
+  const auto flat = al::LayoutSpec::RowMajorFlat();
+  const auto plain = al::LayoutSpec::FractalNZ();
+  const auto padded = al::LayoutSpec::FractalNZRowPlusOne();
+  al::OperatorConfig valid;
+  valid.vec_to_mat_source = 1;
+  valid.input_layouts = {flat, flat};
+  valid.direct_nz_write = al::NzWritePitch::Plain;
+  valid.ValidateDirectNzWrite();
+  Require(valid.PhysicalHandoffLayout() == plain, "A plain writer uses NZ even when its demand is flat");
+
+  const auto must_reject = [](const al::OperatorConfig& config, std::string_view diagnostic) {
+    try {
+      config.ValidateDirectNzWrite();
+    } catch (const pypto::Error& error) {
+      Require(std::string_view(error.what()).find(diagnostic) != std::string_view::npos,
+              "Malformed direct write must report the matching diagnostic");
+      return;
+    }
+    Require(false, "Malformed direct write must be rejected");
+  };
+  auto config = valid;
+  config.vec_to_mat_source.reset();
+  must_reject(config, "source slot");
+  config.vec_to_mat_source = 2;
+  must_reject(config, "source slot");
+
+  config = valid;
+  config.direct_nz_write = static_cast<al::NzWritePitch>(255);
+  must_reject(config, "Unknown NZ write pitch");
+
+  config = valid;
+  config.local_vec_conversions.emplace_back(1, plain);
+  must_reject(config, "cannot also repack");
+
+  config = valid;
+  config.register_padding_begin = 0;
+  must_reject(config, "padding event disagree");
+  Require(config.PhysicalHandoffLayout() == plain, "An allocation start cannot make a plain write padded");
+
+  config = valid;
+  config.direct_nz_write = al::NzWritePitch::RowPlusOne;
+  must_reject(config, "padding event disagree");
+  Require(config.PhysicalHandoffLayout() == padded,
+          "A missing allocation start cannot make a padded write plain");
+
+  config.direct_nz_write.reset();
+  config.input_layouts.at(1) = padded;
+  config.ValidateDirectNzWrite();
+  Require(config.PhysicalHandoffLayout() == padded, "An authored padded source needs no direct write event");
+  config.register_padding_begin = 0;
+  must_reject(config, "padding event requires a direct NZ write");
+}
+
 void TestDirectRegisterPaddingLifetime() {
   const auto row = al::LayoutSpec::RowMajorFlat();
   const auto nz = al::LayoutSpec::FractalNZ();
@@ -1284,9 +1360,10 @@ void TestDirectRegisterPaddingLifetime() {
   instance.AddValue(MakeValue("mat", "push", MemorySpace::Mat, false, false, {nz}));
   auto push = MakeOp("push", {"cast"}, "mat", {{{row}, nz, 0}, {{row}, nz, 0}}, 1, "tile.move");
   for (auto& cfg : push.configs) {
-    cfg.vec_to_mat_register_producer = true;
+    cfg.direct_nz_write = al::NzWritePitch::Plain;
     cfg.vec_to_mat_source = 0;
   }
+  push.configs.front().direct_nz_write = al::NzWritePitch::RowPlusOne;
   push.configs.front().register_padding_begin = 1;
   instance.operations.push_back(push);
   al::VecMemoryRegion region{};
@@ -1298,6 +1375,14 @@ void TestDirectRegisterPaddingLifetime() {
   selected.op_configs.emplace("push", push.configs.front());
   Require(al::CheckVecConversionCapacity(instance, selected).empty(),
           "Four padding rows fit exactly through the producer and FIFO");
+  auto zero_start = selected;
+  auto& zero_config = zero_start.op_configs.at("push");
+  zero_config.register_padding_begin = 0;
+  zero_config.ValidateDirectNzWrite();
+  Require(zero_config.PhysicalHandoffLayout() == push.configs.front().PhysicalHandoffLayout(),
+          "Both allocation starts must retain the same physical pitch");
+  Require(!al::CheckVecConversionCapacity(instance, zero_start).empty(),
+          "A zero start includes the pressure at the first event");
   ++instance.vec_memory_regions.front().original_bytes[2];
   Require(!al::CheckVecConversionCapacity(instance, selected).empty(),
           "Overlapping scratch at the producer must invalidate padded NZ even when the FIFO has room");
@@ -1322,7 +1407,7 @@ void TestDirectCapacityRepairRequiresMatchingProducerLayout() {
   push.configs.front().local_vec_conversions.emplace_back(0, al::LayoutSpec::FractalNZRowPlusOne());
   push.configs.back().required_source_input = 0;
   push.configs.back().op_cost_cycles = 10;
-  push.configs.back().vec_to_mat_register_producer = true;
+  push.configs.back().direct_nz_write = al::NzWritePitch::Plain;
   al::VecMemoryRegion region{};
   region.operation_positions = {0, 2};
   region.copy_positions.emplace("cast", 1);
@@ -1335,7 +1420,7 @@ void TestDirectCapacityRepairRequiresMatchingProducerLayout() {
     const auto result = al::SolveAutoLayout(instance);
     const auto& selected = result.Assignment().op_configs.at("push");
     Require(result.writeback_issues.empty() == (produced == row) &&
-                selected.vec_to_mat_register_producer == (produced == row),
+                selected.direct_nz_write.has_value() == (produced == row),
             "A use-side flat conversion cannot satisfy a direct writer's producer contract");
   }
 }
@@ -2085,6 +2170,7 @@ int main() {
     TestSeedComparesPositiveSingleAndFanoutGains();
     TestFMRestartsAtLateFanout();
     TestFMPolishesRetainedPrefix();
+    TestDirectNzWriteValidation();
     TestDirectRegisterPaddingLifetime();
     TestDirectCapacityRepairRequiresMatchingProducerLayout();
     TestCapacityRepairOfExplicitTranspose();

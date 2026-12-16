@@ -175,6 +175,7 @@ struct VecConversionStorage {
 };
 
 enum class RhsTransposeRoute { None, VecTranspose, MatView };
+enum class NzWritePitch : uint8_t { Plain, RowPlusOne };
 
 /// One legal input/output layout configuration for an IR operation.
 struct OperatorConfig {
@@ -195,11 +196,11 @@ struct OperatorConfig {
 
   // Input slot whose selected representation must reach the native handoff.
   std::optional<size_t> vec_to_mat_source = std::nullopt;
-  // The sole register producer writes the selected NZ representation directly
-  // into its private backing. No standalone Vec conversion is materialized.
-  bool vec_to_mat_register_producer = false;
-  // For a direct padded write, the allocation grows from its definition
-  // through the sole handoff. The start is an event in the Vec memory region.
+  // The register producer writes the selected NZ representation directly
+  // into the backing shared by its readers. No standalone Vec conversion is materialized.
+  std::optional<NzWritePitch> direct_nz_write = std::nullopt;
+  // A direct padded write increases the allocation from its definition
+  // through its last handoff. The start is an event in the Vec memory region.
   std::optional<size_t> register_padding_begin = std::nullopt;
   // Portion of op_cost_cycles paid on each invocation even on an L2 reread.
   double issue_cycles = 0.0;
@@ -215,11 +216,14 @@ struct OperatorConfig {
   std::optional<LayoutSpec> required_source_layout = std::nullopt;
   [[nodiscard]] std::optional<LayoutSpec> RequiredSourceLayout() const;
   [[nodiscard]] bool HasSharedVecToMatPack() const {
-    return vec_to_mat_source && required_source_input == vec_to_mat_source && !vec_to_mat_register_producer &&
+    return vec_to_mat_source && required_source_input == vec_to_mat_source && !direct_nz_write &&
            RequiredSourceLayout() != input_layouts.at(*vec_to_mat_source);
   }
   [[nodiscard]] double RepeatedCost(int64_t invocations, double effective_invocations) const;
   [[nodiscard]] LayoutSpec ExecutionInputLayout(size_t index) const;
+  /// Layout of the operand that reaches a modeled Vec-to-Mat handoff.
+  [[nodiscard]] LayoutSpec PhysicalHandoffLayout() const;
+  void ValidateDirectNzWrite() const;
 
   bool operator==(const OperatorConfig& other) const;
   bool operator!=(const OperatorConfig& other) const { return !(*this == other); }

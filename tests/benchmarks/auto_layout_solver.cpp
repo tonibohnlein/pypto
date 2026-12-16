@@ -315,9 +315,9 @@ std::string_view VecToMatRoute(const al::OperatorConfig& config) {
   if (config.rhs_transpose == al::RhsTransposeRoute::VecTranspose) return "vec-transpose";
   if (config.rhs_transpose == al::RhsTransposeRoute::MatView) return "mat-view";
   if (!config.vec_to_mat_source) return "backend";
-  if (config.vec_to_mat_register_producer)
-    return config.register_padding_begin ? "register-row-plus-one" : "register-nz";
-  const auto physical = config.ExecutionInputLayout(*config.vec_to_mat_source);
+  const auto physical = config.PhysicalHandoffLayout();
+  if (config.direct_nz_write)
+    return physical == al::LayoutSpec::FractalNZRowPlusOne() ? "register-row-plus-one" : "register-nz";
   const bool private_copy = physical != config.input_layouts[*config.vec_to_mat_source];
   if (physical == al::LayoutSpec::RowMajorFlat()) return "direct";
   if (physical == al::LayoutSpec::FractalNZ()) return private_copy ? "plain-private" : "plain";
@@ -369,18 +369,12 @@ bool HasPrivateFifoPack(const al::OperatorConfig& config) {
                                          config.input_layouts[*config.vec_to_mat_source];
 }
 
-al::LayoutSpec FifoExecutionLayout(const al::OperatorConfig& config) {
-  if (!config.vec_to_mat_register_producer) return config.ExecutionInputLayout(*config.vec_to_mat_source);
-  return config.register_padding_begin ? al::LayoutSpec::FractalNZRowPlusOne() : al::LayoutSpec::FractalNZ();
-}
-
 double OwnedHandoffStores(const al::LayoutProblemInstance& instance,
                           const al::LayoutWritebackBindings& bindings, const al::ValueNode& source,
                           const al::OperatorConfig& config) {
   const auto plan = bindings.nz_register_producers.find(config.op_id);
   if (source.has_native_fifo_writer || plan == bindings.nz_register_producers.end()) return 0;
-  const auto layout =
-      config.vec_to_mat_register_producer ? FifoExecutionLayout(config) : source.current_layout;
+  const auto layout = config.direct_nz_write ? config.PhysicalHandoffLayout() : source.current_layout;
   return al::EstimateOutlinedVecToMatStores(instance.cost_model, *plan->second, source, layout);
 }
 
@@ -400,7 +394,7 @@ void PrintFifoComponents(const al::LayoutProblemInstance& instance, const al::Va
   const auto& assignment = solved.Assignment();
   const auto writer = source.producer_op_id ? assignment.op_configs.find(*source.producer_op_id)
                                             : assignment.op_configs.end();
-  const auto physical = FifoExecutionLayout(config);
+  const auto physical = config.PhysicalHandoffLayout();
   const bool private_copy = HasPrivateFifoPack(config);
   const bool shared_copy = config.HasSharedVecToMatPack();
   double copy_cycles = 0;
@@ -472,7 +466,7 @@ void PrintVecToMatSites(const al::LayoutProblemInstance& instance, const al::Lay
           route == "row-plus-one" || route == "register-row-plus-one" || route == "row-plus-one-private";
       const bool nz = config.vec_to_mat_source && route != "direct";
       std::string_view producer = "existing";
-      if (config.vec_to_mat_register_producer) {
+      if (config.direct_nz_write) {
         producer = "register";
       } else if (!config.vec_to_mat_source) {
         producer = "backend";
@@ -572,20 +566,16 @@ class WrittenHandoffIR : public ir::IRVisitor {
       return false;
     const auto tile = ir::As<ir::TileType>(source->GetType());
     if (!tile) return false;
-    const auto pitch = config.vec_to_mat_register_producer
-                           ? (config.register_padding_begin ? al::LayoutSpec::FractalNZRowPlusOne()
-                                                            : al::LayoutSpec::FractalNZ())
-                           : config.ExecutionInputLayout(*config.vec_to_mat_source);
+    const auto pitch = config.PhysicalHandoffLayout();
     if (al::EffectiveTileLayout(tile) != pitch) return false;
     if (!factored || !pitch.IsVecToMatNz()) return true;
     const auto required = config.RequiredSourceLayout();
-    if (!config.vec_to_mat_register_producer && required == pitch) return true;
-    if (config.vec_to_mat_register_producer && required != pitch)
-      return true;  // Outlined writer retains the backing.
+    if (!config.direct_nz_write && required == pitch) return true;
+    if (config.direct_nz_write && required != pitch) return true;  // Outlined writer retains the backing.
     const auto* definition = ReadDefinition(source);
     if (!definition) return false;
-    return config.vec_to_mat_register_producer ? ir::As<ir::GlobalVar>(definition->op_) != nullptr
-                                               : definition->HasAttr(pypto::backend::kVecToMatRepackAttr);
+    return config.direct_nz_write ? ir::As<ir::GlobalVar>(definition->op_) != nullptr
+                                  : definition->HasAttr(pypto::backend::kVecToMatRepackAttr);
   }
 
  private:
@@ -997,7 +987,7 @@ void ApplyFifoComponentPrices(al::LayoutProblemInstance& instance, al::Operation
   }
   for (auto& config : reader.configs) {
     if (!config.vec_to_mat_source) continue;
-    const auto pitch = FifoExecutionLayout(config);
+    const auto pitch = config.PhysicalHandoffLayout();
     const bool private_pack = HasPrivateFifoPack(config);
     const bool shared_pack = config.HasSharedVecToMatPack();
     const auto old_pack = private_pack ? instance.cost_model.EstimateVecAdapterCost(source, pitch) : 0;

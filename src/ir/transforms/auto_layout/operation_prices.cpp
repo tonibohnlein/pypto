@@ -316,10 +316,7 @@ void OperationPriceExtraction::FreezeOperator(LayoutProblemInstance& instance,
       const auto slot = *cfg.vec_to_mat_source;
       const auto& input = instance.values.at(op.inputs[slot]);
       const auto execution = cfg.ExecutionInputLayout(slot);
-      const auto pitch =
-          cfg.vec_to_mat_register_producer
-              ? cfg.register_padding_begin ? LayoutSpec::FractalNZRowPlusOne() : LayoutSpec::FractalNZ()
-              : execution;
+      const auto pitch = cfg.PhysicalHandoffLayout();
       const bool split = op.op_name == "tile.aic_gather" || op.op_name == "tile.tpush_to_aic";
       auto cost = EstimateVecToMatTransfer(instance.cost_model, input, output, split);
       if (execution != cfg.input_layouts[slot]) {

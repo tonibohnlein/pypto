@@ -273,12 +273,34 @@ bool OperatorConfig::operator==(const OperatorConfig& other) const {
          output_layout == other.output_layout && op_cost_cycles == other.op_cost_cycles &&
          notes == other.notes && local_vec_conversions == other.local_vec_conversions &&
          local_vec_load_layout == other.local_vec_load_layout &&
-         vec_to_mat_source == other.vec_to_mat_source &&
-         vec_to_mat_register_producer == other.vec_to_mat_register_producer &&
+         vec_to_mat_source == other.vec_to_mat_source && direct_nz_write == other.direct_nz_write &&
          register_padding_begin == other.register_padding_begin && issue_cycles == other.issue_cycles &&
          required_source_input == other.required_source_input && rhs_transpose == other.rhs_transpose &&
          private_vec_bytes == other.private_vec_bytes &&
          required_source_layout == other.required_source_layout;
+}
+
+LayoutSpec OperatorConfig::PhysicalHandoffLayout() const {
+  INTERNAL_CHECK(vec_to_mat_source && *vec_to_mat_source < input_layouts.size())
+      << "Missing or invalid Vec-to-Mat source slot for " << op_id;
+  if (!direct_nz_write) return ExecutionInputLayout(*vec_to_mat_source);
+  if (*direct_nz_write == NzWritePitch::Plain) return LayoutSpec::FractalNZ();
+  INTERNAL_CHECK(*direct_nz_write == NzWritePitch::RowPlusOne) << "Unknown NZ write pitch for " << op_id;
+  return LayoutSpec::FractalNZRowPlusOne();
+}
+
+void OperatorConfig::ValidateDirectNzWrite() const {
+  if (!direct_nz_write) {
+    INTERNAL_CHECK(!register_padding_begin)
+        << "Register padding event requires a direct NZ write for " << op_id;
+    return;
+  }
+  const auto physical = PhysicalHandoffLayout();
+  INTERNAL_CHECK(std::none_of(local_vec_conversions.begin(), local_vec_conversions.end(),
+                              [&](const auto& conversion) { return conversion.first == *vec_to_mat_source; }))
+      << "Direct NZ write cannot also repack its handoff source for " << op_id;
+  INTERNAL_CHECK(register_padding_begin.has_value() == (physical == LayoutSpec::FractalNZRowPlusOne()))
+      << "Direct NZ write pitch and padding event disagree for " << op_id;
 }
 
 std::optional<LayoutSpec> OperatorConfig::RequiredSourceLayout() const {

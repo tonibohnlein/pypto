@@ -72,6 +72,7 @@
 #include "pypto/ir/transforms/utils/var_collectors.h"
 #include "pypto/ir/transforms/utils/vf_helpers.h"
 #include "pypto/ir/type.h"
+#include "src/ir/transforms/auto_layout/input_use.h"
 #include "src/ir/transforms/auto_layout/nz_register_producer.h"
 #include "src/ir/transforms/auto_layout/operation_prices.h"
 #include "src/ir/transforms/auto_layout/vec_to_mat_cost.h"
@@ -3021,6 +3022,7 @@ class PostInferInstanceExtractor {
           cfg.local_vec_load_layout = cfg.output_layout;
           cfg.output_layout = output.current_layout;
         }
+        detail::InputUseSetter uses(cfg);
         for (size_t i = 0; i < op.inputs.size(); ++i) {
           const auto& input = instance_.values.at(op.inputs[i]);
           if (!input.has_mutable_vec_backing) continue;
@@ -3030,8 +3032,8 @@ class PostInferInstanceExtractor {
               !model_.SupportsVecTileConversion(input, input.current_layout, required)) {
             return false;
           }
-          cfg.local_vec_conversions.emplace_back(i, required);
-          cfg.input_layouts[i] = input.current_layout;
+          const auto source = cfg.required_source_input == i ? cfg.RequiredSourceLayout() : std::nullopt;
+          uses.Set(i, {input.current_layout, source, required});
         }
         return true;
       };
@@ -3913,88 +3915,27 @@ class PostInferInstanceExtractor {
     TileTypePtr joined_slot = nullptr;
   };
 
-  enum class HandoffRecipe { Existing, Repack, Register };
+  void SetHandoffInput(OperatorConfig& config, size_t slot, const detail::InputUse& use,
+                       const ProducerImplementation* writer, const NzRegisterProducerPlan* plan) const {
+    detail::InputUseSetter(config).Set(slot, use);
+    config.vec_to_mat_source = slot;
+    if (!writer) return;
 
-  struct HandoffRoute {
-    HandoffRecipe recipe;
-    LayoutSpec pitch;
-  };
-
-  std::vector<HandoffRoute> LegalHandoffRoutes(const VecToMatHandoffSpec& handoff, ValueNode& value,
-                                               const ProducerCapabilities* cap,
-                                               const backend::VecToMatBoundary* boundary,
-                                               backend::VecToMatHandoff incumbent, bool partial_window) {
-    using Kind = HandoffRecipe;
-    std::vector<HandoffRoute> routes;
-    const auto& force = model_.vec_to_mat_force;
-    const auto accepts = [&](const TileType& tile) {
-      if (handoff.joined_slot) {
-        const auto transfer = IsOp(handoff.call, "tile.aic_gather") ? backend::VecToMatTransfer::SplitGather
-                                                                    : backend::VecToMatTransfer::SplitFifo;
-        return backend::AcceptsSplitFifoSource(backend_->RequireExtension<backend::AscendLayoutSpec>(),
-                                               transfer, tile, *handoff.joined_slot);
-      }
-      return boundary->Classify(tile) == backend::VecToMatHandoff::DirectNZ;
-    };
-    if (handoff.joined_slot) {
-      value.has_dense_vec_span = true;  // Discovery proved a full, contiguous lane.
-      const auto source = As<TileType>(handoff.source_var->GetType());
-      if (value.current_layout.IsVecToMatNz() && accepts(*source) &&
-          (!force || (!force->register_producer && force->source == value.current_layout))) {
-        routes.push_back({Kind::Existing, value.current_layout});
-      }
-    } else if ((!force || (!force->register_producer && force->source == value.current_layout)) &&
-               boundary->CanTransferWithoutRepack(incumbent,
-                                                  vec_fifo_source_facts_.HasFullDenseSource(handoff.call))) {
-      routes.push_back({Kind::Existing, value.current_layout});
+    const auto& pitch = writer->output_layout;
+    const bool padded = pitch == LayoutSpec::FractalNZRowPlusOne();
+    INTERNAL_CHECK(padded || pitch == LayoutSpec::FractalNZ())
+        << "Unsupported physical Vec-to-Mat producer layout";
+    INTERNAL_CHECK(plan && writer->output_type && EffectiveTileLayout(writer->output_type) == pitch)
+        << "Vec-to-Mat producer implementation and output type disagree";
+    config.direct_nz_write = padded ? NzWritePitch::RowPlusOne : NzWritePitch::Plain;
+    if (padded) {
+      const auto allocation = register_allocation_positions_.find(plan->allocation.get());
+      INTERNAL_CHECK(allocation != register_allocation_positions_.end() &&
+                     allocation->second <= vec_position_ + 1)
+          << "Padded Vec-to-Mat producer has no valid allocation event";
+      config.register_padding_begin = allocation->second;
     }
-
-    const auto source = As<TileType>(handoff.source_var->GetType());
-    const auto source_view = tile_view_semantics::GetEffectiveTileView(*source);
-    // A short one-panel ND insert is legal even when its rows cannot form
-    // an NZ panel. Check the full physical shape before constructing either pitch.
-    const auto source_shape = StaticShape(source->shape_);
-    const bool can_repack_nz =
-        value.current_layout == LayoutSpec::RowMajorFlat() && source_shape && source_shape->size() == 2 &&
-        IsNzCompatibleShape(*source_shape, source->dtype_) && !value.is_strided_subview &&
-        !value.is_vec_slice && (!source_view.start_offset || IsConstValue(source_view.start_offset, 0)) &&
-        (source_view.stride.empty() || detail::HasCanonicalRowStride(source_view, value)) &&
-        (partial_window ||
-         tile_view_semantics::ShapeExprListsEquivalent(source_view.valid_shape, source->shape_));
-    auto make_repacked_tile = [&](const LayoutSpec& layout) {
-      auto view = source_view;
-      view.stride.clear();
-      view.blayout = layout.blayout;
-      view.slayout = layout.slayout;
-      view.compact = layout.compact;
-      return TileType(source->shape_, source->dtype_, std::nullopt, view, MemorySpace::Vec);
-    };
-
-    if (!can_repack_nz) {
-      if (auto* diag = HandoffDiagnostic(handoff.call)) {
-        diag->route_rejections.emplace("plain", VecToMatRejection::UnprovedSource);
-        diag->route_rejections.emplace("row-plus-one", VecToMatRejection::UnprovedSource);
-      }
-    }
-    if (can_repack_nz) {
-      for (const auto& layout : {LayoutSpec::FractalNZ(), LayoutSpec::FractalNZRowPlusOne()}) {
-        if (partial_window && layout.compact != CompactMode::null) continue;
-        if (!accepts(make_repacked_tile(layout))) continue;
-        value.vec_to_mat_repack_pitches.Add(layout.compact);
-        if (force && (force->register_producer || force->source != layout)) continue;
-        if (model_.GetVecConversionStorage(value, value.current_layout, layout)) {
-          routes.push_back({Kind::Repack, layout});
-        }
-      }
-    }
-    if (cap && (!force || force->register_producer)) {
-      for (const auto& impl : cap->implementations) {
-        if (force && force->source != impl.output_layout) continue;
-        if (!accepts(*impl.output_type)) continue;
-        routes.push_back({Kind::Register, impl.output_layout});
-      }
-    }
-    return routes;
+    config.ValidateDirectNzWrite();
   }
 
   bool BuildVecToMatConfigs(OperationNode& op, const VecToMatHandoffSpec& handoff,
@@ -4029,60 +3970,95 @@ class PostInferInstanceExtractor {
         diag->route_rejections.emplace("register-row-plus-one", reason);
       }
     }
-    using Kind = HandoffRecipe;
-    const auto candidates = LegalHandoffRoutes(handoff, value, cap, boundary, incumbent, partial_window);
-    const auto slot = handoff.source_slot;
-    const bool native_writer =
-        cap && std::holds_alternative<NativeTileRecipe>(cap->plan->recipe) && value.producer_op_id;
+    const bool native_writer = cap && cap->HasModeledProducer(value);
     if (native_writer) value.shared_vec_to_mat_readers = cap->plan->shared_readers;
-    const bool opaque_writer = cap && !native_writer;
+    // A coupled writer or prepacked tile fixes the physical source. An
+    // ordinary flat input can first transpose a column-major Vec load.
+    const auto& current = value.current_layout;
+    const auto producer_constraint = cap || current.IsVecToMatNz() ? std::optional{current} : std::nullopt;
+    const bool coupled_writer = cap && !native_writer;
     const bool can_share =
-        same_domain && !opaque_writer && !value.has_mutable_vec_backing && !value.has_mutated_vec_validity;
-    const auto transfer = detail::EstimateVecToMatTransfer(model_, value, output, split).TotalCycles();
+        same_domain && !coupled_writer && !value.has_mutable_vec_backing && !value.has_mutated_vec_validity;
+    if (split) value.has_dense_vec_span = true;  // Discovery proved a full, contiguous lane.
+    const auto transfer_cycles = detail::EstimateVecToMatTransfer(model_, value, output, split).TotalCycles();
+    const auto* plan = cap ? cap->plan.get() : nullptr;
     std::vector<LayoutSpec> inputs;
     inputs.reserve(op.inputs.size());
     for (const auto& name : op.inputs) inputs.push_back(instance_.values.at(name).current_layout);
-    for (const auto& route : candidates) {
-      const bool direct = route.recipe == Kind::Register;
-      const double stores = opaque_writer
-                                ? EstimateOutlinedVecToMatStores(model_, *cap->plan, value,
-                                                                 direct ? route.pitch : value.current_layout)
-                                : 0;
-      OperatorConfig config{op.op_id,
-                            op.op_name,
-                            inputs,
-                            output.current_layout,
-                            transfer + stores,
-                            "Vec-to-Mat " + route.pitch.ShortName()};
-      config.vec_to_mat_source = slot;
-      // A coupled writer or prepacked tile fixes the physical source. An
-      // ordinary flat input can first transpose a column-major Vec load,
-      // then feed a direct transfer or a private pack at this reader.
-      if (cap || value.current_layout.IsVecToMatNz()) {
-        config.required_source_input = slot;
-        config.required_source_layout = value.current_layout;
-      }
-      if (route.recipe == Kind::Repack) {
-        if (can_share && model_.SupportsVecTileConversion(value, value.current_layout, route.pitch)) {
-          auto shared = config;
-          // A shared pack is one conversion from the producer's flat result.
-          shared.required_source_input = slot;
-          shared.required_source_layout = value.current_layout;
-          shared.input_layouts[slot] = route.pitch;
-          op.configs.push_back(std::move(shared));
-        }
-        // The same pack can execute privately where the shared insertion
-        // point would have an incompatible lifetime or backing.
-        config.local_vec_conversions.emplace_back(slot, route.pitch);
-      } else if (direct) {
-        config.vec_to_mat_register_producer = true;
-        config.notes = "Vec-to-Mat direct register producer " + route.pitch.ShortName();
-        if (native_writer) config.required_source_layout = route.pitch;
-        if (route.pitch.compact == CompactMode::row_plus_one) {
-          config.register_padding_begin = register_allocation_positions_.at(cap->plan->allocation.get());
-        }
+    const auto emit = [&](const detail::InputUse& use, const ProducerImplementation* writer = nullptr) {
+      OperatorConfig config{op.op_id, op.op_name, inputs, output.current_layout, transfer_cycles, {}};
+      SetHandoffInput(config, handoff.source_slot, use, writer, plan);
+      const auto physical = config.PhysicalHandoffLayout();
+      config.notes = (writer ? "Vec-to-Mat direct register producer " : "Vec-to-Mat ") + physical.ShortName();
+      if (coupled_writer) {
+        const auto& written = config.direct_nz_write ? physical : current;
+        config.op_cost_cycles += EstimateOutlinedVecToMatStores(model_, *plan, value, written);
       }
       op.configs.push_back(std::move(config));
+    };
+
+    const auto& force = model_.vec_to_mat_force;
+    const auto allows_existing_writer = [&](const LayoutSpec& pitch) {
+      return !force || (!force->register_producer && force->source == pitch);
+    };
+    const auto accepts_nz = [&](const TileType& tile) {
+      if (split) {
+        const auto transfer = IsOp(handoff.call, "tile.aic_gather") ? backend::VecToMatTransfer::SplitGather
+                                                                    : backend::VecToMatTransfer::SplitFifo;
+        return backend::AcceptsSplitFifoSource(backend_->RequireExtension<backend::AscendLayoutSpec>(),
+                                               transfer, tile, *handoff.joined_slot);
+      }
+      return boundary->Classify(tile) == backend::VecToMatHandoff::DirectNZ;
+    };
+    if (split) {
+      if (current.IsVecToMatNz() && accepts_nz(*source) && allows_existing_writer(current))
+        emit({current, producer_constraint, std::nullopt});
+    } else if (allows_existing_writer(current) &&
+               boundary->CanTransferWithoutRepack(incumbent,
+                                                  vec_fifo_source_facts_.HasFullDenseSource(handoff.call))) {
+      emit({current, producer_constraint, std::nullopt});
+    }
+
+    const auto source_view = tile_view_semantics::GetEffectiveTileView(*source);
+    // A short one-panel ND insert is legal even when its rows cannot form
+    // an NZ panel. Check the full physical shape before constructing either pitch.
+    const auto source_shape = StaticShape(source->shape_);
+    const bool can_repack_nz =
+        current == LayoutSpec::RowMajorFlat() && source_shape && source_shape->size() == 2 &&
+        IsNzCompatibleShape(*source_shape, source->dtype_) && !value.is_strided_subview &&
+        !value.is_vec_slice && (!source_view.start_offset || IsConstValue(source_view.start_offset, 0)) &&
+        (source_view.stride.empty() || detail::HasCanonicalRowStride(source_view, value)) &&
+        (partial_window ||
+         tile_view_semantics::ShapeExprListsEquivalent(source_view.valid_shape, source->shape_));
+    if (can_repack_nz) {
+      for (const auto& pitch : {LayoutSpec::FractalNZ(), LayoutSpec::FractalNZRowPlusOne()}) {
+        if (partial_window && pitch.compact != CompactMode::null) continue;
+        auto view = source_view;
+        view.stride.clear();
+        view.blayout = pitch.blayout;
+        view.slayout = pitch.slayout;
+        view.compact = pitch.compact;
+        const TileType packed(source->shape_, source->dtype_, std::nullopt, view, MemorySpace::Vec);
+        if (!accepts_nz(packed)) continue;
+        value.vec_to_mat_repack_pitches.Add(pitch.compact);
+        if (!allows_existing_writer(pitch) || !model_.GetVecConversionStorage(value, current, pitch))
+          continue;
+        if (can_share && model_.SupportsVecTileConversion(value, current, pitch))
+          emit({pitch, current, std::nullopt});
+        emit({current, producer_constraint, pitch});
+      }
+    } else if (auto* diag = HandoffDiagnostic(handoff.call)) {
+      diag->route_rejections.emplace("plain", VecToMatRejection::UnprovedSource);
+      diag->route_rejections.emplace("row-plus-one", VecToMatRejection::UnprovedSource);
+    }
+    if (cap && (!force || force->register_producer)) {
+      for (const auto& impl : cap->implementations) {
+        if (force && force->source != impl.output_layout) continue;
+        if (!accepts_nz(*impl.output_type)) continue;
+        // Native direct demand remains flat until the complete reader group is finalized.
+        const auto required = native_writer ? std::optional{impl.output_layout} : producer_constraint;
+        emit({current, required, std::nullopt}, &impl);
+      }
     }
     if (cap && bindings_ && !op.configs.empty())
       bindings_->nz_register_producers.emplace(op.op_id, cap->plan);
@@ -5935,7 +5911,7 @@ void FinalizeNativeFifoWriters(LayoutProblemInstance& instance,
         const auto pitch = EffectiveTileLayout(tile);
         if (!std::all_of(group.begin(), group.end(), [&](const auto* peer) {
               return std::any_of(peer->configs.begin(), peer->configs.end(), [&](const auto& cfg) {
-                return cfg.vec_to_mat_register_producer && cfg.RequiredSourceLayout() == pitch;
+                return cfg.direct_nz_write && cfg.RequiredSourceLayout() == pitch;
               });
             }))
           continue;
@@ -5955,15 +5931,18 @@ void FinalizeNativeFifoWriters(LayoutProblemInstance& instance,
       auto& configs = peer->configs;
       configs.erase(std::remove_if(configs.begin(), configs.end(),
                                    [&](const auto& cfg) {
-                                     return cfg.vec_to_mat_register_producer &&
+                                     return cfg.direct_nz_write &&
                                             std::find(supported.begin(), supported.end(),
                                                       *cfg.RequiredSourceLayout()) == supported.end();
                                    }),
                     configs.end());
       CHECK(!configs.empty()) << "No representable Vec-to-Mat configuration for '" << name << "'";
       for (auto& cfg : configs) {
-        if (cfg.vec_to_mat_register_producer)
-          cfg.input_layouts.at(*cfg.vec_to_mat_source) = *cfg.RequiredSourceLayout();
+        if (!cfg.direct_nz_write) continue;
+        const auto physical = cfg.PhysicalHandoffLayout();
+        INTERNAL_CHECK(cfg.RequiredSourceLayout() == physical)
+            << "Native FIFO reader and producer must use the same NZ pitch";
+        cfg.input_layouts.at(*cfg.vec_to_mat_source) = physical;
       }
     }
   }
