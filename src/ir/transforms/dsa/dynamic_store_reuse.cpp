@@ -17,6 +17,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -167,6 +168,71 @@ std::optional<Rect> FullRect(const ExprPtr& e, const Values& env) {
   return Rect{*shape, bytes};
 }
 
+// Evaluate a slice with the inherited row pitch of its allocation. A
+// dynamic offset changes the addressed bytes without changing that pitch.
+std::optional<ByteSpan> VisitSlice(const VarPtr& value, const VarPtr& root, const Values& env,
+                                   const FootprintAnalysis& footprints) {
+  const auto view = footprints.Views().Get(value);
+  if (!view.window || view.offsets || view.root != root || !view.slice || view.slice->args_.size() != 3 ||
+      AsVarLike(view.slice->args_[0]) != root) {
+    return {};
+  }
+  const auto shape = FullRect(root, env);
+  const auto tile = As<TileType>(value->GetType());
+  const auto base = reuse_access::SingleVecStorage(value);
+  const auto offset = As<MakeTuple>(view.slice->args_[2]);
+  const auto indices = offset ? Dimensions(offset->elements_, env) : std::nullopt;
+  const auto dims = Dimensions(tile->shape_, env);
+  const auto layout = tile_view_semantics::GetEffectiveTileView(*tile);
+  const auto root_shape = reuse_access::GetStaticRectangle(As<TileType>(root->GetType())->shape_);
+  if (!shape || shape->shape.size() != 2 || !base || !reuse_access::HasPlainVecLayout(tile) ||
+      (layout.start_offset && Value(layout.start_offset, env) != 0) ||
+      tile->dtype_ != As<TileType>(root->GetType())->dtype_ || !indices || indices->size() != 2 || !dims ||
+      dims->size() != 2 || Dimensions(GetValidShape(tile), env) != dims || !root_shape ||
+      !footprints.Views().AllowsStaticValidity(base->base_.get(), *root_shape, /*is_window=*/true)) {
+    return {};
+  }
+  const auto [row, col] = std::pair{(*indices)[0], (*indices)[1]};
+  const auto [rows, cols] = std::pair{(*dims)[0], (*dims)[1]};
+  const auto [root_rows, root_cols] = std::pair{shape->shape[0], shape->shape[1]};
+  if (rows <= 0 || cols <= 0 || row > root_rows - rows || col > root_cols - cols ||
+      (rows > 1 && cols != root_cols)) {
+    return {};
+  }
+  const uint64_t pitch = root_cols * tile->dtype_.GetByte();
+  const uint64_t begin = row * pitch + col * tile->dtype_.GetByte();
+  const uint64_t width = cols * tile->dtype_.GetByte();
+  const auto stored = Value(base->byte_offset_, env);
+  if (!view.row_bytes || *view.row_bytes <= 0 || static_cast<uint64_t>(*view.row_bytes) != pitch ||
+      begin % 32 || width % 32 || !stored || *stored < 0 ||
+      (*stored != 0 && static_cast<uint64_t>(*stored) != begin)) {
+    return {};
+  }
+  return ByteSpan{begin, begin + width * rows};
+}
+
+using Pair = std::pair<size_t, size_t>;
+struct DynamicEvidence {
+  std::vector<HandoffEvent> events;
+  const char* decision = nullptr;
+};
+using Candidates = std::map<Pair, DynamicEvidence>;
+
+auto EventKey(const HandoffEvent& event) {
+  const auto& [old, next] = *event.window;
+  return std::tuple{event.terminal.statement,
+                    event.terminal.expression,
+                    event.terminal.operand,
+                    event.initial.statement,
+                    event.initial.expression,
+                    event.initial.operand,
+                    event.terminal_interval,
+                    old.begin,
+                    old.end,
+                    next.begin,
+                    next.end};
+}
+
 class DynamicStoreRecognizer {
  public:
   DynamicStoreRecognizer(FunctionPtr f, CallerGmDisjointness& caller, const AllocationPlan& plan,
@@ -209,8 +275,12 @@ class DynamicStoreRecognizer {
         step = 1;
         env.locals[stride.get()] = 1;
       }
-      if (!start || !step || !stop || *start < 0 || *step <= 0 || *stop > (1 << 27) || *step > (1 << 27) ||
-          *start >= *stop || *start + *step >= *stop) {
+      if (!start || !step || !stop || *start < 0 || *step <= 0 || *stop > (1 << 27) || *step > (1 << 27)) {
+        Decline("no_inner_successor");
+        continue;
+      }
+      const auto visits = reuse_access::EnumerateAdjacentVisits(*start, *stop, *step);
+      if (visits.empty()) {
         Decline("no_inner_successor");
         continue;
       }
@@ -220,10 +290,21 @@ class DynamicStoreRecognizer {
       // Resolve defaults through the function index on demand. Per-loop
       // state contains only the bounded local definitions and stride.
       env.parameters = &analysis_;
-      Values next = env;
-      env.locals[loop->loop_var_.get()] = *start;
-      next.locals[loop->loop_var_.get()] = *start + *step;
-      Inspect(id, body, std::move(env), std::move(next), stride.get());
+      Candidates accepted;
+      for (const auto& [from, to] : visits) {
+        Values first = env, next = env;
+        first.locals[loop->loop_var_.get()] = from;
+        next.locals[loop->loop_var_.get()] = to;
+        Candidates wave;
+        Inspect(id, body, std::move(first), std::move(next), stride.get(), &wave);
+        MergeVisit(accepted, std::move(wave));
+      }
+      for (auto& [pair, evidence] : accepted) {
+        if (policy_.Submit({pair.first, pair.second},
+                           {ReusePenaltyOrigin::DynamicStore, std::move(evidence.events)})) {
+          RecordDecision(evidence.decision);
+        }
+      }
     }
   }
 
@@ -232,8 +313,37 @@ class DynamicStoreRecognizer {
     return root && analysis_.IntervalsByBase().count(root) && !plan_.declared_allocation_sizes.count(root);
   }
 
-  void Decline(const char* reason) {
+  void RecordDecision(const char* reason) {
     if (decisions_) ++(*decisions_)[reason];
+  }
+
+  void Decline(const char* reason) { RecordDecision(reason); }
+
+  void MergeVisit(Candidates& accepted, Candidates incoming) {
+    for (auto& [pair, evidence] : incoming) {
+      auto& prior = accepted[pair];
+      auto& events = evidence.events;
+      events.erase(std::remove_if(events.begin(), events.end(),
+                                  [&](const auto& event) {
+                                    return std::any_of(prior.events.begin(), prior.events.end(),
+                                                       [&](const auto& previous) {
+                                                         return EventKey(previous) == EventKey(event);
+                                                       });
+                                  }),
+                   events.end());
+      if (prior.events.size() + events.size() > reuse_access::kDirectionalAccessLimit) {
+        if (work_) ++work_->bounded_analysis_fallbacks;
+        Decline("bounded_alternative_limit");
+        continue;
+      }
+      if (events.empty()) continue;
+      if (prior.events.empty()) prior.decision = evidence.decision;
+      const size_t group = prior.events.size();
+      for (auto& event : events) {
+        event.window_group = group;
+        prior.events.push_back(std::move(event));
+      }
+    }
   }
   [[nodiscard]] std::optional<size_t> Binding(const ExprPtr& gm, const ExprPtr& offset, const Dims& extent,
                                               const ExprPtr& local, const Values& env) const {
@@ -271,7 +381,7 @@ class DynamicStoreRecognizer {
   // Local computation is admitted by its execution effects, irrespective
   // of the producer of a stored value.
   void Inspect(size_t loop, const std::vector<StmtPtr>& body, Values first, Values next,
-               const Var* unit_stride) {
+               const Var* unit_stride, Candidates* candidates) {
     struct Access {
       size_t id;
       Site site;
@@ -340,11 +450,12 @@ class DynamicStoreRecognizer {
             IsExternalRoot(plan_, id, analysis_))
           return Decline("unsupported_store");
         auto bytes = footprints.ContiguousStoreWindow(value, id);
+        const auto root = plan_.intervals.at(id).variable;
+        if (!bytes) bytes = VisitSlice(value, root, first, footprints);
         // Dynamic validity can prove a dense whole root at this visit.
         // Metadata may relabel that root, but cannot repair a pitched view.
         if (!bytes) {
           const auto rect = FullRect(value, first);
-          const auto root = plan_.intervals.at(id).variable;
           if (!rect || rect->bytes != plan_.intervals.at(id).size) return Decline("unproved_store_rectangle");
           if (value != root) {
             const auto view = As<Call>(analysis_.DefinitionOf(value));
@@ -395,21 +506,29 @@ class DynamicStoreRecognizer {
       }
       for (const auto& store : stores) {
         if (work_) ++work_->endpoint_tests;
+        const auto* outgoing_site = analysis_.OperationAt(store.site);
+        const auto* incoming_site = analysis_.OperationAt(incoming.site);
+        // Inspect only admits straight-line statements in this loop body.
+        // Their shared enclosing arm is chosen once for both concrete visits.
+        if (!outgoing_site || !incoming_site || outgoing_site->loop_stack.empty() ||
+            outgoing_site->loop_stack.back() != loop ||
+            outgoing_site->loop_stack != incoming_site->loop_stack ||
+            outgoing_site->branch_path != incoming_site->branch_path) {
+          continue;
+        }
         if (last.at(Local(plan_.intervals[store.id].variable)) != store.site.expression ||
             !HasStrictForwardGap(plan_, incoming.id, store.id) ||
             !CanIssueHandoff(analysis_, store.site, incoming.site, true))
           continue;
         if (work_) ++work_->candidate_pairs;
-        const HandoffEvent event{store.site,
-                                 incoming.site,
-                                 store.id,
-                                 IterationRelation::NextIteration,
-                                 loop,
-                                 dsa::PairedReuseWindow{{store.bytes.begin, store.bytes.end},
-                                                        {incoming.bytes.begin, incoming.bytes.end}}};
-        if (policy_.Submit({store.id, incoming.id}, {ReusePenaltyOrigin::DynamicStore, {event}}) &&
-            decisions_)
-          ++(*decisions_)[incoming.gm ? "added_store_to_load" : "added_store_to_vector_fill"];
+        const auto pair = reuse_access::NormalizePair(store.id, incoming.id);
+        if (!policy_.Eligible(pair)) continue;
+        auto& evidence = (*candidates)[{pair.first, pair.second}];
+        evidence.decision = incoming.gm ? "added_store_to_load" : "added_store_to_vector_fill";
+        evidence.events.push_back({store.site, incoming.site, store.id, IterationRelation::NextIteration,
+                                   loop,
+                                   dsa::PairedReuseWindow{{store.bytes.begin, store.bytes.end},
+                                                          {incoming.bytes.begin, incoming.bytes.end}}});
       }
     }
   }

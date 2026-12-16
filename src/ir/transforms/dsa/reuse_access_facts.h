@@ -63,6 +63,15 @@ struct VectorOperandFact {
   [[nodiscard]] bool whole() const { return coverage == PayloadCoverage::Whole; }
 };
 
+// A native writer with complete effects and full static geometry. Runtime
+// descriptor validity and issue independence are checked at the actual site.
+struct VectorOverwrite {
+  bool reads_inputs;
+  bool declares_descriptor;
+  // Preserve earlier reservations and winners while admitting new evidence.
+  bool extension;
+};
+
 // The statement node is stable for the duration of a function analysis; it is
 // independent of the optional, pair-filtered diagnostic access vector.
 struct Site {
@@ -88,6 +97,7 @@ struct Occurrence {
   bool metadata = false;
   bool supported = false;
   backend::TileAccessRule native{};
+  std::optional<VectorOverwrite> overwrite = std::nullopt;
 };
 
 }  // namespace pypto::ir::dsa_adapter::reuse_access

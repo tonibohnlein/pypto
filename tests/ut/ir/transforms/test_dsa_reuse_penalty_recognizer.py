@@ -1260,8 +1260,109 @@ def test_dsa_rp_separates_first_write_from_later_partial_use(ascend_backend):
     assert not _overlap(placed["prior__ssa_v0"], placed["following__ssa_v0"])
 
 
+def _scalar_overwrite_program(
+    rows: int, writer: str, *, fence: bool = False, validity: str = "", scalar: str = "2.0"
+) -> ir.Program:
+    barrier = "    pl.system.barrier(pipe=pl.PipeType.ALL)\n" if fence else ""
+    function = _parse_function(f"""\
+@pl.function(type=pl.FunctionType.AIV)
+def main(
+    src: pl.Tensor[[{rows}, 8], pl.FP32],
+    first: pl.Out[pl.Tensor[[{rows}, 8], pl.FP32]],
+    second: pl.Out[pl.Tensor[[{rows}, 6], pl.FP32]],
+    predicate: pl.Scalar[pl.BOOL],
+) -> tuple[pl.Tensor[[{rows}, 8], pl.FP32], pl.Tensor[[{rows}, 6], pl.FP32]]:
+    seed = pl.load(src, [0, 0], [{rows}, 8], target_memory=pl.Mem.Vec)
+    prior = pl.tile.full([{rows}, 8], dtype=pl.FP32, value=0.0)
+    stored = pl.store(prior, [0, 0], first)
+{barrier}{validity}    following = pl.tile.{writer}(seed, {scalar})
+    partial = pl.tile.set_validshape(following, {rows}, 6)
+    return stored, pl.store(partial, [0, 0], second)
+""")
+    return ir.Program([function], "main", function.span)
+
+
+@pytest.mark.parametrize("rows", [8, 13])
+@pytest.mark.parametrize("writer", ["muls", "adds"])
+@pytest.mark.parametrize("fence", [False, True])
+def test_dsa_rp_scalar_overwrite_with_later_partial_use(ascend_backend, rows: int, writer: str, fence: bool):
+    program = _scalar_overwrite_program(rows, writer, fence=fence)
+    before = _run_default_dsa_rp_to_allocation(program, enable_buffer_ir=False, allocate=False)
+    (function,) = before.functions.values()
+    old_name, new_name = "prior__ssa_v0", "following__ssa_v0"
+    proof, (old, new) = _explain_function_pair(function, old_name, new_name)
+    witness = _directional_witness(proof, 0, "tile.store", f"tile.{writer}")
+    assert witness["reason"] == ("ordered_completion" if fence else "candidate")
+    assert witness["completion"] == ("proved_all_pipe_fence" if fence else "unknown_async_release")
+    assert witness["first_definition"] == "proved_first_definition"
+    assert witness["last_access"] == "proved_last_access"
+    assert witness["crossed_loop"] is None
+    assert proof["directional_proofs"][0]["old_interval"] == old
+    assert proof["directional_proofs"][0]["new_interval"] == new
+    assert not proof["directional_proofs"][0]["loop_carried"]
+    assert (witness["old_byte_offset"], witness["old_byte_size"]) == (0, rows * 32)
+    assert (witness["new_byte_offset"], witness["new_byte_size"]) == (0, rows * 32)
+    assert _store_access(proof, new)["valid_shape"] == [rows, 6]
+
+    # The partial validity is established after the full write. Only the
+    # intervening fence completes this store before either writer can issue.
+    priced = not fence
+    assert proof["edge_origin"] == ("directional_whole" if priced else "none")
+    pair_edges = [
+        edge
+        for edge in proof["production_edges"]
+        if (edge["first_interval"], edge["second_interval"]) == (old, new)
+    ]
+    if priced:
+        (edge,) = pair_edges
+        assert edge["cost"] == 1 and "windows" not in edge
+        (activation,) = proof["activations"]
+        assert activation["iteration"] == "forward"
+        assert activation["old_access"] == witness["old_access"]
+        assert activation["new_access"] == witness["new_access"]
+        assert activation["window"] is None
+    else:
+        assert not pair_edges and not proof["activations"]
+
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        decision = testing.get_dsa_allocation_decision(function, program=before)
+    assert decision["production_edges"] == proof["production_edges"]
+    placement = decision["placement"]
+    assert placement["status"] == "feasible"
+    assert not proof["separations"]
+    assert all(item["intervals"] != (old, new) for item in placement["separations"])
+    assert placement["address_preference"] is None
+    assert placement["pipeline_turnovers"] == []
+    pair_penalties = [
+        penalty
+        for penalty in placement["penalties"]
+        if (penalty["first_interval"], penalty["second_interval"]) == (old, new)
+    ]
+    assert len(pair_penalties) == int(priced)
+    if priced:
+        (penalty,) = pair_penalties
+        assert penalty["strict_origin"] == "directional_whole"
+        assert penalty["strict_weight"] == penalty["weight"] == 1
+        assert penalty["windows"] == [] and penalty["contribution"] == 0
+    work = placement["recognition_work"]
+    assert work["access_occurrences"] > 0 and work["bounded_analysis_fallbacks"] == 0
+    objective = placement["objective"]
+    offsets = placement["selected_offsets"]
+    assert objective is not None and offsets is not None
+    assert objective["reuse_cost"] == 0
+    assert objective["peak_by_pool"] == {
+        "Vec": max(offsets[interval] + buffer["size"] for interval, buffer in placement["buffers"].items())
+    }
+    placed = _tile_ranges(_run_default_dsa_rp_to_allocation(program, enable_buffer_ir=False, allocate=True))
+    assert placed[old_name] == (offsets[old], rows * 32)
+    assert placed[new_name] == (offsets[new], rows * 32)
+
+
 @pytest.mark.parametrize("mode", ["independent", "reload", "mutation", "repeat"])
-def test_dsa_rp_exact_muls_requires_pre_store_inputs_and_acyclic_execution(ascend_backend, mode):
+@pytest.mark.parametrize("writer", ["muls", "adds"])
+def test_dsa_rp_scalar_overwrite_requires_pre_store_inputs_and_acyclic_execution(
+    ascend_backend, mode, writer
+):
     seed = "seed = pl.load(src, [0, 0], [8, 8], target_memory=pl.Mem.Vec)"
     old = [
         "prior = pl.tile.full([8, 8], dtype=pl.FP32, value=0.0)",
@@ -1277,7 +1378,7 @@ def test_dsa_rp_exact_muls_requires_pre_store_inputs_and_acyclic_execution(ascen
         )
     body.extend(
         [
-            "following = pl.tile.muls(seed, 2.0)",
+            f"following = pl.tile.{writer}(seed, 2.0)",
             "partial = pl.tile.set_validshape(following, 8, 6)",
             "_final = pl.store(partial, [0, 0], second)",
         ]
@@ -1295,10 +1396,119 @@ def main(
 {body_text}
 """)
     proof, _ = _explain_pair(ir.Program([before], "main", before.span), "prior", "following")
-    witness = _directional_witness(proof, 0, "tile.store", "tile.muls")
+    witness = _directional_witness(proof, 0, "tile.store", f"tile.{writer}")
     assert witness["reason"] == "candidate"
     assert (witness["old_byte_size"], witness["new_byte_size"]) == (256, 256)
     assert (proof["edge_origin"] == "directional_whole") == (mode == "independent")
+
+
+@pytest.mark.parametrize("writer", ["muls", "adds"])
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("narrowed", "unproved_descriptor_validity"),
+        ("conditional", "unproved_descriptor_validity"),
+        ("restored", "not_evaluated"),
+        ("independent_guard", "not_evaluated"),
+        ("unrelated_update", "not_evaluated"),
+        ("late_scalar", "unproved_pre_store_operand_version"),
+        ("dependent_extent", "unproved_pre_store_operand_version"),
+        ("dependent_guard", "unproved_pre_store_operand_version"),
+    ],
+)
+def test_dsa_rp_scalar_overwrite_checks_reaching_descriptor_and_scalar(
+    ascend_backend, writer, case, expected
+):
+    # Keep the original SSA operand. Its static type stays full when a
+    # sibling handle changes the native descriptor shared by both aliases.
+    narrow = "pl.tile.set_validshape(seed, 8, 6)\n"
+    restore = "    pl.tile.set_validshape(seed, 8, 8)\n"
+    late_scalar = "    scalar = pl.tensor.read(stored, [0, 0])\n"
+    late_extent = f"{late_scalar}    columns = pl.cast(scalar > 0.0, pl.INDEX) + 4\n"
+    setup = {
+        "narrowed": f"    {narrow}",
+        "conditional": f"    if predicate:\n        {narrow}",
+        "restored": "    alias = pl.tile.set_validshape(seed, 8, 6)\n"
+        "    pl.tile.set_validshape(alias, 8, 8)\n",
+        "independent_guard": f"    if predicate:\n        {narrow}{restore}",
+        "unrelated_update": f"{late_extent}"
+        "    other = pl.tile.full([8, 8], dtype=pl.FP32, value=1.0)\n"
+        "    other_view = pl.tile.set_validshape(other, 8, columns)\n"
+        "    pl.store(other_view, [0, 0], second)\n",
+        "late_scalar": late_scalar,
+        "dependent_extent": f"{late_extent}    pl.tile.set_validshape(seed, 8, columns)\n{restore}",
+        "dependent_guard": f"{late_scalar}    if scalar > 0.0:\n        {narrow}{restore}",
+    }
+    program = _scalar_overwrite_program(
+        8, writer, validity=setup[case], scalar="scalar" if case == "late_scalar" else "2.0"
+    )
+    before = _run_default_dsa_rp_to_allocation(program, enable_buffer_ir=False, allocate=False)
+    (function,) = before.functions.values()
+    proof, _ = _explain_function_pair(function, "prior__ssa_v0", "following__ssa_v0")
+    witness = _directional_witness(proof, 0, "tile.store", f"tile.{writer}")
+    assert proof["edge_origin"] == ("directional_whole" if expected == "not_evaluated" else "none")
+    assert witness["directional_policy"] == expected
+
+
+def _windowed_overwrite_program(rows: int, start_row: int, writer: str) -> ir.Program:
+    old_columns = 8 if rows == 1 else 16
+    old_rows = start_row + rows + 1
+    seed = f"    seed = pl.load(src, [0, 0], [{rows}, 8], target_memory=pl.Mem.Vec)\n"
+    write = f"pl.tile.{writer}(seed, 2.0)"
+    if writer == "full":
+        seed = ""
+        write = f"pl.tile.full([{rows}, 8], dtype=pl.FP32, value=2.0)"
+    function = _parse_function(f"""\
+@pl.function(type=pl.FunctionType.AIV)
+def main(
+    src: pl.Tensor[[{rows}, 8], pl.FP32],
+    dst: pl.Out[pl.Tensor[[{rows}, 8], pl.FP32]],
+    output: pl.Out[pl.Tensor[[{rows}, 6], pl.FP32]],
+):
+{seed}    prior = pl.tile.full([{old_rows}, {old_columns}], dtype=pl.FP32, value=0.0)
+    view = pl.tile.slice(prior, [{rows}, 8], [{start_row}, 0])
+    pl.store(view, [0, 0], dst)
+    following = {write}
+    partial = pl.tile.set_validshape(following, {rows}, 6)
+    pl.store(partial, [0, 0], output)
+""")
+    return ir.Program([function], "main", function.span)
+
+
+@pytest.mark.parametrize("writer", ["full", "muls", "adds"])
+def test_dsa_rp_overwrite_windows_preserve_shifted_outgoing_bytes(ascend_backend, writer):
+    program = _windowed_overwrite_program(1, 2, writer)
+    before = _run_default_dsa_rp_to_allocation(program, enable_buffer_ir=False, allocate=False)
+    (function,) = before.functions.values()
+    proof, ids = _explain_function_pair(function, "prior__ssa_v0", "following__ssa_v0")
+    assert proof["edge_origin"] == "directional_windows"
+    (event,) = proof["activations"]
+    assert event["window"] == (64, 96, 0, 32)
+    assert event["iteration"] == "forward"
+    (edge,) = [e for e in proof["production_edges"] if (e["first_interval"], e["second_interval"]) == ids]
+    assert edge.get("windows") == [(64, 96, 0, 32)]
+    assert edge["cost"] == 1
+    # Activation at equal and shifted bases follows the paired physical
+    # windows even though the full old and new allocations can overlap.
+    old_begin, old_end, new_begin, new_end = event["window"]
+    assert not _overlap((old_begin, old_end - old_begin), (new_begin, new_end - new_begin))
+    assert _overlap((old_begin, old_end - old_begin), (64 + new_begin, new_end - new_begin))
+
+
+@pytest.mark.parametrize("writer", ["muls", "adds"])
+@pytest.mark.parametrize("rows", [15, 16, 17])
+def test_dsa_rp_scalar_overwrite_respects_complete_endpoint_pair_limit(ascend_backend, writer, rows):
+    # Pitched stores contribute one endpoint per row. Both admission tiers
+    # must decline the entire pair when the 17th endpoint exceeds the cap.
+    program = _windowed_overwrite_program(rows, 0, writer)
+    before = _run_default_dsa_rp_to_allocation(program, enable_buffer_ir=False, allocate=False)
+    (function,) = before.functions.values()
+    proof, _ = _explain_function_pair(function, "prior__ssa_v0", "following__ssa_v0")
+    priced = rows <= 16
+    assert proof["edge_origin"] == ("directional_windows" if priced else "none")
+    assert [event["window"] for event in proof["activations"]] == (
+        [(64 * row, 64 * row + 32, 0, rows * 32) for row in range(rows)] if priced else []
+    )
 
 
 @pytest.mark.parametrize(
@@ -1893,13 +2103,25 @@ def main(src: pl.Tensor[[4, 8], pl.FP32], dst: pl.Out[pl.Tensor[[4, 8], pl.FP32]
     assert footprint["must"] is None
 
 
-@pytest.mark.parametrize("columns", [512, 256, 64])
-def test_dsa_rp_row_max_scratch_footprint_is_geometry_specific(ascend_backend, columns):
+@pytest.mark.parametrize(
+    ("rows", "columns", "proved"),
+    [
+        pytest.param(4, 512, True, id="within-row-fold"),
+        pytest.param(8, 512, True, id="fill-and-process"),
+        pytest.param(64, 128, False, id="specialization-64x128"),
+        pytest.param(32, 256, False, id="specialization-32x256"),
+        pytest.param(16, 512, False, id="specialization-16x512"),
+        pytest.param(8, 1024, False, id="specialization-8x1024"),
+        pytest.param(8, 256, True, id="shorter-repeat"),
+        pytest.param(8, 64, False, id="single-repeat"),
+    ],
+)
+def test_dsa_rp_row_max_scratch_footprint_is_geometry_specific(ascend_backend, rows, columns, proved):
     function = pl.parse(f"""\
 @pl.function(type=pl.FunctionType.AIV)
-def main(dst: pl.Out[pl.Tensor[[8, 1], pl.FP32]]):
-    source = pl.tile.full([8, {columns}], dtype=pl.FP32, value=1.0)
-    scratch = pl.tile.create([8, {columns}], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+def main(dst: pl.Out[pl.Tensor[[{rows}, 1], pl.FP32]]):
+    source = pl.tile.full([{rows}, {columns}], dtype=pl.FP32, value=1.0)
+    scratch = pl.tile.create([{rows}, {columns}], dtype=pl.FP32, target_memory=pl.Mem.Vec)
     result = pl.tile.row_max(source, scratch)
     return pl.store(result, [0, 0], dst)
 """)
@@ -1908,17 +2130,20 @@ def main(dst: pl.Out[pl.Tensor[[8, 1], pl.FP32]]):
     (access,) = [a for a in trace["accesses"] if a["op"] == "tile.row_max" and a["interval"] == scratch]
     footprint = access["physical_footprint"]
     assert footprint is not None
-    if columns >= 128:
+    # Both generic traversals have one 256-byte scratch segment per physical
+    # row. The specialized FP32 lowering can bypass that layout, and the
+    # single-repeat lowering can avoid scratch entirely.
+    if proved:
         assert footprint["reason"] == "proved_row_max_scratch_rows"
         assert footprint["must"] == footprint["may"]
         assert footprint["must"] is not None
         assert _reported_bytes(footprint["must"]) == {
-            row * columns * 4 + byte for row in range(8) for byte in range(256)
+            row * columns * 4 + byte for row in range(rows) for byte in range(256)
         }
     else:
-        # The one-repeat implementation can avoid scratch altogether.
         assert footprint["reason"] == "row_max_scratch_geometry_unproved"
         assert footprint["must"] is None and footprint["may"] is None
+    assert trace["production_edges"] == []
 
 
 def test_dsa_rp_row_max_scratch_rejects_slotted_source(ascend_backend):
@@ -3409,6 +3634,61 @@ def test_dsa_rp_catalogue_pipeline_placements(ascend_backend, name):
         assert {i: ranges[root][0] for i, root in roots.items()} == {i: offsets[i] for i in roots}
         for first, second in pairs:
             assert not _overlap(ranges[roots[first]], ranges[roots[second]])
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910], indirect=True)
+@pytest.mark.parametrize("mode", ["scratch", "payload"])
+def test_dsa_rp_pipeline_turnover_uses_terminal_shared_workspace(ascend_backend, mode):
+    tail = {
+        "scratch": "",
+        "payload": "        lane = pl.tile.read(workspace, [0, 0])\n"
+        "        maximum = pl.tile.adds(maximum, lane)\n",
+    }[mode]
+    function = _parse_function(f"""\
+@pl.function(type=pl.FunctionType.AIV)
+def main(x: pl.Tensor[[32, 512], pl.FP32], out: pl.Out[pl.Tensor[[4, 1], pl.FP32]]):
+    accum = pl.tile.full([4, 1], dtype=pl.FP32, value=0.0)
+    for i, (running,) in pl.pipeline(8, stage=2, init_values=(accum,)):
+        data = pl.load(x, [i * 4, 0], [4, 512], target_memory=pl.Mem.Vec)
+        workspace = pl.tile.create([4, 512], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+        total = pl.tile.row_sum(data, workspace)
+        alias = pl.tile.reshape(workspace, [4, 512])
+        maximum = pl.tile.row_max(data, alias)
+{tail}        accum = pl.yield_(pl.tile.add(running, pl.tile.add(total, maximum)))
+    return pl.store(accum, [0, 0], out)
+""")
+    program = ir.Program([function], "main", function.span)
+    before = _run_default_dsa_rp_to_allocation(program, enable_buffer_ir=False, allocate=False)
+    fn = before.get_function("main")
+    assert fn is not None
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        decision = testing.get_dsa_allocation_decision(fn, program=before)
+    placement = decision["placement"]
+    assert placement["status"] == "feasible"
+    assert placement["strict_attempt"] is not None and placement["strict_attempt"]["status"] == "feasible"
+    assert placement["relaxed_attempt"] is None and not placement["relaxations"]
+    turnovers = placement["pipeline_turnovers"]
+    assert bool(turnovers) == (mode == "scratch")
+    for turnover in turnovers:
+        old, new = turnover["terminal_interval"], turnover["initial_interval"]
+        assert tuple(sorted((old, new))) in placement["eligible_pipeline_pairs"]
+        trace = testing.explain_dsa_reuse_penalties(fn, old, new, program=before)
+        assert trace["production_edges"] == decision["production_edges"]
+        workspace_uses = [
+            access
+            for access in trace["accesses"]
+            if access["position"] == "argument" and access["interval"] == old
+        ]
+        assert {use["op"] for use in workspace_uses} >= {"tile.row_sum", "tile.row_max"}
+        (terminal,) = [
+            use
+            for use in workspace_uses
+            if (use["statement"], use["expression"], use["index"]) == turnover["terminal_site"]
+        ]
+        assert terminal["op"] == "tile.row_max"
+    assert decision["production_edges"] == testing.recognize_dsa_reuse_penalties(
+        fn, reference_enumeration=True, program=before
+    )
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910], indirect=True)

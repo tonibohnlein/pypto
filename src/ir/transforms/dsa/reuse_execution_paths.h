@@ -57,14 +57,25 @@ const char* ExecutionBlocker(const AccessEndpoint& terminal, const AccessEndpoin
 // the same execution and completion facts as frontier-based handoffs.
 bool CanIssueHandoff(const AccessAnalysis& analysis, const Site& terminal, const Site& initial,
                      bool carried = false);
-// Require an unfenced joint visit, plus visits on which the drain
-// and the pair can execute independently of one another.
-bool CanOverlapGuardedPair(const AccessAnalysis& analysis, const AccessEndpoint& drain,
-                           const AccessEndpoint& first, const AccessEndpoint& second);
+struct DrainOverlapVisit {
+  uint16_t joint_unfenced;
+  uint16_t drain_must;
+  uint16_t drain_may;
+  uint16_t both_consumers_must;
+  uint16_t either_consumer_may;
+};
+// Compute common execution and completion facts. The optional refill is
+// an actual MTE1 issue required between the two consumers in the new proof.
+std::vector<DrainOverlapVisit> DrainOverlapVisits(const AccessAnalysis& analysis, const AccessEndpoint& drain,
+                                                  const AccessEndpoint& first, const AccessEndpoint& second,
+                                                  const AccessEndpoint* refill = nullptr);
 bool HasCompletingFence(const AccessEndpoint& old, const AccessEndpoint& next, const AccessAnalysis& analysis,
                         const ExecutionChoice& before, const ExecutionChoice& after, bool carried);
 
 using IterationPair = std::pair<std::optional<int64_t>, std::optional<int64_t>>;
+// Concrete adjacent visits under one already-resolved set of loop bounds.
+// Only the first kLoopIterationLimit visits are examined.
+std::vector<std::pair<int64_t, int64_t>> EnumerateAdjacentVisits(int64_t start, int64_t stop, int64_t step);
 
 bool CompletionOrdered(const OrderIndex& order, const AccessEndpoint& earlier, const AccessEndpoint& later);
 bool CoversControlPath(const AccessEndpoint& dominating, const AccessEndpoint& guarded);

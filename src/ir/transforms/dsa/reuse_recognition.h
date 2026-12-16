@@ -38,6 +38,18 @@ struct RecognitionTrace {
   AccessFrontiers models;
 };
 
+struct MatTransferOverlap {
+  size_t reader_interval;
+  size_t load_interval;
+  Site read;
+  Site load;
+  ByteSpan read_bytes;
+  ByteSpan load_bytes;
+};
+
+std::optional<MatTransferOverlap> ExplainMatTransferOverlap(const AllocationPlan& plan,
+                                                            const AccessAnalysis& analysis, PairKey pair);
+
 ReuseRecognition RecognizeFromAccesses(const FunctionPtr& func, const backend::Backend& backend,
                                        const AllocationPlan& allocation_plan, const AccessAnalysis& analysis,
                                        ReuseEnumeration enumeration, CallerGmDisjointness& caller,

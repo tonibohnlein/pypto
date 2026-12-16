@@ -24,6 +24,9 @@
 
 namespace pypto::ir::dsa_adapter::reuse_access {
 
+struct DrainOverlapVisit;
+bool GuardedDrainPriceApplies(const std::vector<DrainOverlapVisit>& visits);
+
 // A strict solve charges the first eligible witness once per unordered
 // pair. Pair proofs run before loop store witnesses.
 // Never union independent sides of window alternatives or accumulate cost

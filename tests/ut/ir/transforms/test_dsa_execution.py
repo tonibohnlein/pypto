@@ -826,6 +826,41 @@ def _before_allocation(fn: ir.Function) -> tuple[ir.Program, ir.Function]:
     return program, next(iter(program.functions.values()))
 
 
+@pytest.mark.parametrize(
+    ("rows", "stages", "strict", "relaxed", "status", "eligible"),
+    [
+        (16, 1, "feasible", None, "feasible", 0),
+        (16, 2, "feasible", None, "feasible", 1),
+        (49, 2, "search_exhausted", "feasible", "feasible", 1),
+        (89, 2, "no_fit", "feasible", "feasible", 1),
+        (93, 2, None, None, "capacity_precheck_failed", 1),
+    ],
+)
+def test_pipeline_retry_reports_strict_search_outcome(rows, stages, strict, relaxed, status, eligible):
+    fn = pl.parse(f"""\
+@pl.function(type=pl.FunctionType.AIV)
+def main(inp: pl.Tensor[[{rows * 8}, 512], pl.FP32], out: pl.Out[pl.Tensor[[1, 8], pl.FP32]]):
+    for i, (n,) in pl.pipeline(8, stage={stages}, init_values=(pl.const(0, pl.INDEX),)):
+        data = pl.load(inp, [i * {rows}, 0], [{rows}, 512])
+        element = pl.tile.read(data, [0, 0])
+        val = pl.cast(element > 0.0, pl.INDEX)
+        result = pl.yield_(val + n)
+    output = pl.tile.full([1, 8], dtype=pl.FP32, value=1.0)
+    return pl.store(output, [0, 0], out)
+""")
+    assert isinstance(fn, ir.Function)
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        program, lowered = _before_allocation(fn)
+        placement = testing.get_dsa_allocation_decision(lowered, program)["placement"]
+    assert placement["status"] == status
+    strict_attempt, relaxed_attempt = placement["strict_attempt"], placement["relaxed_attempt"]
+    assert (strict_attempt["status"] if strict_attempt else None) == strict
+    assert (relaxed_attempt["status"] if relaxed_attempt else None) == relaxed
+    assert len(placement["eligible_pipeline_pairs"]) == eligible
+    assert len(placement["relaxations"]) == int(relaxed is not None)
+    assert not placement["pipeline_turnovers"]
+
+
 def test_guarded_execution_work_scales_with_statements():
     n, visits = 64, 4
     body = []
@@ -1140,6 +1175,92 @@ def test_guarded_acc_price_uses_execution_domain(ascend_backend, second):
     # An independent Boolean admits the three required cases on one
     # visit. The tensor-read conjunction lacks a complete mask proof.
     assert costs == ([2, 2] if second == "q" else [1, 1])
+
+
+def _drain_refill_exposure(length: int, side: str, mode: str):
+    count = length + 1
+    x_rows = 16 * count if side == "Left" else 16
+    w_cols = 32 * count if side == "Right" else 32
+    args = (
+        f"p: pl.Scalar[pl.BOOL], q: pl.Scalar[pl.BOOL], x: pl.Tensor[[{x_rows},16],pl.BF16], "
+        f"w: pl.Tensor[[16,{w_cols}],pl.BF16], out: pl.InOut[pl.Tensor[[16,{32 * count}],pl.FP32]]"
+    )
+    fixed = ("x_parent", "Left") if side == "Right" else ("w_parent", "Right")
+    barrier = "pl.system.barrier(pipe=pl.PipeType.ALL)\n"
+    body = f"""\
+x_parent = pl.load(x,[0,0],[{x_rows},16],target_memory=pl.Mem.Mat)
+w_parent = pl.load(w,[0,0],[16,{w_cols}],target_memory=pl.Mem.Mat)
+fixed = pl.tile.move({fixed[0]},target_memory=pl.Mem.{fixed[1]})
+"""
+    if mode != "gm_unproved":
+        body += barrier
+    body += "for k in pl.range(2):\n"
+    for i in range(count):
+        if side == "Right":
+            extract = f"pl.tile.extract(w_parent,0,{i * 32},[16,32],target_memory=pl.Mem.Right)"
+            operands = f"fixed, operand{i}"
+        else:
+            extract = f"pl.tile.extract(x_parent,{i * 16},0,[16,16],target_memory=pl.Mem.Left)"
+            operands = f"operand{i}, fixed"
+        product = f"pl.tile.matmul({operands})"
+        if mode == "accumulate" and i == 2:
+            product = f"pl.tile.matmul_acc(c1, {operands})"
+        block = f"operand{i} = {extract}\nc{i} = {product}\n"
+        if i == 0 and mode == "partial":
+            block += "drain_view = pl.tile.slice(c0,[16,16],[0,0])\n"
+        payload = "drain_view" if i == 0 and mode == "partial" else f"c{i}"
+        if mode == "accumulate" and i == 1:
+            body += "    if p:\n" + indent(block, "        ")
+            continue
+        block += f"s{i} = pl.tile.store({payload},[0,{32 * i}],out)\n"
+        guard = "p"
+        if i == 2 and mode == "disjoint":
+            guard = "not p"
+        if i == 2 and mode == "equivalent":
+            guard = "p and (q or not q)"
+        if mode != "accumulate" or i != 2:
+            body += f"    if {guard}:\n"
+        body += indent(block, "        ")
+        if i == 1 and mode == "fenced":
+            body += indent(barrier, "    ")
+    return _analyze(args, body, ("c0", "c1"), "AIC")[0]
+
+
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend910], indirect=True)
+@pytest.mark.parametrize(
+    ("length", "side", "mode", "expected"),
+    [
+        (1, "Right", "same", False),
+        (2, "Right", "same", True),
+        (2, "Left", "equivalent", True),
+        (4, "Right", "equivalent", True),
+        (2, "Right", "disjoint", False),
+        (2, "Left", "fenced", False),
+        (2, "Right", "accumulate", False),
+        (2, "Right", "partial", False),
+        (2, "Left", "gm_unproved", False),
+    ],
+)
+def test_accumulator_exposure_uses_actual_refill_without_expanding_bonus(
+    ascend_backend, length, side, mode, expected
+):
+    proof = _drain_refill_exposure(length, side, mode)
+    exposed = [
+        witness
+        for witness in proof["accumulator_handoffs"]
+        if witness["reason"] == "accumulator_drain_refill_exposure"
+    ]
+    assert bool(exposed) == expected
+    assert proof["edge_origin"] != "guarded_acc_store"
+    if exposed:
+        (witness,) = exposed
+        assert witness["execution_path"] == "proved_joint_refill_visit"
+        assert witness["completion"] == "potentially_outstanding"
+        assert witness["gm_alias"] == "not_applicable"
+        assert witness["first_definition"] == "initializing_mad_on_first_iteration"
+        drain, new = (proof["accesses"][witness[key]] for key in ("old_access", "new_access"))
+        assert (drain["op"], new["op"]) == ("tile.store", "tile.matmul")
+        assert witness["shadow_windows"] == [(0, 2048, 0, 2048)]
 
 
 @pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend910], indirect=True)

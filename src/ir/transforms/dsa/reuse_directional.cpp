@@ -338,6 +338,12 @@ bool IsExternalRoot(const AllocationPlan& plan, size_t interval, const AccessAna
   return plan.declared_allocation_sizes.count(base) != 0;
 }
 
+bool IsDirectionalStore(const DirectionalAccess& access) {
+  return access.pipe == PipeType::MTE3 && access.endpoint.access_kind == AccessKind::Read &&
+         access.endpoint.operand_index == 0 &&
+         IsOp(GetStatementCall(access.endpoint.statement).first, "tile.store");
+}
+
 // A loop constrains only roots touched in its body. Never mix scopes
 // within a root, or infer a successor for a concurrent or unknown loop.
 VisitDomain DirectionalDomain(const AccessAnalysis& analysis, size_t interval) {
@@ -427,6 +433,53 @@ std::vector<DirectionalRoles::TerminalFragment> BuildTerminalFragments(
 }
 }  // namespace
 
+const char* InitialOverwriteBlocker(const DirectionalAccess& access, VisitDomain domain,
+                                    const AccessAnalysis& analysis) {
+  if (!access.overwrite) return "unproved_overwrite_effects";
+  if (access.overwrite->reads_inputs && domain != VisitDomain::Single) return "potentially_repeating_loop";
+  const auto [call, result] = GetStatementCall(access.endpoint.statement);
+  if (!result ||
+      !analysis.HasWholeValidityAt(result, access.endpoint, access.overwrite->declares_descriptor)) {
+    return "unproved_descriptor_validity";
+  }
+  if (access.overwrite->reads_inputs) {
+    for (const auto& argument : call->args_) {
+      const auto input = AsVarLike(argument);
+      if (input && As<TileType>(input->GetType()) && !analysis.HasWholeValidityAt(input, access.endpoint)) {
+        return "unproved_descriptor_validity";
+      }
+    }
+  }
+  return nullptr;
+}
+
+const char* OverwriteIssueBlocker(size_t old_interval, const DirectionalAccess& terminal,
+                                  const DirectionalAccess& initial, const AccessAnalysis& analysis) {
+  if (initial.overwrite && initial.overwrite->reads_inputs &&
+      !analysis.OperandsPredateStore(GetStatementCall(initial.endpoint.statement).first, terminal.endpoint,
+                                     initial.endpoint, old_interval)) {
+    return "unproved_pre_store_operand_version";
+  }
+  return nullptr;
+}
+
+std::vector<const DirectionalAccess*> CollectInitialOverwrites(const std::vector<DirectionalAccess>& accesses,
+                                                               ByteSpan whole, VisitDomain domain,
+                                                               const AccessAnalysis& analysis,
+                                                               bool extension) {
+  std::vector<const DirectionalAccess*> writes;
+  for (const auto& access : accesses) {
+    if (!access.bytes || !whole.Contains(*access.bytes) || !access.overwrite ||
+        access.overwrite->extension != extension || InitialOverwriteBlocker(access, domain, analysis)) {
+      continue;
+    }
+    const char* reason = nullptr;
+    const auto initial = UniversallyFirstBytes(access, accesses, analysis, &reason);
+    if (initial.size() == 1 && initial.front().Contains(whole)) writes.push_back(&access);
+  }
+  return writes;
+}
+
 DirectionalRoles BuildDirectionalRoles(const AllocationPlan& plan, size_t interval,
                                        const AccessAnalysis& analysis, VisitDomain domain,
                                        ReuseRecognitionWork* work) {
@@ -444,24 +497,16 @@ DirectionalRoles BuildDirectionalRoles(const AllocationPlan& plan, size_t interv
     return access.bytes.has_value() && access.pipe.has_value();
   });
   roles.domain = domain;
-  const bool carried = domain == VisitDomain::Adjacent;
   for (const auto& access : accesses) {
     if (!access.bytes || !whole.Contains(*access.bytes)) {
       continue;
     }
-    const auto call = GetStatementCall(access.endpoint.statement).first;
-    if (old_is_complete && access.pipe == PipeType::MTE3 && access.endpoint.access_kind == AccessKind::Read &&
-        IsOp(call, "tile.store")) {
+    if (old_is_complete && IsDirectionalStore(access)) {
       roles.stores.push_back({&access, BuildTerminalFragments(access, accesses, analysis, roles.visits,
                                                               roles.assignment_mask, work)});
     }
-    if (access.pure_write && access.pipe == PipeType::V &&
-        (IsOp(call, "tile.full") || (!carried && IsOp(call, "tile.muls")))) {
-      const char* reason = nullptr;
-      const auto initial = UniversallyFirstBytes(access, accesses, analysis, &reason);
-      if (initial.size() == 1 && initial.front().Contains(whole)) roles.initial_writes.push_back(&access);
-    }
   }
+  roles.initial_writes = CollectInitialOverwrites(accesses, whole, domain, analysis, false);
   return roles;
 }
 
@@ -600,8 +645,9 @@ bool AnyVisit(const VisitMasks& visits) {
 void CollectDirectionalEvents(const AllocationPlan& plan, const AccessAnalysis& analysis,
                               const DirectionalRoles& old, const DirectionalRoles& next, size_t old_interval,
                               size_t new_interval, bool carried, PairHandoff& handoff,
-                              std::set<WindowKey>& domains, ReuseRecognitionWork* work) {
-  if (old.stores.empty() || next.initial_writes.empty()) return;
+                              std::set<WindowKey>& domains, ReuseRecognitionWork* work, bool extension) {
+  const auto& writes = extension ? next.extended_writes : next.initial_writes;
+  if (old.stores.empty() || writes.empty()) return;
   const auto& accesses = analysis.DirectionalAccesses(old_interval);
   const auto& incoming = analysis.DirectionalAccesses(new_interval);
   const uint64_t old_bytes = plan.intervals[old_interval].size;
@@ -617,18 +663,14 @@ void CollectDirectionalEvents(const AllocationPlan& plan, const AccessAnalysis& 
         break;
       }
     }
-    for (const auto* write : next.initial_writes) {
+    for (const auto* write : writes) {
       if (work) ++work->endpoint_tests;
       if (!write->bytes || store.endpoint.loop_stack != write->endpoint.loop_stack ||
           (!carried && store.endpoint.node >= write->endpoint.node)) {
         continue;
       }
       const ByteSpan new_span = *write->bytes;
-      const auto writer = GetStatementCall(write->endpoint.statement).first;
-      if (IsOp(writer, "tile.muls") &&
-          !analysis.OperandsPredateStore(writer, store.endpoint, write->endpoint)) {
-        continue;
-      }
+      if (OverwriteIssueBlocker(old_interval, store, *write, analysis)) continue;
       if (ExecutionBlocker(store.endpoint, write->endpoint, carried, analysis)) continue;
       auto active = OutstandingVisits(store, *write, old, analysis, carried, work);
       if (!AnyVisit(active)) continue;
@@ -712,13 +754,15 @@ void CollectDirectionalEvents(const AllocationPlan& plan, const AccessAnalysis& 
 std::optional<PairHandoff> DirectionalPenalty(const AllocationPlan& plan, const AccessAnalysis& analysis,
                                               const DirectionalRoles& earlier, const DirectionalRoles& later,
                                               size_t earlier_interval, size_t later_interval,
-                                              ReuseRecognitionWork* work) {
+                                              ReuseRecognitionWork* work, bool extension) {
   if (earlier.domain == VisitDomain::Unsupported || earlier.domain != later.domain) return std::nullopt;
   const bool carried = earlier.domain == VisitDomain::Adjacent;
   constexpr size_t kEndpointPairLimit = 16;
   const size_t forward_pairs = earlier.stores.size() * later.initial_writes.size();
   const size_t reverse_pairs = carried ? later.stores.size() * earlier.initial_writes.size() : 0;
-  if (forward_pairs + reverse_pairs > kEndpointPairLimit) {
+  const size_t new_pairs = extension ? earlier.stores.size() * later.extended_writes.size() : 0;
+  if (extension && new_pairs == 0) return std::nullopt;
+  if (forward_pairs + reverse_pairs + new_pairs > kEndpointPairLimit) {
     if (work) ++work->bounded_analysis_fallbacks;
     return std::nullopt;
   }
@@ -726,13 +770,13 @@ std::optional<PairHandoff> DirectionalPenalty(const AllocationPlan& plan, const 
   // Both directions share one window budget and one cost. Keep witnesses
   // oriented as store-to-fill and count normalized byte domains for the cap.
   std::set<WindowKey> domains;
-  if (reverse_pairs) {
+  if (!extension && reverse_pairs) {
     CollectDirectionalEvents(plan, analysis, later, earlier, later_interval, earlier_interval, true, handoff,
-                             domains, work);
+                             domains, work, false);
   }
-  if (forward_pairs) {
+  if (extension || forward_pairs) {
     CollectDirectionalEvents(plan, analysis, earlier, later, earlier_interval, later_interval, carried,
-                             handoff, domains, work);
+                             handoff, domains, work, extension);
   }
   if (handoff.origin != ReusePenaltyOrigin::DirectionalWhole && domains.size() > kDirectionalAccessLimit) {
     if (work) ++work->bounded_analysis_fallbacks;
@@ -745,8 +789,8 @@ std::optional<PairHandoff> DirectionalPenalty(const AllocationPlan& plan, const 
 // Both accumulator and Vec stores read asynchronously. Evaluate the actual
 // issuing pipes and intervening fences independently of the bytes they touch.
 ReadCompletion StoreReadCompletion(const DirectionalAccess& old, const DirectionalAccess& next,
-                                   const AccessAnalysis& analysis, bool carried) {
-  const HandoffScenario scenario{};
+                                   const AccessAnalysis& analysis, bool carried,
+                                   const HandoffScenario& scenario) {
   if (const auto* reason = CoversCompletion(old, next, analysis, scenario.before, scenario.after, carried)) {
     return {reason, CompletionState::Complete};
   }

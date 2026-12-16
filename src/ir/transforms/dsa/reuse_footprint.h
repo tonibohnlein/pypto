@@ -181,6 +181,8 @@ class FootprintAnalysis {
                                bool allow_bf16 = false) const;
   bool HasExactScalarElementwiseFootprint(const CallPtr& call, const Operand& operand, const VarPtr& result,
                                           AccessKind kind, std::optional<PipeType> pipe);
+  std::optional<VectorOverwrite> DescribeVectorOverwrite(const CallPtr& call, const Operand& operand,
+                                                         const VarPtr& result, const Occurrence& fact);
   bool HasDenseAbsFootprint(const CallPtr& call, const Operand& operand, const VarPtr& result,
                             AccessKind kind, std::optional<PipeType> pipe);
   std::optional<OperandFootprint> DescribeSpecialOperandFootprint(const CallPtr& call, const Operand& operand,

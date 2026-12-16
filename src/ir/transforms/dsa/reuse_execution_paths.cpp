@@ -250,6 +250,19 @@ std::optional<bool> Executes(const AccessEndpoint& access, const ExecutionChoice
   return CheckGuards(access, choice, analysis, nullptr);
 }
 
+std::vector<std::pair<int64_t, int64_t>> EnumerateAdjacentVisits(int64_t start, int64_t stop, int64_t step) {
+  const auto count =
+      std::min<uint64_t>(transform_utils::ComputeUnsignedTripCount(start, stop, step), kLoopIterationLimit);
+  std::vector<std::pair<int64_t, int64_t>> visits;
+  for (uint64_t i = 1; i < count; ++i) {
+    // Both endpoints lie within the signed loop bounds by construction.
+    const int64_t next = start + step;
+    visits.emplace_back(start, next);
+    start = next;
+  }
+  return visits;
+}
+
 // Enumerate only bounded, constant loop values. The null pair preserves the
 // handoff analysis fallback for an unenumerated loop or no enclosing loop.
 std::vector<IterationPair> EnumerateIterations(const CountedLoop* loop, bool carried) {
@@ -258,14 +271,20 @@ std::vector<IterationPair> EnumerateIterations(const CountedLoop* loop, bool car
     const auto step = transform_utils::EvalConstInt(loop->statement->step_);
     const auto start = transform_utils::EvalConstInt(loop->statement->start_);
     if (!step || !start) return {};
+    if (carried) {
+      const auto stop = transform_utils::EvalConstInt(loop->statement->stop_);
+      if (!stop) return {};
+      for (const auto& [first, next] : EnumerateAdjacentVisits(*start, *stop, *step)) {
+        iterations.emplace_back(first, next);
+      }
+      return iterations;
+    }
     int64_t current = *start;
     for (uint64_t iteration = 0; iteration < *loop->trip_count; ++iteration) {
-      if (!carried) iterations.emplace_back(current, current);
+      iterations.emplace_back(current, current);
       if (iteration + 1 == *loop->trip_count) break;
       // A successor within the signed loop bounds is representable.
-      const int64_t following = current + *step;
-      if (carried) iterations.emplace_back(current, following);
-      current = following;
+      current += *step;
     }
   } else {
     // Without enumerated IV values, an independent or unconditional guard
@@ -823,31 +842,48 @@ bool CanIssueHandoff(const AccessAnalysis& analysis, const Site& terminal, const
   return !PathBlocker(*old, *next, carried, analysis, true);
 }
 
-bool CanOverlapGuardedPair(const AccessAnalysis& analysis, const AccessEndpoint& drain,
-                           const AccessEndpoint& first, const AccessEndpoint& second) {
-  if (drain.loop_stack.empty() || drain.loop_stack != first.loop_stack ||
-      drain.loop_stack != second.loop_stack)
-    return false;
+std::vector<DrainOverlapVisit> DrainOverlapVisits(const AccessAnalysis& analysis, const AccessEndpoint& drain,
+                                                  const AccessEndpoint& first, const AccessEndpoint& second,
+                                                  const AccessEndpoint* refill) {
+  if (drain.loop_stack != first.loop_stack || drain.loop_stack != second.loop_stack) return {};
   if (first.global_order >= second.global_order ||
       !CanIssueHandoff(analysis, drain.GetSite(), first.GetSite()) ||
       !CanIssueHandoff(analysis, drain.GetSite(), second.GetSite()))
-    return false;
+    return {};
+  if (refill && (refill->loop_stack != drain.loop_stack || refill->global_order <= first.global_order ||
+                 refill->global_order >= second.global_order ||
+                 !CanIssueHandoff(analysis, drain.GetSite(), refill->GetSite()))) {
+    return {};
+  }
   const auto* old = analysis.ExecutionAt(drain.node);
   const auto* a = analysis.ExecutionAt(first.node);
   const auto* b = analysis.ExecutionAt(second.node);
-  if (!old || !a || !b || old->visits != a->visits || old->visits != b->visits) return false;
+  const auto* incoming = refill ? analysis.ExecutionAt(refill->node) : nullptr;
+  if (!old || !a || !b || (refill && !incoming)) {
+    // A straight-line body with no guards or same-scope fences needs no
+    // execution mask index. The checked issue sites are the joint witness.
+    if (refill && drain.loop_stack.empty() && drain.branch_path.empty() && first.branch_path.empty() &&
+        second.branch_path.empty() && refill->branch_path.empty() && !analysis.FencesIn(drain.loop_stack)) {
+      return {{1, 1, 1, 1, 1}};
+    }
+    return {};
+  }
+  if (old->visits != a->visits || old->visits != b->visits || (incoming && old->visits != incoming->visits)) {
+    return {};
+  }
   // Separate pair witnesses may use different assignments. Check that
   // a single assignment can reach both consumers before any completion.
   const auto* fences = analysis.FencesIn(drain.loop_stack);
   const size_t left = old->preceding_fences, right = b->preceding_fences;
+  std::vector<DrainOverlapVisit> visits;
   for (size_t i = 0; i < old->visits; ++i) {
     const auto completed = fences && left < right ? fences->possible_ranges[left][right][i] : 0;
-    const auto both = a->must[i] & b->must[i];
-    if ((old->must[i] & both & ~completed) && (both & ~old->may[i]) &&
-        (old->must[i] & ~(a->may[i] | b->may[i])))
-      return true;
+    const auto both = static_cast<uint16_t>(a->must[i] & b->must[i]);
+    auto joint = static_cast<uint16_t>(old->must[i] & both & ~completed);
+    if (incoming) joint &= incoming->must[i];
+    visits.push_back({joint, old->must[i], old->may[i], both, static_cast<uint16_t>(a->may[i] | b->may[i])});
   }
-  return false;
+  return visits;
 }
 
 }  // namespace pypto::ir::dsa_adapter::reuse_access

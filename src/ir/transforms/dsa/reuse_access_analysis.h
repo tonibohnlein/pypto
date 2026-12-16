@@ -43,6 +43,7 @@ struct DirectionalAccess {
   std::optional<ByteSpan> bytes;
   bool pure_write = false;
   bool initial_only = false;
+  std::optional<VectorOverwrite> overwrite = std::nullopt;
 };
 
 // General handoffs require complete functional effects. A whole access
@@ -113,6 +114,20 @@ struct StagedTransfer {
   std::optional<Site> last_read{};
   size_t first_consumer = 0;
   size_t last_consumer = 0;
+};
+
+struct MatTransferRead {
+  Site site;
+  size_t consumer;
+  std::optional<ByteSpan> bytes;
+};
+
+// Explanation-only transfer inventory. An incomplete list cannot establish
+// correspondence between all live consumer allocations.
+struct MatTransferDetails {
+  std::optional<ByteSpan> load_bytes;
+  std::vector<MatTransferRead> reads;
+  bool incomplete = false;
 };
 
 struct CountedLoop {
@@ -186,6 +201,8 @@ class AccessAnalysis {
 
   const std::vector<AllocationAccessSummary>& Summaries() const { return summaries_; }
   const auto& StagedTransfers() const { return staged_transfers_; }
+  const auto& MatTransfersForExplanation() const { return mat_transfer_details_; }
+  const auto& MatGmWritesForExplanation() const { return mat_gm_writes_; }
   const OrderIndex& Order() const { return order_; }
   const std::map<size_t, AccessResource>& AdditionalNodes() const { return additional_nodes_; }
   const std::vector<DirectionalAccess>& DirectionalAccesses(size_t interval) const;
@@ -221,6 +238,7 @@ class AccessAnalysis {
   bool IsLoopInvariantValue(const Var* var, const CountedLoop& loop) const;
   bool ExceedsDirectionalControlDepth() const { return exceeds_directional_control_depth_; }
   bool IsParameterInterval(size_t interval) const { return parameter_intervals_.count(interval) != 0; }
+  bool TileEscapes(size_t interval) const { return escaping_tiles_.count(interval) != 0; }
   bool IsParameter(const Var* var) const { return parameters_.count(var) != 0; }
   // Multiple parameters naming one GM base do not establish unique caller provenance.
   std::optional<size_t> UniqueTensorParameter(const Var* base) const {
@@ -244,8 +262,10 @@ class AccessAnalysis {
 
   const char* DirectionalPolicyBlocker() const;
 
-  bool OperandsPredateStore(const CallPtr& call, const AccessEndpoint& store,
-                            const AccessEndpoint& writer) const;
+  bool OperandsPredateStore(const CallPtr& call, const AccessEndpoint& store, const AccessEndpoint& writer,
+                            std::optional<size_t> excluded_interval = std::nullopt) const;
+  bool HasWholeValidityAt(const VarPtr& value, const AccessEndpoint& site,
+                          bool declares_descriptor = false) const;
 
   bool IsExactOperandRoleEndpoint(const AccessEndpoint& access, size_t interval) const;
 
@@ -257,6 +277,8 @@ class AccessAnalysis {
   class Builder;
   std::map<size_t, AccessEndpoint> operations_;
   std::map<size_t, StagedTransfer> staged_transfers_;
+  std::map<size_t, MatTransferDetails> mat_transfer_details_;
+  std::vector<AccessEndpoint> mat_gm_writes_;
   bool track_matrix_operands_ = false;
   FootprintAnalysis footprints_;
   const backend::Backend& backend_;
@@ -266,6 +288,13 @@ class AccessAnalysis {
   std::map<size_t, AccessResource> additional_nodes_;
   std::vector<AllocationAccessSummary> summaries_;
   std::map<size_t, std::vector<DirectionalAccess>> directional_accesses_;
+  std::unordered_set<size_t> escaping_tiles_;
+  struct DescriptorUpdate {
+    AccessEndpoint endpoint;
+    VarPtr handle;
+    std::optional<StaticRectangle> valid;
+  };
+  std::map<size_t, std::vector<DescriptorUpdate>> descriptor_updates_;
   std::map<size_t, AccumulatorAccesses> accumulator_accesses_;
   std::map<size_t, CountedLoop> loops_;
   std::map<size_t, ExprPtr> guards_;

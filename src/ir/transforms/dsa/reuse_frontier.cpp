@@ -237,7 +237,7 @@ class DirectionalBudget {
       terminal += std::max(size_t{1}, store.fragments.size()) *
                   (roles.visits * (accesses.size() + assignments + 2) + kDirectionalAccessLimit);
     }
-    const size_t initial = roles.initial_writes.size() * (1 + roles.visits * accesses.size());
+    const size_t initial = InitialUnits(roles.initial_writes.size(), roles, accesses.size());
     auto& prior = pools_[accesses.front().endpoint.loop_stack];
     const size_t units = terminal * prior.initial + initial * prior.terminal;
     if (units > pair_remaining_) return false;
@@ -247,7 +247,24 @@ class DirectionalBudget {
     return true;
   }
 
+  bool ReserveExtension(const DirectionalRoles& roles, size_t count, size_t writes,
+                        const std::vector<size_t>& loop_stack) {
+    if (writes == 0) return true;
+    const auto it = pools_.find(loop_stack);
+    if (it == pools_.end()) return false;
+    // All incumbent terminals, including roots later in allocation order,
+    // have reserved their work. New initial roles add no terminal units.
+    const size_t units = InitialUnits(writes, roles, count) * it->second.terminal;
+    if (units > pair_remaining_) return false;
+    pair_remaining_ -= units;
+    return true;
+  }
+
  private:
+  static size_t InitialUnits(size_t writes, const DirectionalRoles& roles, size_t count) {
+    return writes * (1 + roles.visits * count);
+  }
+
   struct Scope {
     size_t terminal = 0;
     size_t initial = 0;
@@ -341,6 +358,28 @@ AccessFrontiers BuildFrontiers(const AllocationPlan& allocation_plan, const Acce
       }
     }
     result.roots.push_back(std::move(frontier));
+  }
+  for (size_t index = 0; index < result.roots.size(); ++index) {
+    auto& roles = result.roots[index].directional;
+    if (roles.domain != VisitDomain::Single) continue;
+    const auto& accesses = analysis.DirectionalAccesses(index);
+    if (std::none_of(accesses.begin(), accesses.end(),
+                     [](const auto& access) { return access.overwrite && access.overwrite->extension; })) {
+      continue;
+    }
+    if (directional_budget.ReserveCache(accesses.size(), roles.visits, assignments)) {
+      const ByteSpan whole{0, allocation_plan.intervals[index].size};
+      auto writes = CollectInitialOverwrites(accesses, whole, roles.domain, analysis, true);
+      if (directional_budget.ReserveExtension(roles, accesses.size(), writes.size(),
+                                              accesses.front().endpoint.loop_stack)) {
+        roles.extended_writes = std::move(writes);
+        continue;
+      }
+    }
+    if (work) {
+      ++work->directional_budget_fallbacks;
+      ++work->bounded_analysis_fallbacks;
+    }
   }
   return result;
 }

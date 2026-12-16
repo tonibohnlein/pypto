@@ -45,6 +45,7 @@ struct DirectionalRoles {
   uint16_t assignment_mask = 0;
   std::vector<Store> stores;
   std::vector<const DirectionalAccess*> initial_writes;
+  std::vector<const DirectionalAccess*> extended_writes;
 };
 
 enum class CompletionState { Complete, PotentiallyOutstanding, Unknown, NotApplicable };
@@ -70,9 +71,18 @@ std::vector<ByteSpan> UniversallyFirstBytes(const DirectionalAccess& next,
                                             const std::vector<DirectionalAccess>& accesses,
                                             const AccessAnalysis& analysis, const char** reason);
 bool IsExternalRoot(const AllocationPlan& plan, size_t interval, const AccessAnalysis& analysis);
+bool IsDirectionalStore(const DirectionalAccess& access);
 DirectionalRoles BuildDirectionalRoles(const AllocationPlan& plan, size_t interval,
                                        const AccessAnalysis& analysis, VisitDomain domain,
                                        ReuseRecognitionWork* work);
+std::vector<const DirectionalAccess*> CollectInitialOverwrites(const std::vector<DirectionalAccess>& accesses,
+                                                               ByteSpan whole, VisitDomain domain,
+                                                               const AccessAnalysis& analysis,
+                                                               bool extension);
+const char* InitialOverwriteBlocker(const DirectionalAccess& access, VisitDomain domain,
+                                    const AccessAnalysis& analysis);
+const char* OverwriteIssueBlocker(size_t old_interval, const DirectionalAccess& terminal,
+                                  const DirectionalAccess& initial, const AccessAnalysis& analysis);
 size_t DirectionalVisits(const AccessEndpoint& endpoint, const AccessAnalysis& analysis);
 bool HasUnresolvedFence(const DirectionalAccess& old, const DirectionalAccess& next,
                         const HandoffScenario& scenario, bool carried, const AccessAnalysis& analysis);
@@ -80,13 +90,14 @@ bool HasInterveningLoopAccess(ByteSpan bytes, const std::vector<DirectionalAcces
                               const AccessEndpoint& boundary, const ExecutionChoice& choice,
                               const AccessAnalysis& analysis, bool prefix);
 ReadCompletion StoreReadCompletion(const DirectionalAccess& old, const DirectionalAccess& next,
-                                   const AccessAnalysis& analysis, bool carried);
+                                   const AccessAnalysis& analysis, bool carried,
+                                   const HandoffScenario& scenario = {});
 
 // When the pair revisits a loop body, either lifetime direction can hand off.
 std::optional<PairHandoff> DirectionalPenalty(const AllocationPlan& plan, const AccessAnalysis& analysis,
                                               const DirectionalRoles& earlier, const DirectionalRoles& later,
                                               size_t earlier_interval, size_t later_interval,
-                                              ReuseRecognitionWork* work);
+                                              ReuseRecognitionWork* work, bool extension = false);
 
 }  // namespace pypto::ir::dsa_adapter::reuse_access
 #endif  // SRC_IR_TRANSFORMS_DSA_REUSE_DIRECTIONAL_H_

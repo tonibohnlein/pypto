@@ -44,18 +44,41 @@ class PairSearch {
     if (first == second) return;
     const PairKey pair = NormalizePair(first, second);
     if (!evaluated_.insert(pair).second) return;
-    if (work_) ++work_->candidate_pairs;
-    if (trace_) {
-      const auto it = trace_->find(pair);
-      if (it != trace_->end()) it->second.visited = true;
-    }
+    MarkVisited(pair);
     if (!policy_.Eligible(pair)) return;
     if (auto handoff = FindPairHandoff(plan_, analysis_, models_, pair, work_)) {
       policy_.Submit(pair, std::move(*handoff));
     }
   }
 
+  void ConsiderExtension(size_t old, size_t next) {
+    const auto& terminal = models_.roots[old].directional;
+    const auto& initial = models_.roots[next].directional;
+    if (terminal.domain != initial.domain || terminal.stores.empty() || initial.extended_writes.empty() ||
+        terminal.stores.front().access->endpoint.loop_stack !=
+            initial.extended_writes.front()->endpoint.loop_stack ||
+        !HasStrictForwardGap(plan_, old, next)) {
+      return;
+    }
+    const auto pair = NormalizePair(old, next);
+    if (!evaluated_.count(pair)) MarkVisited(pair);
+    if (!policy_.Eligible(pair)) return;
+    if (auto handoff = DirectionalPenalty(plan_, analysis_, terminal, initial, old, next, work_, true)) {
+      extensions_.emplace_back(pair, std::move(*handoff));
+    }
+  }
+
+  std::vector<std::pair<PairKey, PairHandoff>> TakeExtensions() && { return std::move(extensions_); }
+
  private:
+  void MarkVisited(PairKey pair) {
+    if (work_) ++work_->candidate_pairs;
+    if (trace_) {
+      const auto it = trace_->find(pair);
+      if (it != trace_->end()) it->second.visited = true;
+    }
+  }
+
   ReusePenaltyPolicy& policy_;
   const AllocationPlan& plan_;
   const AccessFrontiers& models_;
@@ -63,6 +86,7 @@ class PairSearch {
   PairObservations* trace_;
   ReuseRecognitionWork* work_;
   std::unordered_set<PairKey, PairKeyHash> evaluated_;
+  std::vector<std::pair<PairKey, PairHandoff>> extensions_;
 };
 
 template <typename Visit>
@@ -86,7 +110,8 @@ void EnumerateIndexedSweep(const AllocationPlan& plan, const AccessFrontiers& mo
   std::map<MemorySpace, std::vector<size_t>> active_by_space;
   for (size_t index = 0; index < models.roots.size(); ++index) {
     const auto& root = models.roots[index];
-    if (!root.complete && root.directional.stores.empty() && root.directional.initial_writes.empty()) {
+    if (!root.complete && root.directional.stores.empty() && root.directional.initial_writes.empty() &&
+        root.directional.extended_writes.empty()) {
       continue;
     }
     active_by_space[plan.intervals[index].memory_space].push_back(index);
@@ -109,6 +134,9 @@ void EnumerateIndexedSweep(const AllocationPlan& plan, const AccessFrontiers& mo
     // expose on each side of a handoff.
     std::array<std::vector<size_t>, kResourceCount> terminal_bucket;
     std::array<std::vector<size_t>, kResourceCount> initial_bucket;
+    // Supplemental candidates share the sweep, but only pair with terminal
+    // stores in the visit scope used to reserve their endpoint work.
+    std::map<std::vector<size_t>, std::vector<size_t>> extension_terminal_bucket;
     size_t end_cursor = 0;
     for (size_t current : by_definition) {
       const int current_definition = plan.intervals[current].def_point;
@@ -119,6 +147,10 @@ void EnumerateIndexedSweep(const AllocationPlan& plan, const AccessFrontiers& mo
                               [&](size_t resource) { terminal_bucket[resource].push_back(closed); });
         VisitIndexedResources(models, closed, false,
                               [&](size_t resource) { initial_bucket[resource].push_back(closed); });
+        const auto& terminal = models.roots[closed].directional;
+        if (terminal.domain == VisitDomain::Single && !terminal.stores.empty()) {
+          extension_terminal_bucket[terminal.stores.front().access->endpoint.loop_stack].push_back(closed);
+        }
       }
 
       // Forward handoff: a closed allocation hands its bytes to `current`.
@@ -140,23 +172,36 @@ void EnumerateIndexedSweep(const AllocationPlan& plan, const AccessFrontiers& mo
           }
         }
       });
+      const auto& extensions = models.roots[current].directional.extended_writes;
+      if (!extensions.empty()) {
+        const auto it = extension_terminal_bucket.find(extensions.front()->endpoint.loop_stack);
+        if (it != extension_terminal_bucket.end()) {
+          for (size_t old : it->second) search.ConsiderExtension(old, current);
+        }
+      }
     }
   }
 }
 
 }  // namespace
 
-void EnumerateCandidates(ReusePenaltyPolicy& policy, const AllocationPlan& plan,
-                         const AccessFrontiers& models, const AccessAnalysis& analysis,
-                         ReuseEnumeration enumeration, PairObservations* trace, ReuseRecognitionWork* work) {
+std::vector<std::pair<PairKey, PairHandoff>> EnumerateCandidates(
+    ReusePenaltyPolicy& policy, const AllocationPlan& plan, const AccessFrontiers& models,
+    const AccessAnalysis& analysis, ReuseEnumeration enumeration, PairObservations* trace,
+    ReuseRecognitionWork* work) {
   const bool reference = enumeration == ReuseEnumeration::ReferenceAllPairs;
   PairSearch search(policy, plan, models, analysis, trace, reference ? nullptr : work);
-  if (!reference) return EnumerateIndexedSweep(plan, models, search);
-
-  for (size_t first = 0; first < models.roots.size(); ++first) {
-    for (size_t second = first + 1; second < models.roots.size(); ++second) {
-      search.Consider(first, second);
+  if (!reference) {
+    EnumerateIndexedSweep(plan, models, search);
+  } else {
+    for (size_t first = 0; first < models.roots.size(); ++first) {
+      for (size_t second = first + 1; second < models.roots.size(); ++second) {
+        search.Consider(first, second);
+        const auto [old, next] = LifetimeOrder(plan, {first, second});
+        search.ConsiderExtension(old, next);
+      }
     }
   }
+  return std::move(search).TakeExtensions();
 }
 }  // namespace pypto::ir::dsa_adapter::reuse_access

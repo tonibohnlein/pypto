@@ -269,10 +269,10 @@ ReuseDirectionExplanation ExplainDirectionalProof(size_t old_interval, size_t ne
                                      "unqualified", crossed_id);
       witness.execution_path = execution;
       witness.value_dependency = DirectionalValueDependency(old.endpoint, next.endpoint, analysis, crossed);
-      const auto old_call = GetStatementCall(old.endpoint.statement).first;
       const auto writer = GetStatementCall(next.endpoint.statement).first;
+      const bool store_to_vector = IsDirectionalStore(old) && next.pipe == PipeType::V;
       const bool carried_store_fill =
-          carried && IsOp(old_call, "tile.store") && old.pipe == PipeType::MTE3 && IsOp(writer, "tile.full");
+          carried && store_to_vector && next.overwrite && !next.overwrite->reads_inputs;
       if (forward_carried && !carried_store_fill) continue;
       if (const char* blocker = analysis.DirectionalPolicyBlocker()) {
         witness.directional_policy = blocker;
@@ -284,9 +284,12 @@ ReuseDirectionExplanation ExplainDirectionalProof(size_t old_interval, size_t ne
       } else if (!carried_store_fill &&
                  (old_domain != VisitDomain::Single || new_domain != VisitDomain::Single)) {
         witness.directional_policy = "potentially_repeating_loop";
-      } else if (IsOp(writer, "tile.muls") &&
-                 !analysis.OperandsPredateStore(writer, old.endpoint, next.endpoint)) {
-        witness.directional_policy = "unproved_pre_store_operand_version";
+      } else if (store_to_vector || next.overwrite) {
+        if (const char* blocker = InitialOverwriteBlocker(next, new_domain, analysis)) {
+          witness.directional_policy = blocker;
+        } else if (const char* issue = OverwriteIssueBlocker(old_interval, old, next, analysis)) {
+          witness.directional_policy = issue;
+        }
       }
       witness.completion = "not_evaluated";
       witness.local_intersection =
@@ -338,9 +341,7 @@ ReuseDirectionExplanation ExplainDirectionalProof(size_t old_interval, size_t ne
         // the reused old root, and its already-defined input must be stable.
         // Identical scope and no unresolved fence keep both endpoints on the
         // same visit; later consumers of the gathered value are unaffected.
-        const bool shadow = !carried && IsOp(old_call, "tile.store") && old.pipe == PipeType::MTE3 &&
-                            old.endpoint.access_kind == AccessKind::Read && old.endpoint.operand_index == 0 &&
-                            IsOp(writer, "tile.gather_mask") && next.pipe == PipeType::V &&
+        const bool shadow = !carried && store_to_vector && IsOp(writer, "tile.gather_mask") &&
                             next.endpoint.access_kind == AccessKind::Write &&
                             next.endpoint.operand_position == OperandPosition::Result &&
                             recorder.IsAlternatingGatherResult(next.endpoint.record) && source_interval &&
@@ -630,10 +631,35 @@ void ExplainRequestedPair(const AllocationPlan& plan, const AccessAnalysis& anal
       plan.intervals[ordered.second].memory_space == MemorySpace::Vec) {
     RecordIndexDependency(ordered.second, analysis, recorder);
   }
+  if (const auto overlap = ExplainMatTransferOverlap(plan, analysis, requested)) {
+    ReuseHandoffWitness witness{};
+    witness.old_access = FindOperandBySite(explanation.accesses, overlap->read);
+    witness.new_access = FindOperandBySite(explanation.accesses, overlap->load);
+    witness.reason = "mat_transfer_overlap";
+    witness.execution_path = "proved_same_iteration";
+    witness.last_access = "mat_read_with_proved_l0_consumer";
+    witness.completion = "unknown_async_release";
+    witness.old_byte_offset = overlap->read_bytes.begin;
+    witness.old_byte_size = overlap->read_bytes.end - overlap->read_bytes.begin;
+    witness.new_byte_offset = overlap->load_bytes.begin;
+    witness.new_byte_size = overlap->load_bytes.end - overlap->load_bytes.begin;
+    explanation.directional_proofs.push_back({overlap->reader_interval,
+                                              overlap->load_interval,
+                                              false,
+                                              "mat_transfer_overlap",
+                                              {std::move(witness)}});
+  }
   if (explanation.pair_gate != "eligible") return;
   if (auto handoff = AnalyzeAccumulatorHandoff(ordered.first, ordered.second, plan, analysis, recorder.callee,
                                                recorder.caller_storage, AccumulatorQuery::Explanation)) {
     explanation.accumulator_handoffs.push_back(DescribeAccumulatorHandoff(*handoff, explanation.accesses));
+  }
+  if (auto exposure = FindDrainRefillExposure(ordered.first, ordered.second, plan, analysis, models,
+                                              recorder.callee, recorder.caller_storage)) {
+    auto witness = DescribeAccumulatorHandoff(*exposure, explanation.accesses);
+    witness.reason = "accumulator_drain_refill_exposure";
+    witness.execution_path = "proved_joint_refill_visit";
+    explanation.accumulator_handoffs.push_back(std::move(witness));
   }
   const auto describe = [&](const std::vector<AllocationFrontier>& views, const OrderIndex& order,
                             HandoffRule rule) {

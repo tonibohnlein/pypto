@@ -38,6 +38,7 @@
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
+#include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
 #include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
@@ -52,6 +53,7 @@
 #include "src/ir/transforms/dsa/reuse_access_facts.h"
 #include "src/ir/transforms/dsa/reuse_control_flow.h"
 #include "src/ir/transforms/dsa/reuse_execution_order.h"
+#include "src/ir/transforms/dsa/reuse_execution_paths.h"
 #include "src/ir/transforms/dsa/reuse_footprint.h"
 
 namespace pypto::ir::dsa_adapter::reuse_access {
@@ -175,6 +177,7 @@ class AccessAnalysis::Builder final : public IRVisitor {
 
   void VisitStmt_(const ReturnStmtPtr& op) override {
     for (const ExprPtr& value : op->value_) {
+      RecordEscapingTiles(value);
       RecordValue(value, nullptr);
       ++global_order_;
     }
@@ -228,6 +231,9 @@ class AccessAnalysis::Builder final : public IRVisitor {
     return recorder_ || facts_.use_directional_policy_ || facts_.track_matrix_operands_ ||
            track_issue_dependencies_;
   }
+  bool TracksMatExplanation() const {
+    return recorder_ && !recorder_->selected.empty() && facts_.track_matrix_operands_;
+  }
   void CheckDirectionalControlDepth() {
     facts_.exceeds_directional_control_depth_ |=
         branch_path_.size() + loop_stack_.size() > kDirectionalControlDepthLimit;
@@ -244,6 +250,20 @@ class AccessAnalysis::Builder final : public IRVisitor {
     CheckDirectionalControlDepth();
     VisitControlFlowBody(body);
     loop_stack_.pop_back();
+  }
+
+  void VisitControlFlowBody(const ControlFlowBodyPtr& body) {
+    IRVisitor::VisitControlFlowBody(body);
+    for (const auto& value : body->yield_values_) RecordEscapingTiles(value);
+  }
+
+  void RecordEscapingTiles(const ExprPtr& value) {
+    if (!facts_.use_directional_policy_ && !TracksMatExplanation()) return;
+    if (const auto interval = facts_.footprints_.FindInterval(AsVarLike(value))) {
+      facts_.escaping_tiles_.insert(*interval);
+    } else if (const auto tuple = As<MakeTuple>(value)) {
+      for (const auto& element : tuple->elements_) RecordEscapingTiles(element);
+    }
   }
 
   void VisitRegion(const StmtPtr& region) {
@@ -446,7 +466,7 @@ class AccessAnalysis::Builder final : public IRVisitor {
     const bool pure_write = bytes && endpoint.access_kind == AccessKind::Write && call &&
                             ((!call->args_.empty() && AsVarLike(call->args_[0]) != operand.value) ||
                              (IsOp(call, "tile.write") && operand.index == 0));
-    accesses.push_back({std::move(endpoint), pipe, bytes, pure_write, initial_only});
+    accesses.push_back({std::move(endpoint), pipe, bytes, pure_write, initial_only, fact.overwrite});
   }
 
   void RecordVectorCall(const CallPtr& call, const VarPtr& result, const VectorOperandProof& proof,
@@ -607,6 +627,10 @@ class AccessAnalysis::Builder final : public IRVisitor {
     }
     if (fact.exact || (fact.vector_role && fact.vector_role->whole())) {
       fact.whole_bytes = ByteSpan{0, plan_.intervals[operand.interval].size};
+    }
+    if (facts_.use_directional_policy_ && pipe == PipeType::V && write && !fact.metadata &&
+        GetStatementCall(endpoint.statement).first == call) {
+      fact.overwrite = facts_.footprints_.DescribeVectorOverwrite(call, operand, result, fact);
     }
     const auto& interval = plan_.intervals[operand.interval];
     const auto accesses = facts_.directional_accesses_.find(operand.interval);
@@ -845,8 +869,16 @@ class AccessAnalysis::Builder final : public IRVisitor {
     return RecordOperand(operand, std::move(endpoint), call, result, span, op, reason, route, pipe, fact);
   }
 
-  void RecordGmWrite(const Var* storage) {
-    if (!facts_.use_directional_policy_ || facts_.exceeds_directional_control_depth_) return;
+  void RecordGmWrite(const Var* storage, bool include_production = true) {
+    if ((!facts_.use_directional_policy_ && !TracksMatExplanation()) ||
+        facts_.exceeds_directional_control_depth_) {
+      return;
+    }
+    if (TracksMatExplanation() && !node_stack_.empty() &&
+        facts_.mat_gm_writes_.size() <= kDirectionalAccessLimit) {
+      facts_.mat_gm_writes_.push_back(MakeEndpoint(AccessKind::Write, std::nullopt));
+    }
+    if (!include_production || !facts_.use_directional_policy_) return;
     for (auto id : loop_stack_) {
       auto& writes = facts_.loops_.at(id).gm_writes;
       if (writes.size() <= kDirectionalAccessLimit) writes.emplace_back(storage, branch_path_);
@@ -859,13 +891,20 @@ class AccessAnalysis::Builder final : public IRVisitor {
   void VisitExpr_(const SubmitPtr&) override { RecordGmWrite(nullptr); }
 
   void RecordValue(const ExprPtr& value, const VarPtr& result) {
+    // A tile packed into a tuple may later cross a region or function
+    // boundary through the tuple SSA value rather than as a direct use.
+    if (As<MakeTuple>(value)) RecordEscapingTiles(value);
     if (const auto submit = As<Submit>(value)) {
       RecordGmWrite(nullptr);
       RecordSubmit(submit);
       return;
     }
     const auto call = As<Call>(value);
-    if (!loop_stack_.empty() && facts_.use_directional_policy_) {
+    if (TracksMatExplanation() && call) {
+      const auto* entry = LookupOpEntry(call->op_);
+      if (!entry || entry->GetCrossCoreRole()) RecordGmWrite(nullptr, false);
+    }
+    if ((!loop_stack_.empty() && facts_.use_directional_policy_) || TracksMatExplanation()) {
       if (call) {
         for (const auto& operand : call->args_) VisitExpr(operand);
       } else {
@@ -891,6 +930,10 @@ class AccessAnalysis::Builder final : public IRVisitor {
         const auto interval = facts_.footprints_.FindInterval(var);
         if (!interval) continue;
         touched.insert(*interval);
+        if (auto details = facts_.mat_transfer_details_.find(*interval);
+            details != facts_.mat_transfer_details_.end()) {
+          details->second.incomplete = true;
+        }
         if (work_) ++work_->access_occurrences;
         if (TracksAccessFacts()) {
           RecordOperand({*interval, var, position, index}, MakeEndpoint(AccessKind::Read, std::nullopt),
@@ -907,6 +950,51 @@ class AccessAnalysis::Builder final : public IRVisitor {
       }
       ++facts_.summaries_[interval].unsupported_accesses;
     }
+  }
+
+  std::optional<ByteSpan> WholeMatBytes(const Operand& operand) {
+    const auto tile = As<TileType>(operand.value->GetType());
+    const auto root_size = plan_.intervals[operand.interval].size;
+    if (!tile || !tile->memref_ || tile->dtype_.GetBit() < 8 || tile->dtype_.GetBit() % 8 ||
+        tile->dtype_.IsPackedFp4()) {
+      return {};
+    }
+    const auto shape = GetStaticRectangle(tile->shape_);
+    const auto ref = GetDefinedMemRef(tile);
+    const auto layout = tile_view_semantics::GetEffectiveTileView(*tile);
+    if (!shape || (*shape)[0] <= 0 || (*shape)[1] <= 0 || !FootprintAnalysis::IsFullyValidTile(tile) ||
+        ref->slot_index_ || ref->slot_count_ != 1 || ref->is_pinned_ || ref->size_ != root_size ||
+        ConstantValue(ref->byte_offset_) != 0 ||
+        (layout.start_offset && ConstantValue(layout.start_offset) != 0) || layout.pad != PadValue::null ||
+        layout.compact != CompactMode::null || !layout.stride.empty() ||
+        utils::StaticPhysicalAllocationBytes(tile, MemorySpace::Mat) != root_size ||
+        facts_.footprints_.Views().IsWindow(operand.value) ||
+        !facts_.footprints_.Views().AllowsStaticValidity(ref->base_.get(), *shape, false)) {
+      return {};
+    }
+    // At PTO-ISA 01439aa71 TLOAD_IMPL and the MAT-to-Left/Right paths in
+    // TMOV_TILE_IMPL and TEXTRACT_TILE_IMPL transfer the full physical
+    // rectangle for these signatures. A packed lane or padding needs its
+    // own proof before equating the logical rectangle with the allocation.
+    const auto rows = static_cast<uint64_t>((*shape)[0]);
+    const auto columns = static_cast<uint64_t>((*shape)[1]);
+    const auto elements = root_size / tile->dtype_.GetByte();
+    if (root_size % tile->dtype_.GetByte() || elements % rows || elements / rows != columns) return {};
+    return ByteSpan{0, root_size};
+  }
+
+  std::optional<ByteSpan> MatReadBytes(const CallPtr& call, const Operand& read, const Operand& write) {
+    const auto source = As<TileType>(read.value->GetType());
+    const auto result = As<TileType>(write.value->GetType());
+    if (read.index != 0 || !source || !result || source->dtype_ != result->dtype_ ||
+        !FootprintAnalysis::IsFullyValidTile(result) ||
+        GetStaticRectangle(source->shape_) != GetStaticRectangle(result->shape_)) {
+      return {};
+    }
+    const bool whole_move = IsOp(call, "tile.move") && call->args_.size() == 1;
+    const bool whole_extract = IsOp(call, "tile.extract") && call->args_.size() == 4 &&
+                               ConstantValue(call->args_[1]) == 0 && ConstantValue(call->args_[2]) == 0;
+    return whole_move || whole_extract ? WholeMatBytes(read) : std::nullopt;
   }
 
   void RecordMatTransfer(const CallPtr& call, const std::vector<Operand>& reads,
@@ -938,15 +1026,23 @@ class AccessAnalysis::Builder final : public IRVisitor {
       facts_.operations_.try_emplace(load.node, load);
       transfers.emplace(write.interval,
                         StagedTransfer{source.get(), load.GetSite(), std::nullopt, std::move(tags)});
+      if (recorder_ && recorder_->selected.count(write.interval)) {
+        facts_.mat_transfer_details_[write.interval].load_bytes = WholeMatBytes(write);
+      }
     }
-    if (transfers.empty() || reads.empty() || writes.empty() ||
-        facts_.backend_.TryInferPipe(call) != PipeType::MTE1)
-      return;
-    const auto route = ClassifyOperationRoute(call, {writes.front().value});
-    if (!route || route->resource != AccessResource::L1ToL0) return;
+    if (transfers.empty() || reads.empty()) return;
+    const auto route = !writes.empty() && facts_.backend_.TryInferPipe(call) == PipeType::MTE1
+                           ? ClassifyOperationRoute(call, {writes.front().value})
+                           : std::nullopt;
+    if ((!route || route->resource != AccessResource::L1ToL0) && facts_.mat_transfer_details_.empty()) return;
     for (const auto& read : reads) {
       auto it = transfers.find(read.interval);
       if (it == transfers.end()) continue;
+      auto details = facts_.mat_transfer_details_.find(read.interval);
+      if (!route || route->resource != AccessResource::L1ToL0) {
+        if (details != facts_.mat_transfer_details_.end()) details->second.incomplete = true;
+        continue;
+      }
       const auto destination = writes.front().interval;
       const auto space = plan_.intervals[destination].memory_space;
       if (writes.size() != 1 || (space != MemorySpace::Left && space != MemorySpace::Right)) {
@@ -956,6 +1052,16 @@ class AccessAnalysis::Builder final : public IRVisitor {
       auto use = MakeEndpoint(AccessKind::Read, route);
       facts_.operations_.try_emplace(use.node, use);
       auto& transfer = it->second;
+      if (details != facts_.mat_transfer_details_.end()) {
+        auto& inventory = details->second;
+        if (inventory.reads.size() >= kDirectionalAccessLimit) {
+          inventory.incomplete = true;
+        } else {
+          auto site = use.GetSite();
+          site.operand = read.index;
+          inventory.reads.push_back({site, destination, MatReadBytes(call, read, writes.front())});
+        }
+      }
       if (!transfer.read) {
         transfer.read = use.GetSite();
         transfer.first_consumer = destination;
@@ -967,6 +1073,17 @@ class AccessAnalysis::Builder final : public IRVisitor {
 
   void RecordCall(const CallPtr& call, const VarPtr& result) {
     if (!call || !call->op_) return;
+    if (facts_.use_directional_policy_ && !facts_.exceeds_directional_control_depth_ &&
+        IsOp(call, "tile.set_validshape") && call->args_.size() == 3) {
+      const auto target = AsVarLike(call->args_[0]);
+      if (const auto interval = facts_.footprints_.FindInterval(target)) {
+        auto& updates = facts_.descriptor_updates_[*interval];
+        if (updates.size() <= kDirectionalAccessLimit) {
+          updates.push_back({MakeEndpoint(AccessKind::Write, std::nullopt), target,
+                             GetStaticRectangle({call->args_[1], call->args_[2]})});
+        }
+      }
+    }
     if (facts_.use_directional_policy_ && !facts_.exceeds_directional_control_depth_ &&
         (IsOp(call, "tile.load") || IsOp(call, "tile.store") || IsOp(call, "tile.full"))) {
       facts_.operations_.try_emplace(node_stack_.back(), MakeEndpoint(AccessKind::Read, std::nullopt));
@@ -998,8 +1115,8 @@ class AccessAnalysis::Builder final : public IRVisitor {
     std::vector<VarPtr> write_arguments;
     for (size_t argument_index = 0; argument_index < call->args_.size(); ++argument_index) {
       const VarPtr var = AsVarLike(call->args_[argument_index]);
-      if (facts_.use_directional_policy_ && !facts_.exceeds_directional_control_depth_ && var &&
-          AsTensorTypeLike(var->GetType()) &&
+      if ((facts_.use_directional_policy_ || TracksMatExplanation()) &&
+          !facts_.exceeds_directional_control_depth_ && var && AsTensorTypeLike(var->GetType()) &&
           ((IsOp(call, "tile.store") && argument_index == 2) ||
            ArgEffectWrites(GetArgumentEffect(call, argument_index)))) {
         RecordGmWrite(GmStorageKey(var));
@@ -1380,30 +1497,142 @@ const char* AccessAnalysis::DirectionalPolicyBlocker() const {
 }
 
 bool AccessAnalysis::OperandsPredateStore(const CallPtr& call, const AccessEndpoint& store,
-                                          const AccessEndpoint& writer) const {
-  const bool definitions_predate =
-      std::all_of(call->args_.begin(), call->args_.end(), [&](const ExprPtr& value) {
-        if (As<ConstInt>(value) || As<ConstFloat>(value)) return true;
-        const auto variable = AsVarLike(value);
-        if (!variable) return false;
-        if (scalar_parameters_.count(variable.get())) return true;
-        const auto it = definition_nodes_.find(variable.get());
-        // Lexical SSA definitions precede their dominating uses. A definition
-        // before the store cannot consume its GM result or data read after it.
-        return it != definition_nodes_.end() && it->second.node < store.node;
-      });
-  if (!definitions_predate) return false;
-  const auto interval = footprints_.FindInterval(AsVarLike(call->args_[0]));
+                                          const AccessEndpoint& writer,
+                                          std::optional<size_t> excluded_interval) const {
+  const auto scalar_predates = [&](const auto& self, const ExprPtr& value, size_t& budget) -> bool {
+    if (!value || budget == 0) return false;
+    --budget;
+    if (As<ConstInt>(value) || As<ConstFloat>(value) || As<ConstBool>(value)) return true;
+    if (const auto variable = AsVarLike(value)) {
+      const auto node = DefinitionNode(variable.get());
+      return scalar_parameters_.count(variable.get()) || (node && *node < store.node);
+    }
+    if (const auto binary = std::dynamic_pointer_cast<const BinaryExpr>(value)) {
+      return self(self, binary->left_, budget) && self(self, binary->right_, budget);
+    }
+    if (const auto unary = std::dynamic_pointer_cast<const UnaryExpr>(value)) {
+      return self(self, unary->operand_, budget);
+    }
+    return false;
+  };
+  const auto controls_predate = [&](const AccessEndpoint& endpoint) {
+    return std::all_of(endpoint.branch_path.begin(), endpoint.branch_path.end(), [&](const auto& branch) {
+      if (std::find(store.branch_path.begin(), store.branch_path.end(), branch) != store.branch_path.end()) {
+        return true;
+      }
+      size_t budget = kGuardExpressionLimit;
+      return scalar_predates(scalar_predates, guards_.at(branch.id), budget);
+    });
+  };
+  if (!controls_predate(writer)) return false;
+  for (const auto& value : call->args_) {
+    if (As<ConstInt>(value) || As<ConstFloat>(value)) continue;
+    const auto variable = AsVarLike(value);
+    if (!variable) return false;
+    if (scalar_parameters_.count(variable.get())) continue;
+    const auto definition = definition_nodes_.find(variable.get());
+    // Lexical SSA definitions precede their dominating uses. A definition
+    // before the store cannot consume its GM result or data read after it.
+    if (definition == definition_nodes_.end() || definition->second.node >= store.node) return false;
+    if (As<ScalarType>(variable->GetType())) continue;
+    const auto interval = footprints_.FindInterval(variable);
+    if (!interval || interval == excluded_interval) return false;
+    const auto& accesses = DirectionalAccesses(*interval);
+    if (accesses.empty() || accesses.size() > kDirectionalAccessLimit) return false;
+    // A destination-passing operation can overwrite an earlier SSA value.
+    // Examine every input root, including writes through its other aliases.
+    if (std::any_of(accesses.begin(), accesses.end(), [&](const auto& access) {
+          return store.node < access.endpoint.node && access.endpoint.node < writer.node &&
+                 (!access.bytes || access.endpoint.access_kind == AccessKind::Write) &&
+                 ControlPathsCompatible(access.endpoint.branch_path, writer.branch_path, std::nullopt);
+        })) {
+      return false;
+    }
+    const auto descriptor_updates = descriptor_updates_.find(*interval);
+    if (descriptor_updates == descriptor_updates_.end()) continue;
+    if (descriptor_updates->second.size() > kDirectionalAccessLimit) return false;
+    for (const auto& update : descriptor_updates->second) {
+      const auto& endpoint = update.endpoint;
+      if (endpoint.node <= store.node || endpoint.node >= writer.node ||
+          !ControlPathsCompatible(endpoint.branch_path, store.branch_path, std::nullopt) ||
+          !ControlPathsCompatible(endpoint.branch_path, writer.branch_path, std::nullopt)) {
+        continue;
+      }
+      // A literal restoration proves the final extent but still follows
+      // preceding updates of that handle. Check their dimensions and guards
+      // for dependence on the pending store.
+      const auto relabel = GetStatementCall(endpoint.statement).first;
+      size_t budget = kGuardExpressionLimit;
+      if (!relabel || relabel->args_.size() != 3 || endpoint.loop_stack != writer.loop_stack ||
+          !controls_predate(endpoint) || !scalar_predates(scalar_predates, relabel->args_[1], budget) ||
+          !scalar_predates(scalar_predates, relabel->args_[2], budget)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+bool AccessAnalysis::HasWholeValidityAt(const VarPtr& value, const AccessEndpoint& site,
+                                        bool declares_descriptor) const {
+  const auto tile = As<TileType>(value->GetType());
+  const auto full = GetStaticRectangle(tile->shape_);
+  if (!full || (*full)[0] <= 0 || (*full)[1] <= 0 || !FootprintAnalysis::IsFullyValidTile(tile)) {
+    return false;
+  }
+  const auto interval = IntervalOf(value);
   if (!interval) return false;
-  const auto& source_accesses = DirectionalAccesses(*interval);
-  if (source_accesses.empty() || source_accesses.size() > kDirectionalAccessLimit) return false;
-  // Destination-passing writes can mutate the tile used by an earlier SSA
-  // value. Inspect the physical root, including its other aliases.
-  return std::none_of(source_accesses.begin(), source_accesses.end(), [&](const auto& access) {
-    return store.node < access.endpoint.node && access.endpoint.node < writer.node &&
-           (!access.bytes || access.endpoint.access_kind == AccessKind::Write) &&
-           ControlPathsCompatible(access.endpoint.branch_path, writer.branch_path, std::nullopt);
-  });
+  const auto found = descriptor_updates_.find(*interval);
+  if (found == descriptor_updates_.end()) return true;
+  const auto& updates = found->second;
+  if (updates.size() > kDirectionalAccessLimit) return false;
+
+  // Only SSA aliases and set_validshape results are known to share a native
+  // descriptor. Other views may share bytes without sharing validity state.
+  const auto handle = [&](VarPtr current) -> VarPtr {
+    for (size_t depth = 0; depth < kDirectionalAccessLimit; ++depth) {
+      const auto definition = DefinitionOf(current);
+      auto input = AsVarLike(definition);
+      if (const auto relabel = As<Call>(definition); IsOp(relabel, "tile.set_validshape")) {
+        input = AsVarLike(relabel->args_[0]);
+      }
+      if (!input || !SameAllocation(current, input)) return current;
+      current = input;
+    }
+    return nullptr;
+  };
+  const auto native_handle = handle(value);
+  if (!native_handle) return false;
+  const auto can_reach_on_backedge = [&](const AccessEndpoint& update) {
+    // A fresh allocation declaration initializes the native descriptor on
+    // each visit even when its physical address is reused.
+    if (declares_descriptor) return false;
+    for (size_t depth = 0; depth < std::min(update.loop_stack.size(), site.loop_stack.size()); ++depth) {
+      if (update.loop_stack[depth] != site.loop_stack[depth]) break;
+      const auto count = loops_.at(site.loop_stack[depth]).trip_count;
+      if ((!count || *count > 1) && ControlPathsCompatible(update.branch_path, site.branch_path, depth + 1)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  bool backedge = false;
+  for (auto it = updates.rbegin(); it != updates.rend(); ++it) {
+    const auto& update = it->endpoint;
+    const bool restores = it->valid == full && handle(it->handle) == native_handle;
+    if (update.node >= site.node ||
+        !ControlPathsCompatible(update.branch_path, site.branch_path, std::nullopt)) {
+      // Branches that are incompatible on this visit may run on different
+      // visits. A later update can reach through the same backedge.
+      backedge |= !restores && can_reach_on_backedge(update);
+      continue;
+    }
+    if (!restores) return false;
+    // This restoration kills all earlier conflicting definitions only if it
+    // executes on every path reaching the access, on that same visit.
+    if (CoversControlPath(update, site)) return true;
+  }
+  return !backedge;
 }
 
 bool AccessAnalysis::IsExactOperandRoleEndpoint(const AccessEndpoint& access, size_t interval) const {

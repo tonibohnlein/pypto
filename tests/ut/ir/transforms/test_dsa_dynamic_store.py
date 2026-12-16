@@ -34,7 +34,7 @@ def main(x: pl.Tensor[[32,16],pl.BF16]):
     assert result.get_function("main") is not None
 
 
-def _program(width, caller, *, store_cols=None, metadata=True, with_scale=False):
+def _program(width, caller, *, store_cols=None, metadata=True, with_scale=False, initial_valid=None):
     store_shape = "cols" if store_cols is None else str(store_cols)
     store_view = f"pl.tile.set_validshape(result, 1, {store_shape})" if metadata else "result"
     tile = f"pl.Tensor[[1, {width}], pl.BF16]"
@@ -43,10 +43,11 @@ def _program(width, caller, *, store_cols=None, metadata=True, with_scale=False)
         scale = """
         scale = pl.tile.full([1, 32], pl.FP32, 2.0)
         scaled = pl.tile.col_expand_mul(fp, scale)"""
+    valid_columns = f"{width} - i" if initial_valid is None else f"i + {initial_valid}"
     kernel = f"""@pl.function(type=pl.FunctionType.AIV)
 def kernel(self, x: {tile}, out: pl.Out[{tile}]):
     for i in pl.range(0, {width}, 32):
-        cols = pl.min({width} - i, 32)
+        cols = pl.min({valid_columns}, 32)
         src = pl.load(x, [0, i], [1, 32], valid_shape=[1, cols], target_memory=pl.Mem.Vec)
         fp = pl.cast(src, target_type=pl.FP32){scale}
         result = pl.cast({"scaled" if with_scale else "fp"}, target_type=pl.BF16, mode="rint")
@@ -140,6 +141,82 @@ def test_dynamic_store_preserves_window_orientation(ascend_backend):
             (window,) = edge["windows"]
             assert event["window"] == (*window[2:], *window[:2])
             assert report["production_edges"] == decision["production_edges"]
+
+
+@pytest.mark.parametrize("width", [64, 96])
+def test_dynamic_store_finds_later_adjacent_full_visits(ascend_backend, width):
+    # At visit 0 only eight BF16 columns are valid. The old whole window
+    # cannot be proved for 0 -> 1. Only the longer loop has 1 -> 2, where
+    # both the old store and the next load touch full aligned rectangles.
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        program = _program(width, "fresh", initial_valid=8)
+        fn = program.get_function("kernel")
+        assert fn is not None
+        edges = testing.recognize_dsa_reuse_penalties(fn, program=program)
+        assert edges == testing.recognize_dsa_reuse_penalties(fn, reference_enumeration=True, program=program)
+        decision = testing.get_dsa_allocation_decision(fn, program=program)
+        assert decision["production_edges"] == edges
+        dynamic = [p for p in decision["placement"]["penalties"] if p["strict_origin"] == "dynamic_store"]
+        assert len(dynamic) == int(width == 96)
+        if dynamic:
+            assert dynamic[0]["windows"] == [(0, 64, 0, 64)]
+
+
+@pytest.mark.parametrize("mode", ["alternating", "same_window", "pitched", "fenced"])
+def test_dynamic_store_keeps_paired_windows_from_each_visit(ascend_backend, mode):
+    # A full-width row is 32B. Moving the store from row 0 to row 2
+    # contributes a separate window without pricing the gap between them.
+    columns = 32 if mode == "pitched" else 16
+    window_rows = 2 if mode == "pitched" else 1
+    row = "i * 0" if mode == "same_window" else "(i % 2) * 2"
+    fence = "        pl.system.barrier(pipe=pl.PipeType.ALL)\n" if mode == "fenced" else ""
+    kernel = f"""\
+@pl.function(type=pl.FunctionType.AIV)
+def kernel(self, x: pl.Tensor[[12, {columns}], pl.FP16], out: pl.Out[pl.Tensor[[6, 16], pl.FP16]],
+           scratch: pl.Out[pl.Tensor[[3, 16], pl.FP16]]):
+    for i in pl.range(3):
+        fill = pl.tile.full([1, 16], dtype=pl.FP16, value=2.0)
+        scratch = pl.store(fill, [i, 0], scratch)
+        data = pl.load(x, [i * 4, 0], [4, {columns}], target_memory=pl.Mem.Vec)
+        result = pl.abs(data)
+        row = {row}
+        view = pl.tile.slice(result, [{window_rows}, 16], [row, 0])
+        out = pl.store(view, [i * 2, 0], out)
+{fence}"""
+    launch = f"""\
+@pl.function(type=pl.FunctionType.Orchestration)
+def launch(self, x: pl.Tensor[[12, {columns}], pl.FP16]):
+    out = pl.create_tensor([6, 16], dtype=pl.FP16)
+    scratch = pl.create_tensor([3, 16], dtype=pl.FP16)
+    self.kernel(x, out, scratch)
+"""
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        program, fn, decision, edges, _, _ = _store_edges(kernel, launch)
+        ids = {
+            interval["name"].split("__ssa_v")[0]: idx
+            for idx, interval in enumerate(testing.get_dsa_allocation_plan(fn)["intervals"])
+        }
+        pair = ids["fill"], ids["result"]
+        proof = testing.explain_dsa_reuse_penalties(fn, pair[1], pair[0], program=program)
+        assert proof["production_edges"] == edges
+        penalties = [
+            penalty
+            for penalty in decision["placement"]["penalties"]
+            if (penalty["first_interval"], penalty["second_interval"]) == pair
+            and penalty["strict_origin"] == "dynamic_store"
+        ]
+        if mode in {"pitched", "fenced"}:
+            assert not penalties
+            return
+        (penalty,) = penalties
+        outgoing = [0, 64] if mode == "alternating" else [0]
+        assert penalty["weight"] == 1
+        assert penalty["windows"] == [(0, 32, start, start + 32) for start in outgoing]
+        assert proof["edge_origin"] == "dynamic_store"
+        events = proof["activations"]
+        assert [event["window"] for event in events] == [(start, start + 32, 0, 32) for start in outgoing]
+        assert [event["window_group"] for event in events] == list(range(len(outgoing)))
+        assert all(event["iteration"] == "next_iteration" for event in events)
 
 
 @pytest.mark.parametrize(

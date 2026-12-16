@@ -52,6 +52,134 @@ def test_three_stage_stream_adjacency(ascend_backend):
         _pipeline(32, 3072, stages=3, expected_pairs=4)
 
 
+def _mat_overlap_fixture(mode: str) -> ir.Program:
+    dtype = "INT8" if mode == "unequal" else "BF16"
+    k = 32 if mode == "unequal" else 16
+    old_rows = 32 if mode == "partial_read" else 16
+    new_rows = 32 if mode == "unequal" else 16
+    newer_src = "x" if mode == "same_source" else "y"
+    newer_offset = "i * 16 + 32" if mode == "same_source" else f"i * {new_rows}"
+    earlier = f"older = pl.load(x, [i * {old_rows}, 0], [{old_rows}, {k}], target_memory=pl.Mem.Mat)"
+    later = f"newer = pl.load({newer_src}, [{newer_offset}, 0], [{new_rows}, {k}], target_memory=pl.Mem.Mat)"
+    dependent = mode in {"dependent", "straight_dependency", "straight_prior_store"}
+    fence = "pl.system.barrier(pipe=pl.PipeType.ALL)"
+
+    def product(name: str, root: str, rows: int = 16, shared: bool = False) -> list[str]:
+        annotation = (
+            f': pl.Tile[[{rows}, {k}], pl.{dtype}, pl.MemRef("shared"), pl.Mem.Left]' if shared else ""
+        )
+        move = f"pl.tile.move({root}, target_memory=pl.Mem.Left)"
+        if mode == "partial_read" and root == "older":
+            move = f"pl.tile.extract({root}, 0, 0, [{rows}, {k}], target_memory=pl.Mem.Left)"
+        return [f"{name}{annotation} = {move}", f"p_{name} = pl.tile.matmul({name}, rhs)"]
+
+    count = 33 if mode == "truncated" else 3 if mode in {"intermediate", "shared"} else 1
+    uses = [
+        line
+        for i in range(count)
+        for line in product(f"old_{i}", "older", shared=mode == "shared" and i == 1)
+    ]
+    after = product("incoming", "newer", new_rows, shared=mode == "shared")
+    if mode == "ordered":
+        steps = [earlier, *uses, later, *after]
+    elif mode == "fenced":
+        steps = [earlier, later, fence, *uses, *after]
+    elif mode == "fence_before":
+        steps = [earlier, fence, later, *uses, *after]
+    elif mode == "fence_after":
+        steps = [earlier, later, *uses, fence, *after]
+    elif dependent:
+        steps = [earlier, *uses, "written = pl.store(p_old_0, [0, 0], scratch)"]
+        if mode != "straight_prior_store":
+            steps.extend(
+                ["scalar = pl.tensor.read(written, [0, 0])", "row = pl.cast(scalar > 0.0, pl.INDEX) * 16"]
+            )
+            later = later.replace(newer_offset, "row")
+        steps.append(later)
+        steps.extend([*product("old_again", "older"), *after])
+    else:
+        steps = [earlier, later, *uses, *after]
+    if mode == "fanout":
+        steps.append("p_second_use = pl.tile.matmul(old_0, rhs)")
+    loop = indent("\n".join(steps), "        ")
+    visits = 1 if mode in {"single_visit", "straight_dependency", "straight_prior_store"} else 2
+    scratch = ", scratch: pl.InOut[pl.Tensor[[16, 16], pl.FP32]]" if dependent else ""
+    fn = pl.parse(f"""\
+@pl.function(type=pl.FunctionType.AIC)
+def kernel(x: pl.Tensor[[64, {k}], pl.{dtype}], w: pl.Tensor[[{k}, 16], pl.{dtype}],
+           y: pl.Tensor[[64, {k}], pl.{dtype}]{scratch}):
+    weights = pl.load(w, [0, 0], [{k}, 16], target_memory=pl.Mem.Mat)
+    rhs = pl.tile.move(weights, target_memory=pl.Mem.Right)
+    for i in pl.range({visits}):
+{loop}
+""")
+    assert isinstance(fn, ir.Function)
+    return ir.Program([fn], "mat_overlap", fn.span)
+
+
+@pytest.mark.parametrize(
+    ("ascend_backend", "mode", "bounds"),
+    [
+        (BackendType.Ascend910, "different_sources", (512, 512)),
+        (BackendType.Ascend910, "unequal", (512, 1024)),
+        (BackendType.Ascend910, "same_source", (512, 512)),
+        (BackendType.Ascend910, "intermediate", (512, 512)),
+        (BackendType.Ascend910, "fanout", (512, 512)),
+        (BackendType.Ascend910, "single_visit", (512, 512)),
+        (BackendType.Ascend910, "fence_before", (512, 512)),
+        (BackendType.Ascend910, "fence_after", (512, 512)),
+        (BackendType.Ascend910, "shared", None),
+        (BackendType.Ascend910, "partial_read", None),
+        (BackendType.Ascend910, "truncated", None),
+        (BackendType.Ascend910, "ordered", None),
+        (BackendType.Ascend910, "fenced", None),
+        (BackendType.Ascend910, "dependent", None),
+        (BackendType.Ascend910, "straight_dependency", None),
+        (BackendType.Ascend910, "straight_prior_store", None),
+        (BackendType.Ascend950, "different_sources", None),
+    ],
+    indirect=["ascend_backend"],
+)
+def test_mat_diagnostic_uses_all_actual_reads_without_pricing(ascend_backend, mode, bounds):
+    program = _mat_overlap_fixture(mode)
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        manager = ir.PassManager(ir.OptimizationStrategy.Default)
+        pipeline = passes.PassPipeline()
+        for step in manager.passes[: manager.pass_names.index("AllocateMemoryAddr")]:
+            pipeline.add_pass(step)
+        prepared = pipeline.run(program)
+        fn = prepared.get_function("kernel")
+        assert fn is not None
+        ids = {
+            interval["name"].split("__ssa_v")[0]: idx
+            for idx, interval in enumerate(testing.get_dsa_allocation_plan(fn)["intervals"])
+        }
+        first, second = ids["older"], ids["newer"]
+        trace = testing.explain_dsa_reuse_penalties(fn, first, second, program=prepared)
+        reference = testing.explain_dsa_reuse_penalties(
+            fn, second, first, program=prepared, reference_enumeration=True
+        )
+        decision = testing.get_dsa_allocation_decision(fn, program=prepared)
+    assert trace["production_edges"] == reference["production_edges"] == decision["production_edges"]
+    assert trace["directional_proofs"] == reference["directional_proofs"]
+    assert decision["placement"]["address_preference"] is None
+    overlaps = [p for p in trace["directional_proofs"] if p["reason"] == "mat_transfer_overlap"]
+    assert bool(overlaps) == (bounds is not None)
+    if bounds is not None:
+        (direction,) = overlaps
+        (witness,) = direction["witnesses"]
+        assert (direction["old_interval"], direction["new_interval"]) == (first, second)
+        assert witness["execution_path"] == "proved_same_iteration"
+        assert (witness["old_byte_size"], witness["new_byte_size"]) == bounds
+        assert witness["old_byte_offset"] == witness["new_byte_offset"] == 0
+        old, new = (trace["accesses"][witness[key]] for key in ("old_access", "new_access"))
+        assert (old["op"], old["position"], old["phase"]) == ("tile.move", "argument", "read")
+        assert (new["op"], new["position"], new["phase"]) == ("tile.load", "result", "write")
+        assert old["expression"] > new["expression"]
+        assert trace["pair_gate"] == "overlapping_lifetimes"
+        assert trace["edge_origin"] == "none" and not trace["activations"]
+
+
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910], indirect=True)
 def test_independent_mat_allocations_preserve_other_streams(ascend_backend):
     program = pl.parse("""\

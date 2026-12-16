@@ -12,6 +12,7 @@
 #include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
 
 #include <algorithm>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <set>
@@ -88,33 +89,59 @@ namespace reuse_access {
 // nested traversal of the full IR for each candidate pair.
 
 namespace {
+enum class PrefetchGmEvidence { DistinctFormals, NoCompatibleWrite, MatDiagnostic };
+
 // A prefetch may issue independently only when its address is available
 // without executing the prior visit. Reuse the scalar issue analysis.
-bool IndependentPrefetch(const AccessAnalysis& analysis, const CountedLoop& loop, const CallPtr& load,
-                         const AccessEndpoint& incoming, const AccessEndpoint& outgoing) {
+bool IndependentPrefetch(const AccessAnalysis& analysis, const CountedLoop* loop, const CallPtr& load,
+                         const AccessEndpoint& incoming, const AccessEndpoint& outgoing,
+                         PrefetchGmEvidence gm_evidence) {
   const auto source = AsVarLike(load->args_.front());
-  if (!source || !analysis.IsLoopInvariantValue(source.get(), loop) ||
-      loop.gm_writes.size() > kDirectionalAccessLimit)
+  if (!source ||
+      !(loop ? analysis.IsLoopInvariantValue(source.get(), *loop) : analysis.IsParameter(source.get()))) {
     return false;
+  }
   const auto storage = GmStorageKey(source);
   if (!storage) return false;
-  for (const auto& [written, path] : loop.gm_writes) {
-    if (!ControlPathsCompatible(outgoing.branch_path, path, std::nullopt)) continue;
-    // Distinct formal GM roots can be independent. Their caller may
-    // still alias them. This is only a potential concurrency score.
-    if (outgoing.route.resource != AccessResource::OutboundDma || !written || storage == written ||
-        !analysis.UniqueTensorParameter(storage) || !analysis.UniqueTensorParameter(written))
+  if (gm_evidence == PrefetchGmEvidence::MatDiagnostic) {
+    // Earlier compatible GM writes can delay a load even when the source
+    // is a different formal. A shared loop may also carry an earlier write.
+    const auto& writes = analysis.MatGmWritesForExplanation();
+    if (writes.size() > kDirectionalAccessLimit ||
+        std::any_of(writes.begin(), writes.end(), [&](const auto& write) {
+          const bool carried = !incoming.loop_stack.empty() && !write.loop_stack.empty() &&
+                               incoming.loop_stack.front() == write.loop_stack.front();
+          const auto depth = carried ? std::optional<size_t>(1) : std::nullopt;
+          return (carried || write.global_order < outgoing.global_order) &&
+                 ControlPathsCompatible(incoming.branch_path, write.branch_path, depth) &&
+                 ControlPathsCompatible(outgoing.branch_path, write.branch_path, depth);
+        })) {
       return false;
+    }
+  } else {
+    if (!loop) return false;
+    if (loop->gm_writes.size() > kDirectionalAccessLimit) return false;
+    for (const auto& [written, path] : loop->gm_writes) {
+      if (!ControlPathsCompatible(outgoing.branch_path, path, std::nullopt)) continue;
+      // Distinct formal GM roots can be independent. Their caller may
+      // still alias them. This is only a potential concurrency score.
+      if (gm_evidence != PrefetchGmEvidence::DistinctFormals || !written || storage == written ||
+          !analysis.UniqueTensorParameter(storage) || !analysis.UniqueTensorParameter(written)) {
+        return false;
+      }
+    }
   }
   struct Context {
     const AccessAnalysis& analysis;
-    const CountedLoop& loop;
+    const CountedLoop* loop;
     const AccessEndpoint& incoming;
     size_t earlier_node;
     size_t issue_node;
     const Var* earlier_result = nullptr;
-    bool IsParameter(const Var* var) const { return analysis.IsLoopInvariantValue(var, loop); }
-    bool IsLoopInduction(const Var* var) const { return loop.statement->loop_var_.get() == var; }
+    bool IsParameter(const Var* var) const {
+      return loop ? analysis.IsLoopInvariantValue(var, *loop) : analysis.IsParameter(var);
+    }
+    bool IsLoopInduction(const Var* var) const { return loop && loop->statement->loop_var_.get() == var; }
     ExprPtr Definition(const VarPtr& var) const { return analysis.DefinitionOf(var); }
     std::optional<size_t> DefinitionNode(const Var* var) const { return analysis.DefinitionNode(var); }
     bool IsConditionalDefinition(const Var* var) const {
@@ -173,19 +200,165 @@ struct StageAccess {
   const AccessEndpoint* endpoint;
   CallPtr call;
 };
-struct StageBoundary {
-  std::vector<StageAccess> loads, stores, workspace;
+struct WorkspaceUse {
+  StageAccess site;
+  bool single_use;
+  bool dense_descriptor;
 };
+struct StageBoundary {
+  std::vector<StageAccess> loads, stores;
+  std::vector<WorkspaceUse> workspace;
+  std::vector<const AccessEndpoint*> workspace_sites;
+};
+
+bool MayShareVisit(const AccessEndpoint& first, const AccessEndpoint& second,
+                   const AccessAnalysis& analysis) {
+  if (!ControlPathsCompatible(first.branch_path, second.branch_path, std::nullopt)) return false;
+  const auto* lhs = analysis.ExecutionAt(first.node);
+  const auto* rhs = analysis.ExecutionAt(second.node);
+  if (!lhs || !rhs || lhs->visits != rhs->visits) return true;
+  for (size_t visit = 0; visit < lhs->visits; ++visit) {
+    if (lhs->may[visit] & rhs->may[visit]) return true;
+  }
+  return false;
+}
+
+// An equivalent expression can produce the same recurring guard. Require
+// exact identical masks, including across successive visits, before using
+// this evidence in the existing one-guard turnover record.
+bool SameRecurrentGuard(const AccessEndpoint& first, const AccessEndpoint& second,
+                        const AccessAnalysis& analysis) {
+  if (first.loop_stack != second.loop_stack || first.branch_path.size() != second.branch_path.size() ||
+      first.branch_path.empty() ||
+      first.branch_path.back().alternative != second.branch_path.back().alternative) {
+    return false;
+  }
+  const auto* lhs = analysis.ExecutionAt(first.node);
+  const auto* rhs = analysis.ExecutionAt(second.node);
+  if (!lhs || !rhs || lhs->visits < 2 || lhs->visits != rhs->visits || lhs->must[0] == 0) return false;
+  for (size_t visit = 0; visit < lhs->visits; ++visit) {
+    if (lhs->must[visit] != lhs->must[0] || lhs->must[visit] != lhs->may[visit] ||
+        rhs->must[visit] != lhs->must[visit] || rhs->must[visit] != rhs->may[visit]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool IsScratchOperand(const DirectionalAccess& access, const CallPtr& call) {
+  const auto& endpoint = access.endpoint;
+  const auto* entry = call ? LookupOpEntry(call->op_) : nullptr;
+  return access.pipe == PipeType::V && entry && endpoint.operand_position == OperandPosition::Argument &&
+         endpoint.operand_index < call->args_.size() && entry->GetIRStage() == OpIRStage::Functional &&
+         !entry->GetCrossCoreRole() &&
+         entry->GetLaneInvariantArgKind(endpoint.operand_index) == LaneInvariantArg::Scratch &&
+         !entry->IsWorkspaceArg(endpoint.operand_index);
+}
+
+std::vector<WorkspaceUse> TerminalWorkspaceUses(const AllocationPlan& plan, size_t id,
+                                                const AccessAnalysis& analysis,
+                                                const std::vector<DirectionalAccess>& accesses) {
+  const auto& root = plan.intervals[id];
+  if (analysis.TileEscapes(id)) return {};
+  const auto declaration = As<Call>(analysis.DefinitionOf(root.variable));
+  if (!declaration ||
+      FootprintAnalysis::ResolveAccessEvidence(declaration, {root.variable}) !=
+          ExecutionMemoryAccessEvidence::NoAccess ||
+      std::any_of(declaration->args_.begin(), declaration->args_.end(),
+                  [](const auto& argument) { return As<TileType>(argument->GetType()) != nullptr; })) {
+    return {};
+  }
+  const auto& scope = accesses.front().endpoint.loop_stack;
+  if (scope.empty()) return {};
+  const auto& loop = analysis.Loops().at(scope.back());
+  if (!loop.statement || loop.statement->kind_ != ForKind::Sequential || loop.has_all_pipe_fence ||
+      loop.trip_count.value_or(0) < 2) {
+    return {};
+  }
+  std::vector<WorkspaceUse> uses;
+  for (const auto& access : accesses) {
+    const auto& endpoint = access.endpoint;
+    const auto call = GetStatementCall(endpoint.statement).first;
+    if (endpoint.loop_stack != scope || !IsScratchOperand(access, call)) return {};
+    const auto operand = AsVarLike(call->args_[endpoint.operand_index]);
+    if (!operand || analysis.IntervalOf(operand) != id) return {};
+    const bool dense = SingleVecStorage(operand) &&
+                       IsWholeDenseVecView(operand, root.size, analysis.Footprints().Views()) &&
+                       analysis.HasWholeValidityAt(operand, endpoint);
+    // Both phases of a scratch operand have the same guarded native use.
+    const auto site = endpoint.GetSite();
+    if (std::none_of(uses.begin(), uses.end(), [&](const auto& use) {
+          const auto prior = use.site.endpoint->GetSite();
+          return site.statement == prior.statement && site.expression == prior.expression &&
+                 site.operand == prior.operand;
+        })) {
+      uses.push_back({{id, &endpoint, call}, accesses.size() == 1, dense});
+    }
+  }
+  std::vector<WorkspaceUse> terminal;
+  for (auto it = uses.begin(); it != uses.end(); ++it) {
+    if (std::none_of(std::next(it), uses.end(), [&](const auto& later) {
+          return MayShareVisit(*it->site.endpoint, *later.site.endpoint, analysis);
+        })) {
+      terminal.push_back(*it);
+    }
+  }
+  return terminal;
+}
+
+bool HasDemotableStageSeparation(const AllocationPlan& plan, size_t first, size_t second) {
+  if (first == second || plan.effective_lifetimes[first].Overlaps(plan.effective_lifetimes[second])) {
+    return false;
+  }
+  const auto pair = NormalizePair(first, second);
+  const auto key = std::pair{pair.first, pair.second};
+  const auto it = std::lower_bound(plan.separations.begin(), plan.separations.end(), key,
+                                   [](const auto& separation, const auto& ids) {
+                                     return std::pair{separation.first, separation.second} < ids;
+                                   });
+  return it != plan.separations.end() && std::make_pair(it->first, it->second) == key &&
+         it->reasons.size() == 1 && it->reasons.front() == AllocationSeparationReason::PipelineStage;
+}
+
 void RecognizeStagedVec(const AllocationPlan& plan, const AccessAnalysis& analysis,
                         ReusePenaltyPolicy& policy, ReuseRecognition& result, ReuseRecognitionWork* work) {
   if (analysis.HasUnmodelledSync()) return;
   using Group = std::pair<size_t, int32_t>;
   std::map<Group, std::map<int32_t, StageBoundary>> groups;
+  std::set<size_t> incomplete_scopes;
   for (size_t id = 0; id < plan.intervals.size(); ++id) {
     const auto& root = plan.intervals[id];
-    if (root.memory_space != MemorySpace::Vec || IsExternalRoot(plan, id, analysis)) continue;
+    if (root.memory_space != MemorySpace::Vec) continue;
     const auto& accesses = analysis.DirectionalAccesses(id);
-    if (accesses.empty() || accesses.size() > kDirectionalAccessLimit) continue;
+    if (accesses.empty()) continue;
+    for (const auto& access : accesses) {
+      const auto& endpoint = access.endpoint;
+      if (endpoint.loop_stack.empty()) continue;
+      const auto loop_id = endpoint.loop_stack.back();
+      if (accesses.size() > kDirectionalAccessLimit) incomplete_scopes.insert(loop_id);
+      const auto call = GetStatementCall(endpoint.statement).first;
+      if (!IsScratchOperand(access, call)) continue;
+      // Record the physical site before testing privacy or layout. An
+      // escaped later workspace still prevents an earlier wrap witness.
+      for (const auto& [group, stage] :
+           ParsePipelineMembership(call->GetAttr<std::string>(kPipelineMembershipAttr, ""))) {
+        auto& sites = groups[{loop_id, group}][stage].workspace_sites;
+        if (sites.size() <= kDirectionalAccessLimit &&
+            (sites.empty() || sites.back()->node != endpoint.node)) {
+          sites.push_back(&endpoint);
+        }
+      }
+    }
+    if (accesses.size() > kDirectionalAccessLimit || IsExternalRoot(plan, id, analysis)) continue;
+    const auto ref = SingleVecStorage(root.variable);
+    if (!ref || ref->size_ != root.size || ConstantValue(ref->byte_offset_) != 0) continue;
+    for (auto& use : TerminalWorkspaceUses(plan, id, analysis, accesses)) {
+      const auto loop_id = use.site.endpoint->loop_stack.back();
+      for (const auto& [group, stage] :
+           ParsePipelineMembership(use.site.call->GetAttr<std::string>(kPipelineMembershipAttr, ""))) {
+        groups[{loop_id, group}][stage].workspace.push_back(use);
+      }
+    }
     for (bool first : {true, false}) {
       const auto& access = first ? accesses.front() : accesses.back();
       const auto& op = access.endpoint;
@@ -198,17 +371,7 @@ void RecognizeStagedVec(const AllocationPlan& plan, const AccessAnalysis& analys
       const auto call = GetStatementCall(op.statement).first;
       if (!call || call->args_.empty()) continue;
       const bool store = access.pipe == PipeType::MTE3 && IsOp(call, "tile.store") && op.operand_index == 0;
-      const auto& registry = OpRegistry::GetInstance();
-      const bool scratch = access.pipe == PipeType::V && accesses.size() == 1 &&
-                           op.operand_position == OperandPosition::Argument && call->op_ &&
-                           registry.IsRegistered(call->op_->name_) &&
-                           registry.GetEntry(call->op_->name_).GetLaneInvariantArgKind(op.operand_index) ==
-                               LaneInvariantArg::Scratch &&
-                           IsOp(As<Call>(analysis.DefinitionOf(root.variable)), "tile.create");
-      if (first ? (access.pipe != PipeType::MTE2 || !IsOp(call, "tile.load")) : (!store && !scratch))
-        continue;
-      const auto ref = SingleVecStorage(root.variable);
-      if (!ref || ref->size_ != root.size || ConstantValue(ref->byte_offset_) != 0) continue;
+      if (first ? (access.pipe != PipeType::MTE2 || !IsOp(call, "tile.load")) : !store) continue;
       // Stores can be outside the scheduling tags. The source descriptor
       // identifies which stage produced the drained allocation.
       const auto source = AsVarLike(call->args_[0]);
@@ -218,7 +381,7 @@ void RecognizeStagedVec(const AllocationPlan& plan, const AccessAnalysis& analys
       for (const auto& [group, stage] :
            ParsePipelineMembership(producer->GetAttr<std::string>(kPipelineMembershipAttr, ""))) {
         auto& boundary = groups[{loop_id, group}][stage];
-        auto& sites = first ? boundary.loads : (store ? boundary.stores : boundary.workspace);
+        auto& sites = first ? boundary.loads : boundary.stores;
         sites.push_back({id, &op, call});
       }
     }
@@ -236,40 +399,112 @@ void RecognizeStagedVec(const AllocationPlan& plan, const AccessAnalysis& analys
         const auto read = out.endpoint->GetSite(), write = in.endpoint->GetSite();
         if (work) ++work->endpoint_tests;
         if (HasStrictForwardGap(plan, in.id, out.id) && CanIssueHandoff(analysis, read, write, true) &&
-            IndependentPrefetch(analysis, loop, in.call, *in.endpoint, *out.endpoint)) {
+            IndependentPrefetch(analysis, &loop, in.call, *in.endpoint, *out.endpoint,
+                                PrefetchGmEvidence::DistinctFormals)) {
           const HandoffEvent event{read,      write,       out.id, IterationRelation::NextIteration,
                                    key.first, std::nullopt};
           policy.Submit({in.id, out.id}, {ReusePenaltyOrigin::DynamicStore, {event}});
         }
       }
     }
-    const auto& loads = stages.begin()->second.loads;
-    const auto& reads = stages.rbegin()->second.workspace;
-    if (stages.size() < 2 || loads.size() > kDirectionalAccessLimit || reads.size() > kDirectionalAccessLimit)
-      continue;
-    for (const auto& out : reads) {
-      for (const auto& in : loads) {
-        const auto& old = *out.endpoint;
-        const auto& next = *in.endpoint;
-        if (work) ++work->endpoint_tests;
-        if (old.global_order <= next.global_order || ExecutionBlocker(old, next, true, analysis) ||
-            !IndependentPrefetch(analysis, loop, in.call, next, old))
-          continue;
-        if (SameVisitPredicate(analysis, loop, old, next)) {
-          const auto read = old.GetSite(), write = next.GetSite();
-          result.pipeline_turnovers.push_back({out.id,
-                                               in.id,
-                                               key.first,
-                                               key.second,
-                                               stages.rbegin()->first,
-                                               stages.begin()->first,
-                                               old.branch_path.empty() || !old.branch_path.back().alternative,
-                                               {read.statement, read.expression, read.operand},
-                                               {write.statement, write.expression, write.operand}});
+    if (stages.size() < 2) continue;
+    const auto qualify = [&](const StageAccess& out, const StageAccess& in, bool extension) {
+      const auto& old = *out.endpoint;
+      const auto& next = *in.endpoint;
+      if (work) ++work->endpoint_tests;
+      return old.global_order > next.global_order && old.loop_stack == next.loop_stack &&
+             !ExecutionBlocker(old, next, true, analysis) &&
+             IndependentPrefetch(analysis, &loop, in.call, next, old,
+                                 PrefetchGmEvidence::NoCompatibleWrite) &&
+             (SameVisitPredicate(analysis, loop, old, next) ||
+              (extension && SameRecurrentGuard(old, next, analysis)));
+    };
+    const auto emit = [&](const StageAccess& out, int32_t out_stage, const StageAccess& in,
+                          int32_t in_stage) {
+      const auto& old = *out.endpoint;
+      const auto read = old.GetSite(), write = in.endpoint->GetSite();
+      result.pipeline_turnovers.push_back({out.id,
+                                           in.id,
+                                           key.first,
+                                           key.second,
+                                           out_stage,
+                                           in_stage,
+                                           old.branch_path.empty() || !old.branch_path.back().alternative,
+                                           {read.statement, read.expression, read.operand},
+                                           {write.statement, write.expression, write.operand}});
+    };
+    size_t load_count = 0, workspace_count = 0;
+    for (const auto& [stage, boundary] : stages) {
+      static_cast<void>(stage);
+      load_count += boundary.loads.size();
+      workspace_count += boundary.workspace_sites.size();
+    }
+    const auto incumbent_stage = [](const auto& item) {
+      const auto& boundary = item.second;
+      return !boundary.loads.empty() || !boundary.stores.empty() ||
+             std::any_of(boundary.workspace.begin(), boundary.workspace.end(),
+                         [](const auto& use) { return use.single_use; });
+    };
+    const auto first = std::find_if(stages.begin(), stages.end(), incumbent_stage);
+    const auto last = std::find_if(stages.rbegin(), stages.rend(), incumbent_stage);
+    const auto incumbent_reads =
+        last == stages.rend() ? 0
+                              : std::count_if(last->second.workspace.begin(), last->second.workspace.end(),
+                                              [](const auto& use) { return use.single_use; });
+    for (const auto& [stage, boundary] : stages) {
+      for (const auto& use : boundary.workspace) {
+        const auto& out = use.site;
+        bool incumbent = false;
+        if (use.single_use && first != stages.end() && last != stages.rend() && first->first != stage &&
+            stage == last->first && static_cast<size_t>(incumbent_reads) <= kDirectionalAccessLimit &&
+            first->second.loads.size() <= kDirectionalAccessLimit) {
+          for (const auto& in : first->second.loads) {
+            if (!qualify(out, in, false)) continue;
+            emit(out, stage, in, first->first);
+            incumbent = true;
+          }
         }
+        if (incumbent || !use.dense_descriptor || load_count > kDirectionalAccessLimit ||
+            workspace_count > kDirectionalAccessLimit || incomplete_scopes.count(key.first)) {
+          continue;
+        }
+        const auto& terminal = *out.endpoint;
+        const bool has_later_use = std::any_of(stages.begin(), stages.end(), [&](const auto& item) {
+          return std::any_of(item.second.workspace_sites.begin(), item.second.workspace_sites.end(),
+                             [&](const auto* later) {
+                               return terminal.global_order < later->global_order &&
+                                      MayShareVisit(terminal, *later, analysis);
+                             });
+        });
+        if (has_later_use) continue;
+        // The next visit's first compatible prefetch is chosen by issue
+        // site. Unrelated stage tags do not establish an ordering edge.
+        const StageAccess* earliest = nullptr;
+        int32_t earliest_stage = 0;
+        for (const auto& [candidate_stage, candidates] : stages) {
+          if (candidate_stage == stage) continue;
+          for (const auto& in : candidates.loads) {
+            if ((!earliest || in.endpoint->global_order < earliest->endpoint->global_order) &&
+                HasDemotableStageSeparation(plan, out.id, in.id) && qualify(out, in, true)) {
+              earliest = &in;
+              earliest_stage = candidate_stage;
+            }
+          }
+        }
+        if (earliest) emit(out, stage, *earliest, earliest_stage);
       }
     }
   }
+}
+
+bool HasMatIssueOpportunity(const AllocationPlan& plan, const AccessAnalysis& analysis, size_t a, size_t b,
+                            const Site& older_read) {
+  const auto& transfers = analysis.StagedTransfers();
+  const auto& first = transfers.at(a);
+  const auto& next = transfers.at(b);
+  return a != b && first.load.expression < next.load.expression &&
+         plan.effective_lifetimes[a].Overlaps(plan.effective_lifetimes[b]) &&
+         CanIssueHandoff(analysis, next.load, older_read);
 }
 
 // An MTE2 prefetch for a later stage can overlap an MTE1 read of
@@ -311,10 +546,8 @@ void RecognizeConcurrentTransfers(const AllocationPlan& plan, const AccessAnalys
       const auto a = *prior->second, b = *it->second;
       const auto& first = transfers.at(a);
       const auto& next = transfers.at(b);
-      if (a == b || first.load.expression >= next.load.expression ||
-          plan.intervals[a].size != plan.intervals[b].size ||
-          !plan.effective_lifetimes[a].Overlaps(plan.effective_lifetimes[b]) ||
-          !CanIssueHandoff(analysis, next.load, *first.read))
+      if (plan.intervals[a].size != plan.intervals[b].size ||
+          !HasMatIssueOpportunity(plan, analysis, a, b, *first.read))
         continue;
       const auto last = first.last_consumer, consumer = next.first_consumer;
       if (last == consumer || plan.intervals[last].memory_space != plan.intervals[consumer].memory_space)
@@ -361,7 +594,119 @@ void RecognizeConcurrentTransfers(const AllocationPlan& plan, const AccessAnalys
     }
   }
 }
+
+bool HasReachingL0Consumers(const AccessAnalysis& analysis, const MatTransferRead& read,
+                            const AccessEndpoint& production) {
+  const auto& summary = analysis.Summaries()[read.consumer];
+  if (summary.unsupported_accesses || summary.accesses.size() > kDirectionalAccessLimit) return false;
+  bool producer = false;
+  bool consumer = false;
+  for (const auto& access : summary.accesses) {
+    if (access.global_order < read.site.expression) continue;
+    if (access.global_order == read.site.expression) {
+      if (producer || access.access_kind != AccessKind::Write || !access.whole_matrix_operand) return false;
+      producer = true;
+      continue;
+    }
+    if (access.access_kind == AccessKind::Write) break;
+    if (!access.whole_matrix_operand || access.route.resource != AccessResource::MatrixCompute ||
+        !CoversControlPath(production, access)) {
+      return false;
+    }
+    consumer |= analysis.HasStructuralExecution(access);
+  }
+  return producer && consumer;
+}
+
+bool HasUnfencedCommonVisit(const AccessAnalysis& analysis, const AccessEndpoint& load,
+                            const AccessEndpoint& read) {
+  const auto* incoming = analysis.ExecutionAt(load.node);
+  const auto* outgoing = analysis.ExecutionAt(read.node);
+  const auto* fences = analysis.FencesIn(load.loop_stack);
+  if (!incoming || !outgoing) {
+    return !fences && load.branch_path.empty() && read.branch_path.empty();
+  }
+  if (incoming->visits != outgoing->visits) return false;
+  const size_t left = incoming->preceding_fences, right = outgoing->preceding_fences;
+  for (size_t visit = 0; visit < incoming->visits; ++visit) {
+    const auto completed = fences && left < right ? fences->possible_ranges[left][right][visit] : 0;
+    if (incoming->must[visit] & outgoing->must[visit] & ~completed) return true;
+  }
+  return false;
+}
 }  // namespace
+
+std::optional<MatTransferOverlap> ExplainMatTransferOverlap(const AllocationPlan& plan,
+                                                            const AccessAnalysis& analysis, PairKey pair) {
+  if (plan.intervals[pair.first].memory_space != MemorySpace::Mat ||
+      plan.intervals[pair.second].memory_space != MemorySpace::Mat || analysis.HasEarlyExit() ||
+      analysis.HasUnmodelledSync() || analysis.ExceedsDirectionalControlDepth()) {
+    return std::nullopt;
+  }
+  const auto& transfers = analysis.StagedTransfers();
+  const auto a = transfers.find(pair.first), b = transfers.find(pair.second);
+  if (a == transfers.end() || b == transfers.end() || !a->second.source || !b->second.source) return {};
+  if (a->second.load.expression > b->second.load.expression) std::swap(pair.first, pair.second);
+  const auto& prior = transfers.at(pair.first);
+  const auto& next = transfers.at(pair.second);
+  const auto* load = analysis.OperationAt(prior.load);
+  const auto* incoming = analysis.OperationAt(next.load);
+  if (!load || !incoming || load->loop_stack != incoming->loop_stack ||
+      !analysis.HasStructuralExecution(*load) || !analysis.HasStructuralExecution(*incoming)) {
+    return {};
+  }
+  for (size_t id : load->loop_stack) {
+    const auto& enclosing = analysis.Loops().at(id);
+    if (!enclosing.statement || enclosing.statement->kind_ != ForKind::Sequential ||
+        !enclosing.trip_count.value_or(0)) {
+      return {};
+    }
+  }
+  const auto* loop = load->loop_stack.empty() ? nullptr : &analysis.Loops().at(load->loop_stack.back());
+  const auto& details = analysis.MatTransfersForExplanation();
+  const auto old_reads = details.find(pair.first), new_reads = details.find(pair.second);
+  if (old_reads == details.end() || new_reads == details.end()) return {};
+  const auto complete = [&](size_t id, const MatTransferDetails& stream, const AccessEndpoint& producer) {
+    return !analysis.TileEscapes(id) && stream.load_bytes && !stream.incomplete && !stream.reads.empty() &&
+           std::all_of(stream.reads.begin(), stream.reads.end(), [&](const auto& read) {
+             const auto* op = analysis.OperationAt(read.site);
+             return read.bytes && op && producer.global_order < op->global_order &&
+                    CoversControlPath(producer, *op) && HasReachingL0Consumers(analysis, read, *op);
+           });
+  };
+  if (!complete(pair.first, old_reads->second, *load) ||
+      !complete(pair.second, new_reads->second, *incoming)) {
+    return {};
+  }
+  // The actual read sequence is collected in issue order. Only sites after
+  // the incoming load in this scope can be exposed. A shared consumer root
+  // anywhere in either stream makes the independent correspondence ambiguous.
+  const auto& previous = old_reads->second.reads;
+  const auto& following = new_reads->second.reads;
+  for (const auto& read : previous) {
+    if (std::any_of(following.begin(), following.end(),
+                    [&](const auto& peer) { return read.consumer == peer.consumer; })) {
+      return {};
+    }
+  }
+  const auto start =
+      std::upper_bound(previous.begin(), previous.end(), next.load.expression,
+                       [](size_t order, const auto& read) { return order < read.site.expression; });
+  const auto call = GetStatementCall(incoming->statement).first;
+  if (!call) return {};
+  for (auto it = start; it != previous.end(); ++it) {
+    const auto* read = analysis.OperationAt(it->site);
+    if (HasMatIssueOpportunity(plan, analysis, pair.first, pair.second, it->site) &&
+        HasUnfencedCommonVisit(analysis, *incoming, *read) &&
+        IndependentPrefetch(analysis, loop, call, *incoming, *read, PrefetchGmEvidence::MatDiagnostic)) {
+      auto load_site = next.load;
+      load_site.position = OperandPosition::Result;
+      return MatTransferOverlap{pair.first, pair.second, it->site,
+                                load_site,  *it->bytes,  *new_reads->second.load_bytes};
+    }
+  }
+  return {};
+}
 
 ReuseRecognition RecognizeFromAccesses(const FunctionPtr& func, const backend::Backend& backend,
                                        const AllocationPlan& allocation_plan, const AccessAnalysis& analysis,
@@ -369,8 +714,8 @@ ReuseRecognition RecognizeFromAccesses(const FunctionPtr& func, const backend::B
                                        ReuseRecognitionWork* work, RecognitionTrace* trace) {
   auto models = BuildFrontiers(allocation_plan, analysis, work);
   ReusePenaltyPolicy policy(allocation_plan, trace ? &trace->pairs : nullptr);
-  EnumerateCandidates(policy, allocation_plan, models, analysis, enumeration, trace ? &trace->pairs : nullptr,
-                      work);
+  auto deferred = EnumerateCandidates(policy, allocation_plan, models, analysis, enumeration,
+                                      trace ? &trace->pairs : nullptr, work);
 
   RecognizeAccumulatorHandoffs(func, allocation_plan, analysis, caller, policy, work);
 
@@ -390,6 +735,9 @@ ReuseRecognition RecognizeFromAccesses(const FunctionPtr& func, const backend::B
     RecognizeDynamicStores(func, caller, allocation_plan, analysis, policy,
                            trace ? &trace->dynamic_stores : nullptr, work);
   }
+  // Newly admitted writers must not replace a witness selected by any
+  // incumbent family, including those outside the indexed pair search.
+  for (auto& [pair, witness] : deferred) policy.Submit(pair, std::move(witness));
   if (trace) trace->models = std::move(models);
   result.penalties = std::move(policy).Finish();
   return result;

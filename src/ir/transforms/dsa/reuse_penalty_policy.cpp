@@ -22,6 +22,7 @@
 #include "pypto/ir/transforms/dsa/dsa_allocation_decision.h"
 #include "pypto/ir/transforms/dsa/dsa_reuse_penalty_solver.h"
 #include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
+#include "src/ir/transforms/dsa/reuse_execution_paths.h"
 #include "src/ir/transforms/dsa/reuse_witness.h"
 
 namespace pypto::ir::dsa_adapter::reuse_access {
@@ -35,6 +36,15 @@ ReusePenaltyPolicy::ReusePenaltyPolicy(const AllocationPlan& plan, PairObservati
   for (const auto& separation : plan.separations) {
     excluded_.insert(NormalizePair(separation.first, separation.second));
   }
+}
+
+bool GuardedDrainPriceApplies(const std::vector<DrainOverlapVisit>& visits) {
+  // The calibrated surcharge has three execution-mask requirements.
+  // A joint physical exposure alone does not establish this price.
+  return std::any_of(visits.begin(), visits.end(), [](const auto& visit) {
+    return visit.joint_unfenced && (visit.both_consumers_must & ~visit.drain_may) &&
+           (visit.drain_must & ~visit.either_consumer_may);
+  });
 }
 
 bool ReusePenaltyPolicy::Eligible(PairKey pair) const {

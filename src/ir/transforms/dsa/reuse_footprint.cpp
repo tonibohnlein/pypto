@@ -265,18 +265,29 @@ bool IsByteAddressableUnpacked(DataType dtype) {
   return dtype.GetBit() >= 8 && dtype.GetBit() % 8 == 0 && !dtype.IsPackedFp4();
 }
 
-bool IsDenseScalarElementwise(const CallPtr& call) {
-  if (!IsOp(call, "tile.adds") && !IsOp(call, "tile.muls")) return false;
-  if (call->args_.size() != 2 || !call->kwargs_.empty()) return false;
+enum class DenseScalarIssue { RequiresValidRectangle, SkipsInvalidRectangle };
+
+std::optional<DenseScalarIssue> DenseScalarElementwise(const CallPtr& call) {
+  if ((!IsOp(call, "tile.adds") && !IsOp(call, "tile.muls")) || call->args_.size() != 2 ||
+      !call->kwargs_.empty()) {
+    return std::nullopt;
+  }
   const auto input = As<TileType>(call->args_[0]->GetType());
   const auto scalar = As<ScalarType>(call->args_[1]->GetType());
   const auto output = As<TileType>(call->GetType());
-  // The A2/A3 Tile emitter lowers these FP32 signatures to one TADDS/TMULS
-  // with matching source and destination geometry and no scratch operand.
-  return input && scalar && output && input->dtype_ == DataType::FP32 && scalar->dtype_ == input->dtype_ &&
-         output->dtype_ == input->dtype_ && AreExprVectorsEqual(input->shape_, output->shape_) &&
-         AreExprVectorsEqual(GetValidShape(input), input->shape_) &&
-         AreExprVectorsEqual(GetValidShape(output), output->shape_);
+  // The Tile emitter lowers these FP32 signatures to one TADDS/TMULS, with
+  // no scratch or old-destination read. In PTO-ISA 01439aa71 TAddS.hpp and
+  // TMulS.hpp require matching, nonempty valid rectangles. This is static
+  // geometry only. The directional proof also checks the live descriptors.
+  if (!input || !scalar || !output || input->dtype_ != DataType::FP32 || scalar->dtype_ != input->dtype_ ||
+      output->dtype_ != input->dtype_ || !AreExprVectorsEqual(input->shape_, output->shape_) ||
+      !AreExprVectorsEqual(GetValidShape(input), input->shape_) ||
+      !AreExprVectorsEqual(GetValidShape(output), output->shape_)) {
+    return std::nullopt;
+  }
+  // TADDS guards the instruction. TMULS asserts its validity precondition.
+  return IsOp(call, "tile.adds") ? DenseScalarIssue::SkipsInvalidRectangle
+                                 : DenseScalarIssue::RequiresValidRectangle;
 }
 
 }  // namespace
@@ -826,7 +837,7 @@ bool FootprintAnalysis::HasExactVectorFootprint(const backend::TileAccessRule& r
 bool FootprintAnalysis::HasExactScalarElementwiseFootprint(const CallPtr& call, const Operand& operand,
                                                            const VarPtr& result, AccessKind kind,
                                                            std::optional<PipeType> pipe) {
-  if (pipe != PipeType::V || !SupportsDenseWrites() || !IsDenseScalarElementwise(call) || !result ||
+  if (pipe != PipeType::V || !SupportsDenseWrites() || !DenseScalarElementwise(call) || !result ||
       operand.index != 0) {
     return false;
   }
@@ -845,6 +856,30 @@ bool FootprintAnalysis::HasExactScalarElementwiseFootprint(const CallPtr& call, 
          HasBlockAlignedRows(source) &&
          IsWholeDenseVecView(result, plan_.intervals[*dest_interval].size, Views()) &&
          HasBlockAlignedRows(result);
+}
+
+std::optional<VectorOverwrite> FootprintAnalysis::DescribeVectorOverwrite(const CallPtr& call,
+                                                                          const Operand& operand,
+                                                                          const VarPtr& result,
+                                                                          const Occurrence& fact) {
+  if (!fact.supported || !fact.exact || fact.site.position != OperandPosition::Result ||
+      fact.site.phase != AccessKind::Write || operand.value != result) {
+    return std::nullopt;
+  }
+  const bool declares_descriptor = result == plan_.intervals[operand.interval].variable;
+  if (fact.native.literal_fill) return VectorOverwrite{false, declares_descriptor, false};
+  const auto issue = DenseScalarElementwise(call);
+  if (!issue) return std::nullopt;
+  for (size_t i = 0; i < call->args_.size(); ++i) {
+    const auto& argument = call->args_[i];
+    if (GetArgumentEffect(call, i) != ArgEffect::Read ||
+        FindInterval(AsVarLike(argument)) == operand.interval) {
+      return std::nullopt;
+    }
+  }
+  // Preserve the old reservation tier at the contract boundary. It plays no
+  // role in the physical overwrite or issuing predicates.
+  return VectorOverwrite{true, declares_descriptor, *issue == DenseScalarIssue::SkipsInvalidRectangle};
 }
 
 bool FootprintAnalysis::HasDenseAbsFootprint(const CallPtr& call, const Operand& operand,
@@ -1073,11 +1108,13 @@ std::optional<OperandFootprint> FootprintAnalysis::DescribeRowMaxScratch(const C
     return unknown;
   }
   const auto [rows, cols] = *source_shape;
-  // The optimized specializations use a different scratch layout. The
-  // generic FillTmp writes one repeat per row when there are at least two
-  // complete repeats, then TmpProc and the reduction reread only that repeat.
-  // Bound strides and row count so no alternate wide-stride or split path is
-  // needed, and exclude a trailing partial repeat.
+  // PTO-ISA 01439aa71, include/pto/npu/a2a3/TRowReduceOps.hpp, TryOptimizeFP32Reduce:
+  // for fully valid FP32 inputs of these shapes and compatible output layouts, TRowReduceInstr
+  // selects ReduceOptFP32_* with different scratch layouts. This diagnostic does not check the
+  // output layout, so conservatively return unknown for all four shapes. Recheck on ISA updates.
+  // With the row, stride and full-repeat bounds below, both other paths use one 256-byte scratch
+  // segment per row. TRowReduceWithinRowFold updates the segment in place, while the across-row
+  // path uses FillTmp and TmpProc. Both preserve the row pitch.
   const bool optimized = (rows == 64 && cols == 128) || (rows == 32 && cols == 256) ||
                          (rows == 16 && cols == 512) || (rows == 8 && cols == 1024);
   if (optimized || rows <= 0 || rows >= 255 || cols < 128 || cols % 64 != 0 || cols / 8 > 255) {

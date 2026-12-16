@@ -38,6 +38,7 @@
 #include "src/ir/transforms/dsa/reuse_directional.h"
 #include "src/ir/transforms/dsa/reuse_execution_paths.h"
 #include "src/ir/transforms/dsa/reuse_footprint.h"
+#include "src/ir/transforms/dsa/reuse_frontier.h"
 #include "src/ir/transforms/dsa/reuse_handoff.h"
 #include "src/ir/transforms/dsa/reuse_issue_dependency.h"
 #include "src/ir/transforms/dsa/reuse_penalty_policy.h"
@@ -142,7 +143,7 @@ AccumulatorGenerations ClassifyAccumulatorGenerations(const CallPtr& call, const
 namespace {
 MadIssueEvidence AnalyzeMadIssue(const AccumulatorAccess& store, const AccumulatorAccess& first,
                                  const AccessAnalysis& analysis, const FunctionPtr& callee,
-                                 CallerGmDisjointness& caller_storage) {
+                                 CallerGmDisjointness& caller_storage, bool same_path_definitions = false) {
   const auto& mad = first.endpoint;
   struct IssueContext {
     const AccessAnalysis& analysis;
@@ -150,6 +151,7 @@ MadIssueEvidence AnalyzeMadIssue(const AccumulatorAccess& store, const Accumulat
     size_t earlier_node;
     size_t issue_node;
     const AccessEndpoint& mad;
+    bool same_path_definitions;
     mutable std::optional<size_t> blocking_node;
     mutable std::optional<size_t> blocking_interval;
     mutable const char* stability_blocker = "unknown_issue_budget";
@@ -163,7 +165,16 @@ MadIssueEvidence AnalyzeMadIssue(const AccumulatorAccess& store, const Accumulat
                found->second.statement->loop_var_.get() == var;
       });
     }
-    bool IsConditionalDefinition(const Var* var) const { return analysis.IsConditionalDefinition(var, mad); }
+    bool IsConditionalDefinition(const Var* var) const {
+      if (!analysis.IsConditionalDefinition(var, mad)) return false;
+      if (!same_path_definitions) return true;
+      // The exact joint proof permits an earlier producer on this MAD's
+      // own guarded path. A sibling arm or another loop still cannot supply
+      // the incoming value.
+      const auto site = analysis.AssignmentSite(var, AccessKind::Write);
+      const auto* producer = site ? analysis.OperationAt(*site) : nullptr;
+      return !producer || !CoversControlPath(*producer, mad);
+    }
     bool PredecessorLoadCompleted(size_t load_node) const {
       const auto& fences = analysis.AllPipeFences();
       if (fences.size() > kDirectionalAccessLimit) return false;
@@ -189,8 +200,8 @@ MadIssueEvidence AnalyzeMadIssue(const AccumulatorAccess& store, const Accumulat
       return written ? std::optional{!*written} : std::nullopt;
     }
     const char* StabilityBlocker() const { return stability_blocker; }
-  } context{analysis, store.result.get(), store.endpoint.node, mad.node,
-            mad,      std::nullopt,       std::nullopt,        "unknown_issue_budget"};
+  } context{analysis,     store.result.get(), store.endpoint.node,   mad.node, mad, same_path_definitions,
+            std::nullopt, std::nullopt,       "unknown_issue_budget"};
   IssueDependency issue;
   if (analysis.IssueWritesOverflow()) issue.Block("unknown_write_index_limit");
   const auto& call = first.call;
@@ -278,14 +289,28 @@ bool InitializesStage(const AccumulatorAccess& mad, const AccessAnalysis& analys
 
 // Join accepted L0 refills to accumulator generations by the actual
 // consuming MAD. Unrelated instructions and either operand side are fine.
+const AccessEndpoint* FirstMatrixConsumer(size_t incoming, const AccessAnalysis& analysis) {
+  const auto& uses = analysis.Summaries()[incoming].accesses;
+  if (uses.size() > kDirectionalAccessLimit) return nullptr;
+  const auto consumer = std::find_if(uses.begin(), uses.end(), [](const auto& use) {
+    return use.access_kind == AccessKind::Read && use.whole_matrix_operand;
+  });
+  return consumer == uses.end() ? nullptr : &*consumer;
+}
+
+bool WholeInitializingGeneration(size_t id, const AccumulatorAccesses& root, const AllocationPlan& plan,
+                                 const AccessAnalysis& analysis) {
+  return root.first_mad && root.first_mad->bytes.Contains({0, plan.intervals[id].size}) &&
+         InitializesStage(*root.first_mad, analysis);
+}
+
 void PriceExposedDrains(const AllocationPlan& plan, const AccessAnalysis& analysis,
                         ReusePenaltyPolicy& policy) {
   if (policy.OperandRefills().empty()) return;
   const auto& roots = analysis.AccumulatorRoots();
   std::map<size_t, size_t> by_node;
   for (const auto& [id, root] : roots) {
-    if (root.first_mad && InitializesStage(*root.first_mad, analysis) &&
-        root.first_mad->bytes.Contains({0, plan.intervals[id].size}))
+    if (WholeInitializingGeneration(id, root, plan, analysis))
       by_node.emplace(root.first_mad->endpoint.node, id);
   }
   // An initializing MAD can consume a refill and also supply the last
@@ -294,17 +319,13 @@ void PriceExposedDrains(const AllocationPlan& plan, const AccessAnalysis& analys
   for (const auto& [old, incoming] : policy.OperandRefills()) {
     const auto first = by_node.find(old.statement);
     if (first == by_node.end()) continue;
-    const auto& uses = analysis.Summaries()[incoming].accesses;
-    if (uses.size() > kDirectionalAccessLimit) continue;
-    for (const auto& use : uses) {
-      if (use.access_kind != AccessKind::Read || !use.whole_matrix_operand) continue;
-      const auto second = by_node.find(use.node);
-      if (second != by_node.end() && first != second && use.global_order > old.expression) {
-        const auto pair = std::make_pair(first->second, second->second);
-        chains[pair.first].insert(pair);
-        chains[pair.second].insert(pair);
-      }
-      break;
+    const auto* use = FirstMatrixConsumer(incoming, analysis);
+    if (!use) continue;
+    const auto second = by_node.find(use->node);
+    if (second != by_node.end() && first != second && use->global_order > old.expression) {
+      const auto pair = std::make_pair(first->second, second->second);
+      chains[pair.first].insert(pair);
+      chains[pair.second].insert(pair);
     }
   }
   policy.PriceGuardedStores([&](size_t a, size_t b) {
@@ -319,7 +340,10 @@ void PriceExposedDrains(const AllocationPlan& plan, const AccessAnalysis& analys
     for (const auto& [left, right] : chain->second) {
       const auto& first = roots.at(left).first_mad->endpoint;
       const auto& second = roots.at(right).first_mad->endpoint;
-      if (CanOverlapGuardedPair(analysis, drain.endpoint, first, second)) return true;
+      if (drain.endpoint.loop_stack.empty()) continue;
+      if (GuardedDrainPriceApplies(DrainOverlapVisits(analysis, drain.endpoint, first, second))) {
+        return true;
+      }
     }
     return false;
   });
@@ -448,6 +472,145 @@ std::optional<AccumulatorHandoff> AnalyzeAccumulatorHandoff(
                             completion,
                             std::move(issue),
                             roots_supported};
+}
+
+namespace {
+const AccessEndpoint* FirstConsumerRefill(const AllocationPlan& plan, const AccessAnalysis& analysis,
+                                          const AccessFrontiers& frontiers, const AccumulatorAccess& first,
+                                          const AccumulatorAccess& second, size_t old_root, size_t new_root) {
+  if (!HasStrictForwardGap(plan, old_root, new_root)) return nullptr;
+  const auto& prior = frontiers.roots[old_root];
+  const auto& next = frontiers.roots[new_root];
+  if (FrontierBlocker(prior, next)) return nullptr;
+  const auto* consumer = FirstMatrixConsumer(new_root, analysis);
+  if (!consumer || consumer->node != second.endpoint.node || next.initial_write.size() != 1) return nullptr;
+  const auto& uses = analysis.Summaries()[new_root].accesses;
+  if (std::count_if(uses.begin(), uses.end(),
+                    [](const auto& use) { return use.access_kind == AccessKind::Write; }) != 1) {
+    return nullptr;
+  }
+  const auto& refill = next.initial_write.front();
+  for (const auto& terminal : prior.terminal) {
+    if (terminal.node == first.endpoint.node && !HandoffBlocker(analysis, prior, terminal, refill, false) &&
+        CanIssueMatrixRefill(analysis, terminal, refill)) {
+      return &refill;
+    }
+  }
+  return nullptr;
+}
+
+const AccessEndpoint* FindGenerationRefill(const AllocationPlan& plan, const AccessAnalysis& analysis,
+                                           const AccessFrontiers& frontiers, const AccumulatorAccess& first,
+                                           const AccumulatorAccess& second, MemorySpace side) {
+  const auto interval = [&](const AccumulatorAccess& consumer) -> std::optional<size_t> {
+    for (const auto& operand : consumer.call->args_) {
+      const auto value = AsVarLike(operand);
+      if (GetMemorySpace(value) == side) return analysis.IntervalOf(value);
+    }
+    return std::nullopt;
+  };
+  const auto a = interval(first), b = interval(second);
+  return a && b && a != b ? FirstConsumerRefill(plan, analysis, frontiers, first, second, *a, *b) : nullptr;
+}
+
+bool IndependentIssue(const MadIssueEvidence& issue) {
+  return !issue.blocker && !issue.reaches_store_result &&
+         (issue.gm == GmDependency::NoLoads || issue.gm == GmDependency::Disjoint);
+}
+
+std::optional<ReadCompletion> OutstandingDrain(const AccessAnalysis& analysis, const AccessEndpoint& drain,
+                                               const AccessEndpoint& first, const AccessEndpoint& second,
+                                               const std::vector<DrainOverlapVisit>& visits) {
+  const auto* loop = drain.loop_stack.size() == 1 ? &analysis.Loops().at(drain.loop_stack.front()) : nullptr;
+  if (loop && !loop->statement) return std::nullopt;
+  const auto indices = EnumerateIterations(loop, false);
+  const auto& parameters = analysis.BooleanParameters();
+  if (parameters.size() > kBooleanParameterLimit) return std::nullopt;
+  const DirectionalAccess old{drain, PipeType::FIX, std::nullopt};
+  const DirectionalAccess first_write{first, PipeType::M, std::nullopt};
+  const DirectionalAccess second_write{second, PipeType::M, std::nullopt};
+  for (size_t i = 0; i < visits.size() && i < indices.size(); ++i) {
+    for (size_t bit = 0; bit < (size_t{1} << parameters.size()); ++bit) {
+      if (!(visits[i].joint_unfenced & (uint16_t{1} << bit))) continue;
+      ExecutionChoice choice{{}, loop ? loop->statement->loop_var_.get() : nullptr, indices[i].first};
+      for (size_t j = 0; j < parameters.size(); ++j) {
+        choice.booleans.emplace_back(parameters[j], (bit & (size_t{1} << j)) != 0);
+      }
+      const HandoffScenario scenario{choice, choice};
+      const auto a = StoreReadCompletion(old, first_write, analysis, false, scenario);
+      const auto b = StoreReadCompletion(old, second_write, analysis, false, scenario);
+      if (a.state == CompletionState::PotentiallyOutstanding &&
+          b.state == CompletionState::PotentiallyOutstanding) {
+        return b;
+      }
+    }
+  }
+  return std::nullopt;
+}
+}  // namespace
+
+std::optional<AccumulatorHandoff> FindDrainRefillExposure(
+    size_t prior, size_t following, const AllocationPlan& plan, const AccessAnalysis& analysis,
+    const AccessFrontiers& frontiers, const FunctionPtr& callee, CallerGmDisjointness& caller_storage) {
+  // Diagnostics only. Search each requested accumulator pair independently
+  // of priced L0 edges, without borrowing the production accumulator budget.
+  const auto& roots = analysis.AccumulatorRoots();
+  if (roots.size() > kDirectionalAccessLimit || analysis.HasEarlyExit() || analysis.HasUnmodelledSync() ||
+      analysis.ExceedsDirectionalControlDepth() || !HasStrictForwardGap(plan, prior, following)) {
+    return std::nullopt;
+  }
+  const auto old = roots.find(prior), next = roots.find(following);
+  if (old == roots.end() || next == roots.end() || !old->second.terminal_fix || old->second.unsupported ||
+      analysis.Summaries()[prior].unsupported_accesses || IsExternalRoot(plan, prior, analysis)) {
+    return std::nullopt;
+  }
+  const auto fresh = [&](size_t id, const AccumulatorAccesses& root) {
+    return !root.unsupported && !analysis.Summaries()[id].unsupported_accesses &&
+           !IsExternalRoot(plan, id, analysis) && WholeInitializingGeneration(id, root, plan, analysis) &&
+           IsStatementIssue(root.first_mad->endpoint) && !HasPipelineIssue(*root.first_mad, analysis);
+  };
+  const auto& drain = *old->second.terminal_fix;
+  if (!IsStatementIssue(drain.endpoint) || HasPipelineIssue(drain, analysis) ||
+      !fresh(following, next->second)) {
+    return std::nullopt;
+  }
+  const auto& writer = *next->second.first_mad;
+  for (const auto& [id, root] : roots) {
+    if (id == prior || id == following || !fresh(id, root)) continue;
+    const auto& other = *root.first_mad;
+    const bool follows = writer.endpoint.global_order < other.endpoint.global_order;
+    const auto& first = follows ? writer : other;
+    const auto& second = follows ? other : writer;
+    for (const auto side : {MemorySpace::Left, MemorySpace::Right}) {
+      const auto* refill = FindGenerationRefill(plan, analysis, frontiers, first, second, side);
+      if (!refill || !IsStatementIssue(*refill)) continue;
+      auto visits = DrainOverlapVisits(analysis, drain.endpoint, first.endpoint, second.endpoint, refill);
+      if ((first.mode == AccumulatorMode::Conditional || second.mode == AccumulatorMode::Conditional) &&
+          visits.size() > 1) {
+        // The generation claim is justified only on the first visit.
+        visits.resize(1);
+      }
+      const auto completion =
+          OutstandingDrain(analysis, drain.endpoint, first.endpoint, second.endpoint, visits);
+      if (!completion) continue;
+      auto issue = AnalyzeMadIssue(drain, writer, analysis, callee, caller_storage, true);
+      if (!IndependentIssue(issue) ||
+          !IndependentIssue(AnalyzeMadIssue(drain, other, analysis, callee, caller_storage, true))) {
+        continue;
+      }
+      return AccumulatorHandoff{drain.endpoint.GetSite(),
+                                writer.endpoint.GetSite(),
+                                analysis.Order().HappensBefore(drain.endpoint.node, writer.endpoint.node),
+                                AccumulatorMode::Initialize,
+                                drain.bytes,
+                                writer.bytes,
+                                plan.intervals[following].size,
+                                *completion,
+                                std::move(issue),
+                                true};
+    }
+  }
+  return std::nullopt;
 }
 
 void RecognizeAccumulatorHandoffs(const FunctionPtr& callee, const AllocationPlan& plan,

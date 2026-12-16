@@ -335,13 +335,21 @@ facts from Tile IR before placement.
 
 On the A2/A3 Tile path, the directional proof can add one ordinary
 whole-buffer preference from an exact terminal MTE3 store to the first V write
-of a dense tile filled with a literal or a dense FP32 scalar multiply. Both
+of a dense tile filled with a literal or written by an exact FP32 scalar operation
+with a complete native effect contract. This includes the dense `tile.adds`
+and `tile.muls` forms. Both
 spans must cover their allocations.
 The source root must have classified exact accesses with known issue pipes.
 Successful first-write coverage allows later partial uses of the destination.
-A multiply's input values must be defined before the store, with the tile
-storage unmodified until the multiply. Distinct GM parameters do not establish
-this independence.
+The writer requires full valid rectangles at its execution site. A bounded
+check inspects reaching descriptor updates through aliases, including possible
+updates on an earlier visit. An unconditional full restoration can establish
+validity at a later access. The writer's input values must be defined before
+the store, with the input tile storage stable until the write. Guards and
+intervening descriptor updates affecting that input also need values
+available before the store. A previous loop visit can leave a descriptor
+update even if its branch is inactive on the current visit. Distinct GM
+parameters do not establish this independence.
 An all-pipe barrier that completes the store on the candidate path, unmodeled
 manual synchronization, declared or external roots, and hard separations
 exclude the additional preference. Directional eligibility depends on the actual loop scope of each
@@ -505,6 +513,13 @@ the operand uses and partner search by the directional access limit.
 Unknown execution, excess fan-out or a completion fence leaves the
 original penalty unchanged.
 
+The pair explanation can also report `accumulator_drain_refill_exposure`.
+It follows the terminal L0 read through the actual MTE1 refill to its first
+consumer and proves that both initializing MADs can issue independently
+while the FIX read is outstanding on one common execution. The diagnostic
+uses the recorded physical operands, producer addresses and completion
+checks. It is separate from the calibrated surcharge above.
+
 For staged Acc, an unsplit FIFO export or the union of fully valid FIX
 source views must cover the old allocation. Every contributing read must
 still be able to overlap the first full initializing MAD of the next
@@ -537,10 +552,22 @@ after the staged reads continues a stream outside the loop, `avoid_overlap`
 records which MTE1 reads can still be outstanding at that refill. Each
 overlapping pair contributes one to `address_overlaps`.
 
+The pair explanation can also report `mat_transfer_overlap` for two live
+MAT allocations. It follows the MTE2 definition, each bounded MTE1 read and
+the reaching L0 consumers. It reports the proven read and load extents in
+their own allocation coordinates when those issues share an unfenced visit.
+This includes straight-line code, such as a lowered one-visit loop.
+Distinct sources and unequal extents are supported by this diagnostic.
+An incomplete read list, an unresolved physical extent or a shared L0
+destination leaves the wider opportunity unproved. The calibrated address
+preference continues to require the stage correspondence above.
+
 `dynamic_store` pairs a terminal MTE3 read with a first MTE2 write or
 independent literal fill across adjacent sequential visits. Each store has
-its own allocation-relative window. A reshape must preserve a proved
-contiguous region, including the original row pitch. Unknown effects,
+its own allocation-relative window. A directly addressed dynamic slice can
+use the offset evaluated for that visit if its full valid extent follows the
+original row pitch. A reshape must preserve a proved contiguous region.
+Unknown effects,
 unresolved bounds, partial incoming tiles and software-pipelined bodies
 do not qualify. A load requires disjoint GM bindings at every known caller
 for all prior stores. An unresolved earlier input DMA blocks later loads.
@@ -555,12 +582,21 @@ scalar issue dependencies. Distinct GM parameters permit a potential
 overlap score even when the caller can alias them. This score cannot
 justify moving an instruction.
 
+A scratch turnover uses the last compatible physical workspace access on
+the path and the first compatible prefetch on the next visit. The compiler
+checks each use of the workspace through the operand's scratch contract.
+A dense alias can share the same workspace across multiple operations.
+A payload use, an escaped handle, a later compatible workspace access or a
+possible GM write on the overlapping path prevents the scratch proof.
+Only a guard and stage pair represented by an eligible pipeline separation
+can contribute a turnover to relaxation.
+
 The loop query examines up to 128 statements per body, bounding the product
-of possible stores and writers. It checks the first two visits, using block
-zero and a possible positive unit stride for a scalar step when needed.
-After establishing these visits, it can sample a zero integer address
-origin consistently across both visits. Check the enclosing branch once
-per straight-line body using the same worker, stride and origin. A
+of possible stores and writers. It checks adjacent pairs among the first
+eight visits, using block zero and a positive unit stride for a scalar step
+when needed. It samples a zero integer address origin consistently across
+both visits. The endpoints must share the enclosing branch of the
+straight-line body under the same worker, stride and origin. A
 different assignment that reaches the branch cannot justify the
 backedge. A subblock-zero sample is
 positive evidence only. A return at the very end of a terminal arm
@@ -568,6 +604,9 @@ cannot skip another statement. A return inside a loop or before
 subsequent statements still blocks this proof.
 This conditional witness can only add a soft cost. It never establishes
 a trip count, a hard separation or a completion guarantee.
+Distinct windows from different visits remain distinct paired alternatives.
+The pair carries one unit of cost and retains the previously qualified
+events if a complete extension would exceed the 32-event limit.
 
 `python -m pypto.tools.dsa_catalogue` inspects serialized pre-allocation IR for store/vector, vector/input, store/load, rotary staging, dynamic store, reduction scratch, semantic alias and same-root reuse patterns. Its `production_edges` use the same caller information as placement. Pair explanations identify `dynamic_store` edges and report function-wide acceptance and rejection counts on request.
 
@@ -805,10 +844,15 @@ Pass AllocateMemoryAddr();
   still checked against the two sites of the proposed handoff. Reservations
   in allocation order bound local cache construction and cross-root scan
   work to 524,288 and 8,388,608 units per function, respectively. A failed
-  reservation discards the root's directional proof in full.
+  reservation discards the affected proof in full. Additional overwrite
+  records use residual reservations after the incumbent roots, including
+  partners later in allocation order. An extension that exceeds the endpoint
+  limit leaves already accepted evidence intact.
 - `EnumerateCandidates` sends indexed and exhaustive candidates through
   `FindPairHandoff`. Pair rules, accumulator FIX handoffs and
-  dynamic loop stores submit unpriced evidence in that order. `ReusePenaltyPolicy` excludes
+  dynamic loop stores submit unpriced evidence in that order. Additional
+  overwrite witnesses use the same sweep and submit after incumbent rules.
+  `ReusePenaltyPolicy` excludes
   separated pairs and overlapping lifetimes and charges the first eligible
   witness once per unordered pair. Reversing a pair swaps both sides of
   each byte window together. The pair explanation lists `activations`
@@ -821,9 +865,9 @@ Pass AllocateMemoryAddr();
   sites because they can be active on different paths.
 - The adapter retains all pipeline separations in the strict attempt.
   During fallback, `PricePipelineRelaxation` adds one unit for each
-  eligible demoted stage relation. A distinct carried read of private
-  vector scratch by the last stage adds one unit when a first-stage
-  prefetch can issue under the same invariant predicate. The stage
+  eligible demoted stage relation. A terminal physical use of private
+  vector scratch adds one unit when an independent prefetch can issue on
+  the next visit under the same recurring predicate. The stage
   relation alone cannot earn that unit. The policy preserves all strict
   penalties and paired byte windows.
 - `dsa_adapter::BuildProblem` derives the narrow in-memory DSA-RP model

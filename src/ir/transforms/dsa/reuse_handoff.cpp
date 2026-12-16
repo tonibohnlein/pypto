@@ -118,6 +118,15 @@ bool HasStrictForwardGap(const AllocationPlan& plan, size_t earlier, size_t late
   return plan.intervals[earlier].last_use_point < plan.intervals[later].def_point;
 }
 
+bool CanIssueMatrixRefill(const AccessAnalysis& analysis, const AccessEndpoint& terminal,
+                          const AccessEndpoint& initial) {
+  return terminal.whole_matrix_operand && initial.whole_matrix_operand &&
+         terminal.route.resource == AccessResource::MatrixCompute &&
+         initial.route.resource == AccessResource::L1ToL0 && terminal.access_kind == AccessKind::Read &&
+         initial.access_kind == AccessKind::Write &&
+         CanIssueHandoff(analysis, terminal.GetSite(), initial.GetSite());
+}
+
 PairKey NormalizePair(size_t first, size_t second) {
   return first < second ? PairKey{first, second} : PairKey{second, first};
 }
@@ -157,11 +166,7 @@ std::optional<PairHandoff> WholeHandoff(const AccessAnalysis& analysis, size_t t
       // actual last reader and first writer independently of intervening
       // statements, their source buffers, sizes or the eventual consumer.
       if (exact_only) {
-        if (terminal.whole_matrix_operand && initial.whole_matrix_operand && strict_gap &&
-            terminal.route.resource == AccessResource::MatrixCompute &&
-            initial.route.resource == AccessResource::L1ToL0 && terminal.access_kind == AccessKind::Read &&
-            initial.access_kind == AccessKind::Write &&
-            CanIssueHandoff(analysis, terminal.GetSite(), initial.GetSite())) {
+        if (strict_gap && CanIssueMatrixRefill(analysis, terminal, initial)) {
           origin = ReusePenaltyOrigin::MatrixOperandRefill;
         } else if (!ExplicitStoreRuleBlocker(analysis, terminal, initial, loop_carried)) {
           origin = ReusePenaltyOrigin::ExplicitNdStore;
