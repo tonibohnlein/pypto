@@ -453,11 +453,21 @@ class Observed:
         ("a,b", "g,g", "ab", False),
         ("a,a", "c,d", "a", False),
         ("a,b,a", "c,b,d", "ab", False),
+        # A forwarded result needs its value even without a later read of a.
+        ("a,a", "a,c", "r", False),
+        ("a,a", "a,c", "a", False),
+        ("a,a", "c,a", "", False),
+        ("a,a", "c,d", "", False),
+        ("a,a", "c,c", "", False),
+        ("a,a", "a,g", "", False),
+        ("a,b,a", "c,a,d", "", False),
+        ("a,a,a", "c,d,a", "", False),
+        ("a,a", "c,a", "", True),
     ],
 )
 def test_preserve_live_vec_join_results(planner, then_values, else_values, live, forward, ascend_backend):
-    # Original rows in "live" are observed after the join. Even when two results forward the
-    # same input on one path, the other path can select different rows.
+    # "live" lists extra reads of inputs or results after the join. Even when two
+    # results forward the same input on one path, the other path can select different rows.
     names = "rst"[: len(then_values.split(","))]
     load_b = "b = pl.load(x,[1,0],[1,8],target_memory=pl.Mem.Vec)"
     # Forward r through two joins and a view. An unrelated load must not
@@ -536,9 +546,15 @@ class Observed:
                         outputs.append(memory[address(call.args[0])])
 
         execute(_main_loop(program).body.stmts.stmts)
-        assert outputs == ([4] if forward else []) + [
-            "abcdefg".index(v) for v in selected.split(",") + list(live)
-        ]
+        values = selected.split(",")
+        bindings = dict(zip(names, values, strict=True))
+        expected = values + [bindings.get(v, v) for v in live]
+        assert outputs == ([4] if forward else []) + ["abcdefg".index(v) for v in expected]
+
+    if then_values == "a,a" and else_values == "c,c":
+        # Identical mappings on both paths still share a single destination.
+        branch = next(stmt for stmt in _main_loop(program).body.stmts.stmts if isinstance(stmt, ir.IfStmt))
+        assert address(branch.return_vars[0]) == address(branch.return_vars[1])
 
 
 if __name__ == "__main__":

@@ -93,9 +93,12 @@ StmtPtr AlignLoopCarriesToInit(const StmtPtr& body);
 StmtPtr NormalizeIdentityCopyBuffersBeforeYieldFixup(const StmtPtr& body);
 StmtPtr NormalizeIdentityCopyBuffers(const StmtPtr& body);
 struct BranchPlan {
-  // Each protected result gets private storage. A true entry proves that
-  // its else-arm gather already has a suitable private destination.
-  using Positions = std::map<size_t, bool>;
+  // Check sibling conflicts after nested joins have their final windows.
+  struct Position {
+    bool preserve_input;
+    bool reuse_gather;
+  };
+  using Positions = std::map<size_t, Position>;
   std::map<const IfStmt*, Positions> protected_joins;
   // PYPTO still reconciles other yields after packing in MemoryReuse.
   bool protect_only = false;

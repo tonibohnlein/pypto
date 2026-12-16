@@ -313,8 +313,12 @@ physical address for ptoas `PlanMemory`. See
   ordinary tile producers and sliced input windows as well as gathers. If the
   then value is read independently after the join, the result uses separate
   storage, including when the incoming tile has a declared allocation. The
-  incoming tile retains its binding. Copy protected results before any
-  sibling transfer can overwrite a source. Each use of a result keeps its
+  incoming tile retains its binding. Siblings that inherit overlapping
+  windows must also agree on the source bytes for their intersection.
+  For example, when one arm yields `(a, a)` and the other yields `(a, b)`,
+  the first result keeps `a` and the second gets separate storage even
+  if no later instruction reads `a` directly. Copy protected results before
+  any sibling transfer can overwrite a source. Each use of a result keeps its
   destination live, even when that destination was defined before the branch.
   Views, nested conditionals and forwarding loops follow the repaired storage. When a loop updates the
   join result and an older handle is still read afterward, the pass isolates

@@ -1876,12 +1876,13 @@ class TopDownRetargeter {
       if (!SamePhysicalWindow(result_ref, then_ref) ||
           ((result_ref->is_pinned_ || index.explicit_bases.count(result_base)) && result_ref != then_ref) ||
           result_ref->slot_count_ != 1 || result_ref->slot_index_ || index.use_counts.count(result_base) ||
-          result_allocation == index.alloc_sizes.end() ||
-          !HasIndependentExternalUseAfterIf(branch, result, then_value)) {
+          result_allocation == index.alloc_sizes.end()) {
         continue;
       }
-      // Do not write through an incoming value observed independently after
-      // the join. A unique use and sole definition of the gather allocation
+      const bool preserve = HasIndependentExternalUseAfterIf(branch, result, then_value);
+      if (!preserve && branch->return_vars_.size() == 1) continue;
+      // A sibling may need the inherited bytes even without an external
+      // read. A unique use and sole definition of the gather allocation
       // exclude sibling reads and writes even for a multi-result branch.
       const auto* base = other_ref->base_.get();
       const auto alloc = index.alloc_sizes.find(base);
@@ -1897,7 +1898,7 @@ class TopDownRetargeter {
           !index.explicit_bases.count(base) && !index.use_counts.count(base) &&
           index.use_counts.at(other.get()) == 1 && alloc != index.alloc_sizes.end() &&
           alloc->second == other_ref->size_ && index.definitions_by_base.at(base).size() == 1;
-      protected_joins[branch.get()].emplace(position, reuse);
+      protected_joins[branch.get()].emplace(position, BranchPlan::Position{preserve, reuse});
     }
     return protected_joins;
   }

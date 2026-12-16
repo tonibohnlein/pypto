@@ -965,21 +965,62 @@ class YieldFixupMutator : public StorageBoundaryMutator {
     repaired_tile_aliases_.insert(result.get());
   }
 
+  // Each connected group of inherited windows can keep one consistent
+  // source-to-destination mapping. Prefer stationary results: changing the
+  // destination of a sibling must never overwrite a forwarded value. Compare
+  // each mapping to one representative, not every pair of tuple positions.
+  static std::set<size_t> VecDestinationsToSeparate(const IfStmtPtr& branch,
+                                                    const BranchPlan::Positions& positions) {
+    const auto& left = branch->then_body_->yield_values_;
+    const auto& right = branch->else_body_->yield_values_;
+    const size_t count = branch->return_vars_.size();
+    std::set<size_t> separate;
+    std::vector<MemRefPtr> targets(count), sources(count);
+    for (const auto& [i, position] : positions) {
+      auto target = GetDefinedMemRef(GetTileTypeWithMemRef(left[i]->GetType()));
+      auto source = GetDefinedMemRef(GetTileTypeWithMemRef(right[i]->GetType()));
+      if (position.preserve_input && !SamePhysicalWindow(target, source)) {
+        separate.insert(i);
+        continue;
+      }
+      targets[i] = target;
+      sources[i] = source;
+    }
+    if (positions.size() < 2) return separate;
+    const auto regions = CarryRangeIndex(targets).OverlapRegions(count);
+    std::vector<size_t> anchor(count, count);
+    for (size_t i = 0; i < count; ++i) {
+      if (!targets[i]) continue;
+      auto& kept = anchor[regions[i]];
+      if (kept == count || SamePhysicalWindow(targets[i], sources[i])) kept = i;
+    }
+    for (size_t i = 0; i < count; ++i) {
+      if (!targets[i] || SamePhysicalWindow(targets[i], sources[i])) continue;
+      const auto kept = anchor[regions[i]];
+      if (kept == i ||
+          (SamePhysicalWindow(targets[i], targets[kept]) && SamePhysicalWindow(sources[i], sources[kept])))
+        continue;
+      if (!CopiesAgreeOnOverlap(right[i], left[i], right[kept], left[kept])) separate.insert(i);
+    }
+    return separate;
+  }
+
   IfStmtPtr FixupProtectedVecIf(const IfStmtPtr& branch, const BranchPlan::Positions& positions) {
     INTERNAL_CHECK_SPAN(branch->HasElse(), branch->span_) << "A protected Vec join requires an else arm";
     // Examine the final windows after nested joins have been repaired. Only
     // selected positions get copies. Read them before any legacy sibling copy
     // can overwrite a source, and leave all other yields to normal fixup.
+    const auto separate = VecDestinationsToSeparate(branch, positions);
+    if (separate.empty()) return branch;
     std::vector<VarPtr> destinations(branch->return_vars_.size());
     auto result = MutableCopy(branch);
-    for (const auto& [i, reuse_gather] : positions) {
+    for (size_t i : separate) {
       const auto& result_var = branch->return_vars_[i];
       const auto result_tile = GetTileTypeWithMemRef(result_var->GetType());
       const auto then_tile = GetTileTypeWithMemRef(branch->then_body_->yield_values_[i]->GetType());
       const auto else_tile = GetTileTypeWithMemRef(branch->else_body_->yield_values_[i]->GetType());
       auto target = GetDefinedMemRef(else_tile);
-      if (SamePhysicalWindow(GetDefinedMemRef(then_tile), target)) continue;
-      if (!reuse_gather) {
+      if (!positions.at(i).reuse_gather) {
         const auto size = std::max(
             {target->size_, GetDefinedMemRef(then_tile)->size_, GetDefinedMemRef(result_tile)->size_});
         const auto base =
