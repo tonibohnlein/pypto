@@ -37,49 +37,6 @@
 
 namespace pypto::ir::dsa_adapter::reuse_access {
 
-bool HasSequentialBackedge(const CountedLoop& loop) {
-  if (!loop.statement || loop.statement->kind_ != ForKind::Sequential || !loop.trip_count ||
-      *loop.trip_count < 2) {
-    return false;
-  }
-  const auto step = transform_utils::EvalConstInt(loop.statement->step_);
-  return step && *step > 0;
-}
-
-// A scalar defined before the loop has the same SSA value on both visits.
-// In-loop values, including carried arguments and induction variables, do
-// not establish recurrence even when the stage guards are identical.
-bool IsInvariantExpression(const ExprPtr& expr, const CountedLoop& loop, const AccessAnalysis& analysis,
-                           InvariantUse use, size_t& budget) {
-  if (!expr || budget == 0 || As<IterArg>(expr)) return false;
-  --budget;
-  if (As<ConstInt>(expr) || (use == InvariantUse::Predicate && As<ConstBool>(expr))) return true;
-  if (const auto var = AsVarLike(expr)) {
-    return As<ScalarType>(var->GetType()) && analysis.IsLoopInvariantValue(var.get(), loop);
-  }
-  if (use == InvariantUse::Predicate) {
-    if (const auto negate = As<Not>(expr)) {
-      return IsInvariantExpression(negate->operand_, loop, analysis, use, budget);
-    }
-    switch (expr->GetKind()) {
-      case ObjectKind::Eq:
-      case ObjectKind::Ne:
-      case ObjectKind::Lt:
-      case ObjectKind::Le:
-      case ObjectKind::Gt:
-      case ObjectKind::Ge:
-      case ObjectKind::And:
-      case ObjectKind::Or:
-        break;
-      default:
-        return false;
-    }
-  }
-  const auto binary = std::dynamic_pointer_cast<const BinaryExpr>(expr);
-  return binary && IsInvariantExpression(binary->left_, loop, analysis, use, budget) &&
-         IsInvariantExpression(binary->right_, loop, analysis, use, budget);
-}
-
 /// True when `earlier`'s access is guaranteed to finish before `later`'s
 /// begins. Reachability alone is not enough: a resource's issue chain runs
 /// through both arms of a branch, so it can connect two accesses that never
@@ -111,7 +68,7 @@ struct StructuralGuardProbe {
   std::set<int64_t>* candidates;
   std::optional<BlockLaunch> launch;
   const Call* read = nullptr;
-  bool encountered_read = false;
+  bool needs_sample = false;
   bool queries_launch = false;
 
   void RecordLiteral(int64_t value) {
@@ -158,6 +115,15 @@ std::optional<int64_t> EvaluateGuardImpl(const ExprPtr& expression, const Execut
     for (const auto& [parameter, value] : choice.booleans) {
       if (var.get() == parameter) return value;
     }
+    if (probe && analysis.IsParameter(var.get())) {
+      const auto type = As<ScalarType>(var->GetType());
+      if (type && type->dtype_.IsInt()) {
+        // Try one consistent assignment across all integer inputs. This
+        // is only a positive witness and cannot exclude other assignments.
+        probe->needs_sample = true;
+        if (probe->sample && FitsInteger(*probe->sample, type->dtype_)) return probe->sample;
+      }
+    }
     return EvaluateGuardImpl(analysis.DefinitionOf(var), choice, analysis, budget, probe);
   }
   if (probe) {
@@ -168,6 +134,9 @@ std::optional<int64_t> EvaluateGuardImpl(const ExprPtr& expression, const Execut
         return EvaluateGuardImpl(cast->operand_, choice, analysis, budget, probe);
     }
     const auto call = As<Call>(expression);
+    // Subblock zero is a possible participant. Never use a sample
+    // to prove exclusion or completion for other participants.
+    if (IsOp(call, "tile.get_subblock_idx")) return 0;
     if (IsOp(call, "tile.get_block_idx") || IsOp(call, "tile.get_block_num")) {
       probe->queries_launch = true;
       if (!probe->launch) return std::nullopt;
@@ -181,7 +150,7 @@ std::optional<int64_t> EvaluateGuardImpl(const ExprPtr& expression, const Execut
       if (param && analysis.IsParameter(param.get()) && type && type->dtype_.IsInt() &&
           (!probe->read || probe->read == call.get())) {
         probe->read = call.get();
-        probe->encountered_read = true;
+        probe->needs_sample = true;
         if (probe->sample && FitsInteger(*probe->sample, type->dtype_)) return probe->sample;
       }
       return std::nullopt;
@@ -198,10 +167,14 @@ std::optional<int64_t> EvaluateGuardImpl(const ExprPtr& expression, const Execut
   const auto rhs = EvaluateGuardImpl(binary->right_, choice, analysis, budget, probe);
   if (!lhs || !rhs) return std::nullopt;
   switch (expression->GetKind()) {
+    case ObjectKind::Sub:
+    case ObjectKind::Min:
+    case ObjectKind::Max:
+    case ObjectKind::FloorDiv:
     case ObjectKind::Add:
     case ObjectKind::Mul: {
-      const bool multiply = expression->GetKind() == ObjectKind::Mul;
-      if (!probe && (multiply || !choice.allow_checked_addition)) return std::nullopt;
+      if (!probe && (expression->GetKind() != ObjectKind::Add || !choice.allow_checked_addition))
+        return std::nullopt;
       const auto type = As<ScalarType>(expression->GetType());
       const auto left_type = As<ScalarType>(binary->left_->GetType());
       const auto right_type = As<ScalarType>(binary->right_->GetType());
@@ -210,9 +183,19 @@ std::optional<int64_t> EvaluateGuardImpl(const ExprPtr& expression, const Execut
           left_type->dtype_ != type->dtype_ || right_type->dtype_ != type->dtype_) {
         return std::nullopt;
       }
+      if (As<Min>(expression)) return std::min(*lhs, *rhs);
+      if (As<Max>(expression)) return std::max(*lhs, *rhs);
+      if (As<FloorDiv>(expression)) {
+        if (*lhs < 0 || *rhs <= 0) return std::nullopt;
+        return *lhs / *rhs;
+      }
       int64_t result;
-      const bool overflow = multiply ? __builtin_mul_overflow(*lhs, *rhs, &result)
-                                     : __builtin_add_overflow(*lhs, *rhs, &result);
+      if (As<Sub>(expression)) {
+        if (__builtin_sub_overflow(*lhs, *rhs, &result)) return std::nullopt;
+        return result;
+      }
+      const bool overflow = As<Mul>(expression) ? __builtin_mul_overflow(*lhs, *rhs, &result)
+                                                : __builtin_add_overflow(*lhs, *rhs, &result);
       if (overflow) return std::nullopt;
       return result;
     }
@@ -506,7 +489,7 @@ GuardQualification QualifyStructuralGuard(const AccessEndpoint& operation, const
     if (ProbeGuard(operation, analysis, visits, choices, discovery, budget))
       return {true, launch.has_value()};
     queries_launch |= discovery.queries_launch;
-    if (discovery.encountered_read) {
+    if (discovery.needs_sample) {
       for (const auto sample : samples) {
         if (budget.exhausted) break;
         StructuralGuardProbe probe{sample, nullptr, launch};
@@ -539,6 +522,18 @@ GuardQualification QualifyStructuralGuard(const AccessEndpoint& operation, const
   return {};
 }
 
+std::vector<ExecutionChoice> BooleanChoices(const std::vector<const Var*>& parameters) {
+  static_assert(kBooleanParameterLimit <= 4);
+  const size_t assignments = size_t{1} << parameters.size();
+  std::vector<ExecutionChoice> choices(assignments);
+  for (size_t bit = 0; bit < assignments; ++bit) {
+    for (size_t i = 0; i < parameters.size(); ++i) {
+      choices[bit].booleans.emplace_back(parameters[i], (bit & (size_t{1} << i)) != 0);
+    }
+  }
+  return choices;
+}
+
 }  // namespace
 
 // Whole-root queries only need exclusion proofs. Build each statement's
@@ -553,14 +548,8 @@ void AccessAnalysis::BuildExecutionMasks(ReuseRecognitionWork* work) {
     if (work) ++work->bounded_analysis_fallbacks;
     return;
   }
-  static_assert(kBooleanParameterLimit <= 4);
-  const size_t assignments = size_t{1} << boolean_parameters_.size();
-  std::vector<ExecutionChoice> choices(assignments);
-  for (size_t bit = 0; bit < assignments; ++bit) {
-    for (size_t i = 0; i < boolean_parameters_.size(); ++i) {
-      choices[bit].booleans.emplace_back(boolean_parameters_[i], (bit & (size_t{1} << i)) != 0);
-    }
-  }
+  auto choices = BooleanChoices(boolean_parameters_);
+  const size_t assignments = choices.size();
   ExecutionBudget budget;
   const auto add = [&](const AccessEndpoint& access) {
     if (executions_.count(access.node)) return true;
@@ -648,7 +637,7 @@ void AccessAnalysis::BuildExecutionMasks(ReuseRecognitionWork* work) {
   // fence ranges above never receive concrete tensor data or launch choices.
   for (auto& choice : choices) choice.induction = nullptr;
   for (const auto& [node, operation] : operations_) {
-    if (!complete || (!track_mat_transfers_ && !use_accumulator_policy_)) break;
+    if (!complete || (!track_matrix_operands_ && !(use_directional_policy_ && HasRepeatingLoop()))) break;
     if (operation.branch_path.empty()) continue;
     const auto* masks = ExecutionAt(node);
     if (!masks || HasVisit(masks->must) || !HasVisit(masks->may)) continue;
@@ -665,7 +654,7 @@ void AccessAnalysis::BuildExecutionMasks(ReuseRecognitionWork* work) {
   }
 }
 
-bool AccessAnalysis::HasStructuralExecution(const AccessEndpoint& access, bool allow_sampled) const {
+bool AccessAnalysis::HasStructuralExecution(const AccessEndpoint& access) const {
   for (const auto id : access.loop_stack) {
     const auto& loop = loops_.at(id);
     if (!loop.statement || loop.statement->kind_ != ForKind::Sequential || loop.trip_count == 0) return false;
@@ -679,15 +668,48 @@ bool AccessAnalysis::HasStructuralExecution(const AccessEndpoint& access, bool a
   if (HasVisit(masks->must)) return true;
   const auto witness = structural_guards_.find(access.branch_path.back());
   if (witness == structural_guards_.end()) return false;
-  return witness->second == GuardWitness::Proven ||
-         (allow_sampled && witness->second == GuardWitness::Sampled);
+  return witness->second == GuardWitness::Proven || (witness->second == GuardWitness::Sampled);
+}
+
+// A store window and its guard must hold for the same worker, scalar
+// stride and address origin. An independent positive sample is insufficient.
+// The straight-line body has one enclosing path, so check it once per loop.
+bool AccessAnalysis::HasStoreExecution(const Site& site, const Var* unit_stride) const {
+  const auto* op = OperationAt(site);
+  if (!op) return false;
+  if (op->branch_path.empty()) return true;
+  if (op->branch_path.back().loop_depth != 0 || boolean_parameters_.size() > kBooleanParameterLimit ||
+      ExceedsDirectionalControlDepth())
+    return false;
+  auto choices = BooleanChoices(boolean_parameters_);
+  GuardIndices inputs;
+  if (unit_stride) inputs.emplace_back(unit_stride, 1);
+  StructuralGuardProbe probe{0, nullptr, std::nullopt};
+  if (structural_block_count_ > 0) probe.launch = BlockLaunch{0, structural_block_count_};
+  ExecutionBudget budget;
+  return ProbeGuard(*op, *this, {inputs}, choices, probe, budget);
 }
 
 static HandoffStatus EvaluateHandoff(const AccessEndpoint& old, const AccessEndpoint& next, bool carried,
                                      const AccessAnalysis& analysis, bool require_witness) {
-  if (analysis.AllPipeFences().empty() && old.branch_path.empty() && next.branch_path.empty()) {
-    return HandoffStatus::Possible;
+  if (old.branch_path.empty() && next.branch_path.empty()) {
+    if (analysis.AllPipeFences().empty()) return HandoffStatus::Possible;
+    // The structural backedge is conditional on a next visit. A fence
+    // outside the crossed loop cannot intervene, even for a dynamic trip count.
+    if (require_witness && carried && !old.loop_stack.empty() && old.loop_stack == next.loop_stack &&
+        !analysis.Loops().at(old.loop_stack.back()).has_all_pipe_fence)
+      return HandoffStatus::Possible;
   }
+  // An enclosing arm is chosen once for the entire loop. A witness
+  // for entering that arm suffices given two visits proved by the caller.
+  if (require_witness && carried && old.loop_stack.size() == 1 && old.loop_stack == next.loop_stack &&
+      !old.branch_path.empty() && old.branch_path == next.branch_path &&
+      old.branch_path.back().loop_depth == 0 &&
+      !analysis.Loops().at(old.loop_stack.front()).has_all_pipe_fence &&
+      analysis.HasStructuralExecution(old) && analysis.HasStructuralExecution(next))
+    return HandoffStatus::Possible;
+  if (require_witness && analysis.AllPipeFences().size() > kDirectionalAccessLimit)
+    return HandoffStatus::Unknown;
   if (old.loop_stack != next.loop_stack || (carried && old.loop_stack.size() != 1)) {
     return HandoffStatus::Unknown;
   }
@@ -757,8 +779,7 @@ static bool HasForwardFence(const AccessEndpoint& old, const AccessEndpoint& nex
 }
 
 static const char* PathBlocker(const AccessEndpoint& terminal, const AccessEndpoint& initial,
-                               bool loop_carried, const AccessAnalysis& analysis, bool require_witness,
-                               bool allow_sampled = false) {
+                               bool loop_carried, const AccessAnalysis& analysis, bool require_witness) {
   // Two endpoints of one operation are governed by its alias contract.
   if (terminal.statement == initial.statement) return "same_statement";
   const auto unreachable = [&](size_t id) { return analysis.Loops().at(id).trip_count == 0; };
@@ -768,9 +789,9 @@ static const char* PathBlocker(const AccessEndpoint& terminal, const AccessEndpo
   }
   const auto status = EvaluateHandoff(terminal, initial, loop_carried, analysis, require_witness);
   if (require_witness && status == HandoffStatus::Unknown &&
-      (loop_carried || terminal.branch_path != initial.branch_path ||
-       !analysis.HasStructuralExecution(terminal, allow_sampled) ||
-       !analysis.HasStructuralExecution(initial, allow_sampled) ||
+      (loop_carried || analysis.AllPipeFences().size() > kDirectionalAccessLimit ||
+       terminal.branch_path != initial.branch_path || !analysis.HasStructuralExecution(terminal) ||
+       !analysis.HasStructuralExecution(initial) ||
        HasForwardFence(terminal, initial, analysis, /*exclude_indexed=*/false)))
     return "unproven_execution";
   if (status == HandoffStatus::Completed) return "ordered_completion";
@@ -784,13 +805,11 @@ const char* ExecutionBlocker(const AccessEndpoint& terminal, const AccessEndpoin
   return PathBlocker(terminal, initial, loop_carried, analysis, false);
 }
 
-bool CanIssueHandoff(const AccessAnalysis& analysis, const Site& terminal, const Site& initial, bool carried,
-                     bool allow_sampled) {
+bool CanIssueHandoff(const AccessAnalysis& analysis, const Site& terminal, const Site& initial,
+                     bool carried) {
   const auto* old = analysis.OperationAt(terminal);
   const auto* next = analysis.OperationAt(initial);
-  if (!old || !next || analysis.HasEarlyExit() || analysis.ExceedsDirectionalControlDepth() ||
-      analysis.AllPipeFences().size() > kDirectionalAccessLimit)
-    return false;
+  if (!old || !next || analysis.HasEarlyExit() || analysis.ExceedsDirectionalControlDepth()) return false;
   if (carried) {
     if (old->loop_stack.empty() || old->loop_stack != next->loop_stack ||
         terminal.expression <= initial.expression)
@@ -801,21 +820,32 @@ bool CanIssueHandoff(const AccessAnalysis& analysis, const Site& terminal, const
              HasForwardFence(*old, *next, analysis, /*exclude_indexed=*/true)) {
     return false;
   }
-  return !PathBlocker(*old, *next, carried, analysis, true, allow_sampled);
+  return !PathBlocker(*old, *next, carried, analysis, true);
 }
 
-bool DistinctOverlappingGuards(const AccessAnalysis& analysis, const AccessEndpoint& first,
-                               const AccessEndpoint& second) {
-  if (first.loop_stack.empty() || first.loop_stack != second.loop_stack || first.branch_path.empty() ||
-      second.branch_path.empty())
+bool CanOverlapGuardedPair(const AccessAnalysis& analysis, const AccessEndpoint& drain,
+                           const AccessEndpoint& first, const AccessEndpoint& second) {
+  if (drain.loop_stack.empty() || drain.loop_stack != first.loop_stack ||
+      drain.loop_stack != second.loop_stack)
     return false;
+  if (first.global_order >= second.global_order ||
+      !CanIssueHandoff(analysis, drain.GetSite(), first.GetSite()) ||
+      !CanIssueHandoff(analysis, drain.GetSite(), second.GetSite()))
+    return false;
+  const auto* old = analysis.ExecutionAt(drain.node);
   const auto* a = analysis.ExecutionAt(first.node);
   const auto* b = analysis.ExecutionAt(second.node);
-  if (!a || !b || a->visits != b->visits) return false;
-  // Require independent variation on the same visit. Unknown assignments,
-  // syntactic splits and a predicate implied by the other cannot qualify.
-  for (size_t i = 0; i < a->visits; ++i) {
-    if ((a->must[i] & b->must[i]) && (a->must[i] & ~b->may[i]) && (b->must[i] & ~a->may[i])) return true;
+  if (!old || !a || !b || old->visits != a->visits || old->visits != b->visits) return false;
+  // Separate pair witnesses may use different assignments. Check that
+  // a single assignment can reach both consumers before any completion.
+  const auto* fences = analysis.FencesIn(drain.loop_stack);
+  const size_t left = old->preceding_fences, right = b->preceding_fences;
+  for (size_t i = 0; i < old->visits; ++i) {
+    const auto completed = fences && left < right ? fences->possible_ranges[left][right][i] : 0;
+    const auto both = a->must[i] & b->must[i];
+    if ((old->must[i] & both & ~completed) && (both & ~old->may[i]) &&
+        (old->must[i] & ~(a->may[i] | b->may[i])))
+      return true;
   }
   return false;
 }

@@ -123,12 +123,9 @@ class DsaPlacementPenalty(TypedDict):
             "operand_roles",
             "directional_whole",
             "directional_windows",
-            "pipeline_split_store",
-            "dynamic_store",
-            "flattened_store_backedge",
-            "right_refill",
+            "matrix_operand_refill",
             "guarded_acc_store",
-            "pipelined_acc_handoff",
+            "dynamic_store",
             "accumulator_fix",
         ]
         | None
@@ -138,14 +135,12 @@ class DsaPlacementPenalty(TypedDict):
 class DsaAddressPreference(TypedDict):
     boundary: int
     opposite_sides: list[tuple[int, int]]
+    consumer_guards: list[tuple[int, int]]
     avoid_overlap: list[tuple[int, int]]
-    required_disjoint: list[tuple[int, int]]
-    slots: list[tuple[int, int]]
 
 class DsaPlacementObjective(TypedDict):
     separated_bytes: int
     address_overlaps: int
-    address_guard_satisfied: bool
     reuse_cost: int
     total_peak: int
     max_peak: int
@@ -368,12 +363,9 @@ class DsaPairExplanation(TypedDict):
         "operand_roles",
         "directional_whole",
         "directional_windows",
-        "pipeline_split_store",
-        "dynamic_store",
-        "flattened_store_backedge",
-        "right_refill",
+        "matrix_operand_refill",
         "guarded_acc_store",
-        "pipelined_acc_handoff",
+        "dynamic_store",
         "accumulator_fix",
     ]
     separations: list[str]

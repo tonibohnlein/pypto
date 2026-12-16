@@ -202,21 +202,19 @@ void SerializeConstraints(const adapter::DsaAllocationDecision& decision, nb::di
   }
   placement["address_preference"] = nb::none();
   if (const auto& preference = strict.address_preference) {
-    const auto pairs = [&](const auto& edges) {
-      nb::list result;
-      for (const auto& pair : edges) result.append(intervals(pair.first, pair.second));
-      return result;
-    };
+    nb::list pairs;
+    for (const auto& pair : preference->opposite_sides) pairs.append(intervals(pair.first, pair.second));
     nb::dict item;
     item["boundary"] = preference->boundary;
-    item["opposite_sides"] = pairs(preference->opposite_sides);
-    item["avoid_overlap"] = pairs(preference->avoid_overlap);
-    item["required_disjoint"] = pairs(preference->required_disjoint);
-    nb::list slots;
-    for (const auto& slot : preference->slots) {
-      slots.append(nb::make_tuple(IntervalId(decision, slot.buffer), slot.label));
+    item["opposite_sides"] = std::move(pairs);
+    nb::list guards;
+    for (const auto& pair : preference->opposite_sides) {
+      if (pair.consumers) guards.append(intervals(pair.consumers->first, pair.consumers->second));
     }
-    item["slots"] = std::move(slots);
+    item["consumer_guards"] = std::move(guards);
+    nb::list refills;
+    for (const auto& pair : preference->avoid_overlap) refills.append(intervals(pair.first, pair.second));
+    item["avoid_overlap"] = std::move(refills);
     placement["address_preference"] = std::move(item);
   }
   placement["buffers"] = std::move(buffers);
@@ -319,7 +317,6 @@ nb::dict GetDsaAllocationDecision(const ir::FunctionPtr& function, const ir::Pro
     objective["reuse_cost"] = result->objective.reuse_cost;
     objective["separated_bytes"] = result->objective.separated_bytes;
     objective["address_overlaps"] = result->objective.address_overlaps;
-    objective["address_guard_satisfied"] = result->objective.address_guard_satisfied;
     objective["total_peak"] = result->objective.total_peak;
     objective["max_peak"] = result->objective.max_peak;
     objective["peak_by_pool"] = std::move(peaks);

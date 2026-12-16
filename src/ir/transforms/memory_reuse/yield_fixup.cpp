@@ -200,7 +200,7 @@ class YieldFixupMutator : public StorageBoundaryMutator {
   YieldFixupMutator() = default;
 
   StmtPtr Run(const StmtPtr& body, const std::vector<VarPtr>& parameters) {
-    if (canonical_branch_storage_ || (gather_plan_ && !gather_plan_->protected_joins.empty())) {
+    if (canonical_branch_storage_ || (branch_plan_ && !branch_plan_->protected_joins.empty())) {
       names_.Collect(body, parameters);
     }
     if (selections_) {
@@ -220,20 +220,23 @@ class YieldFixupMutator : public StorageBoundaryMutator {
   /// to re-point — a copy-free path that an IR-level `tile.move` would displace
   /// with an extra buffer plus a `pto.tmov`. Loop carries have no such codegen
   /// path, so they still need the move.
-  explicit YieldFixupMutator(bool fixup_if_stmts, bool canonical_branch_storage,
-                             DsaBranchGatherPlan* gather_plan)
+  explicit YieldFixupMutator(bool fixup_if_stmts, bool canonical_branch_storage, DsaBranchPlan* branch_plan)
       : fixup_if_stmts_(fixup_if_stmts),
         canonical_branch_storage_(canonical_branch_storage),
-        gather_plan_(gather_plan) {}
+        branch_plan_(branch_plan) {}
 
   StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
-    auto result = IRMutator::VisitStmt_(op);
-    if (fixup_if_stmts_ && !canonical_branch_storage_ && !selections_) {
-      const auto assignment = As<AssignStmt>(result);
-      RecordBranchView(assignment->var_, assignment->value_);
+    auto result = As<AssignStmt>(IRMutator::VisitStmt_(op));
+    if (!selections_ && !repaired_tile_aliases_.empty()) {
+      result = ReanchorRepairedAlias(op, result);
     }
-    if (selections_ || fixup_if_stmts_) return result;
+    if (fixup_if_stmts_ && !canonical_branch_storage_ && !selections_) {
+      RecordBranchView(result->var_, result->value_);
+    }
+    return result;
+  }
 
+  AssignStmtPtr ReanchorRepairedAlias(const AssignStmtPtr& op, const AssignStmtPtr& result) {
     // Follow semantic aliases of a repaired phi. Registered views re-derive
     // their relative window; writeback results keep their input's whole window.
     // A new SSA input alone does not refresh either result's stored MemRef.
@@ -258,23 +261,44 @@ class YieldFixupMutator : public StorageBoundaryMutator {
         SamePhysicalWindow(GetDefinedMemRef(input_tile), GetDefinedMemRef(new_input_tile))) {
       return result;
     }
-    auto assignment = As<AssignStmt>(result);
     auto target = GetDefinedMemRef(new_input_tile);
     if (is_aliasing_view) {
       // The view's old absolute offset belongs to the abandoned phi allocation.
       // Recompute only its relative offset from the rewritten call, retaining its
       // own extent and inheriting the repaired source's allocation/slot identity.
-      auto view_call = As<Call>(assignment->value_);
+      auto view_call = As<Call>(result->value_);
       auto relative_offset = ComputeViewByteOffset(view_call, new_input_tile);
       target = MakeAliasingMemRef(target, relative_offset, GetDefinedMemRef(output_tile)->size_, op->span_);
     } else if (!SamePhysicalWindow(GetDefinedMemRef(output_tile), GetDefinedMemRef(input_tile))) {
       return result;
     }
-    auto new_type = CloneTypeWithMemRef(assignment->var_->GetType(), target);
+    auto new_type = CloneTypeWithMemRef(result->var_->GetType(), target);
     auto new_var = std::make_shared<Var>(op->var_->name_hint_, new_type, op->var_->span_);
     var_remap_[op->var_.get()] = new_var;
     repaired_tile_aliases_.insert(new_var.get());
-    return std::make_shared<AssignStmt>(new_var, assignment->value_, assignment->span_);
+    return std::make_shared<AssignStmt>(new_var, result->value_, result->span_);
+  }
+
+  ExprPtr VisitVarDefinition(const VarPtr& var) override {
+    auto result = IRMutator::VisitVarDefinition(var);
+    if (repaired_tile_aliases_.empty()) return result;
+    const auto carry = As<IterArg>(result);
+    const auto init = carry ? AsVarLike(carry->initValue_) : nullptr;
+    if (!init || !repaired_tile_aliases_.count(init.get())) return result;
+    const auto tile = GetTileTypeWithMemRef(carry->GetType());
+    const auto init_tile = GetTileTypeWithMemRef(init->GetType());
+    if (!SameKnownTileMemorySpace(tile, init_tile)) return result;
+    // Rebind before visiting the condition and body. Nested loops and renames
+    // must already see the initializer's storage when they reconcile their yields.
+    const auto target = GetDefinedMemRef(init_tile);
+    if (SamePhysicalWindow(GetDefinedMemRef(tile), target)) {
+      repaired_tile_aliases_.insert(carry.get());
+      return carry;
+    }
+    auto type = CloneTypeWithMemRef(tile, target);
+    auto rebound = std::make_shared<IterArg>(carry->name_hint_, type, init, carry->span_);
+    repaired_tile_aliases_.insert(rebound.get());
+    return rebound;
   }
 
   StmtPtr VisitLoopStmt_(const LoopStmtPtr& op) override {
@@ -380,10 +404,13 @@ class YieldFixupMutator : public StorageBoundaryMutator {
       return FinishSelection(op->return_vars_, selected, plan);
     }
     if (canonical_branch_storage_) return FixupCanonicalIf(if_stmt);
-    if (gather_plan_) {
-      const auto protected_join = gather_plan_->protected_joins.find(op.get());
-      if (protected_join != gather_plan_->protected_joins.end()) {
-        return FixupProtectedGatherIf(if_stmt, protected_join->second);
+    if (branch_plan_) {
+      const auto protected_join = branch_plan_->protected_joins.find(op.get());
+      if (protected_join != branch_plan_->protected_joins.end()) {
+        const auto then_tile = GetTileTypeWithMemRef(if_stmt->then_body_->yield_values_.front()->GetType());
+        const auto else_tile = GetTileTypeWithMemRef(if_stmt->else_body_->yield_values_.front()->GetType());
+        if (!SamePhysicalWindow(GetDefinedMemRef(then_tile), GetDefinedMemRef(else_tile)))
+          return FixupProtectedVecIf(if_stmt, protected_join->second);
       }
     }
 
@@ -473,8 +500,13 @@ class YieldFixupMutator : public StorageBoundaryMutator {
           new_return_vars[i] =
               std::make_shared<Var>(new_return_vars[i]->name_hint_, new_rv_type, new_return_vars[i]->span_);
           var_remap_[if_stmt->return_vars_[i].get()] = new_return_vars[i];
-          if (!fixup_if_stmts_) repaired_tile_aliases_.insert(new_return_vars[i].get());
           body_changed = true;
+        }
+        // A forwarding phi inherits the canonical arm's repaired storage even
+        // if its own descriptor already names that window.
+        if ((!fixup_if_stmts_ && !shares_target) ||
+            repaired_tile_aliases_.count((then_tile ? then_var : else_var).get())) {
+          repaired_tile_aliases_.insert(new_return_vars[i].get());
         }
       }
     }
@@ -553,14 +585,14 @@ class YieldFixupMutator : public StorageBoundaryMutator {
                         else_copies.end());
       std::vector<StmtPtr> moves;
       const auto order = OrderBranchCopies(&else_copies, targets_index, &moves);
-      if (gather_plan_ && targets.size() == 1 && else_copies.size() == 1 && moves.empty() &&
+      if (branch_plan_ && targets.size() == 1 && else_copies.size() == 1 && moves.empty() &&
           transfers.empty()) {
         // Only these terminal copies can be folded into a gather producer.
         // Keep their identity so the later proof ignores author-written moves.
         const auto& statements = new_else_body->stmts_->stmts_;
         if (!statements.empty() &&
             IsOp(transform_utils::GetCallFromStmt(statements.back()), "tile.mgather")) {
-          gather_plan_->branch_moves.insert(else_copies.front().move_stmt);
+          branch_plan_->branch_moves.insert(else_copies.front().move_stmt);
         }
       }
       new_else_body = InsertYieldCopies(new_else_body, else_copies, order, std::move(moves), transfers);
@@ -630,7 +662,7 @@ class YieldFixupMutator : public StorageBoundaryMutator {
 
   bool fixup_if_stmts_ = true;
   bool canonical_branch_storage_ = false;
-  DsaBranchGatherPlan* gather_plan_ = nullptr;
+  DsaBranchPlan* branch_plan_ = nullptr;
   std::set<const Var*> repaired_tile_aliases_;
   struct BranchView {
     CallPtr call;
@@ -896,12 +928,12 @@ class YieldFixupMutator : public StorageBoundaryMutator {
     return result;
   }
 
-  StmtPtr FixupProtectedGatherIf(const IfStmtPtr& branch, bool reuse_gather) {
+  StmtPtr FixupProtectedVecIf(const IfStmtPtr& branch, bool reuse_gather) {
     const auto& result_var = branch->return_vars_.front();
     const auto result_tile = GetTileTypeWithMemRef(result_var->GetType());
-    INTERNAL_CHECK_SPAN(branch->HasElse(), branch->span_) << "A protected gather join requires an else arm";
-    const auto gather_tile = GetTileTypeWithMemRef(branch->else_body_->yield_values_.front()->GetType());
-    auto target = GetDefinedMemRef(gather_tile);
+    INTERNAL_CHECK_SPAN(branch->HasElse(), branch->span_) << "A protected Vec join requires an else arm";
+    const auto else_tile = GetTileTypeWithMemRef(branch->else_body_->yield_values_.front()->GetType());
+    auto target = GetDefinedMemRef(else_tile);
     if (!reuse_gather) {
       const auto then_tile = GetTileTypeWithMemRef(branch->then_body_->yield_values_.front()->GetType());
       const auto size =
@@ -916,6 +948,7 @@ class YieldFixupMutator : public StorageBoundaryMutator {
     const auto replacement = std::make_shared<Var>(result_var->name_hint_, type, result_var->span_);
     result->return_vars_.front() = replacement;
     var_remap_[result_var.get()] = replacement;
+    repaired_tile_aliases_.insert(replacement.get());
     return FixupCanonicalIf(result);
   }
 
@@ -1646,7 +1679,7 @@ class YieldFixupMutator : public StorageBoundaryMutator {
 
       // Patch return_var to share yield value's MemRef (which should == initValue's after fixup)
       if (i >= new_return_vars.size()) continue;
-      auto yield_var = AsVarLike(body->yield_values_[i]);
+      auto yield_var = AsVarLike(VisitExpr(body->yield_values_[i]));
       if (!yield_var) continue;
       auto yield_tile = GetTileTypeWithMemRef(yield_var->GetType());
       if (!yield_tile) continue;
@@ -1663,6 +1696,9 @@ class YieldFixupMutator : public StorageBoundaryMutator {
         // Register old→new so downstream references (e.g., ReturnStmt) are updated
         var_remap_[loop->return_vars_[i].get()] = new_return_vars[i];
         changed = true;
+      }
+      if (repaired_tile_aliases_.count(init_var.get())) {
+        repaired_tile_aliases_.insert(new_return_vars[i].get());
       }
     }
 
@@ -1940,8 +1976,8 @@ StmtPtr NormalizeIdentityCopyBuffers(const StmtPtr& body) {
 }
 
 StmtPtr FixupYields(const StmtPtr& body, const std::vector<VarPtr>& parameters, bool fixup_if_stmts,
-                    bool canonical_branch_storage, DsaBranchGatherPlan* gather_plan) {
-  YieldFixupMutator fixup(fixup_if_stmts, canonical_branch_storage, gather_plan);
+                    bool canonical_branch_storage, DsaBranchPlan* branch_plan) {
+  YieldFixupMutator fixup(fixup_if_stmts, canonical_branch_storage, branch_plan);
   auto result = fixup.Run(body, parameters);
   return InsertAllocsIntoBody(result, fixup.TakePendingAllocs());
 }

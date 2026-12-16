@@ -170,8 +170,6 @@ AllocationFrontier BuildFrontier(const AllocationAccessSummary& summary, const O
 // prior access even when it cannot itself witness a vector/DMA handoff.
 void QualifyEndpoints(AllocationFrontier& frontier, const AccessAnalysis& analysis,
                       const AllocationPlan& plan, size_t index) {
-  const auto& summary = analysis.Summaries()[index];
-  frontier.capabilities = summary.capabilities;
   for (auto& access : frontier.initial_write) {
     access.proved_whole_load = analysis.IsProvedWholeLoad(access, plan.intervals[index].size);
   }
@@ -312,14 +310,15 @@ AccessFrontiers BuildFrontiers(const AllocationPlan& allocation_plan, const Acce
     }
     const bool qualify =
         result.augmented_order && allocation_plan.intervals[index].memory_space == MemorySpace::Vec;
-    INTERNAL_CHECK(!summary.capabilities.needs_augmented_order || qualify)
-        << "Missing order for proved Vec access";
+    INTERNAL_CHECK(!summary.capabilities.needs_augmented_order || result.augmented_order)
+        << "Missing order for proved lowered access";
     const auto& order = summary.capabilities.needs_augmented_order && result.augmented_order
                             ? *result.augmented_order
                             : analysis.Order();
     // CompletionOrdered is a sufficient proof, not a transitive relation.
     // A nonminimal predecessor can be the only direct proof for an alias.
     auto frontier = BuildFrontier(summary, order, work);
+    frontier.capabilities = summary.capabilities;
     if (qualify) QualifyEndpoints(frontier, analysis, allocation_plan, index);
     if (domain != VisitDomain::Unsupported && directional > 0 && assignments != 0) {
       const auto& accesses = analysis.DirectionalAccesses(index);

@@ -35,7 +35,7 @@ Iteration = Literal["forward", "later_visit", "next_iteration"]
 # Bump the schema for changes to event keys or group encoding, and the
 # semantics version for changes to what an activation and its count mean.
 _EVENT_SCHEMA_VERSION = 1
-_ANALYSIS_SEMANTICS_VERSION = 3
+_ANALYSIS_SEMANTICS_VERSION = 8
 
 
 @dataclass(frozen=True)
@@ -129,8 +129,7 @@ def collect_pricing_events(
     Set `pairs` to an explicit subset of production edges or leave it unset to
     require coverage of every edge. Check the pair limit before gathering
     operand details, then explain all requested pairs in a single batch.
-    Demoted hard separations and their conditional turnover costs are separate
-    parts of the placement decision.
+    Demoted pipeline separations are priced separately during fallback.
     """
     if type(pair_limit) is not int or pair_limit < 0:
         raise ValueError("pair_limit must be a nonnegative integer")

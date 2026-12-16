@@ -97,9 +97,8 @@ and a conservative half-open lifetime. The problem has:
   provably start at its allocation carrier's base; a shifted or unknown offset
   keeps that root live through the write. Every input view of the same root
   must satisfy this condition, not just one of them;
-- **soft weighted pairs** for lifetime-compatible physical reuse with a
-  recognized cross-resource WAR or WAW handoff
-- an optional relative address preference for staged MAT transfers
+- **soft unit-weight pairs** for lifetime-compatible physical reuse that the
+  built-in recognizer identifies as a cross-resource WAR or WAW handoff; and
 - a hard arena-capacity bound. Capacity and correctness are never traded for a
   lower reuse cost.
 
@@ -165,7 +164,7 @@ read of this form can price reuse with an exact whole-allocation MTE2 load in
 the same branch and loop context, in forward execution order. A reload of the
 store result or of a tensor with the same known GM base cannot supply this
 additional witness. The GM dependence can require ordering at any local
-placement. This proof contributes one unit per pair.
+placement. All previously recognized relations retain their unit cost.
 
 On the A2/A3 Tile path, unary `tile.col_expand` supplies only its second
 argument as payload. The first argument supplies the result shape and validity.
@@ -435,87 +434,13 @@ function-local, uses a fixed number of constructive restarts, and bounds the
 otherwise exponential fallback explicitly. The explicit legacy `PYPTO`
 planner retains its sequential allocation path.
 
-On A2/A3 Tile IR the structural rules identify operand sites and submit
-them to the shared execution and completion analysis before pricing. They
-skip zero-trip loops, impossible paths, proved completion and unresolved
-guarded handoffs. An unguarded handoff inside a loop assumes loop entry.
-The analysis reuses execution masks that show a reachable path. Across
-inner reductions, it caches a positive witness per lexical guard arm using
-the guard's enclosing loops and Boolean parameter assignments. The remaining
-execution-index budget can also test representable comparison literals and
-their neighbors against one integer `tensor.read` shared by that path,
-including lossless casts. For block-distributed guards, it can sample a
-possible full-width launch and consider only visits of the resulting block
-loop. These finite samples establish conditional reachability. Exclusion
-and fence completion use ordinary masks. Additional guarded Acc weights
-require those masks to show independent variation of the store guards.
-A fence can complete a transfer between the two sites, including across
-visits for a carried handoff. Unmodelled synchronization between forward
-sites blocks the new charge.
-
-- `flattened_store_backedge` follows a contiguous cast prefix through a slice and
-  reshape. It pairs the bytes read by the final store with each independent
-  opening load on the next visit. The scan stops at the first unproved DMA.
-  The input and destination must each identify one whole tensor parameter
-  and be disjoint at every caller.
-- `right_refill` pairs a MAD's last Right read with the next BF16 extraction
-  from the same MAT source when the fresh products share their Left operand.
-  `guarded_acc_store` raises an existing whole-root Acc handoff to weight two
-  only when the older FIX drain can remain outstanding at both MADs of an
-  accepted refill. The two store predicates must allow both stores together
-  and either alone on the same loop visit. Splitting an equivalent predicate
-  into separate branches preserves its price. A nested reduction must yield
-  its final MAD directly to the store. The weight is a heuristic. Device
-  stall counts are measured separately.
-- `pipelined_acc_handoff` prices adjacent fresh FP32 generations in a
-  balanced run of unsplit pushes and popped-operand reductions. It crosses
-  peeled regions only with a proved single visit. Each reduction must
-  initialize on its first visit and yield the final MAD. Every Left extract
-  in a popped reduction must consume that pop. The drain must cover the
-  accumulator with consecutive physical views. Nonadjacent generations can
-  still reuse space.
-
-The MAT recognizer uses the sequences collected during access analysis.
-It follows loads and transpose views to Left and Right extracts and the
-MAD chain, then pairs stages by pipeline identity, source and physical
-transfer volume. Loads under a guard must have a positive execution
-witness. Scalar index computations and unrelated MAT allocations
-do not determine eligibility. Volume alone proves no alias relation.
-Each group qualifies before contributing address evidence. When some
-fully discovered groups fail pricing, a qualifying group can contribute
-only if its MAT roots are distinct from those of every other group, its
-effective lifetime span is disjoint from theirs, and no separation or
-same-base-or-disjoint relation connects their roots. The span runs from the
-earliest root definition through the final root use. Global consumer slot
-labels limit a BF16 preference to one group.
-The adapter maps interval evidence to solver buffers without inspecting
-the kernel again for these preferences.
-
-The empirical A2/A3 policy targets two staged transfer groups in an
-unreserved 512 KiB MAT pool. It recognizes transposed INT8 weights totaling
-128 KiB per stage and BF16 operands of 64 and 128 KiB with measured consumer
-slot patterns. The solver tries one additional size-ordered greedy placement
-with the 256 KiB boundary and optional tail avoidance endpoints as candidates.
-It validates consumer slot sharing and MAT stage separation on each candidate
-solution, including after a retry in another pool. This preference can increase
-the MAT peak. The boundary makes no assumption about physical bank mapping.
-
-Among feasible solutions the solver minimizes ordinary reuse cost first,
-then maximizes corresponding bytes on opposite sides of the boundary, then
-minimizes overlap of an unpaired final activation with the repeated stages,
-then minimizes total and maximum peak. Wide BF16 counts both activations and
-weights. The placement report exposes `address_guard_satisfied`,
-`separated_bytes` and `address_overlaps` separately from pair contributions.
-The solver's validated offsets flow directly to MemRef writeback.
-
 Canonical greedy tries offset zero, reserved-range ends, and aligned tops of
 already placed hard or whole-buffer soft neighbors. For a given placed neighbor,
 each paired window defines an interval of candidate bases that incur its cost.
 The solver adds alignment-adjusted starts and ends of the union of those intervals
 for each preference. The boundary sweep and the final objective use the same
-half-open intersection rule. The ordinary orders break ties in incremental
-penalty by lowest address. The guided order applies address preferences
-before that tie-break. It evaluates
+half-open intersection rule. For each buffer the solver chooses the candidate
+with the lowest incremental penalty, then the lowest address. It evaluates
 several deterministic orders and retains a feasible penalty-blind first-fit
 placement as an incumbent. If weighted placement fails, it retries without soft costs using
 both the previous orders and the orders generated from geometry alone. It scores any
@@ -531,7 +456,7 @@ Pipeline intent uses a strict-then-soft policy:
    cross-stage pipeline separation hard.
 2. If the strict problem is proven not to fit, or if the exact fallback reaches
    its work budget, relax only pairs whose sole hard reason is pipeline intent,
-   add unit reuse penalties for them, and search again.
+   price the relaxed pairs, and search again.
 3. If the selected placement overlaps a relaxed pair, emit the
    `PH-DSA-001` performance diagnostic. All semantic and target-hazard
    separations remain hard. If the relaxed exact search proves no fit, report a
@@ -540,18 +465,109 @@ Pipeline intent uses a strict-then-soft policy:
 
 The optional placement diagnostic follows the same strict solve and any retry.
 It distinguishes pipeline pairs eligible for relaxation, pairs actually relaxed,
-and penalties activated by the chosen addresses. For example, a relaxed pair
-with weight two contributes zero when its ranges are disjoint. A windowed edge
+and penalties activated by the chosen addresses. A relaxed pair contributes
+its weight only when its ranges overlap. Its base weight is one. An
+independent, executable scratch handoff adds one more unit. A windowed edge
 contributes its weight once even if several paired windows overlap. The solver
 uses this same calculation for the objective. The diagnostic identifies buffers
 by allocation interval so that repeated variable names in unrolled code remain
 unambiguous.
 
-On A2/A3 Tile IR, a repeating sequence of guarded reduction stages adds one extra unit of cost when fallback relaxes the first input DMA and the last row-sum scratch on the same branch. The load's GM source must predate the loop, and its address and validity must be available without waiting for the preceding reduction. GM writes on the selected arm can reach the load through an alias, so the recognizer requires a read-only path for the extra unit. A separate unit-cost edge applies to a staged INT32 load and the narrower trailing BF16 cast/store when two consecutive output segments cover the loaded columns and share its row and valid height. Both costs apply to overlap of the allocation roots.
+#### Evidence required for production reuse penalties
 
-The A2/A3 Tile recognizer also prices a bounded sequential loop handoff across two feasible iterations. It follows a BF16 or FP32 dense store source through a matching `tile.set_validshape` and cast, and identifies the first full input load or independent literal fill on the next iteration. Each distinct-root pair can add one unit cost over the accessed byte windows. A load requires proof that its GM input and the preceding store destination are disjoint at every known call site. The pass traces fresh tensor allocations and forwarded arguments through the original program, sharing its lazy caller index across functions. An unresolved binding, a partial tile, or a software-pipelined loop does not qualify. Standalone tensor parameters alone provide no disjointness guarantee.
+Start with the physical read, the write that could reuse its bytes, and the
+execution order that lets the two overlap. State the storage, pipe, dependency
+and completion facts used to reach that decision. Dtype and layout checks
+must follow a hardware or lowering contract. Document work bounds and the
+fallback for unknown facts. Test a different geometry or operation schedule
+that preserves the hazard, plus a control that removes it. Catalogue timings
+motivate experiments. A measured address, transfer size, operand combination
+or statement count cannot by itself justify a production rule or weight.
 
-For DeepSeek V4.1 `vision_rmsnorm` at 256 × 1024, the caller allocates a fresh output intermediate. The outgoing BF16 store and the next iteration's input loads therefore access disjoint GM regions. On one Ascend 910B2 the previous and revised DSA-RP images averaged 8.234 and 7.116 µs of kernel time, respectively. Four balanced TaskQueue reservations, each with two registrations per image, 20 warmups and 100 measured invocations per registration, gave a paired change of −13.61% (95% interval −14.21% to −12.99%). Both same-image repeat intervals lay within ±1%. Outputs matched between images and passed the reference check on two seeds.
+On A2/A3 Tile IR, `matrix_operand_refill` uses the ordinary indexed sweep.
+A terminal matrix read of a Left or Right root and the first MTE1 write of
+another root in that pool can overlap. An L1 extraction may read only a
+subregion of its source while defining a whole destination. Qualify those
+operands separately. The forward proof requires a strict lifetime gap, whole
+unslotted operands, a common execution and no intervening completion. It
+does not depend on the other matrix operand or the next consumer. Generic
+FIX-to-MAD analysis still requires evidence of an initializing write.
+
+For `guarded_acc_store`, follow an accepted refill from its terminal MAD
+to the MAD consuming the incoming operand. For an existing whole-root Acc
+penalty, add one unit at most if a full FIX read can remain outstanding
+at both initializing MADs. One assignment must reach all three sites
+without an intervening completion. On the same loop visit the masks must
+prove all three possibilities — the store and both products together,
+the store alone, and both products without the store. Splitting an
+equivalent predicate across branches cannot earn this extra unit. Bound
+the operand uses and partner search by the directional access limit.
+Unknown execution, excess fan-out or a completion fence leaves the
+original penalty unchanged.
+
+For staged Acc, an unsplit FIFO export or the union of fully valid FIX
+source views must cover the old allocation. Every contributing read must
+still be able to overlap the first full initializing MAD of the next
+generation. A conditional initializer must hold on the first reduction visit.
+The recognizer orders roots by first payload and sorts drain ranges within
+each root. It prices each qualifying adjacent pair once, regardless of view
+order, consumer count or reduction length.
+
+MAT transfer placement is a separate, empirical A2/A3 preference. Index
+MTE2 loads by loop, pipeline, GM source and stage. Adjacent stages with
+unique definitions and equal physical extents qualify when their lifetimes
+overlap and the later load can overlap the earlier MTE1 read. Single visits,
+ambiguous stages and unproved execution receive no preference. The stream
+index takes `O(A log A)` time for A recorded stage memberships.
+
+The solver first minimizes reuse cost. Among equal-cost placements it
+maximizes `separated_bytes`, minimizes `address_overlaps`, then minimizes
+the sum of pool peaks and finally the largest peak. A pair earns credit
+only when the last MTE1 destination of the earlier stage and the first
+destination of the next stage occupy disjoint ranges in their L0 pool.
+This check is local to the pair. For each qualifying pair, count corresponding
+byte positions on opposite sides of the MAT midpoint. On a 512 KiB pool
+the midpoint is 256 KiB. This calibration makes no claim about physical
+banks. It may raise the peak inside the existing capacity. One additional
+guided order considers the midpoint, leaving all ordinary candidates and
+hard constraints intact. `address_preference` reports the boundary and
+interval pairs separately from reuse penalties. The `consumer_guards`
+entry for each pair names its L0 destinations. When the first MAT load
+after the staged reads continues a stream outside the loop, `avoid_overlap`
+records which MTE1 reads can still be outstanding at that refill. Each
+overlapping pair contributes one to `address_overlaps`.
+
+`dynamic_store` pairs a terminal MTE3 read with a first MTE2 write or
+independent literal fill across adjacent sequential visits. Each store has
+its own allocation-relative window. A reshape must preserve a proved
+contiguous region, including the original row pitch. Unknown effects,
+unresolved bounds, partial incoming tiles and software-pipelined bodies
+do not qualify. A load requires disjoint GM bindings at every known caller
+for all prior stores. An unresolved earlier input DMA blocks later loads.
+A fence inside the body blocks this proof. A fence outside the loop cannot
+retire the store between visits.
+
+For staged Vec loops a separate query uses pipeline membership to pair
+the last MTE3 drain with the first MTE2 prefetch in that stage across
+visits. This charges whole roots without prescribing segment counts,
+sizes or order. The query checks execution, fences, source invariance and
+scalar issue dependencies. Distinct GM parameters permit a potential
+overlap score even when the caller can alias them. This score cannot
+justify moving an instruction.
+
+The loop query examines up to 128 statements per body, bounding the product
+of possible stores and writers. It checks the first two visits, using block
+zero and a possible positive unit stride for a scalar step when needed.
+After establishing these visits, it can sample a zero integer address
+origin consistently across both visits. Check the enclosing branch once
+per straight-line body using the same worker, stride and origin. A
+different assignment that reaches the branch cannot justify the
+backedge. A subblock-zero sample is
+positive evidence only. A return at the very end of a terminal arm
+cannot skip another statement. A return inside a loop or before
+subsequent statements still blocks this proof.
+This conditional witness can only add a soft cost. It never establishes
+a trip count, a hard separation or a completion guarantee.
 
 `python -m pypto.tools.dsa_catalogue` inspects serialized pre-allocation IR for store/vector, vector/input, store/load, rotary staging, dynamic store, reduction scratch, semantic alias and same-root reuse patterns. Its `production_edges` use the same caller information as placement. Pair explanations identify `dynamic_store` edges and report function-wide acceptance and rejection counts on request.
 
@@ -576,13 +592,12 @@ to PTOAS. It leaves the input IR unchanged.
   candidate pairs, endpoint tests and bounded-analysis fallbacks. The control
   index reports guard expression nodes (`guard_nodes`), statement/visit/assignment
   combinations (`execution_scenarios`) and fence range extensions (`fence_probes`).
-  The guard and scenario counts include the cached structural witnesses.
   The `directional_*` counters report cached terminal states and their
   local access probes, visit-pair and fence queries, intervening access
   probes. The `directional_budget_fallbacks` counter counts roots declined
   by either reservation. Pair counts include the indexed sweep's unique
-  pairs plus structural offers. Multiple offers for one pair count as
-  separate work. The effective penalty list determines the reuse cost.
+  pairs plus supplemental handoff candidates. Only the effective penalty
+  list determines the objective.
 
 A skipped function, an empty allocation, and a failed capacity precheck have
 no solver attempt. An unsuccessful solve retains its actual status. In each
@@ -647,12 +662,11 @@ uses the duration units and carries no device performance estimate. The
 timing report lists active carried events as unscored. Their frequency scores
 still use the supplied counts.
 
-The strict events and the effective production objective cover different
-relations. The captured `hc_head_rms` case has six strict event groups and
-none overlap at the selected offsets. Its effective reuse cost is 20 from
-demoted pipeline-stage separations. Inspect `placement["relaxations"]` and
-`placement["pipeline_turnovers"]` for those relations. Offline evaluation does
-not apply changes to production recognition, placement or writeback.
+Offline evaluation covers the strict events. The placement objective also
+includes demoted pipeline-stage separations, listed in `placement["relaxations"]`.
+The field `pipeline_turnovers` records the operand sites and stages of
+qualifying scratch handoffs. Their extra cost applies only on relaxation.
+Offline evaluation leaves production recognition, placement and writeback unchanged.
 
 > **Toolchain requirement:** `DSA_RP` relies on ptoas InsertSync recognizing
 > physical range overlap across distinct allocation roots. Use a modern ptoas
@@ -742,9 +756,8 @@ Pass AllocateMemoryAddr();
   and view or byte-range proofs in `reuse_footprint.cpp`.
 - Whole-root capabilities separate general reuse from exact forward transfers.
   A descriptor can affect the ordering graph without reading payload bytes.
-  The dynamic-store and staged-store matchers use the same allocation index,
-  single-slot Vec storage check and same-region cast and validity definitions.
-  The dynamic rule additionally evaluates concrete extents on its two visits.
+  Store handoffs share the allocation index, execution analysis, caller
+  provenance and physical byte-window proofs.
 - `testing.explain_dsa_reuse_penalties_batch` collects requested roots and runs
   recognition once per batch. Results preserve request order and pair-local
   operand indices. All entries share the function's production edge list.
@@ -772,13 +785,11 @@ Pass AllocateMemoryAddr();
   The control index caches definite and possible execution masks per statement
   for up to four Boolean parameters and eight loop visits. It summarizes
   intervals of at most 32 all-pipe fences. The index admits at most 65,536
-  scenarios and 524,288 guard nodes per function. The index first reserves
-  work for fences and frontier accesses. If this phase exhausts the budget,
-  missing masks cannot rule out whole-root handoffs and the pass skips
-  directional byte pricing. Structural operations use the remaining budget.
-  Exhaustion there keeps the frontier proofs, and structural pricing skips
-  guarded sites with missing masks. The allocator enforces all hard
-  constraints in either case.
+  scenarios and 524,288 guard nodes per function. Supplemental guard
+  witnesses use the remaining budget after frontier queries. A bounded
+  integer tensor read, integer parameter or block index can provide a positive example for
+  a common guard, never a proof of exclusion or completion. On exhaustion
+  the pass retains hard constraints and declines unproved opportunities.
   A root without a lifetime-compatible partner in its pool needs no
   frontier. For each remaining root the pass reserves work in interval
   order, using the larger eligible whole-root or directional access count
@@ -796,7 +807,7 @@ Pass AllocateMemoryAddr();
   work to 524,288 and 8,388,608 units per function, respectively. A failed
   reservation discards the root's directional proof in full.
 - `EnumerateCandidates` sends indexed and exhaustive candidates through
-  `FindPairHandoff`. Pair rules, accumulator FIX handoffs, split stores and
+  `FindPairHandoff`. Pair rules, accumulator FIX handoffs and
   dynamic loop stores submit unpriced evidence in that order. `ReusePenaltyPolicy` excludes
   separated pairs and overlapping lifetimes and charges the first eligible
   witness once per unordered pair. Reversing a pair swaps both sides of
@@ -808,25 +819,13 @@ Pass AllocateMemoryAddr();
   charges their union once. A whole-root directional witness subsumes all
   windows for placement. The offline catalogue keeps the other directional
   sites because they can be active on different paths.
-- The A2/A3 Tile recognizer uses its counted loop index for split stores and
-  conditional pipeline turnover. For guarded reduction scratch it matches
-  consecutive stages in one pipeline group under the same loop-invariant
-  guard. A counted successor can execute the same guard side, with the final
-  stage's last scratch use followed by the first stage's initial load. The
-  proof requires a stable guard across visits and excludes a fence in the
-  loop or another payload at either boundary. The incoming load must be
-  able to issue independently, including its offsets, shape and valid
-  extents. The recognizer admits this extra scratch witness when the
-  selected arm and shared loop body have no possible GM writes. A load
-  using a carried address or GM state retains the ordinary stage preference.
-- The adapter associates the resulting evidence with pipeline-only
-  separations whose effective lifetimes permit reuse. The placement report
-  lists them in `pipeline_turnovers`, including the loop, guard value, stage
-  pair and operand coordinates in execution order. Strict placement retains
-  those separations. If strict placement fails, `PricePipelineRelaxation`
-  adds one unit per demoted stage relation and one additional unit for a
-  matching guarded scratch handoff. Existing strict penalties retain their
-  weights and byte windows.
+- The adapter retains all pipeline separations in the strict attempt.
+  During fallback, `PricePipelineRelaxation` adds one unit for each
+  eligible demoted stage relation. A distinct carried read of private
+  vector scratch by the last stage adds one unit when a first-stage
+  prefetch can issue under the same invariant predicate. The stage
+  relation alone cannot earn that unit. The policy preserves all strict
+  penalties and paired byte windows.
 - `dsa_adapter::BuildProblem` derives the narrow in-memory DSA-RP model
 - `dsa::CanonicalGreedySolver` searches capacity-fitting placements and
   `dsa::ValidateSolution` independently checks the result

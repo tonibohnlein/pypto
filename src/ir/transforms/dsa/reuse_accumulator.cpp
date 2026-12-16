@@ -14,7 +14,9 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <optional>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -35,6 +37,7 @@
 #include "src/ir/transforms/dsa/reuse_access_contracts.h"
 #include "src/ir/transforms/dsa/reuse_directional.h"
 #include "src/ir/transforms/dsa/reuse_execution_paths.h"
+#include "src/ir/transforms/dsa/reuse_footprint.h"
 #include "src/ir/transforms/dsa/reuse_handoff.h"
 #include "src/ir/transforms/dsa/reuse_issue_dependency.h"
 #include "src/ir/transforms/dsa/reuse_penalty_policy.h"
@@ -250,6 +253,133 @@ bool HasPipelineIssue(const AccumulatorAccess& access, const AccessAnalysis& ana
          std::any_of(access.endpoint.loop_stack.begin(), access.endpoint.loop_stack.end(),
                      [&](size_t id) { return analysis.Loops().at(id).has_pipeline_membership; });
 }
+// A conditional MAD is a fresh generation only if its first visit
+// overwrites the accumulator. Unknown induction values cannot prove this.
+bool InitializesStage(const AccumulatorAccess& mad, const AccessAnalysis& analysis) {
+  if (mad.mode == AccumulatorMode::Initialize) return true;
+  if (mad.mode != AccumulatorMode::Conditional || mad.call->args_.size() < 4 ||
+      mad.endpoint.loop_stack.empty())
+    return false;
+  const auto& loop = analysis.Loops().at(mad.endpoint.loop_stack.back());
+  if (!loop.statement || loop.statement->kind_ != ForKind::Sequential || !loop.trip_count.value_or(0))
+    return false;
+  // The initializer must actually run at the first induction value.
+  // An inner predicate can skip that visit even when a later one executes.
+  if (!mad.endpoint.branch_path.empty() &&
+      mad.endpoint.branch_path.back().loop_depth == mad.endpoint.loop_stack.size())
+    return false;
+  ExecutionChoice first;
+  first.induction = loop.statement->loop_var_.get();
+  first.index = ConstantValue(loop.statement->start_);
+  first.allow_checked_addition = true;
+  size_t budget = kGuardExpressionLimit;
+  return first.index && EvaluateGuard(mad.call->args_[3], first, analysis, budget) == true;
+}
+
+// Join accepted L0 refills to accumulator generations by the actual
+// consuming MAD. Unrelated instructions and either operand side are fine.
+void PriceExposedDrains(const AllocationPlan& plan, const AccessAnalysis& analysis,
+                        ReusePenaltyPolicy& policy) {
+  if (policy.OperandRefills().empty()) return;
+  const auto& roots = analysis.AccumulatorRoots();
+  std::map<size_t, size_t> by_node;
+  for (const auto& [id, root] : roots) {
+    if (root.first_mad && InitializesStage(*root.first_mad, analysis) &&
+        root.first_mad->bytes.Contains({0, plan.intervals[id].size}))
+      by_node.emplace(root.first_mad->endpoint.node, id);
+  }
+  // An initializing MAD can consume a refill and also supply the last
+  // read before another refill. Keep both directions, regardless of sweep order.
+  std::map<size_t, std::set<std::pair<size_t, size_t>>> chains;
+  for (const auto& [old, incoming] : policy.OperandRefills()) {
+    const auto first = by_node.find(old.statement);
+    if (first == by_node.end()) continue;
+    const auto& uses = analysis.Summaries()[incoming].accesses;
+    if (uses.size() > kDirectionalAccessLimit) continue;
+    for (const auto& use : uses) {
+      if (use.access_kind != AccessKind::Read || !use.whole_matrix_operand) continue;
+      const auto second = by_node.find(use.node);
+      if (second != by_node.end() && first != second && use.global_order > old.expression) {
+        const auto pair = std::make_pair(first->second, second->second);
+        chains[pair.first].insert(pair);
+        chains[pair.second].insert(pair);
+      }
+      break;
+    }
+  }
+  policy.PriceGuardedStores([&](size_t a, size_t b) {
+    const auto order = LifetimeOrder(plan, {a, b});
+    const auto prior = roots.find(order.first);
+    const auto chain = chains.find(order.second);
+    if (prior == roots.end() || chain == chains.end() || !prior->second.terminal_fix) return false;
+    const auto& drain = *prior->second.terminal_fix;
+    if (!drain.bytes.Contains({0, plan.intervals[order.first].size}) ||
+        chain->second.size() > kDirectionalAccessLimit)
+      return false;
+    for (const auto& [left, right] : chain->second) {
+      const auto& first = roots.at(left).first_mad->endpoint;
+      const auto& second = roots.at(right).first_mad->endpoint;
+      if (CanOverlapGuardedPair(analysis, drain.endpoint, first, second)) return true;
+    }
+    return false;
+  });
+}
+
+// Require actual coverage of the old root. View count, order and sizes
+// are immaterial. Disjoint paths cannot be combined into a full drain.
+bool CoversRoot(const AccumulatorAccesses& root, uint64_t size, const AccessAnalysis& analysis,
+                const Site& write) {
+  if (root.drains.empty()) return false;
+  const auto* last = analysis.OperationAt(root.drains.back().first);
+  if (!last) return false;
+  std::vector<ByteSpan> spans;
+  for (const auto& [site, span] : root.drains) {
+    const auto* op = analysis.OperationAt(site);
+    if (!op || op->branch_path != last->branch_path || op->loop_stack != last->loop_stack) return false;
+    if (!CanIssueHandoff(analysis, site, write)) return false;
+    spans.push_back(span);
+  }
+  std::sort(spans.begin(), spans.end(), [](ByteSpan a, ByteSpan b) { return a.begin < b.begin; });
+  uint64_t end = 0;
+  for (const auto span : spans) {
+    if (span.begin > end) return false;
+    end = std::max(end, span.end);
+  }
+  return end == size;
+}
+
+// A staged drain may still be reading Acc when the next generation
+// starts. Sweep adjacent generations only, with no pipeline reconstruction.
+void RecognizeStagedDrains(const AllocationPlan& plan, const AccessAnalysis& analysis,
+                           ReusePenaltyPolicy& policy, ReuseRecognitionWork* work) {
+  const auto& roots = analysis.AccumulatorRoots();
+  std::vector<size_t> ordered;
+  for (const auto& [id, root] : roots) {
+    if (root.first_payload) ordered.push_back(id);
+  }
+  std::sort(ordered.begin(), ordered.end(), [&](size_t a, size_t b) {
+    return roots.at(a).first_payload->expression < roots.at(b).first_payload->expression;
+  });
+  for (size_t i = 1; i < ordered.size(); ++i) {
+    const auto a = ordered[i - 1], b = ordered[i];
+    const auto& prior = roots.at(a);
+    const auto& mad = roots.at(b).first_mad;
+    if (!mad || !mad->call->HasAttr(kPipelineMembershipAttr) || !HasStrictForwardGap(plan, a, b) ||
+        !policy.Eligible({a, b}) || IsExternalRoot(plan, a, analysis) || IsExternalRoot(plan, b, analysis))
+      continue;
+    if (work) {
+      ++work->candidate_pairs;
+      ++work->endpoint_tests;
+    }
+    if (!mad->bytes.Contains({0, plan.intervals[b].size}) || !InitializesStage(*mad, analysis) ||
+        !CoversRoot(prior, plan.intervals[a].size, analysis, mad->endpoint.GetSite()))
+      continue;
+    const auto& read = prior.drains.back().first;
+    const auto write = mad->endpoint.GetSite();
+    const HandoffEvent event{read, write, a, IterationRelation::Forward, std::nullopt, std::nullopt};
+    policy.Submit({a, b}, {ReusePenaltyOrigin::AccumulatorFix, {event}});
+  }
+}
 }  // namespace
 
 std::optional<dsa::PairedReuseWindow> AccumulatorHandoff::Window() const {
@@ -323,10 +453,13 @@ std::optional<AccumulatorHandoff> AnalyzeAccumulatorHandoff(
 void RecognizeAccumulatorHandoffs(const FunctionPtr& callee, const AllocationPlan& plan,
                                   const AccessAnalysis& analysis, CallerGmDisjointness& caller_storage,
                                   ReusePenaltyPolicy& policy, ReuseRecognitionWork* work) {
-  if (analysis.AccumulatorRoots().empty() || analysis.HasEarlyExit() || analysis.HasUnmodelledSync() ||
+  if (analysis.AccumulatorRoots().empty() || analysis.HasEarlyExit() ||
       analysis.ExceedsDirectionalControlDepth()) {
     return;
   }
+  PriceExposedDrains(plan, analysis, policy);
+  RecognizeStagedDrains(plan, analysis, policy, work);
+  if (analysis.HasUnmodelledSync()) return;
   constexpr size_t kPairLimit = 128;
   std::vector<size_t> stores;
   std::vector<size_t> mads;

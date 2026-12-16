@@ -9,7 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
-#include "reuse_handoff.h"
+#include "src/ir/transforms/dsa/reuse_handoff.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -18,14 +18,14 @@
 
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
 #include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
-#include "reuse_access_analysis.h"
-#include "reuse_access_contracts.h"
-#include "reuse_control_flow.h"
-#include "reuse_directional.h"
-#include "reuse_execution_order.h"
-#include "reuse_execution_paths.h"
-#include "reuse_frontier.h"
-#include "reuse_witness.h"
+#include "src/ir/transforms/dsa/reuse_access_analysis.h"
+#include "src/ir/transforms/dsa/reuse_access_contracts.h"
+#include "src/ir/transforms/dsa/reuse_control_flow.h"
+#include "src/ir/transforms/dsa/reuse_directional.h"
+#include "src/ir/transforms/dsa/reuse_execution_order.h"
+#include "src/ir/transforms/dsa/reuse_execution_paths.h"
+#include "src/ir/transforms/dsa/reuse_frontier.h"
+#include "src/ir/transforms/dsa/reuse_witness.h"
 
 namespace pypto::ir::dsa_adapter::reuse_access {
 
@@ -152,8 +152,18 @@ std::optional<PairHandoff> WholeHandoff(const AccessAnalysis& analysis, size_t t
       std::optional<size_t> crossed;
       if (HandoffBlocker(analysis, prior, terminal, initial, loop_carried, &crossed)) continue;
       auto origin = ReusePenaltyOrigin::Legacy;
+      // A matrix read of a Left or Right allocation can still be in
+      // flight when MTE1 refills those bytes. The frontier supplies the
+      // actual last reader and first writer independently of intervening
+      // statements, their source buffers, sizes or the eventual consumer.
       if (exact_only) {
-        if (!ExplicitStoreRuleBlocker(analysis, terminal, initial, loop_carried)) {
+        if (terminal.whole_matrix_operand && initial.whole_matrix_operand && strict_gap &&
+            terminal.route.resource == AccessResource::MatrixCompute &&
+            initial.route.resource == AccessResource::L1ToL0 && terminal.access_kind == AccessKind::Read &&
+            initial.access_kind == AccessKind::Write &&
+            CanIssueHandoff(analysis, terminal.GetSite(), initial.GetSite())) {
+          origin = ReusePenaltyOrigin::MatrixOperandRefill;
+        } else if (!ExplicitStoreRuleBlocker(analysis, terminal, initial, loop_carried)) {
           origin = ReusePenaltyOrigin::ExplicitNdStore;
         } else if (strict_gap && !OperandRoleRuleBlocker(prior, next, terminal, initial)) {
           origin = ReusePenaltyOrigin::OperandRoles;

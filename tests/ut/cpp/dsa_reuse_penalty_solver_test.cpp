@@ -69,7 +69,7 @@ void TestAddressPreference() {
   preference.opposite_sides = {{9, 4}};
   const auto split = dsa::CanonicalGreedySolver().Solve(problem);
   Require(split.objective.separated_bytes == 64 && split.objective.total_peak == 192 &&
-              split.objective.reuse_cost == 0 && split.objective.address_guard_satisfied,
+              split.objective.reuse_cost == 0,
           "disjoint roots should be rankable without changing reuse cost");
   Require(split.statistics.orders_evaluated == compact.statistics.orders_evaluated + 1,
           "a single guided order must supplement ordinary greedy");
@@ -80,28 +80,35 @@ void TestAddressPreference() {
   Require(dsa::EvaluateObjective(problem, straddle).separated_bytes == 32,
           "only the suffix is in the other partition");
 
-  // Scoring a partial diagnostic must not assume a missing guard is satisfied.
-  problem.buffers.push_back({12, 32, 32, 0, {4, 5}});
-  preference.required_disjoint = {{9, 12}};
-  const auto incomplete = dsa::EvaluateObjective(problem, solution);
-  Require(!incomplete.address_guard_satisfied && incomplete.separated_bytes == 0,
-          "an absent stage cannot establish disjointness");
-  dsa::DsaSolution relaxed = solution;
-  relaxed.offsets[12] = OffsetOf(solution, 9);
-  const auto overlap = dsa::EvaluateObjective(problem, relaxed);
-  Require(!overlap.address_guard_satisfied && overlap.separated_bytes == 0,
-          "overlap after a pipeline relaxation must suppress address credit");
-  preference.required_disjoint.clear();
-  problem.buffers.pop_back();
+  dsa::DsaSolution partial;
+  partial.offsets = {{9, 0}};
+  Require(dsa::EvaluateObjective(problem, partial).separated_bytes == 0, "an absent partner gives no credit");
+  // Consumer ranges belong to their own pool. Partial aliasing after a
+  // stage relaxation removes credit for only the affected transfer.
+  auto guarded = problem;
+  guarded.pools.push_back({1, 128, {}});
+  guarded.buffers.push_back({20, 64, 32, 1, {0, 1}});
+  guarded.buffers.push_back({21, 64, 32, 1, {1, 2}});
+  guarded.buffers.push_back({22, 32, 32, 0, {5, 6}});
+  auto& terms = *guarded.address_preference;
+  terms.opposite_sides.front().consumers = dsa::Separation{20, 21};
+  terms.avoid_overlap.push_back({9, 22});
+  auto allocation = solution;
+  Require(dsa::EvaluateObjective(guarded, allocation).separated_bytes == 0,
+          "a missing consumer cannot show independent storage");
+  allocation.offsets[20] = 0;
+  allocation.offsets[21] = 32;
+  allocation.offsets[22] = OffsetOf(solution, 9);
+  const auto reused = dsa::EvaluateObjective(guarded, allocation);
+  Require(!reused.separated_bytes && reused.address_overlaps == 1, "overlap must be counted by byte range");
+  allocation.offsets[21] = 64;
+  allocation.offsets[22] = OffsetOf(solution, 9) + 64;
+  const auto independent = dsa::EvaluateObjective(guarded, allocation);
+  Require(independent.separated_bytes == 64 && independent.address_overlaps == 0,
+          "adjacent consumers must preserve credit");
+  terms.opposite_sides.front().consumers = dsa::Separation{20, 42};
+  Require(!dsa::ValidateProblem(guarded).empty(), "a consumer must reference an existing buffer");
 
-  // Both roots are live. Requiring a shared consumer slot disables the
-  // preference, but must never render the original problem infeasible.
-  preference.slots = {{9, 0}, {4, 0}};
-  const auto guarded = dsa::CanonicalGreedySolver().Solve(problem);
-  Require(!guarded.objective.address_guard_satisfied && guarded.objective.total_peak == 128 &&
-              guarded.objective.separated_bytes == 0,
-          "an inapplicable preference must leave packing alone");
-  preference.slots.clear();
   problem.pools.front().reserved_ranges = {{128, 256}};
   const auto reserved = dsa::CanonicalGreedySolver().Solve(problem);
   Require(reserved.status == dsa::SolveStatus::kFeasible && reserved.objective.separated_bytes == 0,
@@ -111,9 +118,6 @@ void TestAddressPreference() {
   preference.boundary = 128;
   problem.buffers[1].size = 32;
   Require(!dsa::ValidateProblem(problem).empty(), "corresponding byte ranges require equal extents");
-  problem.buffers[1].size = 64;
-  preference.slots = {{42, 0}};
-  Require(!dsa::ValidateProblem(problem).empty(), "slot guard must refer to a real buffer");
 }
 
 void TestExactFallbackRecoversGreedyMiss() {

@@ -613,7 +613,7 @@ std::vector<std::pair<const MemRef*, MemRefPtr>> PlanWithDsaRP(
   if (active_backend) {
     recognition = dsa_adapter::RecognizeWithCaller(func, allocation_plan, *active_backend,
                                                    dsa_adapter::ReuseEnumeration::IndexedSweep, caller,
-                                                   decision ? &decision->recognition_work : nullptr, true);
+                                                   decision ? &decision->recognition_work : nullptr);
   }
   const dsa_adapter::PreparedProblem prepared =
       dsa_adapter::BuildProblem(func, allocation_plan, policy, reserve_resolution.reserved_end_by_space,

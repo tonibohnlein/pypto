@@ -776,7 +776,7 @@ def main(inp: pl.Tensor[[16,512],pl.FP32], flag: pl.Scalar[pl.BOOL],
     _assert_pipeline_scratch_weights(placement, then_bonus=False, else_bonus=False)
 
 
-@pytest.mark.parametrize("mode", ["independent", "scalar_then", "scalar_else"])
+@pytest.mark.parametrize("mode", ["independent", "scalar_then", "scalar_else", "dead_then", "live_read"])
 def test_pipeline_scratch_bonus_requires_independent_issue(mode: str):
     def branch(side: str) -> str:
         row = "row" if mode == f"scalar_{side}" else "k"
@@ -789,11 +789,17 @@ def test_pipeline_scratch_bonus_requires_independent_issue(mode: str):
             next_row = pl.cast(value + extra > 0.0,pl.INDEX) * 16
             result = pl.yield_(next_row)"""
 
+    predicate = "flag"
+    setup = ""
+    if mode in ("dead_then", "live_read"):
+        test = "(bit > 3) and (bit == 2)" if mode == "dead_then" else "bit > 3"
+        setup = f"    bit = pl.tensor.read(mask,[0])\n    ok = {test}\n"
+        predicate = "ok"
     function = pl.parse(f"""@pl.function(type=pl.FunctionType.AIV)
 def main(inp: pl.Tensor[[32,512],pl.FP32], flag: pl.Scalar[pl.BOOL],
-         out: pl.Out[pl.Tensor[[32,32],pl.FP32]]):
-    for k,(row,) in pl.pipeline(16,stage=4,init_values=(pl.const(0,pl.INDEX),)):
-        if flag:
+         mask: pl.Tensor[[1],pl.INT32], out: pl.Out[pl.Tensor[[32,32],pl.FP32]]):
+{setup}    for k,(row,) in pl.pipeline(16,stage=4,init_values=(pl.const(0,pl.INDEX),)):
+        if {predicate}:
 {branch("then")}
         else:
 {branch("else")}
@@ -806,7 +812,7 @@ def main(inp: pl.Tensor[[32,512],pl.FP32], flag: pl.Scalar[pl.BOOL],
         program, lowered = _before_allocation(function)
         placement = testing.get_dsa_allocation_decision(lowered, program)["placement"]
     _assert_pipeline_scratch_weights(
-        placement, then_bonus=mode != "scalar_then", else_bonus=mode != "scalar_else"
+        placement, then_bonus=mode not in ("scalar_then", "dead_then"), else_bonus=mode != "scalar_else"
     )
 
 
@@ -992,7 +998,7 @@ def main(out: pl.Out[pl.Tensor[[630,8],pl.FP32]], p: pl.Scalar[pl.BOOL],
     }
 
 
-@pytest.mark.parametrize("stores", [64, 508, 509, 520])
+@pytest.mark.parametrize("stores", [64, 507, 508, 509, 520])
 def test_supplemental_execution_budget_preserves_directional_windows(stores: int):
     body = []
     for root in range(3):
@@ -1035,13 +1041,15 @@ def main(out: pl.Out[pl.Tensor[[640,8],pl.FP32]], p: pl.Scalar[pl.BOOL],
     assert objective["peak_by_pool"] == {"Vec": 96}
 
     work = placement["recognition_work"]
-    # The first two roots use four masks. Each extra store uses 8 visits
-    # times 16 assignments. Only supplemental work exhausts the index.
-    assert work["execution_scenarios"] == work["guard_nodes"] == min((4 + stores) * 128, 65_536)
+    # Four masks cover the first two roots. The remaining literal fill is
+    # also a possible first writer, so it and its stores use one each.
+    # Each mask has 8 visits times 16 assignments.
+    masks = 4 + 1 + stores
+    assert work["execution_scenarios"] == work["guard_nodes"] == min(masks * 128, 65_536)
     assert work["directional_terminal_states"] == 128
     # Root 2 always exceeds the directional access limit. The supplemental
     # index reports one more fallback only after the remaining budget is full.
-    assert work["bounded_analysis_fallbacks"] == 1 + (stores > 508)
+    assert work["bounded_analysis_fallbacks"] == 1 + (masks * 128 > 65_536)
 
 
 def _refill_chain(guard: str, second: str | None, *, fence: str = "none"):
@@ -1050,6 +1058,8 @@ def _refill_chain(guard: str, second: str | None, *, fence: str = "none"):
         "w: pl.Tensor[[16,48],pl.BF16], mask: pl.Tensor[[1],pl.INT32], "
         "out: pl.InOut[pl.Tensor[[16,48],pl.FP32]]"
     )
+    if fence in ("joint", "disjoint"):
+        args = "g: pl.Scalar[pl.BOOL], " + args
     body = """a = pl.load(x,[0,0],[16,16],target_memory=pl.Mem.Mat)
 l = pl.tile.move(a,target_memory=pl.Mem.Left)
 w0 = pl.load(w,[0,0],[16,48],target_memory=pl.Mem.Mat)
@@ -1061,6 +1071,12 @@ bit = pl.tensor.read(mask,[0])
         body += barrier
     body += f"for k in pl.range(2):\n    if {guard}:\n"
     for i in range(0 if guard == "p" else 1, 3):
+        if fence in ("joint", "disjoint"):
+            if i == 1:
+                last = "g" if fence == "joint" else "(not g)"
+                body += f"    if p and q and {last}:\n" + indent(barrier, "        ")
+            if i == 2:
+                body += "    if g:\n"
         if i == 1 and second:
             body += f"    if {second}:\n"
         if i == 2 and fence == "between":
@@ -1089,7 +1105,7 @@ bit = pl.tensor.read(mask,[0])
 def test_refill_requires_executable_unordered_sites(ascend_backend, guard, fence, reachable):
     proof, offsets, peak = _refill_chain(guard, None, fence=fence)
     live = reachable and fence != "between"
-    assert (proof["edge_origin"] == "right_refill") == live
+    assert (proof["edge_origin"] == "matrix_operand_refill") == live
     assert (offsets, peak["Right"]) == (((0, 512), 1024) if live else ((0, 0), 512))
 
 
@@ -1108,11 +1124,61 @@ def test_refill_requires_one_representable_integer_value(ascend_backend, guard):
 
 
 @pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend910], indirect=True)
-@pytest.mark.parametrize("second", [None, "p", "p and p", "p and q", "q and (bit > 0)"])
+@pytest.mark.parametrize("fence,expected", [("joint", 1), ("disjoint", 2)])
+def test_guarded_acc_price_needs_one_unfenced_joint_visit(ascend_backend, fence, expected):
+    proof, _, _ = _refill_chain("p", "q", fence=fence)
+    assert proof["edge_origin"] == "matrix_operand_refill"
+    costs = [e["cost"] for e in proof["production_edges"] if e["first_name"].startswith("c0")]
+    assert costs == [expected, expected]
+
+
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend910], indirect=True)
+@pytest.mark.parametrize("second", [None, "p", "p and p", "p and q", "q or p", "q and (bit > 0)", "q"])
 def test_guarded_acc_price_uses_execution_domain(ascend_backend, second):
     proof, _, _ = _refill_chain("p", second)
     costs = [e["cost"] for e in proof["production_edges"] if e["first_name"].startswith("c0")]
-    assert costs == [1, 1]
+    # An independent Boolean admits the three required cases on one
+    # visit. The tensor-read conjunction lacks a complete mask proof.
+    assert costs == ([2, 2] if second == "q" else [1, 1])
+
+
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend910], indirect=True)
+@pytest.mark.parametrize("dtype", ["FP16", "BF16"])
+@pytest.mark.parametrize("side", ["Left", "Right"])
+@pytest.mark.parametrize("barrier", [False, True])
+def test_matrix_operand_refill_uses_actual_sites(ascend_backend, dtype, side, barrier):
+    # Both operands change, with different roots and different sizes.
+    # An intervening transfer separates an extract from its consumer.
+    fence = "pl.system.barrier(pipe=pl.PipeType.ALL)" if barrier else ""
+    proof, offsets, _ = _analyze(
+        f"x: pl.Tensor[[48,16],pl.{dtype}], w: pl.Tensor[[16,48],pl.{dtype}], "
+        "out: pl.InOut[pl.Tensor[[48,48],pl.FP32]]",
+        f"""a = pl.load(x,[0,0],[16,16],target_memory=pl.Mem.Mat)
+b = pl.load(w,[0,0],[16,16],target_memory=pl.Mem.Mat)
+c = pl.load(x,[16,0],[32,16],target_memory=pl.Mem.Mat)
+d = pl.load(w,[0,16],[16,32],target_memory=pl.Mem.Mat)
+r0 = pl.tile.extract(b,0,0,[16,16],target_memory=pl.Mem.Right)
+l0 = pl.tile.extract(a,0,0,[16,16],target_memory=pl.Mem.Left)
+p0 = pl.tile.matmul(l0,r0)
+first = pl.tile.store(p0,[0,0],out)
+{fence}
+r1 = pl.tile.extract(d,0,0,[16,32],target_memory=pl.Mem.Right)
+l1 = pl.tile.extract(c,0,0,[32,16],target_memory=pl.Mem.Left)
+p1 = pl.tile.matmul(l1,r1)
+return pl.tile.store(p1,[16,16],first)""",
+        ("l0", "l1") if side == "Left" else ("r0", "r1"),
+        "AIC",
+    )
+    if barrier:
+        assert proof["edge_origin"] == "none"
+        assert offsets[0] == offsets[1]
+    else:
+        assert proof["edge_origin"] == "matrix_operand_refill"
+        (event,) = proof["activations"]
+        old, new = (proof["accesses"][event[key]] for key in ("old_access", "new_access"))
+        assert (old["op"], old["index"], old["phase"]) == ("tile.matmul", int(side == "Right"), "read")
+        assert (new["op"], new["phase"]) == ("tile.extract", "write")
+        assert offsets[0] != offsets[1]
 
 
 if __name__ == "__main__":

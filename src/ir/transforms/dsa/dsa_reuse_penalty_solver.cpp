@@ -476,34 +476,18 @@ void EvaluateAddressPreference(const DsaProblem& problem, const DsaSolution& sol
                                const BufferIndex& buffers, ObjectiveValue& objective) {
   if (!problem.address_preference) return;
   const auto& preference = *problem.address_preference;
-  // A diagnostic may receive a partial solution. Never award address credit
-  // when a referenced slot or stage cannot be checked.
-  const auto placed = [&](BufferId id) {
-    const auto it = buffers.find(id);
-    const auto* offset = solution.Find(id);
-    return it != buffers.end() && it->second->size && offset && !AddOverflows(*offset, it->second->size);
-  };
-  for (const auto* pairs :
-       {&preference.required_disjoint, &preference.opposite_sides, &preference.avoid_overlap}) {
-    for (const auto& pair : *pairs) {
-      if (!placed(pair.first) || !placed(pair.second)) return;
-    }
-  }
-  std::map<std::pair<PoolId, size_t>, uint64_t> slots;
-  std::set<std::pair<PoolId, uint64_t>> occupied;
-  for (const auto& slot : preference.slots) {
-    if (!placed(slot.buffer)) return;
-    const auto* offset = solution.Find(slot.buffer);
-    const auto& buffer = *buffers.at(slot.buffer);
-    if (*offset % buffer.size) return;
-    const auto [it, fresh] = slots.emplace(std::make_pair(buffer.pool, slot.label), *offset);
-    if (it->second != *offset || (fresh && !occupied.emplace(buffer.pool, *offset).second)) return;
-  }
-  if (CountOverlappingPairs(buffers, solution, preference.required_disjoint)) return;
-  objective.address_guard_satisfied = true;
   for (const auto& pair : preference.opposite_sides) {
+    if (pair.consumers) {
+      const auto& guard = *pair.consumers;
+      const auto* left = solution.Find(guard.first);
+      const auto* right = solution.Find(guard.second);
+      if (!left || !right ||
+          RangesOverlap(*left, buffers.at(guard.first)->size, *right, buffers.at(guard.second)->size))
+        continue;
+    }
     const auto* a = solution.Find(pair.first);
     const auto* b = solution.Find(pair.second);
+    if (!a || !b) continue;
     const auto size = buffers.at(pair.first)->size;
     objective.separated_bytes =
         SaturatingAdd(objective.separated_bytes, SeparatedBytes(*a, *b, size, preference.boundary));
@@ -811,6 +795,7 @@ std::vector<std::string> ValidateProblem(const DsaProblem& problem) {
   if (const auto& preference = problem.address_preference) {
     for (const auto& pair : preference->opposite_sides) {
       validate_pair(pair.first, pair.second, "partition preference");
+      if (pair.consumers) validate_pair(pair.consumers->first, pair.consumers->second, "consumer guard");
       const auto a = buffers.find(pair.first);
       const auto b = buffers.find(pair.second);
       if (a == buffers.end() || b == buffers.end()) continue;
@@ -822,11 +807,6 @@ std::vector<std::string> ValidateProblem(const DsaProblem& problem) {
     }
     for (const auto& pair : preference->avoid_overlap)
       validate_pair(pair.first, pair.second, "overlap preference");
-    for (const auto& pair : preference->required_disjoint)
-      validate_pair(pair.first, pair.second, "address guard");
-    for (const auto& slot : preference->slots) {
-      if (!buffers.count(slot.buffer)) errors.emplace_back("address guard references an unknown buffer");
-    }
   }
   uint64_t total_penalty_weight = 0;
   for (const ReusePenalty& penalty : problem.reuse_penalties) {
@@ -1018,7 +998,6 @@ DsaProblem RelaxSeparationsToPenalties(const DsaProblem& problem, const std::vec
 
 size_t CountOverlappingPairs(const DsaProblem& problem, const DsaSolution& solution,
                              const std::vector<Separation>& pairs) {
-  const auto buffers = BuffersById(problem);
   return CountOverlappingPairs(BuffersById(problem), solution, pairs);
 }
 
@@ -1063,8 +1042,7 @@ DsaResult CanonicalGreedySolver::Solve(const DsaProblem& problem) const {
         if (seen.insert(order).second) orders.push_back(std::move(order));
       }
     }
-    // A single size-ordered trial puts the larger operands first. This
-    // extra candidate must satisfy the measured slot guards to compete.
+    // The guided trial supplements every ordinary search order.
     const bool guide = !geometry_pass && problem.address_preference.has_value();
     for (size_t order_index = 0; order_index < orders.size() + guide; ++order_index) {
       // Give the size order deterministic precedence on equal objectives.
@@ -1086,7 +1064,7 @@ DsaResult CanonicalGreedySolver::Solve(const DsaProblem& problem) const {
         return result;
       }
       const ObjectiveValue objective = EvaluateObjective(problem, *placement);
-      if (preference && !objective.address_guard_satisfied) continue;
+      if (preference && !objective.separated_bytes) continue;
       const bool replace = !result.solution || IsBetterObjective(objective, result.objective);
       if (replace) {
         result.status = SolveStatus::kFeasible;

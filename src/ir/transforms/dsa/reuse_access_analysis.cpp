@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
@@ -41,6 +42,7 @@
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
 #include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
 #include "pypto/ir/transforms/utils/attrs.h"
+#include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/stmt_dependency_analysis.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
@@ -54,6 +56,7 @@
 
 namespace pypto::ir::dsa_adapter::reuse_access {
 
+namespace {
 std::optional<uint64_t> GetTripCount(const ForStmtPtr& loop) {
   if (AreExprsEqual(loop->start_, loop->stop_)) return 0;
   const auto start = transform_utils::EvalConstInt(loop->start_);
@@ -63,7 +66,6 @@ std::optional<uint64_t> GetTripCount(const ForStmtPtr& loop) {
   return transform_utils::ComputeUnsignedTripCount(*start, *stop, *step);
 }
 
-namespace {
 using TupleResultElements = std::unordered_map<const Var*, std::map<int, VarPtr>>;
 
 class TupleResultCollector : public IRVisitor {
@@ -155,7 +157,7 @@ class AccessAnalysis::Builder final : public IRVisitor {
   void VisitStmt_(const SeqStmtsPtr& op) override { VisitSequence(op); }
 
   void VisitStmt_(const AssignStmtPtr& op) override {
-    if (TracksAccessFacts() || facts_.track_mat_transfers_) {
+    if (TracksAccessFacts()) {
       facts_.definition_nodes_.emplace(op->var_.get(), DefinitionSite{node_stack_.back(), global_order_});
     }
     if (track_issue_dependencies_ && (!branch_path_.empty() || !loop_stack_.empty())) {
@@ -176,7 +178,9 @@ class AccessAnalysis::Builder final : public IRVisitor {
       RecordValue(value, nullptr);
       ++global_order_;
     }
-    if (!loop_stack_.empty() || !branch_path_.empty()) ++facts_.early_exit_count_;
+    // A return at the end of a terminal branch cannot skip any later
+    // statement. Returns inside loops can still skip the next visit.
+    if (!loop_stack_.empty() || !tail_position_) ++facts_.early_exit_count_;
   }
 
   void VisitStmt_(const BreakStmtPtr&) override { ++facts_.early_exit_count_; }
@@ -221,7 +225,8 @@ class AccessAnalysis::Builder final : public IRVisitor {
 
  private:
   bool TracksAccessFacts() const {
-    return recorder_ || facts_.use_directional_policy_ || track_issue_dependencies_;
+    return recorder_ || facts_.use_directional_policy_ || facts_.track_matrix_operands_ ||
+           track_issue_dependencies_;
   }
   void CheckDirectionalControlDepth() {
     facts_.exceeds_directional_control_depth_ |=
@@ -250,14 +255,16 @@ class AccessAnalysis::Builder final : public IRVisitor {
   }
 
   void VisitSequence(const SeqStmtsPtr& op) {
-    if (track_issue_dependencies_ || facts_.track_mat_transfers_) facts_.matrix_sequences_.push_back(op);
     const size_t parent = region_;
     region_ = ++next_region_;
     const stmt_dep::StmtDependencyGraph graph = stmt_dep::BuildStmtDependencyGraph(op);
+    const bool outer_tail = tail_position_;
     for (const StmtPtr& stmt : op->stmts_) {
+      tail_position_ = outer_tail && &stmt == &op->stmts_.back();
       const auto found = graph.predecessors.find(stmt.get());
       VisitRegionStatement(stmt, found == graph.predecessors.end() ? nullptr : &found->second);
     }
+    tail_position_ = outer_tail;
     region_ = parent;
   }
 
@@ -512,6 +519,25 @@ class AccessAnalysis::Builder final : public IRVisitor {
     endpoint.byte_size = range.size;
     endpoint.range_known = range.known;
     endpoint.full_allocation = range.full_allocation;
+    // Only whole, unslotted L0 operands have a qualified byte extent.
+    // The actual pipe, operand role and control path travel with the site.
+    if (facts_.track_matrix_operands_ &&
+        (*memory_space == MemorySpace::Left || *memory_space == MemorySpace::Right) &&
+        !facts_.exceeds_directional_control_depth_ && range.full_allocation) {
+      const auto tile = As<TileType>(var->GetType());
+      const auto ref = GetDefinedMemRef(tile);
+      const auto call = GetStatementCall(endpoint.statement).first;
+      const auto pipe = call ? facts_.backend_.TryInferPipe(call) : std::nullopt;
+      if (call && !ref->slot_index_ && ref->slot_count_ == 1 && !ref->is_pinned_ &&
+          !call->HasAttr(kPipelineMembershipAttr) && !facts_.IsParameterInterval(interval) &&
+          !plan_.declared_allocation_sizes.count(ref->base_.get()) &&
+          utils::StaticPhysicalAllocationBytes(tile, *memory_space) == range.size &&
+          ((endpoint.route.resource == AccessResource::MatrixCompute && pipe == PipeType::M) ||
+           (endpoint.route.resource == AccessResource::L1ToL0 && pipe == PipeType::MTE1))) {
+        endpoint.whole_matrix_operand = true;
+        facts_.operations_.try_emplace(endpoint.node, endpoint);
+      }
+    }
     // A partial or symbolic access leaves the allocation-level completion
     // frontier incomplete: a different full-range access must not then promote
     // a whole-buffer penalty pair.
@@ -609,6 +635,18 @@ class AccessAnalysis::Builder final : public IRVisitor {
     }
     auto& root = facts_.accumulator_accesses_[operand.interval];
     root.terminal_fix.reset();
+    // A drain can be a FIFO export or several FIX views of one allocation.
+    // Keep only fully materialized, statically bounded source descriptors.
+    // Unknown accesses end the run even when a later read is well formed.
+    const auto drain = fact.site.phase == AccessKind::Read && fact.site.operand == 0
+                           ? facts_.footprints_.AccumulatorDrain(operand, call, pipe)
+                           : std::nullopt;
+    if (drain) {
+      facts_.operations_.try_emplace(endpoint.node, endpoint);
+      root.drains.emplace_back(fact.site, *drain);
+    } else {
+      root.drains.clear();
+    }
     if (!root.first_payload) root.first_payload = fact.site;
     if (!fact.supported) {
       root.unsupported = true;
@@ -625,6 +663,7 @@ class AccessAnalysis::Builder final : public IRVisitor {
       if (mode) {
         if (const auto rows = facts_.footprints_.MadWriteBytes(operand, call, result)) {
           if (const auto bytes = rows->SingleSpan(interval.size)) {
+            facts_.operations_.try_emplace(endpoint.node, endpoint);
             root.first_mad.emplace(AccumulatorAccess{call, result, endpoint, *bytes, *mode});
           }
         }
@@ -806,12 +845,34 @@ class AccessAnalysis::Builder final : public IRVisitor {
     return RecordOperand(operand, std::move(endpoint), call, result, span, op, reason, route, pipe, fact);
   }
 
+  void RecordGmWrite(const Var* storage) {
+    if (!facts_.use_directional_policy_ || facts_.exceeds_directional_control_depth_) return;
+    for (auto id : loop_stack_) {
+      auto& writes = facts_.loops_.at(id).gm_writes;
+      if (writes.size() <= kDirectionalAccessLimit) writes.emplace_back(storage, branch_path_);
+    }
+  }
+
+  // The statement inventory prices top-level calls only. A nested call
+  // has no independent site, so retain an unknown effect on its path.
+  void VisitExpr_(const CallPtr&) override { RecordGmWrite(nullptr); }
+  void VisitExpr_(const SubmitPtr&) override { RecordGmWrite(nullptr); }
+
   void RecordValue(const ExprPtr& value, const VarPtr& result) {
     if (const auto submit = As<Submit>(value)) {
+      RecordGmWrite(nullptr);
       RecordSubmit(submit);
       return;
     }
-    RecordCall(As<Call>(value), result);
+    const auto call = As<Call>(value);
+    if (!loop_stack_.empty() && facts_.use_directional_policy_) {
+      if (call) {
+        for (const auto& operand : call->args_) VisitExpr(operand);
+      } else {
+        VisitExpr(value);
+      }
+    }
+    RecordCall(call, result);
   }
 
   /// A task launch is not modelled by the structural catalog. Its arguments
@@ -848,18 +909,67 @@ class AccessAnalysis::Builder final : public IRVisitor {
     }
   }
 
+  void RecordMatTransfer(const CallPtr& call, const std::vector<Operand>& reads,
+                         const std::vector<Operand>& writes) {
+    if (!facts_.track_matrix_operands_ || facts_.exceeds_directional_control_depth_ || call->args_.empty())
+      return;
+    auto& transfers = facts_.staged_transfers_;
+    for (const auto& write : writes) {
+      const auto& allocation = plan_.intervals[write.interval];
+      if (allocation.memory_space != MemorySpace::Mat) continue;
+      // Refuse ambiguous definitions, including writes through an alias.
+      if (auto it = transfers.find(write.interval); it != transfers.end()) {
+        it->second.source = nullptr;
+        continue;
+      }
+      if (!IsOp(call, "tile.load") || write.value != allocation.variable ||
+          facts_.backend_.TryInferPipe(call) != PipeType::MTE2)
+        continue;
+      const auto tile = As<TileType>(write.value->GetType());
+      const auto ref = GetDefinedMemRef(tile);
+      if (!FootprintAnalysis::IsFullyValidTile(tile) || ref->slot_index_ || ref->slot_count_ != 1 ||
+          ref->is_pinned_ || plan_.declared_allocation_sizes.count(ref->base_.get()) ||
+          utils::StaticPhysicalAllocationBytes(tile, MemorySpace::Mat) != allocation.size)
+        continue;
+      auto tags = ParsePipelineMembership(call->GetAttr<std::string>(kPipelineMembershipAttr, ""));
+      const auto source = AsVarLike(call->args_.front());
+      if (!source) continue;
+      auto load = MakeEndpoint(AccessKind::Write, std::nullopt);
+      facts_.operations_.try_emplace(load.node, load);
+      transfers.emplace(write.interval,
+                        StagedTransfer{source.get(), load.GetSite(), std::nullopt, std::move(tags)});
+    }
+    if (transfers.empty() || reads.empty() || writes.empty() ||
+        facts_.backend_.TryInferPipe(call) != PipeType::MTE1)
+      return;
+    const auto route = ClassifyOperationRoute(call, {writes.front().value});
+    if (!route || route->resource != AccessResource::L1ToL0) return;
+    for (const auto& read : reads) {
+      auto it = transfers.find(read.interval);
+      if (it == transfers.end()) continue;
+      const auto destination = writes.front().interval;
+      const auto space = plan_.intervals[destination].memory_space;
+      if (writes.size() != 1 || (space != MemorySpace::Left && space != MemorySpace::Right)) {
+        it->second.source = nullptr;
+        continue;
+      }
+      auto use = MakeEndpoint(AccessKind::Read, route);
+      facts_.operations_.try_emplace(use.node, use);
+      auto& transfer = it->second;
+      if (!transfer.read) {
+        transfer.read = use.GetSite();
+        transfer.first_consumer = destination;
+      }
+      transfer.last_read = use.GetSite();
+      transfer.last_consumer = destination;
+    }
+  }
+
   void RecordCall(const CallPtr& call, const VarPtr& result) {
     if (!call || !call->op_) return;
-    if (!facts_.exceeds_directional_control_depth_ &&
-        ((track_issue_dependencies_ && (IsOp(call, "tile.matmul") || IsOp(call, "tile.extract") ||
-                                        IsOp(call, "tile.matmul_acc") || IsOp(call, "tile.tpush_to_aiv"))) ||
-         ((track_issue_dependencies_ || facts_.use_directional_policy_ || facts_.track_mat_transfers_) &&
-          (IsOp(call, "tile.store") || IsOp(call, "tile.load"))))) {
+    if (facts_.use_directional_policy_ && !facts_.exceeds_directional_control_depth_ &&
+        (IsOp(call, "tile.load") || IsOp(call, "tile.store") || IsOp(call, "tile.full"))) {
       facts_.operations_.try_emplace(node_stack_.back(), MakeEndpoint(AccessKind::Read, std::nullopt));
-    }
-    if (track_issue_dependencies_ && IsOp(call, "tile.tpush_to_aiv")) {
-      facts_.push_sites_.emplace(call.get(), Site{node_stack_.back(), global_order_,
-                                                  OperandPosition::Argument, 0, AccessKind::Read});
     }
     // The loop proofs use sequential execution. Mark the outermost
     // loop when any descendant operation belongs to a software pipeline.
@@ -867,6 +977,11 @@ class AccessAnalysis::Builder final : public IRVisitor {
       facts_.loops_.at(loop_stack_.front()).has_pipeline_membership = true;
     }
     if (!buffer_ir_selected_ && IsAllPipeBarrier(call)) {
+      // Keep loop membership even when the bounded fence index overflows.
+      // The control-depth limit bounds the work for each barrier.
+      if (!facts_.exceeds_directional_control_depth_) {
+        for (auto id : loop_stack_) facts_.loops_.at(id).has_all_pipe_fence = true;
+      }
       // Keep one overflow sentinel so diagnostics can distinguish too many fences.
       if (!facts_.exceeds_directional_control_depth_ &&
           facts_.all_pipe_fences_.size() <= kDirectionalAccessLimit) {
@@ -883,6 +998,12 @@ class AccessAnalysis::Builder final : public IRVisitor {
     std::vector<VarPtr> write_arguments;
     for (size_t argument_index = 0; argument_index < call->args_.size(); ++argument_index) {
       const VarPtr var = AsVarLike(call->args_[argument_index]);
+      if (facts_.use_directional_policy_ && !facts_.exceeds_directional_control_depth_ && var &&
+          AsTensorTypeLike(var->GetType()) &&
+          ((IsOp(call, "tile.store") && argument_index == 2) ||
+           ArgEffectWrites(GetArgumentEffect(call, argument_index)))) {
+        RecordGmWrite(GmStorageKey(var));
+      }
       const auto interval = facts_.footprints_.FindInterval(var);
       if (!interval) continue;
       const ArgEffect effect = GetArgumentEffect(call, argument_index);
@@ -933,6 +1054,11 @@ class AccessAnalysis::Builder final : public IRVisitor {
     if (work_) work_->access_occurrences += reads.size() + writes.size();
 
     const ExecutionMemoryAccessEvidence evidence = FootprintAnalysis::ResolveAccessEvidence(call, results);
+    // A transpose view changes the descriptor without refilling MAT.
+    if (facts_.track_matrix_operands_ && evidence != ExecutionMemoryAccessEvidence::NoAccess &&
+        !IsOp(call, "tile.transpose_view")) {
+      RecordMatTransfer(call, reads, writes);
+    }
     if (track_issue_dependencies_ && evidence != ExecutionMemoryAccessEvidence::NoAccess) {
       // MAD issue dependencies include Left/Right and their producers.
       // Unknown operations may write any allocation they touch.
@@ -981,6 +1107,33 @@ class AccessAnalysis::Builder final : public IRVisitor {
         RecordLocalAlias(result, AsVarLike(call->args_[0]));
       }
       return;
+    }
+    // TEXTRACT reads a subregion of L1, but defines an independent L0
+    // result. Preserve the unknown source footprint while admitting the
+    // destination to the same completion frontier as a whole tile move.
+    // The exact-only flag prevents this local proof enabling legacy edges.
+    if (facts_.track_matrix_operands_ && evidence == ExecutionMemoryAccessEvidence::Unknown &&
+        IsOp(call, "tile.extract") && result && writes.size() == 1 && writes.front().value == result &&
+        GetStatementCall(node_statement_[node_stack_.back()]).first == call &&
+        facts_.backend_.TryInferPipe(call) == PipeType::MTE1) {
+      const auto route = ClassifyOperationRoute(call, results);
+      const auto& output = writes.front();
+      const auto& interval = plan_.intervals[output.interval];
+      if (route && route->resource == AccessResource::L1ToL0 &&
+          (interval.memory_space == MemorySpace::Left || interval.memory_space == MemorySpace::Right)) {
+        auto access = MakeEndpoint(AccessKind::Write, route);
+        const auto fact = MakeOccurrence(output, access, call, result, "classified", PipeType::MTE1);
+        access.SetSite(fact.site);
+        access.record = RecordOperand(output, access, call, result, call->span_, call->op_->name_.c_str(),
+                                      "classified", route, PipeType::MTE1, fact);
+        facts_.summaries_[output.interval].capabilities.IncludeLoweredAccess(route->resource);
+        facts_.additional_nodes_.emplace(access.node, route->resource);
+        RecordLocalCompletion(output, access, call);
+        RecordAccess(output.interval, std::move(access), result);
+        writes.clear();
+        record("unclassified_access", route, PipeType::MTE1);
+        return Poison(reads, writes);
+      }
     }
     if (evidence == ExecutionMemoryAccessEvidence::Unknown) {
       const bool explicit_store =
@@ -1099,6 +1252,7 @@ class AccessAnalysis::Builder final : public IRVisitor {
   std::vector<size_t> loop_stack_;
   size_t global_order_ = 0;
   size_t next_control_id_ = 0;
+  bool tail_position_ = true;
   size_t region_ = 1;
   size_t next_region_ = 1;
 };
@@ -1116,14 +1270,18 @@ AccessAnalysis::AccessAnalysis(const FunctionPtr& function, const AllocationPlan
       use_accumulator_policy_(UsesAccumulatorPolicy(function, plan, backend)),
       summaries_(plan.intervals.size()) {
   const auto* target = backend.GetExtension<backend::AscendTargetSpec>();
-  track_mat_transfers_ = target && target->toolchain.pto_target_arch == "a2a3" &&
-                         !function->GetAttr<bool>(kAttrBufferIrSelected, false) &&
-                         std::any_of(plan.intervals.begin(), plan.intervals.end(), [](const auto& interval) {
-                           return interval.memory_space == MemorySpace::Mat;
-                         });
-  if (track_mat_transfers_ || use_accumulator_policy_) {
-    const auto core = function->func_type_ == FunctionType::AIV ? CoreType::VECTOR : CoreType::CUBE;
-    structural_block_count_ = backend_.GetCoreCount(core);
+  // Operand handoffs need guard and completion facts even in a function
+  // with only one Acc allocation. The physical transfer contract is A2/A3.
+  track_matrix_operands_ =
+      target && target->toolchain.pto_target_arch == "a2a3" &&
+      !function->GetAttr<bool>(kAttrBufferIrSelected, false) &&
+      std::any_of(plan.intervals.begin(), plan.intervals.end(), [](const auto& interval) {
+        return interval.memory_space == MemorySpace::Left || interval.memory_space == MemorySpace::Right;
+      });
+  if (track_matrix_operands_) {
+    structural_block_count_ = backend_.GetCoreCount(CoreType::CUBE);
+  } else if (use_directional_policy_) {
+    structural_block_count_ = backend_.GetCoreCount(CoreType::VECTOR);
   }
   TupleResultCollector tuples;
   tuples.VisitStmt(function->body_);
@@ -1137,24 +1295,6 @@ const std::vector<DirectionalAccess>& AccessAnalysis::DirectionalAccesses(size_t
   static const std::vector<DirectionalAccess> empty;
   const auto found = directional_accesses_.find(interval);
   return found == directional_accesses_.end() ? empty : found->second;
-}
-
-std::optional<AccessAnalysis::CastView> AccessAnalysis::StoredCastView(const Var* store_result,
-                                                                       const ExprPtr& source) const {
-  const auto store = DefinitionNode(store_result);
-  if (!store) return std::nullopt;
-  const auto defining_call = [&](const ExprPtr& expr) -> CallPtr {
-    const auto value = AsVarLike(expr);
-    if (!value) return {};
-    const auto site = DefinitionNode(value.get());
-    if (!site || *site >= *store || !order_.SameRegion(*site, *store)) return {};
-    return As<Call>(DefinitionOf(value));
-  };
-  auto shape = defining_call(source);
-  if (!shape || !IsOp(shape, "tile.set_validshape") || shape->args_.empty()) return std::nullopt;
-  auto cast = defining_call(shape->args_.front());
-  if (!cast || !IsOp(cast, "tile.cast")) return std::nullopt;
-  return CastView{cast, shape};
 }
 
 bool AccessAnalysis::IsLoopInvariantValue(const Var* var, const CountedLoop& loop) const {

@@ -56,37 +56,6 @@ uint64_t SaturatingAdd(uint64_t first, uint64_t second) {
                                                                : first + second;
 }
 
-void LowerMatPreference(const MatTransferPreference& evidence,
-                        const std::vector<std::optional<dsa::BufferId>>& buffers, PreparedProblem& prepared) {
-  auto& problem = prepared.strict_problem;
-  const auto pool = std::find_if(problem.pools.begin(), problem.pools.end(),
-                                 [](const auto& p) { return p.id == ToPoolId(MemorySpace::Mat); });
-  if (pool == problem.pools.end() || pool->capacity != 2 * evidence.boundary ||
-      !pool->reserved_ranges.empty())
-    return;
-  dsa::AddressPreference preference;
-  preference.boundary = evidence.boundary;
-  std::set<dsa::BufferId> roots;
-  for (auto id : evidence.roots) {
-    if (!buffers.at(id)) return;
-    roots.insert(*buffers[id]);
-  }
-  for (const auto& pair : prepared.pipeline_pairs) {
-    if (roots.count(pair.first) || roots.count(pair.second)) preference.required_disjoint.push_back(pair);
-  }
-  for (const auto& [id, label] : evidence.slots) {
-    if (!buffers.at(id)) return;
-    preference.slots.push_back({*buffers[id], label});
-  }
-  for (const auto& [a, b] : evidence.opposite_sides) {
-    preference.opposite_sides.push_back({buffers.at(a).value(), buffers.at(b).value()});
-  }
-  for (const auto& [a, b] : evidence.avoid_overlap) {
-    preference.avoid_overlap.push_back({buffers.at(a).value(), buffers.at(b).value()});
-  }
-  problem.address_preference = std::move(preference);
-}
-
 }  // namespace
 
 PreparedProblem BuildProblem(const FunctionPtr& func, const AllocationPlan& allocation_plan,
@@ -183,23 +152,6 @@ PreparedProblem BuildProblem(const FunctionPtr& func, const AllocationPlan& allo
     }
   }
 
-  // Demotable pairs were emitted in canonical buffer-pair order above.
-  for (const auto& witness : recognition.pipeline_turnovers) {
-    const auto& terminal = buffer_by_interval.at(witness.terminal_interval);
-    const auto& initial = buffer_by_interval.at(witness.initial_interval);
-    if (!terminal || !initial) continue;
-    const auto pair = CanonicalPair(*terminal, *initial);
-    const auto allowed = std::lower_bound(prepared.pipeline_pairs.begin(), prepared.pipeline_pairs.end(),
-                                          pair, [](const dsa::Separation& edge, BufferPair key) {
-                                            return BufferPair{edge.first, edge.second} < key;
-                                          });
-    if (allowed == prepared.pipeline_pairs.end() || std::make_pair(allowed->first, allowed->second) != pair) {
-      continue;
-    }
-    prepared.guarded_scratch_pairs.insert(pair);
-    if (decision) decision->pipeline_turnovers.push_back(witness);
-  }
-
   std::set<BufferPair> same_base_or_disjoint;
   for (const AllocationSameBaseOrDisjoint& relation : allocation_plan.same_base_or_disjoint) {
     INTERNAL_CHECK(relation.first < buffer_by_interval.size() && relation.second < buffer_by_interval.size())
@@ -244,8 +196,42 @@ PreparedProblem BuildProblem(const FunctionPtr& func, const AllocationPlan& allo
         {pair.first, pair.second, penalty.cost, std::move(windows)});
   }
 
-  if (recognition.mat_preference) {
-    LowerMatPreference(*recognition.mat_preference, buffer_by_interval, prepared);
+  // Demotable pairs were emitted in canonical buffer-pair order above.
+  for (const auto& witness : recognition.pipeline_turnovers) {
+    const auto& terminal = buffer_by_interval.at(witness.terminal_interval);
+    const auto& initial = buffer_by_interval.at(witness.initial_interval);
+    if (!terminal || !initial) continue;
+    const auto pair = CanonicalPair(*terminal, *initial);
+    const auto allowed = std::lower_bound(prepared.pipeline_pairs.begin(), prepared.pipeline_pairs.end(),
+                                          pair, [](const dsa::Separation& edge, BufferPair key) {
+                                            return BufferPair{edge.first, edge.second} < key;
+                                          });
+    if (allowed == prepared.pipeline_pairs.end() || std::make_pair(allowed->first, allowed->second) != pair) {
+      continue;
+    }
+    prepared.guarded_scratch_pairs.insert(pair);
+    if (decision) decision->pipeline_turnovers.push_back(witness);
+  }
+
+  // Only rank co-live, independently allocated streams. Reservations and
+  // hard pipeline constraints remain part of the ordinary placement model.
+  if (recognition.transfer_boundary) {
+    dsa::AddressPreference preference;
+    preference.boundary = recognition.transfer_boundary;
+    for (const auto& [a, b, last, next] : recognition.concurrent_transfers) {
+      const auto& left = buffer_by_interval.at(last);
+      const auto& right = buffer_by_interval.at(next);
+      if (!buffer_by_interval.at(a) || !buffer_by_interval.at(b) || !left || !right || left == right)
+        continue;
+      preference.opposite_sides.push_back(
+          {*buffer_by_interval[a], *buffer_by_interval[b], dsa::Separation{*left, *right}});
+    }
+    for (const auto& [a, b] : recognition.drain_refills) {
+      if (buffer_by_interval.at(a) && buffer_by_interval.at(b))
+        preference.avoid_overlap.push_back({*buffer_by_interval[a], *buffer_by_interval[b]});
+    }
+    if (!preference.opposite_sides.empty())
+      prepared.strict_problem.address_preference = std::move(preference);
   }
   return prepared;
 }

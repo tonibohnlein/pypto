@@ -8,8 +8,8 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#ifndef PYPTO_IR_TRANSFORMS_DSA_REUSE_RECOGNITION_H_
-#define PYPTO_IR_TRANSFORMS_DSA_REUSE_RECOGNITION_H_
+#ifndef SRC_IR_TRANSFORMS_DSA_REUSE_RECOGNITION_H_
+#define SRC_IR_TRANSFORMS_DSA_REUSE_RECOGNITION_H_
 
 #include <cstddef>
 #include <map>
@@ -17,15 +17,15 @@
 #include <string>
 #include <vector>
 
-#include "caller_gm_disjointness.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
 #include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
-#include "reuse_access_analysis.h"
-#include "reuse_candidates.h"
-#include "reuse_frontier.h"
-#include "reuse_witness.h"
+#include "src/ir/transforms/dsa/caller_gm_disjointness.h"
+#include "src/ir/transforms/dsa/reuse_access_analysis.h"
+#include "src/ir/transforms/dsa/reuse_candidates.h"
+#include "src/ir/transforms/dsa/reuse_frontier.h"
+#include "src/ir/transforms/dsa/reuse_witness.h"
 
 namespace pypto::ir::dsa_adapter::reuse_access {
 
@@ -41,7 +41,6 @@ struct RecognitionTrace {
 ReuseRecognition RecognizeFromAccesses(const FunctionPtr& func, const backend::Backend& backend,
                                        const AllocationPlan& allocation_plan, const AccessAnalysis& analysis,
                                        ReuseEnumeration enumeration, CallerGmDisjointness& caller,
-                                       ReuseRecognitionWork* work, RecognitionTrace* trace,
-                                       bool collect_pipeline_turnovers = false);
+                                       ReuseRecognitionWork* work, RecognitionTrace* trace);
 }  // namespace pypto::ir::dsa_adapter::reuse_access
-#endif  // PYPTO_IR_TRANSFORMS_DSA_REUSE_RECOGNITION_H_
+#endif  // SRC_IR_TRANSFORMS_DSA_REUSE_RECOGNITION_H_

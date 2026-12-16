@@ -48,7 +48,19 @@
 
 namespace pypto::ir::dsa_adapter {
 namespace {
-using Values = std::map<const Var*, int64_t>;
+using reuse_access::AccessKind;
+using reuse_access::ByteSpan;
+using reuse_access::CanIssueHandoff;
+using reuse_access::FootprintAnalysis;
+using reuse_access::HandoffEvent;
+using reuse_access::HasStrictForwardGap;
+using reuse_access::IsExternalRoot;
+using reuse_access::IterationRelation;
+using reuse_access::Site;
+struct Values {
+  std::map<const Var*, int64_t> locals;
+  const reuse_access::AccessAnalysis* parameters = nullptr;
+};
 using Integer = std::optional<int64_t>;
 
 // A bounded concrete witness in index arithmetic. In particular a kernel's block 0
@@ -57,11 +69,26 @@ Integer Value(const ExprPtr& e, const Values& env, size_t depth = 0) {
   if (!e || depth > 16) return {};
   if (auto c = As<ConstInt>(e)) return c->value_;
   if (auto v = AsVarLike(e)) {
-    auto it = env.find(v.get());
-    return it == env.end() ? Integer{} : Integer(it->second);
+    if (auto it = env.locals.find(v.get()); it != env.locals.end()) {
+      return it->second;
+    }
+    if (env.parameters && env.parameters->IsParameter(v.get())) {
+      const auto type = As<ScalarType>(v->GetType());
+      if (type && type->dtype_.IsInt()) return 0;
+    }
+    return {};
   }
   if (auto c = As<Call>(e); c && IsOp(c, "tile.get_block_idx") && c->args_.empty()) {
     return 0;
+  }
+  if (const auto cast = As<Cast>(e)) {
+    const auto src = As<ScalarType>(cast->operand_->GetType());
+    const auto dst = As<ScalarType>(cast->GetType());
+    if (src && dst && src->dtype_.IsInt() && dst->dtype_ == DataType::INDEX) {
+      const auto v = Value(cast->operand_, env, depth + 1);
+      if (v && *v >= 0 && *v <= (1 << 27)) return v;
+    }
+    return {};
   }
   auto b = As<BinaryExpr>(e);
   if (!b || !As<ScalarType>(e->GetType()) || As<ScalarType>(e->GetType())->dtype_ != DataType::INDEX) {
@@ -126,7 +153,8 @@ std::optional<Rect> FullRect(const ExprPtr& e, const Values& env) {
     return {};
   }
   auto shape = Dimensions(t->shape_, env), valid = Dimensions(GetValidShape(t), env);
-  if (!shape || !valid || *shape != *valid || (t->dtype_ != DataType::BF16 && t->dtype_ != DataType::FP32)) {
+  if (!shape || !valid || *shape != *valid || t->dtype_.GetBit() < 8 || t->dtype_.GetBit() % 8 ||
+      t->dtype_.IsPackedFp4()) {
     return {};
   }
   uint64_t bytes = t->dtype_.GetBit() / 8;
@@ -153,17 +181,61 @@ class DynamicStoreRecognizer {
         caller_(caller),
         policy_(policy) {}
 
+  void Run() {
+    // Use the common loop index. The witness is conditional on reaching
+    // adjacent visits, and is never used to prove an exclusion.
+    for (const auto& [id, info] : analysis_.Loops()) {
+      const auto* loop = info.statement;
+      if (!loop || loop->kind_ != ForKind::Sequential || !loop->attrs_.empty() ||
+          info.has_pipeline_membership || info.has_all_pipe_fence)
+        continue;
+      const auto& body = loop->body_->stmts_->stmts_;
+      // Cap the per-loop product of terminal stores and initial writes.
+      if (body.size() > 128) {
+        if (work_) ++work_->bounded_analysis_fallbacks;
+        Decline("bounded_region_limit");
+        continue;
+      }
+      Values env;
+      auto start = Value(loop->start_, env);
+      auto step = Value(loop->step_, env);
+      const auto stop = Value(loop->stop_, env);
+      const auto worker = AsVarLike(loop->start_);
+      if (!start && worker) start = Value(analysis_.DefinitionOf(worker), env);
+      // A positive scalar stride can admit a second visit at step one.
+      // It is a witness for an optional cost, never a launch guarantee.
+      const auto stride = AsVarLike(loop->step_);
+      if (!step && stride && analysis_.IsParameter(stride.get())) {
+        step = 1;
+        env.locals[stride.get()] = 1;
+      }
+      if (!start || !step || !stop || *start < 0 || *step <= 0 || *stop > (1 << 27) || *step > (1 << 27) ||
+          *start >= *stop || *start + *step >= *stop) {
+        Decline("no_inner_successor");
+        continue;
+      }
+      // A zero scalar origin is a possible GM address witness. Keep
+      // the same assignment across visits and preserve the chosen stride.
+      // Loop bounds above never depend on an invented parameter value.
+      // Resolve defaults through the function index on demand. Per-loop
+      // state contains only the bounded local definitions and stride.
+      env.parameters = &analysis_;
+      Values next = env;
+      env.locals[loop->loop_var_.get()] = *start;
+      next.locals[loop->loop_var_.get()] = *start + *step;
+      Inspect(id, body, std::move(env), std::move(next), stride.get());
+    }
+  }
+
+ private:
   bool IsPlannable(const Var* root) const {
     return root && analysis_.IntervalsByBase().count(root) && !plan_.declared_allocation_sizes.count(root);
   }
 
-  void Run() { Walk(As<SeqStmts>(func_->body_), {}, 0); }
-
- private:
   void Decline(const char* reason) {
     if (decisions_) ++(*decisions_)[reason];
   }
-  [[nodiscard]] std::optional<size_t> Binding(const ExprPtr& gm, const ExprPtr& offset, const Rect& rect,
+  [[nodiscard]] std::optional<size_t> Binding(const ExprPtr& gm, const ExprPtr& offset, const Dims& extent,
                                               const ExprPtr& local, const Values& env) const {
     auto t = AsTensorTypeLike(gm->GetType());
     if (!t || !t->memref_) return {};
@@ -175,10 +247,10 @@ class DynamicStoreRecognizer {
     auto shape = Dimensions(t->shape_, env);
     auto off = As<MakeTuple>(offset);
     auto os = off ? Dimensions(off->elements_, env) : std::nullopt;
-    if (!shape || !os || shape->size() != os->size() || rect.shape.size() != shape->size()) return {};
+    if (!shape || !os || shape->size() != os->size() || extent.size() != shape->size()) return {};
     uint64_t bytes = t->dtype_.GetBit() / 8;
     for (size_t i = 0; i < shape->size(); i++) {
-      if ((*os)[i] + rect.shape[i] > (*shape)[i]) return {};
+      if ((*os)[i] + extent[i] > (*shape)[i]) return {};
       bytes *= (*shape)[i];
     }
     if (bytes > storage->size_) return {};
@@ -194,215 +266,149 @@ class DynamicStoreRecognizer {
     if (a == b) return false;
     return !caller_.Prove(func_, func_->params_[a].get(), {func_->params_[b].get()}).empty();
   }
-  void Walk(const SeqStmtsPtr& seq, Values env, size_t depth) {
-    if (!seq || depth > 2 || seq->stmts_.size() > 256) {
-      if (work_ && seq) ++work_->bounded_analysis_fallbacks;
-      Decline("bounded_region_limit");
-      return;
-    }
-    for (auto& s : seq->stmts_) {
-      if (auto a = As<AssignStmt>(s)) {
-        if (auto v = Value(a->value_, env)) env[a->var_.get()] = *v;
-      } else if (auto loop = As<ForStmt>(s)) {
-        if (!loop->attrs_.empty()) {
-          Decline("scheduled_loop");
-          continue;
-        }
-        auto start = Value(loop->start_, env), stop = Value(loop->stop_, env), step = Value(loop->step_, env);
-        if (loop->kind_ != ForKind::Sequential || !start || !stop || !step || *start < 0 || *start >= *stop ||
-            *stop > (1 << 27) || *step <= 0 || *step > (1 << 27)) {
-          Decline("unknown_or_empty_loop");
-          continue;
-        }
-        // Only inspect straight-line innermost loops. Descend into containers
-        // using the first feasible outer iteration, never an outer backedge.
-        const auto& body = loop->body_->stmts_;
-        Values first = env;
-        first[loop->loop_var_.get()] = *start;
-        if (std::any_of(body->stmts_.begin(), body->stmts_.end(),
-                        [](const StmtPtr& n) { return static_cast<bool>(As<ForStmt>(n)); })) {
-          Walk(body, first, depth + 1);
-          continue;
-        }
-        if (*start + *step >= *stop) {
-          Decline("no_inner_successor");
-          continue;
-        }
-        if ((*stop - *start) % *step) {
-          Decline("partial_iteration");
-          continue;
-        }
-        Values next = env;
-        next[loop->loop_var_.get()] = *start + *step;
-        Inspect(body, std::move(first), std::move(next));
-      } else if (As<ReturnStmt>(s)) {
-        return;
-      } else {
-        Decline("unsupported_enclosing_control");
-        return;
-      }
-    }
-  }
-
-  void Inspect(const SeqStmtsPtr& body, Values first, Values next) {
-    if (body->stmts_.empty() || body->stmts_.size() > 128) return;
-    const auto end = As<AssignStmt>(body->stmts_.back());
-    const auto store = end ? As<Call>(end->value_) : nullptr;
-    if (!store || !IsOp(store, "tile.store") || store->args_.size() != 3 || !store->kwargs_.empty()) return;
-    if (store->HasAttr(kPipelineMembershipAttr)) {
-      Decline("software_pipeline_membership");
-      return;
-    }
-    auto source = AsVarLike(store->args_[0]);
-    if (!source || !IsPlannable(Local(source))) return;
-    struct Writer {
+  // The next issue must be independent of loop-carried payloads. Loads
+  // have concrete addresses and bounds in the witness, fills are literal.
+  // Local computation is admitted by its execution effects, irrespective
+  // of the producer of a stored value.
+  void Inspect(size_t loop, const std::vector<StmtPtr>& body, Values first, Values next,
+               const Var* unit_stride) {
+    struct Access {
       size_t id;
-      Rect rect;
+      Site site;
+      ByteSpan bytes;
       std::optional<size_t> gm;
-      bool old_root_touched;
-      const Var* result;
     };
-    std::vector<Writer> writers;
-    std::set<const Var*> touched;
-    for (auto& s : body->stmts_) {
-      auto a = As<AssignStmt>(s);
-      if (!a) {
-        Decline("guard_or_unmodelled_control");
-        return;
-      }
-      if (auto v = Value(a->value_, first)) first[a->var_.get()] = *v;
-      if (auto v = Value(a->value_, next)) next[a->var_.get()] = *v;
-      auto c = As<Call>(a->value_);
+    std::vector<Access> writes, stores;
+    std::map<const Var*, size_t> last;
+    const auto& footprints = analysis_.Footprints();
+    for (const auto& stmt : body) {
+      auto a = As<AssignStmt>(stmt);
+      if (!a) return Decline("guard_or_unmodelled_control");
+      if (auto v = Value(a->value_, first)) first.locals[a->var_.get()] = *v;
+      if (auto v = Value(a->value_, next)) next.locals[a->var_.get()] = *v;
+      const auto c = As<Call>(a->value_);
       if (!c) {
-        if (!As<ScalarType>(a->var_->GetType()) || !Value(a->value_, next)) {
-          Decline("unproved_scalar");
-          return;
-        }
+        if (!As<ScalarType>(a->var_->GetType()) || !first.locals.count(a->var_.get()) ||
+            !next.locals.count(a->var_.get()))
+          return Decline("unproved_scalar");
         continue;
       }
-      if (c == store) break;
-      // Software-pipeline membership can change overlap between iterations.
-      // Only the sequential schedule has a proved successor here.
-      if (c->HasAttr(kPipelineMembershipAttr)) {
-        Decline("software_pipeline_membership");
-        return;
+      if (c->HasAttr(kPipelineMembershipAttr)) return Decline("software_pipeline_membership");
+      const auto site = analysis_.AssignmentSite(
+          a->var_.get(), IsOp(c, "tile.store") ? AccessKind::Read : AccessKind::Write);
+      const bool load = IsOp(c, "tile.load");
+      if (load || IsOp(c, "tile.full")) {
+        const auto value = a->var_;
+        const auto root = Local(value);
+        if (!IsPlannable(root)) return Decline("unknown_writer");
+        const auto id = analysis_.IntervalsByBase().at(root);
+        const auto& interval = plan_.intervals.at(id);
+        const auto tile = As<TileType>(value->GetType());
+        const auto rect = FullRect(value, next);
+        if (value != interval.variable || IsExternalRoot(plan_, id, analysis_) ||
+            ((!rect || rect->bytes != interval.size) && !footprints.WholeAlignedLoad(value, interval.size)))
+          return Decline("load_extent_unknown_or_partial");
+        std::optional<size_t> gm;
+        if (load) {
+          if (c->args_.size() < 3 || c->args_.size() > 4) return Decline("unknown_load");
+          const auto shape = As<MakeTuple>(c->args_[2]);
+          const auto valid = c->args_.size() == 4 ? As<MakeTuple>(c->args_[3]) : shape;
+          const auto dims = Dimensions(tile->shape_, next);
+          if (!shape || !valid || !dims || Dimensions(shape->elements_, next) != dims ||
+              Dimensions(valid->elements_, next) != dims ||
+              (!rect && !footprints.QualifyAccess(c, tile, site, PipeType::MTE2).ordinary_dma))
+            return Decline("load_extent_unknown_or_partial");
+          gm = Binding(c->args_[0], c->args_[1], *dims, value, next);
+          if (!gm) return Decline("unproved_load_binding_or_bounds");
+        } else if (!footprints.QualifyAccess(c, tile, site, PipeType::V).literal_fill) {
+          return Decline("unproved_vector_definition");
+        }
+        // Earlier loads constrain later MTE2 issues even if their roots
+        // are ineligible for a cost.
+        if (last.count(root)) return Decline("not_first_write");
+        writes.push_back({id, site, {0, interval.size}, gm});
+      } else if (IsOp(c, "tile.store")) {
+        if (c->args_.size() != 3) return Decline("unknown_store");
+        const auto value = AsVarLike(c->args_[0]);
+        if (!value || !IsPlannable(Local(value))) return Decline("unknown_store_root");
+        const auto id = analysis_.IntervalsByBase().at(Local(value));
+        const auto tile = As<TileType>(value->GetType());
+        const auto rule = footprints.QualifyAccess(c, tile, site, PipeType::MTE3);
+        if (!rule.ordinary_dma || rule.rows != backend::TileRowSupport::Eligible ||
+            IsExternalRoot(plan_, id, analysis_))
+          return Decline("unsupported_store");
+        auto bytes = footprints.ContiguousStoreWindow(value, id);
+        // Dynamic validity can prove a dense whole root at this visit.
+        // Metadata may relabel that root, but cannot repair a pitched view.
+        if (!bytes) {
+          const auto rect = FullRect(value, first);
+          const auto root = plan_.intervals.at(id).variable;
+          if (!rect || rect->bytes != plan_.intervals.at(id).size) return Decline("unproved_store_rectangle");
+          if (value != root) {
+            const auto view = As<Call>(analysis_.DefinitionOf(value));
+            if (!IsOp(view, "tile.set_validshape") || view->args_.empty() ||
+                AsVarLike(view->args_[0]) != root || !FullRect(root, first) ||
+                Dimensions(std::vector<ExprPtr>(view->args_.begin() + 1, view->args_.end()), first) !=
+                    rect->shape)
+              return Decline("unproved_validshape_provenance");
+          }
+          bytes = ByteSpan{0, rect->bytes};
+        }
+        const auto dims = Dimensions(tile->shape_, first);
+        if (!dims) return Decline("unproved_store_rectangle");
+        const auto gm = Binding(c->args_[2], c->args_[1], *dims, value, first);
+        if (!gm) return Decline("unproved_store_binding_or_bounds");
+        stores.push_back({id, site, *bytes, gm});
+      } else {
+        const auto evidence = FootprintAnalysis::ResolveAccessEvidence(c, {a->var_});
+        if (evidence == ExecutionMemoryAccessEvidence::Unknown) return Decline("unknown_effect");
+        if (evidence == ExecutionMemoryAccessEvidence::NoAccess) continue;
+        if (!Local(a->var_)) return Decline("nonlocal_effect");
+        for (const auto& arg : c->args_) {
+          if (!Local(arg) && !As<ScalarType>(arg->GetType())) return Decline("nonlocal_operand");
+        }
       }
-      if (IsOp(c, "tile.load")) {
-        const auto root = Local(a->var_);
-        if (c->args_.size() != 4 || !IsPlannable(root)) {
-          Decline("unknown_load");
-          return;
-        }
-        auto rect = FullRect(a->var_, next);
-        auto shape = As<MakeTuple>(c->args_[2]), valid = As<MakeTuple>(c->args_[3]);
-        if (!rect || !shape || !valid || Dimensions(shape->elements_, next) != rect->shape ||
-            Dimensions(valid->elements_, next) != rect->shape) {
-          Decline("load_extent_unknown_or_partial");
-          return;
-        }
-        auto gm = Binding(c->args_[0], c->args_[1], *rect, a->var_, next);
-        if (!gm) {
-          Decline("unproved_load_binding_or_bounds");
-          return;
-        }
-        // No read or definition of the new root may precede the proposed load.
-        if (touched.count(root)) {
-          Decline("not_first_load");
-          return;
-        }
-        writers.push_back({analysis_.IntervalsByBase().at(root), *rect, gm, touched.count(Local(source)) != 0,
-                           a->var_.get()});
-      } else if (IsOp(c, "tile.full")) {
-        // Only a constant full-tile vector fill is admitted: no predecessor
-        // scalar, tile value, address dependency or inherited payload.
-        auto root = Local(a->var_);
-        auto rect = FullRect(a->var_, next);
-        if (!root || !IsPlannable(root) || !rect || c->args_.size() != 2 ||
-            !(As<ConstInt>(c->args_[1]) || As<ConstFloat>(c->args_[1])) || !As<MakeTuple>(c->args_[0]) ||
-            Dimensions(As<MakeTuple>(c->args_[0])->elements_, next) != rect->shape ||
-            c->GetKwarg<DataType>("dtype", DataType{}) != As<TileType>(a->var_->GetType())->dtype_) {
-          Decline("unproved_vector_definition");
-          return;
-        }
-        if (!touched.count(root)) {
-          writers.push_back({analysis_.IntervalsByBase().at(root),
-                             *rect,
-                             {},
-                             touched.count(Local(source)) != 0,
-                             a->var_.get()});
-        }
-      } else if (!IsOp(c, "tile.cast") && !IsOp(c, "tile.reshape") && !IsOp(c, "tile.row_expand_mul") &&
-                 !IsOp(c, "tile.col_expand_mul") && !IsOp(c, "tile.set_validshape")) {
-        Decline("unsupported_intervening_operation");
-        return;
-      }
-      for (auto& arg : c->args_) {
-        if (auto r = Local(arg)) touched.insert(r);
-      }
-      if (auto r = Local(a->var_)) touched.insert(r);
+      for (const auto& arg : c->args_)
+        if (const auto root = Local(arg)) last[root] = site.expression;
+      if (const auto root = Local(a->var_)) last[root] = site.expression;
     }
-    auto rect = FullRect(source, first);
-    auto view = analysis_.StoredCastView(end->var_.get(), source);
-    if (!rect || !view) {
-      Decline("unproved_validshape_provenance");
-      return;
-    }
-    const auto& args = view->shape->args_;
-    const auto parent = args.empty() ? std::nullopt : FullRect(args.front(), first);
-    if (args.size() != rect->shape.size() + 1 || Local(args.front()) != Local(source) || !parent ||
-        parent->shape != rect->shape || parent->bytes != rect->bytes ||
-        Dimensions(std::vector<ExprPtr>(args.begin() + 1, args.end()), first) != rect->shape) {
-      Decline("unproved_store_rectangle");
-      return;
-    }
-    auto destination = Binding(store->args_[2], store->args_[1], *rect, source, first);
-    if (!destination) {
-      Decline("unproved_store_binding_or_bounds");
-      return;
-    }
-    size_t output = analysis_.IntervalsByBase().at(Local(source));
-    for (auto& load : writers) {
-      if (work_) ++work_->endpoint_tests;
-      // A dependence through an earlier load also prevents independence of
-      // the following input issues on the same MTE2 resource.
-      if (load.gm && !Disjoint(*destination, *load.gm)) {
-        Decline("gm_disjointness_unproved");
-        break;
+    if (stores.empty() || writes.empty()) return;
+    if (!analysis_.HasStoreExecution(stores.front().site, unit_stride))
+      return Decline("incompatible_store_guard");
+    // Consider each terminal store independently. A later payload on
+    // that root invalidates this terminal. A possible GM dependence on
+    // any preceding store blocks this load and all subsequent DMA issues.
+    bool dma_blocked = false;
+    for (const auto& incoming : writes) {
+      if (incoming.gm) {
+        if (dma_blocked) continue;
+        for (const auto& store : stores) {
+          if (!Disjoint(*store.gm, *incoming.gm)) {
+            dma_blocked = true;
+            Decline("gm_disjointness_unproved");
+            break;
+          }
+        }
+        if (dma_blocked) continue;
       }
-      if (output == load.id) {
-        Decline("same_root");
-        continue;
+      for (const auto& store : stores) {
+        if (work_) ++work_->endpoint_tests;
+        if (last.at(Local(plan_.intervals[store.id].variable)) != store.site.expression ||
+            !HasStrictForwardGap(plan_, incoming.id, store.id) ||
+            !CanIssueHandoff(analysis_, store.site, incoming.site, true))
+          continue;
+        if (work_) ++work_->candidate_pairs;
+        const HandoffEvent event{store.site,
+                                 incoming.site,
+                                 store.id,
+                                 IterationRelation::NextIteration,
+                                 loop,
+                                 dsa::PairedReuseWindow{{store.bytes.begin, store.bytes.end},
+                                                        {incoming.bytes.begin, incoming.bytes.end}}};
+        if (policy_.Submit({store.id, incoming.id}, {ReusePenaltyOrigin::DynamicStore, {event}}) &&
+            decisions_)
+          ++(*decisions_)[incoming.gm ? "added_store_to_load" : "added_store_to_vector_fill"];
       }
-      if (load.old_root_touched) {
-        Decline("earlier_access_to_store_root");
-        continue;
-      }
-      if (work_) ++work_->candidate_pairs;
-      const auto& old = plan_.intervals.at(output);
-      const auto& next = plan_.intervals.at(load.id);
-      // The loop witness additionally needs a strict gap at the statement
-      // boundary, even for intervals allowing an in-place last read.
-      if (!reuse_access::HasStrictForwardGap(plan_, output, load.id) &&
-          !reuse_access::HasStrictForwardGap(plan_, load.id, output)) {
-        Decline("live_overlap");
-        continue;
-      }
-      if (rect->bytes > old.size || load.rect.bytes > next.size) {
-        Decline("root_extent");
-        continue;
-      }
-      const reuse_access::HandoffEvent event{
-          analysis_.AssignmentSite(end->var_.get(), reuse_access::AccessKind::Read),
-          analysis_.AssignmentSite(load.result, reuse_access::AccessKind::Write),
-          output,
-          reuse_access::IterationRelation::NextIteration,
-          std::nullopt,
-          dsa::PairedReuseWindow{{0, rect->bytes}, {0, load.rect.bytes}}};
-      if (!policy_.Submit({output, load.id}, {ReusePenaltyOrigin::DynamicStore, {event}})) {
-        Decline("existing_or_hard_relation");
-        continue;
-      }
-      if (decisions_) ++(*decisions_)[load.gm ? "added_store_to_load" : "added_store_to_vector_fill"];
     }
   }
   DynamicStoreDecisions* decisions_;
@@ -422,143 +428,4 @@ void RecognizeDynamicStores(const FunctionPtr& func, CallerGmDisjointness& calle
   DynamicStoreRecognizer(func, caller, plan, analysis, policy, decisions, work).Run();
 }
 
-namespace reuse_access {
-namespace {
-// A loop result and its iter_arg can name the same GM parameter. Require
-// unique whole-parameter storage here, then prove separation at every caller.
-const Var* WholeParameter(const FunctionPtr& func, const AccessAnalysis& analysis, const ExprPtr& value) {
-  const auto gm = AsTensorTypeLike(value->GetType());
-  if (!gm || !gm->memref_ || gm->tensor_view_ || ConstantValue((*gm->memref_)->byte_offset_) != 0)
-    return nullptr;
-  const auto index = analysis.UniqueTensorParameter((*gm->memref_)->base_.get());
-  if (!index) return nullptr;
-  const auto& param = func->params_[*index];
-  const auto t = AsTensorTypeLike(param->GetType());
-  if (t->dtype_ != gm->dtype_ || !AreExprVectorsEqual(t->shape_, gm->shape_) || t->tensor_view_ ||
-      ConstantValue((*t->memref_)->byte_offset_) != 0)
-    return nullptr;
-  return param.get();
-}
-
-// Only pure scalar arithmetic is allowed to feed a DMA address on this path.
-bool IsIndexArithmetic(const ExprPtr& value, size_t depth = 0) {
-  if (!value || depth > 16 || !As<ScalarType>(value->GetType())) return false;
-  if (AsVarLike(value) || As<ConstInt>(value)) return true;
-  if (const auto op = As<UnaryExpr>(value)) return IsIndexArithmetic(op->operand_, depth + 1);
-  if (const auto op = As<BinaryExpr>(value))
-    return IsIndexArithmetic(op->left_, depth + 1) && IsIndexArithmetic(op->right_, depth + 1);
-  return false;
-}
-
-// A conditional cost for a possible backedge, never a trip-count guarantee.
-// No loop-carried scalar may delay the first issue. Restrict variable strides
-// to block-distributed loops whose start and stride are external to the body.
-void FlattenedBackedge(size_t loop_id, const CountedLoop& info, const FunctionPtr& func,
-                       const AllocationPlan& plan, const AccessAnalysis& analysis,
-                       CallerGmDisjointness& caller, ReusePenaltyPolicy& policy,
-                       DynamicStoreDecisions* decisions, ReuseRecognitionWork* work) {
-  const auto* loop = info.statement;
-  if (!loop || loop->kind_ != ForKind::Sequential || !loop->attrs_.empty()) return;
-  const auto& body = loop->body_->stmts_->stmts_;
-  if (body.size() < 5 || body.size() > 128) return;
-  const auto [store, result] = GetStatementCall(body.back().get());
-  if (!IsOp(store, "tile.store") || store->args_.size() != 3 || !store->kwargs_.empty()) return;
-  const auto flat = AsVarLike(store->args_[0]);
-  if (!flat || !result || !analysis.DefinitionNode(result.get())) return;
-  const auto ft = As<TileType>(flat->GetType());
-  if (!ft || !ft->memref_ || ft->memory_space_ != MemorySpace::Vec) return;
-  const auto terminal = analysis.AssignmentSite(result.get(), AccessKind::Read);
-  const auto& footprints = analysis.Footprints();
-  if (!footprints.QualifyAccess(store, ft, terminal, PipeType::MTE3).ordinary_dma) return;
-  const auto& defs = footprints.Views();
-  if (info.trip_count) {
-    if (*info.trip_count < 2) return;
-  } else {
-    const auto start = AsVarLike(loop->start_);
-    const auto stride = AsVarLike(loop->step_);
-    if (!start || !IsOp(As<Call>(defs.DefinitionOf(start)), "tile.get_block_idx") || !stride ||
-        !analysis.IsParameter(stride.get()) || ConstantValue(loop->stop_).value_or(0) < 2)
-      return;
-  }
-  for (const auto& arg : loop->iter_args_) {
-    if (!AsTensorTypeLike(arg->GetType())) return;
-  }
-  // Only consecutive input DMAs can issue before the first computation.
-  std::vector<std::pair<CallPtr, VarPtr>> loads;
-  bool computing = false;
-  for (const auto& stmt : body) {
-    const auto a = As<AssignStmt>(stmt);
-    if (!a) return;
-    const auto c = As<Call>(a->value_);
-    if (!c) {
-      if (!IsIndexArithmetic(a->value_)) return;
-      continue;
-    }
-    if (c->HasAttr(kPipelineMembershipAttr)) return;
-    if (IsOp(c, "tile.load") || c == store) {
-      if (c->args_.size() < 2) return;
-      const auto offset = As<MakeTuple>(c->args_[1]);
-      if (!offset) return;
-      for (const auto& index : offset->elements_)
-        if (!IsIndexArithmetic(index)) return;
-    }
-    if (c == store) break;
-    if (IsOp(c, "tile.load")) {
-      if (computing || loads.size() >= 8) return;
-      loads.emplace_back(c, a->var_);
-    } else {
-      if (loads.empty() || !(IsOp(c, "tile.cast") || IsOp(c, "tile.row_expand_div") ||
-                             IsOp(c, "tile.slice") || IsOp(c, "tile.reshape")))
-        return;
-      computing = true;
-    }
-  }
-  const auto& ids = analysis.IntervalsByBase();
-  const auto src = ids.find(GetDefinedMemRef(ft)->base_.get());
-  if (src == ids.end() || IsExternalRoot(plan, src->second, analysis)) return;
-  const auto old = src->second;
-  const auto& a = plan.intervals[old];
-  const auto bytes = footprints.FlattenedStore(flat, old);
-  if (!bytes) return;
-  const auto output = WholeParameter(func, analysis, store->args_[2]);
-
-  for (const auto& [load, value] : loads) {
-    const auto tile = As<TileType>(value->GetType());
-    const auto initial = analysis.AssignmentSite(value.get(), AccessKind::Write);
-    if (!tile || !tile->memref_ ||
-        !footprints.QualifyAccess(load, tile, initial, PipeType::MTE2).ordinary_dma)
-      break;
-    const auto dst = ids.find(GetDefinedMemRef(tile)->base_.get());
-    if (dst == ids.end() || dst->second == old) break;
-    const auto next = dst->second;
-    const auto& b = plan.intervals[next];
-    if (value != b.variable || IsExternalRoot(plan, next, analysis) ||
-        !footprints.WholeAlignedLoad(value, b.size))
-      break;
-    const auto input = WholeParameter(func, analysis, load->args_[0]);
-    if (!output || !input || caller.Prove(func, output, {input}).empty()) {
-      if (decisions) ++(*decisions)["flattened_store_gm_unknown"];
-      break;
-    }
-    if (b.last_use_point >= a.def_point) continue;
-    if (work) ++work->candidate_pairs;
-    if (!CanIssueHandoff(analysis, terminal, initial, true)) continue;
-    HandoffEvent event{terminal, initial,
-                       old,      IterationRelation::NextIteration,
-                       loop_id,  dsa::PairedReuseWindow{{0, bytes->end}, {0, b.size}}};
-    policy.Submit({old, next}, {ReusePenaltyOrigin::FlattenedStoreBackedge, {event}});
-  }
-}
-}  // namespace
-
-void RecognizeFlattenedStores(const FunctionPtr& func, CallerGmDisjointness& caller,
-                              const AllocationPlan& plan, const AccessAnalysis& analysis,
-                              ReusePenaltyPolicy& policy, DynamicStoreDecisions* decisions,
-                              ReuseRecognitionWork* work) {
-  // A fence outside the loop cannot retire a store between adjacent visits.
-  for (const auto& [id, loop] : analysis.Loops()) {
-    FlattenedBackedge(id, loop, func, plan, analysis, caller, policy, decisions, work);
-  }
-}
-}  // namespace reuse_access
 }  // namespace pypto::ir::dsa_adapter

@@ -8,8 +8,8 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#ifndef PYPTO_IR_TRANSFORMS_DSA_REUSE_ACCESS_CONTRACTS_H_
-#define PYPTO_IR_TRANSFORMS_DSA_REUSE_ACCESS_CONTRACTS_H_
+#ifndef SRC_IR_TRANSFORMS_DSA_REUSE_ACCESS_CONTRACTS_H_
+#define SRC_IR_TRANSFORMS_DSA_REUSE_ACCESS_CONTRACTS_H_
 
 #include <cstddef>
 #include <cstdint>
@@ -23,9 +23,9 @@
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/type.h"
-#include "reuse_access_facts.h"
-#include "reuse_control_flow.h"
-#include "reuse_execution_order.h"
+#include "src/ir/transforms/dsa/reuse_access_facts.h"
+#include "src/ir/transforms/dsa/reuse_control_flow.h"
+#include "src/ir/transforms/dsa/reuse_execution_order.h"
 
 namespace pypto::ir::dsa_adapter::reuse_access {
 
@@ -80,6 +80,7 @@ struct AccessEndpoint {
   bool proved_explicit_store = false;
   bool proved_whole_load = false;
   bool exact_operand_role_access = false;
+  bool whole_matrix_operand = false;
 };
 
 // Logical MAD mode is separate from physical accumulator coverage.
@@ -111,4 +112,4 @@ bool IsAllPipeBarrier(const CallPtr& call);
 bool IsManualSync(const CallPtr& call);
 
 }  // namespace pypto::ir::dsa_adapter::reuse_access
-#endif  // PYPTO_IR_TRANSFORMS_DSA_REUSE_ACCESS_CONTRACTS_H_
+#endif  // SRC_IR_TRANSFORMS_DSA_REUSE_ACCESS_CONTRACTS_H_

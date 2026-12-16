@@ -342,6 +342,29 @@ AccessRange FootprintAnalysis::GetAccessRange(const VarPtr& var, size_t interval
   return range;
 }
 
+// Full FIX descriptors can drain separate views of the same physical
+// allocation. A split FIFO transport needs a separate per-lane proof.
+std::optional<ByteSpan> FootprintAnalysis::AccumulatorDrain(const Operand& operand, const CallPtr& call,
+                                                            std::optional<PipeType> pipe) const {
+  const bool push = IsOp(call, "tile.tpush_to_aiv") && call->GetKwarg<int>("split", 0) == 0;
+  if (!push && !(pipe == PipeType::FIX && IsOp(call, "tile.store") && IsOrdinaryStoreControl(call) &&
+                 GetIntKwarg(call->kwargs_, "atomic", 0) == 0))
+    return {};
+  const auto tile = As<TileType>(operand.value->GetType());
+  const auto range = GetAccessRange(operand.value, operand.interval);
+  const auto size = plan_.intervals[operand.interval].size;
+  if (!IsFullyValidTile(tile) || !range.known || !range.size || range.size > size ||
+      range.offset > size - range.size || !tile_view_semantics::GetAccumulatorTileGeometry(*tile))
+    return {};
+  const auto ref = GetDefinedMemRef(tile);
+  const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
+  if (ref->slot_index_ || ref->slot_count_ != 1 || ref->is_pinned_ || !view.stride.empty() ||
+      view.start_offset || view.compact != CompactMode::null ||
+      utils::StaticPhysicalAllocationBytes(tile, MemorySpace::Acc) != range.size)
+    return {};
+  return ByteSpan{range.offset, range.offset + range.size};
+}
+
 bool FootprintAnalysis::IsFullyValidTile(const TileTypePtr& tile) {
   return tile && AreExprVectorsEqual(GetValidShape(tile), tile->shape_);
 }
@@ -1084,35 +1107,49 @@ std::optional<OperandFootprint> FootprintAnalysis::DescribeSpecialOperandFootpri
   return std::nullopt;
 }
 
-// Reconstruct a DMA window before flattening. The generic view analysis
-// intentionally forgets the root at reshape (a slice may have row gaps).
-std::optional<ByteSpan> FootprintAnalysis::FlattenedStore(const VarPtr& flat, size_t interval) const {
-  const auto reshape = As<Call>(Views().DefinitionOf(flat));
-  if (!IsOp(reshape, "tile.reshape") || reshape->args_.size() != 2) return {};
-  const auto slice = AsVarLike(reshape->args_[0]);
-  if (!slice || !SameAllocation(flat, slice)) return {};
-  const auto window = As<Call>(Views().DefinitionOf(slice));
-  if (!IsOp(window, "tile.slice") || window->args_.size() != 3 ||
-      AsVarLike(window->args_[0]) != plan_.intervals[interval].variable ||
-      !IsOp(As<Call>(Views().DefinitionOf(plan_.intervals[interval].variable)), "tile.cast"))
-    return {};
-  const auto bytes = ContiguousSlice(slice, interval);
-  const auto tile = As<TileType>(flat->GetType());
-  if (!bytes || tile->dtype_ != As<TileType>(slice->GetType())->dtype_ || tile->shape_.size() != 2 ||
-      !IsFullyValidTile(tile) || ConstantValue(tile->shape_[0]) != 1)
-    return {};
-  const auto layout = tile_view_semantics::GetEffectiveTileView(*tile);
-  const auto ref = GetDefinedMemRef(tile);
-  const auto cols = ConstantValue(tile->shape_[1]);
-  if (layout.blayout != TileLayout::row_major || layout.slayout != TileLayout::none_box ||
-      layout.pad != PadValue::null || layout.compact != CompactMode::null || !layout.stride.empty() ||
-      (layout.start_offset && ConstantValue(layout.start_offset) != 0) || ref->slot_index_ ||
-      ref->slot_count_ != 1 || ref->is_pinned_ || ConstantValue(ref->byte_offset_) != 0 ||
-      bytes->begin != 0 || !cols || *cols <= 0 ||
-      static_cast<uint64_t>(*cols) != bytes->end / tile->dtype_.GetByte())
-    return {};
-  return bytes;
+// A reshape can hide the pitch of a slice. Trace only byte-preserving
+// relabels, then prove the original window contiguous in its root. This
+// proof does not depend on the operation that produced the stored value.
+std::optional<ByteSpan> FootprintAnalysis::ContiguousStoreWindow(const VarPtr& source,
+                                                                 size_t interval) const {
+  const auto& allocation = plan_.intervals.at(interval);
+  VarPtr value = source;
+  std::optional<uint64_t> extent;
+  // Bound view-chain work per query, independently of allocation count.
+  for (size_t depth = 0; value && depth < kDirectionalControlDepthLimit; ++depth) {
+    const auto tile = As<TileType>(value->GetType());
+    if (!tile || !tile->memref_ || !IsByteAddressableUnpacked(tile->dtype_) ||
+        !IsOrdinaryVecFootprintLayout(tile) || !IsFullyValidTile(tile))
+      return {};
+    const auto shape = GetStaticRectangle(tile->shape_);
+    const auto ref = GetDefinedMemRef(tile);
+    if (!shape || (*shape)[0] <= 0 || (*shape)[1] <= 0 || ref->slot_index_ || ref->slot_count_ != 1 ||
+        ref->is_pinned_ || static_cast<uint64_t>((*shape)[1]) > allocation.size / tile->dtype_.GetByte())
+      return {};
+    const uint64_t pitch = (*shape)[1] * tile->dtype_.GetByte();
+    if (pitch % kVecBlockBytes || static_cast<uint64_t>((*shape)[0]) > allocation.size / pitch) return {};
+    const uint64_t bytes = pitch * (*shape)[0];
+    if (extent && *extent != bytes) return {};
+    extent = bytes;
+    const auto op = As<Call>(Views().DefinitionOf(value));
+    if (!IsOp(op, "tile.reshape")) {
+      if (value == allocation.variable && IsWholeDenseVecView(value, allocation.size, Views()) &&
+          bytes == allocation.size)
+        return ByteSpan{0, bytes};
+      const auto window = ContiguousSlice(value, interval);
+      if (!window || window->end - window->begin != bytes) return {};
+      // A detached reshape descriptor cannot establish a nonzero origin.
+      if (value != source && window->begin != 0) return {};
+      return window;
+    }
+    if (op->args_.empty() || ConstantValue(ref->byte_offset_) != 0) return {};
+    auto parent = AsVarLike(op->args_[0]);
+    if (!SameAllocation(parent, value) || As<TileType>(parent->GetType())->dtype_ != tile->dtype_) return {};
+    value = std::move(parent);
+  }
+  return {};
 }
+
 bool FootprintAnalysis::WholeAlignedLoad(const VarPtr& tile, uint64_t size) const {
   const auto t = As<TileType>(tile->GetType());
   if (!t || !t->memref_ || t->shape_.size() != 2 || t->memory_space_ != MemorySpace::Vec) return false;
@@ -1126,8 +1163,8 @@ bool FootprintAnalysis::WholeAlignedLoad(const VarPtr& tile, uint64_t size) cons
          layout.pad == PadValue::null && layout.compact == CompactMode::null && layout.stride.empty() &&
          (!layout.start_offset || ConstantValue(layout.start_offset) == 0) && !Views().IsWindow(tile) &&
          AreExprVectorsEqual(GetValidShape(t), t->shape_) && ConstantValue(t->shape_[1]) == 1 && rows &&
-         *rows > 0 && t->dtype_ == DataType::FP32 && size % kVecBlockBytes == 0 &&
-         size / 4 == static_cast<uint64_t>(*rows) && ref->size_ == size &&
+         *rows > 0 && IsByteAddressableUnpacked(t->dtype_) && size % kVecBlockBytes == 0 &&
+         size / t->dtype_.GetByte() == static_cast<uint64_t>(*rows) && ref->size_ == size &&
          ConstantValue(ref->byte_offset_) == 0;
 }
 

@@ -3376,7 +3376,7 @@ def test_dsa_rp_catalogue_pipeline_placements(ascend_backend, name):
                         for access in why["accesses"]
                     )
             else:
-                assert why["edge_origin"] == "pipeline_split_store"
+                assert why["edge_origin"] == "dynamic_store"
                 (event,) = why["activations"]
                 assert event["iteration"] == "next_iteration" and event["window"] is None
                 assert event["crossed_loop"] is not None
@@ -3384,7 +3384,7 @@ def test_dsa_rp_catalogue_pipeline_placements(ascend_backend, name):
                 incoming = why["accesses"][event["new_access"]]
                 assert outgoing["op"] == "tile.store" and event["crossed_loop"] in outgoing["loops"]
                 assert incoming["op"] == "tile.load" and event["crossed_loop"] in incoming["loops"]
-                assert edge["strict_origin"] == "pipeline_split_store"
+                assert edge["strict_origin"] == "dynamic_store"
                 assert edge["weight"] == edge["strict_weight"] == 1
                 assert any(
                     (e["first_interval"], e["second_interval"], e["cost"]) == (first, second, 1)

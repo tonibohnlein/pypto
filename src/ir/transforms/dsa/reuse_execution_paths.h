@@ -56,20 +56,16 @@ const char* ExecutionBlocker(const AccessEndpoint& terminal, const AccessEndpoin
 // Structural rules establish operand roles themselves, but must qualify
 // the same execution and completion facts as frontier-based handoffs.
 bool CanIssueHandoff(const AccessAnalysis& analysis, const Site& terminal, const Site& initial,
-                     bool carried = false, bool allow_sampled = true);
-bool DistinctOverlappingGuards(const AccessAnalysis& analysis, const AccessEndpoint& first,
-                               const AccessEndpoint& second);
+                     bool carried = false);
+// Require an unfenced joint visit, plus visits on which the drain
+// and the pair can execute independently of one another.
+bool CanOverlapGuardedPair(const AccessAnalysis& analysis, const AccessEndpoint& drain,
+                           const AccessEndpoint& first, const AccessEndpoint& second);
 bool HasCompletingFence(const AccessEndpoint& old, const AccessEndpoint& next, const AccessAnalysis& analysis,
                         const ExecutionChoice& before, const ExecutionChoice& after, bool carried);
 
 using IterationPair = std::pair<std::optional<int64_t>, std::optional<int64_t>>;
 
-// Bound expressions may contain index arithmetic. The pipeline guard
-// proof only admits boolean combinations of comparisons.
-enum class InvariantUse { LoopBound, Predicate };
-bool IsInvariantExpression(const ExprPtr& expr, const CountedLoop& loop, const AccessAnalysis& analysis,
-                           InvariantUse use, size_t& budget);
-bool HasSequentialBackedge(const CountedLoop& loop);
 bool CompletionOrdered(const OrderIndex& order, const AccessEndpoint& earlier, const AccessEndpoint& later);
 bool CoversControlPath(const AccessEndpoint& dominating, const AccessEndpoint& guarded);
 std::optional<int64_t> EvaluateGuard(const ExprPtr& expression, const ExecutionChoice& choice,

@@ -8,7 +8,7 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#include "reuse_penalty_policy.h"
+#include "src/ir/transforms/dsa/reuse_penalty_policy.h"
 
 #include <algorithm>
 #include <array>
@@ -22,7 +22,7 @@
 #include "pypto/ir/transforms/dsa/dsa_allocation_decision.h"
 #include "pypto/ir/transforms/dsa/dsa_reuse_penalty_solver.h"
 #include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
-#include "reuse_witness.h"
+#include "src/ir/transforms/dsa/reuse_witness.h"
 
 namespace pypto::ir::dsa_adapter::reuse_access {
 namespace {
@@ -60,6 +60,11 @@ bool ReusePenaltyPolicy::Submit(PairKey pair, PairHandoff handoff) {
   std::vector<dsa::PairedReuseWindow> windows;
   windows.reserve(keys.size());
   for (const auto& key : keys) windows.push_back({{key[0], key[1]}, {key[2], key[3]}});
+  if (handoff.origin == ReusePenaltyOrigin::MatrixOperandRefill) {
+    for (const auto& event : handoff.alternatives)
+      operand_refills_.emplace_back(event.terminal,
+                                    pair.first == event.terminal_interval ? pair.second : pair.first);
+  }
   excluded_.insert(pair);
   penalties_.push_back({pair.first, pair.second, kHandoffWeight, std::move(windows), handoff.origin});
   if (trace_) {

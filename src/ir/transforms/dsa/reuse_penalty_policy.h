@@ -25,7 +25,7 @@
 namespace pypto::ir::dsa_adapter::reuse_access {
 
 // A strict solve charges the first eligible witness once per unordered
-// pair. Pair proofs run before split stores, then dynamic store witnesses.
+// pair. Pair proofs run before loop store witnesses.
 // Never union independent sides of window alternatives or accumulate cost
 // for repeated evidence of the same handoff.
 class ReusePenaltyPolicy {
@@ -36,14 +36,13 @@ class ReusePenaltyPolicy {
   // gate for structural callers, which discover pairs outside that sweep.
   [[nodiscard]] bool Eligible(PairKey pair) const;
   bool Submit(PairKey pair, PairHandoff handoff);
-  // A guarded handoff adjusts the weight of an already accepted whole-root
-  // proof. Its original operand sites and activation count stay unchanged.
+  // The earlier matrix read and the destination of the next refill.
+  // Index only accepted handoffs, independent of diagnostic collection.
+  const auto& OperandRefills() const { return operand_refills_; }
   template <typename Qualifies>
   void PriceGuardedStores(Qualifies qualifies) {
     for (auto& edge : penalties_) {
-      if (!edge.windows.empty() || edge.origin == ReusePenaltyOrigin::GuardedAccStore ||
-          !qualifies(edge.first_interval, edge.second_interval))
-        continue;
+      if (!edge.windows.empty() || !qualifies(edge.first_interval, edge.second_interval)) continue;
       edge.origin = ReusePenaltyOrigin::GuardedAccStore;
       ++edge.cost;
       if (trace_) {
@@ -59,6 +58,7 @@ class ReusePenaltyPolicy {
   PairObservations* trace_;
   std::unordered_set<PairKey, PairKeyHash> excluded_;
   std::vector<RecognizedReusePenalty> penalties_;
+  std::vector<std::pair<Site, size_t>> operand_refills_;
 };
 
 // This policy applies only after a failed strict solve. Evidence uses solver

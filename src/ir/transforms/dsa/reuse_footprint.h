@@ -162,6 +162,8 @@ class FootprintAnalysis {
                     bool buffer_ir_selected);
   const auto& IntervalsByBase() const { return interval_by_base_; }
   std::optional<size_t> FindInterval(const VarPtr& var) const;
+  std::optional<ByteSpan> AccumulatorDrain(const Operand& operand, const CallPtr& call,
+                                           std::optional<PipeType> pipe) const;
   AccessRange GetAccessRange(const VarPtr& var, size_t interval) const;
   const TransferViewAnalysis& Views() const;
   std::optional<ReuseByteRows> MadWriteBytes(const Operand& operand, const CallPtr& call,
@@ -185,7 +187,7 @@ class FootprintAnalysis {
                                                                   const VarPtr& result,
                                                                   std::optional<PipeType> pipe);
   static bool IsFullyValidTile(const TileTypePtr& tile);
-  std::optional<ByteSpan> FlattenedStore(const VarPtr& flat, size_t interval) const;
+  std::optional<ByteSpan> ContiguousStoreWindow(const VarPtr& source, size_t interval) const;
   bool WholeAlignedLoad(const VarPtr& tile, uint64_t size) const;
   std::optional<ByteSpan> ContiguousSlice(const VarPtr& value, size_t interval) const;
   std::optional<ByteSpan> ScalarLane(const CallPtr& call, const Operand& operand);

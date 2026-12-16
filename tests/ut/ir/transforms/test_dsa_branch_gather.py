@@ -9,10 +9,15 @@
 
 """Direct gather placement at a DSA-RP branch join."""
 
+from textwrap import indent
+
 import pypto.language as pl
 import pytest
 from pypto import ir, passes
+from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 
+_ADD = ir.get_op("tile.add").name
+_LOAD = ir.get_op("tile.load").name
 _MGATHER = ir.get_op("tile.mgather").name
 _MOVE = ir.get_op("tile.move").name
 _STORE = ir.get_op("tile.store").name
@@ -41,7 +46,7 @@ def _memref(var: ir.Expr) -> ir.MemRef:
     return var.type.memref
 
 
-def _assert_independent_target(program: ir.Program, *, allocated: bool, reuse_gather: bool) -> None:
+def _assert_independent_target(program: ir.Program, *, allocated: bool, reuse_gather: bool) -> ir.MemRef:
     branch, else_ops, gather = _gather_branch(program)
     assert else_ops.count(_MOVE) == (0 if reuse_gather else 1)
     assert branch.else_body is not None
@@ -76,6 +81,7 @@ def _assert_independent_target(program: ir.Program, *, allocated: bool, reuse_ga
             old_start.value + old.size_ <= joined_start.value
             or joined_start.value + joined.size_ <= old_start.value
         )
+    return old
 
 
 def test_gather_writes_into_branch_result(pass_verification_instruments, ascend_backend):
@@ -128,6 +134,8 @@ def test_gather_writes_into_branch_result(pass_verification_instruments, ascend_
         "pinned_target",
         "source_used",
         "independent_target",
+        "independent_target_pinned",
+        "independent_target_manual_sync",
         "independent_target_and_source_used",
         "independent_target_and_index_target",
         "index_target",
@@ -147,15 +155,17 @@ def test_gather_keeps_branch_move(case, pass_verification_instruments, ascend_ba
     ]
     independent_target = case.startswith("independent_target")
     target_is_index = case.endswith("index_target")
+    target_lhs = (
+        'target: pl.Tile[[1, 8], pl.INT32, pl.MemRef("target_scratch"), pl.Mem.Vec]'
+        if case in ("pinned_target", "independent_target_pinned")
+        else "target"
+    )
     if independent_target or target_is_index:
-        lines.append("            target = pl.load(table, [0, 0], [1, 8], target_memory=pl.Mem.Vec)")
+        lines.append(f"            {target_lhs} = pl.load(table, [0, 0], [1, 8], target_memory=pl.Mem.Vec)")
+    if case == "independent_target_manual_sync":
+        lines.append("            pl.system.barrier(pipe=pl.PipeType.V)")
     lines.append("            if flag > i:")
     if not independent_target and not target_is_index:
-        target_lhs = (
-            'target: pl.Tile[[1, 8], pl.INT32, pl.MemRef("target_scratch"), pl.Mem.Vec]'
-            if case == "pinned_target"
-            else "target"
-        )
         lines.append(
             f"                {target_lhs} = pl.load(table, [1, 0], [1, 8], target_memory=pl.Mem.Vec)"
         )
@@ -184,8 +194,10 @@ def test_gather_keeps_branch_move(case, pass_verification_instruments, ascend_ba
     ):
         materialized = passes.materialize_semantic_aliases()(passes.init_mem_ref()(before))
         if independent_target:
-            reuse_gather = not case.endswith("source_used")
-            _assert_independent_target(materialized, allocated=False, reuse_gather=reuse_gather)
+            reuse_gather = not case.endswith(("source_used", "manual_sync"))
+            incoming = _assert_independent_target(materialized, allocated=False, reuse_gather=reuse_gather)
+            if case == "independent_target_pinned":
+                assert incoming.base_.name_hint == "target_scratch"
             allocated = passes.allocate_memory_addr()(materialized)
             _assert_independent_target(allocated, allocated=True, reuse_gather=reuse_gather)
             return
@@ -196,6 +208,236 @@ def test_gather_keeps_branch_move(case, pass_verification_instruments, ascend_ba
     assert not ir.MemRef.same_allocation(gather, _memref(branch.return_vars[0]))
     if case == "pinned_target":
         assert _memref(branch.return_vars[0]).base_.name_hint == "target_scratch"
+
+
+@pytest.mark.parametrize("trips", [0, 2])
+@pytest.mark.parametrize("rename", [False, True], ids=["direct", "renamed"])
+@pytest.mark.parametrize("through_if", [False, True], ids=["immediate", "downstream_if"])
+def test_forward_gather_result_through_loop(
+    trips, rename, through_if, pass_verification_instruments, ascend_backend
+):
+    join_stmt = (
+        "            if flag == i:\n"
+        "                selected = pl.yield_(result)\n"
+        "            else:\n"
+        "                selected = pl.yield_(result)\n"
+        if through_if
+        else ""
+    )
+    value = "selected" if through_if else "result"
+    seed = "alias" if rename else value
+    rename_stmt = f"            alias = {value}\n" if rename else ""
+    before = pl.parse_program(f"""@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.InCore)
+    def main(self, table: pl.Tensor[[8, 8], pl.INT32], flag: pl.Scalar[pl.INDEX],
+             out: pl.Out[pl.Tensor[[3, 8], pl.INT32]]) -> pl.Tensor[[3, 8], pl.INT32]:
+        for i in pl.range(2):
+            target = pl.load(table, [0, 0], [1, 8], target_memory=pl.Mem.Vec)
+            if flag > i:
+                result = pl.yield_(target)
+            else:
+                index_tile = pl.load(table, [2, 0], [1, 8], target_memory=pl.Mem.Vec)
+                gathered = pl.tile.mgather(table, index_tile, coalesce="elem")
+                result = pl.yield_(gathered)
+{join_stmt}{rename_stmt}            for j, (carry,) in pl.range({trips}, init_values=({seed},)):
+                forwarded = pl.yield_(carry)
+            _out = pl.store(forwarded, [0, 0], out)
+            _old = pl.store(target, [2, 0], out)
+        return out
+""")
+    with passes.PassContext(
+        pass_verification_instruments, memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False
+    ):
+        initialized = passes.init_mem_ref()(before)
+        if rename:
+            statements = _main_loop(initialized).body.stmts.stmts
+            assert any(isinstance(s, ir.AssignStmt) and isinstance(s.value, ir.Var) for s in statements)
+        materialized = passes.materialize_semantic_aliases()(initialized)
+        allocated = passes.allocate_memory_addr()(materialized)
+
+    for program, placed in ((materialized, False), (allocated, True)):
+        _assert_independent_target(program, allocated=placed, reuse_gather=True)
+        branch, _, _ = _gather_branch(program)
+        joined = _memref(branch.return_vars[0])
+        loop = next(s for s in _main_loop(program).body.stmts.stmts if isinstance(s, ir.ForStmt))
+        carry = loop.iter_args[0]
+        for value in (carry.initValue, carry, loop.body.yield_values[0], loop.return_vars[0]):
+            assert ir.MemRef.same_allocation(_memref(value), joined)
+            assert ir.structural_equal(_memref(value).byte_offset_, joined.byte_offset_)
+
+
+@pytest.mark.parametrize("source", ["direct", "nested_if", "nested_write", "forwarding_loop"])
+@pytest.mark.parametrize("compute", [False, True], ids=["store", "update_loop"])
+def test_gather_preserves_incoming_storage(source, compute, ascend_backend):
+    """All writes on either path must preserve the independently stored input."""
+    selection = {
+        "direct": "result = pl.yield_(target)",
+        "nested_if": """if flag > i + 1:
+    selected = pl.yield_(target)
+else:
+    selected = pl.yield_(target)
+result = pl.yield_(selected)""",
+        "nested_write": """if flag > i + 1:
+    selected = pl.yield_(target)
+else:
+    other = pl.load(table, [1,0], [1,8], target_memory=pl.Mem.Vec)
+    selected = pl.yield_(other)
+result = pl.yield_(selected)""",
+        "forwarding_loop": """for k, (value,) in pl.range(2, init_values=(target,)):
+    selected = pl.yield_(value)
+result = pl.yield_(selected)""",
+    }[source]
+    update = """for j, (carry,) in pl.range(2, init_values=(result,)):
+    next_val = pl.tile.add(carry, one)
+    forwarded = pl.yield_(next_val)"""
+    before = pl.parse_program(f"""@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.InCore)
+    def main(self, table: pl.Tensor[[8,8],pl.INT32], flag: pl.Scalar[pl.INDEX],
+             out: pl.Out[pl.Tensor[[3,8],pl.INT32]]) -> pl.Tensor[[3,8],pl.INT32]:
+        for i in pl.range(2):
+            target = pl.load(table, [0,0], [1,8], target_memory=pl.Mem.Vec)
+            {"one = pl.tile.full([1,8], dtype=pl.INT32, value=1)" if compute else ""}
+            if flag > i:
+{indent(selection, " " * 16)}
+            else:
+                index_tile = pl.load(table, [2,0], [1,8], target_memory=pl.Mem.Vec)
+                gathered = pl.tile.mgather(table, index_tile, coalesce="elem")
+                result = pl.yield_(gathered)
+{indent(update, " " * 12) if compute else ""}
+            _out = pl.store({"forwarded" if compute else "result"}, [0,0], out)
+            _old = pl.store(target, [2,0], out)
+        return out
+""")
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        program = PassManager(OptimizationStrategy.Default).run_passes(before)
+
+    statements = _main_loop(program).body.stmts.stmts
+    stores = [
+        stmt.value
+        for stmt in statements
+        if isinstance(stmt, ir.AssignStmt)
+        and isinstance(stmt.value, ir.Call)
+        and stmt.value.op.name == _STORE
+    ]
+    assert len(stores) == 2
+    old = _memref(stores[1].args[0])
+    original = next(
+        stmt.var
+        for stmt in statements
+        if isinstance(stmt, ir.AssignStmt) and isinstance(stmt.value, ir.Call) and stmt.value.op.name == _LOAD
+    )
+    # The allocator is free to choose offsets. Compare the preserved SSA
+    # reference directly and check the physical intervals independently.
+    ir.assert_structural_equal(stores[1].args[0], original)
+    branch, _, _ = _gather_branch(program)
+    assert branch.else_body is not None
+    writes = [
+        branch.return_vars[0],
+        branch.then_body.yield_values[0],
+        branch.else_body.yield_values[0],
+        stores[0].args[0],
+    ]
+    if source == "nested_write":
+        # At flag=2, i=1 the inner else executes. A copy back to target
+        # would silently corrupt the later store, even with a fresh outer join.
+        inner = next(stmt for stmt in branch.then_body.stmts.stmts if isinstance(stmt, ir.IfStmt))
+        assert inner.else_body is not None
+        writes.extend([inner.return_vars[0], inner.else_body.yield_values[0]])
+        writes.extend(
+            stmt.var
+            for arm in (inner.then_body, inner.else_body)
+            for stmt in arm.stmts.stmts
+            if isinstance(stmt, ir.AssignStmt)
+            and isinstance(stmt.value, ir.Call)
+            and stmt.value.op.name == _MOVE
+        )
+    if compute:
+        loop = next(stmt for stmt in statements if isinstance(stmt, ir.ForStmt))
+        producer = next(
+            stmt.var
+            for stmt in loop.body.stmts.stmts
+            if isinstance(stmt, ir.AssignStmt)
+            and isinstance(stmt.value, ir.Call)
+            and stmt.value.op.name == _ADD
+        )
+        # Checking only the yield would miss an add that overwrites the input
+        # before a compensating move into the correct loop result.
+        writes.extend([producer, loop.iter_args[0], loop.body.yield_values[0], loop.return_vars[0]])
+    for value in writes:
+        output = _memref(value)
+        assert not ir.MemRef.same_allocation(old, output)
+        assert isinstance(old.byte_offset_, ir.ConstInt) and isinstance(output.byte_offset_, ir.ConstInt)
+        assert (
+            old.byte_offset_.value + old.size_ <= output.byte_offset_.value
+            or output.byte_offset_.value + output.size_ <= old.byte_offset_.value
+        )
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("sliced", [False, True])
+def test_gather_preserves_observed_vec_windows(nested, sliced, ascend_backend):
+    seed = (
+        "original = pl.load(table, [0,0], [2,8], target_memory=pl.Mem.Vec)\n"
+        "target = pl.tile.slice(original, [1,8], [1,0])"
+        if sliced
+        else "target = pl.load(table, [0,0], [1,8], target_memory=pl.Mem.Vec)"
+    )
+    gather = """index_tile = pl.load(table, [2,0], [1,8], target_memory=pl.Mem.Vec)
+gathered = pl.tile.mgather(table, index_tile, coalesce="elem")"""
+    if nested:
+        # The outer arms initially share the same MemRef. Repairing the
+        # inner join makes them diverge, so a pre-order check would miss it.
+        arm = f"""if flag == i:
+    selected = pl.yield_(target)
+else:
+{indent(gather, "    ")}
+    selected = pl.yield_(gathered)
+result = pl.yield_(selected)"""
+    else:
+        arm = gather + "\nresult = pl.yield_(gathered)"
+    before = pl.parse_program(f"""@pl.program
+class Observed:
+    @pl.function(type=pl.FunctionType.InCore)
+    def main(self, table: pl.Tensor[[8,8],pl.INT32], flag: pl.Scalar[pl.INDEX],
+             out: pl.Out[pl.Tensor[[3,8],pl.INT32]]) -> pl.Tensor[[3,8],pl.INT32]:
+        for i in pl.range(2):
+{indent(seed, " " * 12)}
+            if flag > i:
+                result = pl.yield_(target)
+            else:
+{indent(arm, " " * 16)}
+            _out = pl.store(result, [0,0], out)
+            _old = pl.store(target, [2,0], out)
+        return out
+""")
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        program = PassManager(OptimizationStrategy.Default).run_passes(before)
+    body = _main_loop(program).body.stmts.stmts
+    branch = next(stmt for stmt in body if isinstance(stmt, ir.IfStmt))
+    stores = [
+        stmt.value
+        for stmt in body
+        if isinstance(stmt, ir.AssignStmt)
+        and isinstance(stmt.value, ir.Call)
+        and stmt.value.op.name == _STORE
+    ]
+    assert len(stores) == 2 and branch.else_body is not None
+    old = _memref(stores[1].args[0])
+    writes = [branch.return_vars[0], branch.else_body.yield_values[0], stores[0].args[0]]
+    if nested:
+        inner = next(stmt for stmt in branch.else_body.stmts.stmts if isinstance(stmt, ir.IfStmt))
+        assert inner.else_body is not None
+        writes.extend([inner.return_vars[0], inner.else_body.yield_values[0]])
+    for value in writes:
+        output = _memref(value)
+        assert not ir.MemRef.same_allocation(old, output)
+        assert isinstance(old.byte_offset_, ir.ConstInt) and isinstance(output.byte_offset_, ir.ConstInt)
+        assert (
+            old.byte_offset_.value + old.size_ <= output.byte_offset_.value
+            or output.byte_offset_.value + output.size_ <= old.byte_offset_.value
+        )
 
 
 if __name__ == "__main__":

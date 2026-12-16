@@ -85,12 +85,14 @@ struct AccumulatorAccess {
   AccumulatorMode mode = AccumulatorMode::None;
 };
 
-// Constant storage per root. The first payload site is kept even when it
+// The first payload site is kept even when it
 // cannot initialize, and any intervening payload invalidates a terminal FIX.
 struct AccumulatorAccesses {
   std::optional<Site> first_payload;
   std::optional<AccumulatorAccess> first_mad;
   std::optional<AccumulatorAccess> terminal_fix;
+  // Consecutive payload reads in one execution domain, indexed by root.
+  std::vector<std::pair<Site, ByteSpan>> drains;
   bool unsupported = false;
 };
 
@@ -101,7 +103,17 @@ struct IndexReadSite {
   AccessEndpoint endpoint;
 };
 
-std::optional<uint64_t> GetTripCount(const ForStmtPtr& loop);
+// One load definition and its first recorded MAT-to-L0 use. Follow
+// physical roots so descriptor-only views need no special treatment.
+struct StagedTransfer {
+  const Var* source;
+  Site load;
+  std::optional<Site> read;
+  std::vector<std::pair<int32_t, int32_t>> stages;
+  std::optional<Site> last_read{};
+  size_t first_consumer = 0;
+  size_t last_consumer = 0;
+};
 
 struct CountedLoop {
   const ForStmt* statement;
@@ -109,6 +121,11 @@ struct CountedLoop {
   size_t node;
   // Lowered software-pipeline regions can look sequential in the IR.
   bool has_pipeline_membership = false;
+  // Includes barriers in nested regions of this loop.
+  bool has_all_pipe_fence = false;
+  // GM writes in this loop, including nested expressions. A missing
+  // storage identity is a conservative blocker for prefetch.
+  std::vector<std::pair<const Var*, std::vector<BranchChoice>>> gm_writes{};
 };
 
 constexpr size_t kLoopPlacementAccessLimit = 64;
@@ -168,6 +185,7 @@ class AccessAnalysis {
   AccessAnalysis& operator=(const AccessAnalysis&) = delete;
 
   const std::vector<AllocationAccessSummary>& Summaries() const { return summaries_; }
+  const auto& StagedTransfers() const { return staged_transfers_; }
   const OrderIndex& Order() const { return order_; }
   const std::map<size_t, AccessResource>& AdditionalNodes() const { return additional_nodes_; }
   const std::vector<DirectionalAccess>& DirectionalAccesses(size_t interval) const;
@@ -176,12 +194,6 @@ class AccessAnalysis {
   const std::map<size_t, ExprPtr>& Guards() const { return guards_; }
   const std::vector<AccessEndpoint>& AllPipeFences() const { return all_pipe_fences_; }
   ExprPtr DefinitionOf(const VarPtr& value) const { return footprints_.Views().DefinitionOf(value); }
-  // Require cast -> set_validshape -> store to be in the same sequence.
-  struct CastView {
-    CallPtr cast;
-    CallPtr shape;
-  };
-  std::optional<CastView> StoredCastView(const Var* store_result, const ExprPtr& source) const;
   const std::vector<const Var*>& BooleanParameters() const { return boolean_parameters_; }
   const FootprintAnalysis& Footprints() const { return footprints_; }
   // Execution and completion are properties of the hosting operation. Keep
@@ -191,17 +203,13 @@ class AccessAnalysis {
     if (it == operations_.end() || it->second.global_order != site.expression) return nullptr;
     return &it->second;
   }
-  const auto& MatrixSequences() const { return matrix_sequences_; }
-  std::optional<Site> PushSite(const Call* call) const {
-    const auto it = push_sites_.find(call);
-    return it == push_sites_.end() ? std::nullopt : std::optional{it->second};
-  }
   const auto& IntervalsByBase() const { return footprints_.IntervalsByBase(); }
   const ExecutionMasks* ExecutionAt(size_t node) const {
     const auto it = executions_.find(node);
     return it == executions_.end() ? nullptr : &it->second;
   }
-  bool HasStructuralExecution(const AccessEndpoint& access, bool allow_sampled = true) const;
+  bool HasStructuralExecution(const AccessEndpoint& access) const;
+  bool HasStoreExecution(const Site& site, const Var* unit_stride) const;
   const FenceIntervals* FencesIn(const std::vector<size_t>& loops) const {
     const auto it = fence_intervals_.find(loops);
     return it == fence_intervals_.end() ? nullptr : &it->second;
@@ -247,9 +255,8 @@ class AccessAnalysis {
  private:
   class Builder;
   std::map<size_t, AccessEndpoint> operations_;
-  std::vector<SeqStmtsPtr> matrix_sequences_;
-  bool track_mat_transfers_ = false;
-  std::unordered_map<const Call*, Site> push_sites_;
+  std::map<size_t, StagedTransfer> staged_transfers_;
+  bool track_matrix_operands_ = false;
   FootprintAnalysis footprints_;
   const backend::Backend& backend_;
   bool use_directional_policy_;

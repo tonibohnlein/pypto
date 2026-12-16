@@ -40,20 +40,15 @@ enum class ReusePenaltyOrigin : uint8_t {
   OperandRoles,
   DirectionalWhole,
   DirectionalWindows,
-  PipelineSplitStore,
+  MatrixOperandRefill,
+  GuardedAccStore,
   DynamicStore,
   AccumulatorFix,
-  FlattenedStoreBackedge,
-  RightRefill,
-  GuardedAccStore,
-  PipelinedAccHandoff,
 };
 
 [[nodiscard]] const char* ReusePenaltyOriginName(ReusePenaltyOrigin origin);
 
-/// Operand coordinates use the pre-allocation recognition order. The
-/// terminal site is the row_sum scratch argument, and the initial site is
-/// the next visit's tile.load result.
+/// Operand coordinates in the pre-allocation access index.
 struct PipelineTurnoverSite {
   size_t statement;
   size_t expression;
@@ -116,21 +111,22 @@ struct RecognizedReusePenalty {
   ReusePenaltyOrigin origin = ReusePenaltyOrigin::Legacy;
 };
 
-/// Recognition and conditional placement evidence travel together to the adapter.
-// Interval coordinates only. The adapter maps these to solver buffer IDs
-// after pool and pipeline separations have been constructed.
-struct MatTransferPreference {
-  uint64_t boundary;
-  std::vector<size_t> roots;
-  std::vector<std::pair<size_t, size_t>> opposite_sides;
-  std::vector<std::pair<size_t, size_t>> avoid_overlap;
-  std::vector<std::pair<size_t, size_t>> slots;
-};
-
+/// The adapter translates recognized interval pairs into solver buffer IDs.
 struct ReuseRecognition {
   std::vector<RecognizedReusePenalty> penalties;
+  // Concurrent MTE2 writes and MTE1 reads on distinct live MAT roots.
+  // The target policy decides how to price their relative locations.
+  uint64_t transfer_boundary = 0;
+  struct Transfer {
+    size_t first;
+    size_t second;
+    size_t last_consumer;
+    size_t next_consumer;
+  };
+  std::vector<Transfer> concurrent_transfers{};
+  std::vector<std::pair<size_t, size_t>> drain_refills{};
+  // Independent read evidence for pairs that may later lose stage separation.
   std::vector<PipelineTurnoverWitness> pipeline_turnovers;
-  std::optional<MatTransferPreference> mat_preference;
 };
 
 /**

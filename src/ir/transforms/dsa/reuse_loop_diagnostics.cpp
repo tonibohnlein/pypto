@@ -21,8 +21,6 @@
 #include <utility>
 #include <vector>
 
-#include "caller_gm_disjointness.h"
-#include "loop_placement_ranges.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/core/logging.h"
@@ -48,12 +46,14 @@
 #include "pypto/ir/transforms/utils/reserve_buffer_utils.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
-#include "reuse_access_analysis.h"
-#include "reuse_access_contracts.h"
-#include "reuse_access_facts.h"
-#include "reuse_directional.h"
-#include "reuse_execution_paths.h"
-#include "reuse_recognition.h"
+#include "src/ir/transforms/dsa/caller_gm_disjointness.h"
+#include "src/ir/transforms/dsa/loop_placement_ranges.h"
+#include "src/ir/transforms/dsa/reuse_access_analysis.h"
+#include "src/ir/transforms/dsa/reuse_access_contracts.h"
+#include "src/ir/transforms/dsa/reuse_access_facts.h"
+#include "src/ir/transforms/dsa/reuse_directional.h"
+#include "src/ir/transforms/dsa/reuse_execution_paths.h"
+#include "src/ir/transforms/dsa/reuse_recognition.h"
 
 namespace pypto::ir::dsa_adapter {
 
@@ -200,6 +200,20 @@ bool ExceedsLoopAccessLimit(const ForStmt& loop) {
   return false;
 }
 
+// Loop bounds may use scalar index arithmetic defined before the loop.
+bool IsInvariantBound(const ExprPtr& expr, const CountedLoop& loop, const AccessAnalysis& analysis,
+                      size_t& budget) {
+  if (!expr || budget == 0 || As<IterArg>(expr)) return false;
+  --budget;
+  if (As<ConstInt>(expr)) return true;
+  if (const auto var = AsVarLike(expr)) {
+    return As<ScalarType>(var->GetType()) && analysis.IsLoopInvariantValue(var.get(), loop);
+  }
+  const auto binary = std::dynamic_pointer_cast<const BinaryExpr>(expr);
+  return binary && IsInvariantBound(binary->left_, loop, analysis, budget) &&
+         IsInvariantBound(binary->right_, loop, analysis, budget);
+}
+
 LoopPlacementLoop DescribeLoop(size_t id, const CountedLoop& facts, const AccessAnalysis& analysis) {
   const ForStmt& loop = *facts.statement;
   LoopPlacementLoop result{id,
@@ -213,9 +227,9 @@ LoopPlacementLoop DescribeLoop(size_t id, const CountedLoop& facts, const Access
                            {},
                            {}};
   size_t budget = kGuardExpressionLimit;
-  if (!IsInvariantExpression(loop.start_, facts, analysis, InvariantUse::LoopBound, budget) ||
-      !IsInvariantExpression(loop.stop_, facts, analysis, InvariantUse::LoopBound, budget) ||
-      !IsInvariantExpression(loop.step_, facts, analysis, InvariantUse::LoopBound, budget) ||
+  if (!IsInvariantBound(loop.start_, facts, analysis, budget) ||
+      !IsInvariantBound(loop.stop_, facts, analysis, budget) ||
+      !IsInvariantBound(loop.step_, facts, analysis, budget) ||
       transform_utils::EvalConstInt(loop.step_).value_or(1) <= 0) {
     result.carried_status = "unresolved_successor";
     return result;
