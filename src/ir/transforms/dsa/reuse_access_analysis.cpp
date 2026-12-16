@@ -162,7 +162,10 @@ class AccessAnalysis::Builder final : public IRVisitor {
     if (TracksAccessFacts()) {
       facts_.definition_nodes_.emplace(op->var_.get(), DefinitionSite{node_stack_.back(), global_order_});
     }
-    if ((track_issue_dependencies_ || facts_.track_matrix_operands_) &&
+    // Scope-dependent queries decline the function on depth overflow. Stop
+    // copying paths here so deeply nested scalar definitions stay bounded.
+    if (!facts_.exceeds_directional_control_depth_ &&
+        (track_issue_dependencies_ || facts_.track_matrix_operands_) &&
         (!branch_path_.empty() || !loop_stack_.empty())) {
       facts_.definition_scopes_.emplace(op->var_.get(), std::make_pair(branch_path_, loop_stack_));
     }

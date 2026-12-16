@@ -855,7 +855,11 @@ Pass AllocateMemoryAddr();
   for up to four Boolean parameters and eight loop visits. It summarizes
   intervals of at most 32 all-pipe fences. The index admits at most 65,536
   scenarios and 524,288 guard nodes per function. Supplemental guard
-  witnesses use the remaining budget after frontier queries. A bounded
+  witnesses in this index use the remaining budget after frontier queries.
+  The partial MAT refill search has a separate bound of 262,144 units per
+  function and 32,768 per scope, with up to 4,096 per trial and 384 per
+  expression. An unproved visit or more than 32 read/write run pairs
+  prevents the refill penalty. A bounded
   integer tensor read, integer parameter or block index can provide a positive example for
   a common guard, never a proof of exclusion or completion. On exhaustion
   the pass retains hard constraints and declines unproved opportunities.
