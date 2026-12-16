@@ -616,7 +616,8 @@ class PTOCodegen : public CodegenBase {
     bool requires_full_width;
   };
   void RequireNZInsertSourceAlignment(const std::string& ssa_name, const ir::Span& span,
-                                      int64_t column_block = 16);
+                                      int64_t column_block = 16,
+                                      std::optional<int64_t> max_cols = std::nullopt);
   void RequireNZInsertShape(const std::string& ssa_name, NZInsertShape requirement);
   /// A descriptor may be mutated through an earlier IR alias. Return a tile
   /// type with the proven current static validity, or nullptr if it must be
@@ -627,13 +628,19 @@ class PTOCodegen : public CodegenBase {
   /// FIXPIPE moves and NZ stores read the live Acc descriptor. Its valid
   /// shape must agree with the source handle at the writeback.
   void RequireFixpipeMoveShape(const ir::ExprPtr& acc, const ir::Span& span);
+  void RequireDirectNDHandoffSource(const ir::ExprPtr& source, const ir::Span& span);
+  void RequireDirectNDFifoSource(const ir::CallPtr& push);
+  void RequireFullHandoffSource(const std::string& ssa_name, const ir::TileType& type, const ir::Span& span);
+  void RequireVecToMatRepackSource(const std::string& ssa_name, const ir::TileType& source,
+                                   const ir::TileType& destination, const ir::Span& span);
   /// Record a FIFO-backed descriptor accepted as a local source by PTOAS >= 0.74.
   /// This does not grant user-facing mutation of arbitrary derived views.
   void RegisterTpopTileName(const std::string& ssa_name, int c2v_pipe = -1);
   /// Model returning a VF-borrowed slot on PIPE_V for PTOAS dependency insertion.
   void EmitVFC2VRelease(const ir::ExprPtr& tile);
-  void RecordExplicitPipeFlag();
+  void RecordExplicitPipeFlag(bool is_static = true);
   void RecordManualBufferToken();
+  void RecordVecToMatRepack(const ir::Span& span);
   void RecordVecReservation(const std::string& handle, int base, int size);
   void RecordC2VBuffer(int pipe, const std::string& handle, int slot_size, int slot_count);
   /// Whether contiguous reshape/subview ancestry reaches a local allocation or TPOP.

@@ -279,3 +279,48 @@ tile *参数* 在阶段 1 起始处按函数类型分别处理：
 | `AIC` / `AIV` | 接受，并作为分析的**种子** | 二者是由混合 kernel 调用的 sub-worker，tile 参数正是常规的跨核交接 |
 
 参数的 space 属于签名的一部分 —— 由调用方决定该 tile 位于何处 —— 因此本 pass 从不推断它。`AIC` / `AIV` 的 tile 参数若省略 space，属于用户错误，报错会给出应补充的标注。
+
+## 原生流水线中的可选布局选择
+
+原生降低流水线可通过 `BackendLoweringOptions::auto_layout` 提供
+`pass::AutoLayout()`。该 pass 在 `InferTileMemorySpace` 后运行。随后
+`BlockNzTensorViews` 将新选出的逻辑 NZ 张量转换为物理坐标，之后才进行 MX
+缩放地址处理与后端布局解析。加载器为具名输入提供 NZ 布局时，流水线推迟早期分块。
+启用中间张量布局重选后，符合重选条件的私有 NZ 存储保留逻辑坐标。
+
+提取阶段先依据已绑定后端的 NZ 编码检查加载窗口，再进行计价。
+`ResolveLoadAddressing` 确定传输方式，`EstimateLoadPrice` 计算其代价。
+每次调用均计入指令发射代价，包括从 L2 重读的调用。若多个读取方可使用同一份
+不可变转换结果，求解器会让它们共享转换。私有转换的代价计入执行该转换的算子，
+其存储占用也计入该使用点。
+
+原生 `auto_layout_solver` 探针读取在内存空间推导后捕获的 MessagePack 程序。
+使用 `--backend a2a3` 或 `--backend a5` 匹配捕获时的目标，并通过
+`--dump-parity` 查看候选配置、代价及求解结果。启用或禁用 Python 绑定时，
+均可运行 `pypto_auto_layout_solver_test` 和 `pypto_auto_layout_pass_test`
+两个 CTest 目标。
+
+Python 的 `InputLayoutPolicy` 按只读输入授权布局选择。通过
+`CompiledProgram.prepare_inputs({"w": weight})` 为 CHIP 准备可复用权重。
+`DistributedCompiledProgram.prepare_input(slot, weight)` 创建 HOST 权重快照。
+HOST 的 rank-2 完整矩阵要求单设备。rank-3 和 rank-4 权重库的首轴对应逻辑 rank，
+每个尾部矩阵独立打包。共享快照须在创建 worker 前准备，并通过
+`inherited_host_tensors` 传入。`worker.alloc_input_tensor(compiled, slot, weight)`
+可把权重上传到设备常驻内存。
+
+选定的 HOST 布局保存在 schema 5 中，重载时与生成的 HOST 入口核对。设备 ID 可在
+保持编译 rank 数的前提下重新映射。不同的 rank 数使用不同的 JIT 特化。需要打包输入
+的 CHIP 工件通过程序调用；带可选输入布局的 HOST 工件使用预备 worker。分布式工件
+的具名 CHIP 导出使用编译后的物理签名。
+
+### A5 Vec 到 Mat 布局选择
+
+AutoLayout 为符合条件的插入或 FIFO 传输选择物理操作数。共享打包产生一块带面板步长的
+存储，供布局兼容的多个读者使用。私有打包在需要的传输处单独分配。每个读者仍计入各自
+的传输费用。对显式 split FIFO，编译器先验证两个 AIV 分区、Mat 槽的几何形状和源数据
+的初始化情况。比如仅写入 128 列槽中的 64 列，无法证明整块 tile 可打包。完全写入的源
+即使没有直接寄存器写入方案，仍可参与普通打包。
+
+直接寄存器写入在生产者中生成选定的普通 NZ 或 RowPlusOne 布局。共享读者必须采用同一
+面板步长，并且分配需要满足 Vec 的存活内存约束。代码生成在发射传输前核对实际源、槽、
+有效窗口和同步。编译器添加的打包不能绕过手写的静态流水线标志。

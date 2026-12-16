@@ -490,6 +490,32 @@ with passes.PassContext([passes.VerificationInstrument(passes.VerificationMode.A
     result = pm.run_passes(program)
 ```
 
+### AutoLayout 策略
+
+`OptimizationStrategy.AutoLayout` 在
+[`InferTileMemorySpace`](22-infer_tile_memory_space.md) 之后进行原生布局选择，
+随后运行 [`BlockNzTensorViews`](17-block_nz_tensor_views.md)。提供具名输入时，
+最后的分块也处理源码中声明的逻辑 NZ 视图。`AutoLayoutIntermediates` 允许求解器
+重新选择符合条件的私有 GM 分配布局，包括逻辑 NZ 存储。外部参数遵循声明布局，
+加载器明确允许的只读输入可参与选择。
+
+```python
+policy = ir.InputLayoutPolicy(nz_inputs=("w",), reusable_tensors=("w",), expected_uses=8)
+compiled = ir.compile(
+    program, strategy=ir.OptimizationStrategy.AutoLayout, input_layout_policy=policy
+)
+```
+
+JIT lower 和 compile 可通过 `RunConfig` 接收相同选项。`nz_inputs` 允许具名输入
+选择 ND 或 NZ。`reusable_tensors` 让符合条件的打包在 `expected_uses` 次调用中
+只计费一次。若要评估复用权重已打包后的单次调用，设置 `steady_state=True` 并保留
+`expected_uses=1`。
+
+合法路径、成本估算和验证工具见 [AutoLayout 算子成本](../codegen/auto-layout-operation-costs.md)。
+
+编译在构建前端 Pass 前解析目标。验证启用时，后端能力验证在前端 `Simplify` 后立即
+使用该目标。后续后端降级使用同一个目标。
+
 ### 策略补充说明
 
 `Default` 流水线先运行 [LowerGraphForRuntime](01-lower_graph_for_runtime.md)。

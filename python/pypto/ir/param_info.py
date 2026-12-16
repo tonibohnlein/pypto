@@ -171,12 +171,16 @@ def block_nz_shape(shape: Sequence[int], dtype: torch.dtype | DataType, c0: int 
         raise ValueError(
             f"an NZ dtype must be whole-byte and divide a 32-byte C0 line, got {dtype} ({bits} bits)"
         )
-    if c0 is not None and (
-        dtype not in (DataType.FP32, DataType.INT32, torch.float32, torch.int32) or c0 not in (8, 16)
-    ):
-        raise ValueError("Explicit NZ c0 must be 8 or 16 for FP32 or INT32")
     if c0 is None:
         c0 = (_NZ_C0_BYTES * 8) // bits
+    else:
+        supported = (
+            dtype in (DataType.FP32, DataType.INT32)
+            if isinstance(dtype, DataType)
+            else dtype in (torch.float32, torch.int32)
+        )
+        if not supported or c0 not in (8, 16):
+            raise ValueError("Explicit NZ c0 must be 8 or 16 for FP32 or INT32")
     if rows % _NZ_FRACTAL_ROWS or cols % c0:
         raise ValueError(
             f"an NZ shape needs {_NZ_FRACTAL_ROWS}-row fractals and whole C0 lines of {c0} "
@@ -186,6 +190,18 @@ def block_nz_shape(shape: Sequence[int], dtype: torch.dtype | DataType, c0: int 
     for dim in shape[:-2]:
         batch *= dim
     return [batch, cols // c0, rows // _NZ_FRACTAL_ROWS, _NZ_FRACTAL_ROWS, c0]
+
+
+def _reorder_nd_nz(tensor: torch.Tensor, source: str, target: str, c0: int | None = None) -> torch.Tensor:
+    """Reorder whole trailing matrices while retaining the logical transport shape."""
+    if source == target:
+        return tensor.contiguous()
+    batch, blocks, groups, rows, cols = block_nz_shape(tensor.shape, tensor.dtype, c0)
+    if source == "ND":
+        ordered = tensor.reshape(batch, groups, rows, blocks, cols).permute(0, 3, 1, 2, 4)
+    else:
+        ordered = tensor.reshape(batch, blocks, groups, rows, cols).permute(0, 2, 3, 1, 4)
+    return ordered.contiguous().reshape(tensor.shape)
 
 
 def arg_shape_as_declared(arg_shape: Sequence[int], info: _ParamInfo) -> list[int]:
@@ -255,6 +271,7 @@ def bind_complete_args(
 # the listing keeps pyright's unused-function check satisfied.
 __all__ = [
     "_matches_torch_dtype",
+    "_reorder_nd_nz",
     "_to_torch_dtype",
     "_param_info_to_dict",
     "_param_info_from_dict",

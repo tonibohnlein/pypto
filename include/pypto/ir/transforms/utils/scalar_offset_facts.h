@@ -71,6 +71,10 @@ bool IsProvableWindowWithin(const ExprPtr& offset, const ExprPtr& extent, const 
                             const ScalarOffsetFacts& facts);
 bool IsProvablePositive(const ExprPtr& expr, const ScalarOffsetFacts& facts, int* budget);
 bool IsProvableNonNegative(const ExprPtr& expr, const ScalarOffsetFacts& facts, int* budget);
+// Prove a positive, aligned extent with no overflowing intermediates. Only
+// literal values, scalar definitions, and known nonnegative loop ranges supply bounds.
+bool IsProvableBoundedExtent(const ExprPtr& expr, int64_t alignment, int64_t limit,
+                             const ScalarOffsetFacts& facts);
 
 }  // namespace pypto::ir::scalar_offset_facts
 

@@ -615,16 +615,25 @@ TypePtr DeduceTensorViewType(const std::vector<ExprPtr>& args,
   // NZ is a legal TensorType layout (in its blocked form), but tensor.view
   // reinterprets shape/strides, and a blocked NZ view's dims are a fractal
   // decomposition rather than free axes — re-viewing them would break the
-  // addressing. Milestone 1 therefore keeps NZ out of tensor.view entirely.
+  // addressing. The supported cases retain the same physical shape or alias
+  // the explicit ND backing plane ([B*(C/c0), R*c0]).
   // Source first: when the source is NZ, ``new_layout`` defaults to it, so
   // checking the destination first would report the derived symptom instead of
   // the annotation the user actually wrote.
-  CHECK(src_layout != TensorLayout::NZ)
-      << "tensor.view does not support an NZ source: its dims are a fractal decomposition, "
-      << "so re-viewing them would break the fractal addressing. Slice the NZ tensor directly.";
-  CHECK(new_layout != TensorLayout::NZ)
-      << "tensor.view cannot produce an NZ layout: the blocked NZ shape is derived from the "
-      << "source tensor by BlockNzTensorViews, not chosen at a view site";
+  const bool is_nz_backing_alias_candidate =
+      has_shape && requested_layout.has_value() &&
+      ((src_layout == TensorLayout::NZ && new_layout == TensorLayout::ND) ||
+       (src_layout == TensorLayout::ND && new_layout == TensorLayout::NZ));
+  const bool is_nz_singleton_projection =
+      has_shape && src_layout == TensorLayout::NZ && new_layout == TensorLayout::NZ;
+  if (!is_nz_backing_alias_candidate && !is_nz_singleton_projection) {
+    CHECK(src_layout != TensorLayout::NZ)
+        << "tensor.view does not support an NZ source: its dims are a fractal decomposition, "
+        << "so re-viewing them would break the fractal addressing. Slice the NZ tensor directly.";
+    CHECK(new_layout != TensorLayout::NZ)
+        << "tensor.view cannot produce an NZ layout: the blocked NZ shape is derived from the "
+        << "source tensor by BlockNzTensorViews, not chosen at a view site";
+  }
 
   if (src_type->tensor_view_.has_value() && !src_type->tensor_view_->stride.empty()) {
     auto canon_check = tensor_view_semantics::CheckCanonicalView(
@@ -676,11 +685,14 @@ TypePtr DeduceTensorViewType(const std::vector<ExprPtr>& args,
       }
     }
 
-    int64_t old_product = ComputeShapeProduct(src_type->shape_);
-    int64_t new_product = ComputeShapeProduct(new_shape);
-    if (old_product >= 0 && new_product >= 0) {
-      CHECK(old_product == new_product) << "tensor.view: cannot reinterpret tensor of size " << old_product
-                                        << " as shape with size " << new_product;
+    // NZ backing aliases prove the exact extent of each physical plane below.
+    if (!is_nz_backing_alias_candidate) {
+      int64_t old_product = ComputeShapeProduct(src_type->shape_);
+      int64_t new_product = ComputeShapeProduct(new_shape);
+      if (old_product >= 0 && new_product >= 0) {
+        CHECK(old_product == new_product) << "tensor.view: cannot reinterpret tensor of size " << old_product
+                                          << " as shape with size " << new_product;
+      }
     }
   } else {
     new_shape = src_type->shape_;
@@ -695,6 +707,93 @@ TypePtr DeduceTensorViewType(const std::vector<ExprPtr>& args,
   CHECK(new_layout != TensorLayout::DN || new_shape.size() >= 2)
       << "tensor.view: DN layout requires rank >= 2, got " << new_shape.size();
 
+  bool result_nz_blocked = false;
+  if (is_nz_singleton_projection) {
+    const auto& source_shape = src_type->shape_;
+    const auto& source_view = *src_type->tensor_view_;
+    const auto c0 = tensor_view_semantics::NzC0Elems(src_type->dtype_);
+    const auto rows = new_shape.size() == 2 ? As<ConstInt>(new_shape[0]) : nullptr;
+    const auto cols = new_shape.size() == 2 ? As<ConstInt>(new_shape[1]) : nullptr;
+    // Both logical descriptors block to the same rank-five physical shape.
+    CHECK_SPAN(args.size() == 2 && !IsA<DistributedTensorType>(args[0]->GetType()) &&
+                   !tensor_view_semantics::IsNzBlocked(*src_type) && source_view.stride.empty() &&
+                   source_view.valid_shape.empty() && !source_view.c0 && source_view.pad == PadValue::null &&
+                   source_shape.size() > 2 && rows && cols && rows->value_ > 0 && cols->value_ > 0 &&
+                   rows->value_ % tensor_view_semantics::kNzFractalRow == 0 && cols->value_ % c0 == 0 &&
+                   IsConstValue(source_shape[source_shape.size() - 2], rows->value_) &&
+                   IsConstValue(source_shape.back(), cols->value_) &&
+                   std::all_of(source_shape.begin(), source_shape.end() - 2,
+                               [](const ExprPtr& extent) { return IsConstValue(extent, 1); }),
+               args[0]->span_)
+        << "tensor.view does not support an NZ source unless the view drops only leading singleton axes "
+           "of a full logical NZ matrix or explicitly aliases the 2-D ND backing";
+  }
+  if (is_nz_backing_alias_candidate) {
+    const auto c0_override = src_type->tensor_view_ ? src_type->tensor_view_->c0 : std::nullopt;
+    const int64_t c0 = tensor_view_semantics::NzC0Elems(src_type->dtype_, c0_override);
+    auto make_plane = [c0](int64_t batch, int64_t col_blocks,
+                           int64_t rows) -> std::optional<std::pair<int64_t, int64_t>> {
+      int64_t first;
+      int64_t second;
+      if (__builtin_mul_overflow(batch, col_blocks, &first) || __builtin_mul_overflow(rows, c0, &second)) {
+        return std::nullopt;
+      }
+      return std::make_pair(first, second);
+    };
+    auto nz_plane = [&](const std::vector<ExprPtr>& shape,
+                        bool blocked) -> std::optional<std::pair<int64_t, int64_t>> {
+      if (blocked) {
+        if (!tensor_view_semantics::IsBlockedNzShape(shape, src_type->dtype_, c0_override))
+          return std::nullopt;
+        auto batch = As<ConstInt>(shape[0]);
+        auto cols = As<ConstInt>(shape[1]);
+        auto rows = As<ConstInt>(shape[2]);
+        if (!batch || !cols || !rows || batch->value_ <= 0 || cols->value_ <= 0 || rows->value_ <= 0) {
+          return std::nullopt;
+        }
+        int64_t logical_rows;
+        if (__builtin_mul_overflow(rows->value_, tensor_view_semantics::kNzFractalRow, &logical_rows)) {
+          return std::nullopt;
+        }
+        return make_plane(batch->value_, cols->value_, logical_rows);
+      }
+      if (shape.size() < 2) return std::nullopt;
+      int64_t batch = 1;
+      for (size_t i = 0; i + 2 < shape.size(); ++i) {
+        auto extent = As<ConstInt>(shape[i]);
+        if (!extent || extent->value_ <= 0 || __builtin_mul_overflow(batch, extent->value_, &batch)) {
+          return std::nullopt;
+        }
+      }
+      auto rows = As<ConstInt>(shape[shape.size() - 2]);
+      auto cols = As<ConstInt>(shape.back());
+      if (!rows || !cols || rows->value_ <= 0 || cols->value_ <= 0 ||
+          rows->value_ % tensor_view_semantics::kNzFractalRow != 0 || cols->value_ % c0 != 0) {
+        return std::nullopt;
+      }
+      return make_plane(batch, cols->value_ / c0, rows->value_);
+    };
+    auto extract_nd_plane = [&](const std::vector<ExprPtr>& shape) -> std::pair<int64_t, int64_t> {
+      CHECK(shape.size() == 2) << "tensor.view: NZ backing ND alias must have rank 2, got " << shape.size();
+      auto p0 = As<ConstInt>(shape[0]);
+      auto p1 = As<ConstInt>(shape[1]);
+      CHECK(p0 && p1 && p0->value_ > 0 && p1->value_ > 0)
+          << "tensor.view: NZ backing ND alias requires static positive 2D shape";
+      return {p0->value_, p1->value_};
+    };
+    const bool nz_source = src_layout == TensorLayout::NZ;
+    const auto& nz_shape = nz_source ? src_type->shape_ : new_shape;
+    const auto nd_plane = extract_nd_plane(nz_source ? new_shape : src_type->shape_);
+    const bool known_blocked = nz_source && tensor_view_semantics::IsNzBlocked(*src_type);
+    const auto expected = nz_plane(nz_shape, known_blocked);
+    // An explicit ND backing can establish the coordinates of a new NZ
+    // result. An existing NZ operand uses its TensorView's coordinates.
+    result_nz_blocked = !nz_source && expected != nd_plane && nz_plane(nz_shape, true) == nd_plane;
+    CHECK(expected == nd_plane || result_nz_blocked)
+        << "tensor.view: NZ<->ND backing alias requires 2D ND shape [B * (C / c0), R * c0], got ["
+        << nd_plane.first << ", " << nd_plane.second << "]";
+  }
+
   TensorView new_view;
   if (!has_shape && src_type->tensor_view_.has_value() && !src_type->tensor_view_->stride.empty()) {
     std::vector<ExprPtr> new_stride = src_type->tensor_view_->stride;
@@ -702,12 +801,21 @@ TypePtr DeduceTensorViewType(const std::vector<ExprPtr>& args,
       std::iter_swap(new_stride.end() - 2, new_stride.end() - 1);
     }
     new_view = TensorView(std::move(new_stride), new_layout);
+  } else if (new_layout == TensorLayout::NZ) {
+    // The physical descriptor is supplied by the blocker or a recorded
+    // result type. A rank-five shape alone may still be logical.
+    new_view = TensorView(std::vector<ExprPtr>{}, TensorLayout::NZ);
+    new_view.nz_blocked = result_nz_blocked;
   } else {
     new_view = tensor_view_semantics::CanonicalizeView(new_shape, new_layout);
   }
 
   if (src_type->tensor_view_.has_value()) {
     const auto& src_view = src_type->tensor_view_.value();
+    if (src_layout == TensorLayout::NZ && new_layout == TensorLayout::NZ) {
+      new_view.c0 = src_view.c0;
+      new_view.nz_blocked = src_view.nz_blocked;
+    }
     if (has_shape && !has_explicit_valid_shape && !src_view.valid_shape.empty()) {
       bool is_fully_valid =
           src_view.valid_shape.size() == src_type->shape_.size() &&

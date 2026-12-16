@@ -264,7 +264,8 @@ def test_unresolved_store_waits_for_tile_memory_inference():
         assert not ir.check_backend_support(_program(ir.EvalStmt(call, _SPAN), (tile, dst)), target)
 
 
-def test_compile_and_explicit_backend_verification(tmp_path):
+@pytest.mark.parametrize("strategy", list(ir.OptimizationStrategy))
+def test_compile_and_explicit_backend_verification(tmp_path, strategy):
     @pl.program
     class Tokens:
         @pl.function(type=pl.FunctionType.AIV)
@@ -294,7 +295,9 @@ def test_compile_and_explicit_backend_verification(tmp_path):
         passes.PassContext([trace], passes.VerificationLevel.BASIC),
         pytest.raises(Error, match="BackendCapabilitiesValid") as exc,
     ):
-        ir.compile(Tokens, backend_type=backend.BackendType.Ascend910, output_dir=str(tmp_path))
+        ir.compile(
+            Tokens, strategy=strategy, backend_type=backend.BackendType.Ascend910, output_dir=str(tmp_path)
+        )
     assert seen[-2:] == ["Simplify", "VerifyBackendCapabilities"]
     assert "system.get_buf is not supported on backend '910'" in str(exc.value)
 
@@ -302,11 +305,14 @@ def test_compile_and_explicit_backend_verification(tmp_path):
     backend.reset_for_testing()
     a2a3 = backend.get_backend_instance(backend.BackendType.Ascend910)
     with pytest.raises(Error, match="BackendCapabilitiesValid"):
-        ir.PassManager.get_strategy(backend=a2a3, verify_backend_capabilities=True).run_passes(Tokens)
+        ir.PassManager.get_strategy(strategy, backend=a2a3, verify_backend_capabilities=True).run_passes(
+            Tokens
+        )
     assert not backend.is_backend_configured()
 
 
-def test_compile_folds_dead_a5_ops_before_capability_check(tmp_path):
+@pytest.mark.parametrize("strategy", list(ir.OptimizationStrategy))
+def test_compile_folds_dead_a5_ops_before_capability_check(tmp_path, strategy):
     dead_token = pl.parse_program("""
 @pl.program
 class DeadToken:
@@ -323,7 +329,9 @@ class DeadToken:
     (error,) = ir.check_backend_support(dead_token, target)
     assert "system.get_buf" in error.message
     with passes.PassContext([], passes.VerificationLevel.BASIC):
-        ir.compile(dead_token, backend_type=target, output_dir=str(tmp_path), skip_ptoas=True)
+        ir.compile(
+            dead_token, strategy=strategy, backend_type=target, output_dir=str(tmp_path), skip_ptoas=True
+        )
 
 
 def test_register_scope_hardware_loop_support():

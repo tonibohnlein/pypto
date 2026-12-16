@@ -202,7 +202,9 @@ struct PTOCodegen::FunctionState {
     /// A null field keeps its ordinary result binding (e.g. a hardware event).
     std::map<const ir::Var*, std::vector<ir::ExprPtr>> tuple_result_aliases;
     bool has_explicit_pipe_flags = false;
+    bool has_static_pipe_flags = false;
     bool has_manual_buffer_tokens = false;
+    std::optional<ir::Span> vec_to_mat_repack_span;
 
     void Reset() {
       tile_storage_plan.reset();
@@ -233,7 +235,9 @@ struct PTOCodegen::FunctionState {
       tuple_element_index.clear();
       tuple_result_aliases.clear();
       has_explicit_pipe_flags = false;
+      has_static_pipe_flags = false;
       has_manual_buffer_tokens = false;
+      vec_to_mat_repack_span.reset();
     }
   };
 

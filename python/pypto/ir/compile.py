@@ -11,6 +11,7 @@
 
 import logging
 import os
+import shutil
 import tempfile
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import replace
@@ -30,21 +31,22 @@ from pypto._target import (
 from pypto.backend import BackendType
 from pypto.backend._ptoas_fp4 import uses_mx_cube
 from pypto.backend._sync_strategy import validate_sync_strategy
-from pypto.backend.driver import PartialCodegenError, get_compile_driver
+from pypto.backend.driver import BackendCompileDriver, PartialCodegenError, get_compile_driver
 from pypto.compile_profiling import CompileProfiler, get_active_profiler
 from pypto.pypto_core import backend as _backend_core
 from pypto.pypto_core import ir as _ir_core
 from pypto.pypto_core import log_debug as _log_debug
 from pypto.pypto_core import passes as _passes
 
-from .pass_manager import OptimizationStrategy, PassDumpLevel, PassManager
+from .pass_manager import InputLayoutPolicy, OptimizationStrategy, PassDumpLevel, PassManager
 
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from ._distributed_input_layout import DistributedInputLayout
     from .compiled_artifact import CompiledArtifact
     from .compiled_program import CompiledProgram
-    from .distributed_compiled_program import DistributedCompiledProgram
+    from .distributed_compiled_program import DistributedCompiledProgram, DistributedConfig
     from .param_info import ParamInfo
 
 
@@ -139,14 +141,25 @@ def _add_headers_to_file(cpp_file: str) -> None:
         f.write("".join(lines))
 
 
-def _backend_type_for_platform(platform: str | None, fallback: BackendType) -> BackendType:
-    """Return the codegen backend selected by a runtime platform string."""
-    return _resolve_target(fallback, platform=platform)[0]
+class _CompilationTarget(NamedTuple):
+    backend_type: BackendType
+    execution_mode: ExecutionMode
+    backend: _backend_core.Backend
 
 
 class _DriverOverrides(TypedDict, total=False):
     kernel_entry_scalar_count: int
     sync_strategy: _passes.AutoSyncStrategy
+
+
+def _driver_overrides(kernel_scalar_count: int, sync_strategy: _passes.AutoSyncStrategy) -> _DriverOverrides:
+    # Send opt-in keywords only when needed so existing drivers can use their default policy.
+    overrides: _DriverOverrides = {}
+    if kernel_scalar_count:
+        overrides["kernel_entry_scalar_count"] = kernel_scalar_count
+    if sync_strategy != _passes.AutoSyncStrategy.EVENT:
+        overrides["sync_strategy"] = sync_strategy
+    return overrides
 
 
 class _PassPipelineResult(NamedTuple):
@@ -167,6 +180,8 @@ class _CompilationResult(NamedTuple):
     logical_parameters: "list[ParamInfo] | None"
     return_aliases: tuple[int, ...] | None
     runtime_name: str
+    distributed_input_layouts: "dict[int, DistributedInputLayout]"
+    driver: BackendCompileDriver
     comm_context_bindings: tuple[tuple[int, int], ...] | None = None
 
 
@@ -177,11 +192,27 @@ def _is_distributed(program: _ir_core.Program) -> bool:
     )
 
 
-def _select_backend(*, backend_type: BackendType, platform: str | None) -> BackendType:
-    """Select and configure the backend before compilation creates artifacts."""
-    effective_backend_type = _backend_type_for_platform(platform, backend_type)
-    _backend_core.set_backend_type(effective_backend_type)
-    return effective_backend_type
+def _host_input_layout_config(
+    distributed: bool,
+    policy: InputLayoutPolicy | None,
+    config: "DistributedConfig | None",
+) -> "DistributedConfig | None":
+    """Snapshot the topology used to select named HOST input layouts."""
+    if policy is None or not policy.nz_inputs or not distributed:
+        return None
+    from .distributed_compiled_program import DistributedConfig, _copy_distributed_config  # noqa: PLC0415
+
+    return DistributedConfig() if config is None else _copy_distributed_config(config)
+
+
+def _configure_target(
+    backend_type: BackendType, execution_mode: ExecutionMode | None, platform: str | None
+) -> _CompilationTarget:
+    """Resolve one target for the pass context and configure legacy compiler callers."""
+    effective_type, mode = _resolve_target(backend_type, execution_mode, platform)
+    backend = _backend_core.get_backend_instance(effective_type)
+    _backend_core.set_backend_type(effective_type)
+    return _CompilationTarget(effective_type, mode, backend)
 
 
 def _validate_pass_context_conflicts(
@@ -236,6 +267,8 @@ def _run_pass_pipeline(  # noqa: PLR0913
     strategy: OptimizationStrategy = OptimizationStrategy.Default,
     backend_type: BackendType = BackendType.Ascend910,
     platform: str | None = None,
+    execution_mode: ExecutionMode | None = None,
+    target: _CompilationTarget | None = None,
     verification_level: _passes.VerificationLevel | None = None,
     diagnostic_phase: _passes.DiagnosticPhase | None = None,
     disabled_diagnostics: _passes.DiagnosticCheckSet | None = None,
@@ -245,13 +278,16 @@ def _run_pass_pipeline(  # noqa: PLR0913
     runtime: _passes.RuntimeKind | None = None,
     sync_strategy: _passes.AutoSyncStrategy | None = None,
     analyze_auto_scopes_for_deps: bool = False,
+    input_layout_policy: InputLayoutPolicy | None = None,
+    host_world_size: int | None = None,
     extra_instruments: tuple[_passes.PassInstrument, ...] = (),
     inherit_outer_report_instruments: bool = True,
     dump_passes: bool | PassDumpLevel = False,
     passes_dump_dir: str | None = None,
 ) -> _PassPipelineResult:
     """Resolve pass settings and run the configured pass pipeline."""
-    effective_backend_type = _select_backend(backend_type=backend_type, platform=platform)
+    if target is None:
+        target = _configure_target(backend_type, execution_mode, platform)
     outer = _validate_pass_context_conflicts(
         operation=operation,
         verification_level=verification_level,
@@ -303,7 +339,7 @@ def _run_pass_pipeline(  # noqa: PLR0913
         # IR selection enabled for compilations that do not request this opt-in.
         buffer_ir = not software_pipeline
         sync = sync_strategy if sync_strategy is not None else _passes.AutoSyncStrategy.EVENT
-    validate_sync_strategy(sync, effective_backend_type)
+    validate_sync_strategy(sync, target.backend_type)
     if mplan == _passes.MemoryPlanner.PTOAS and uses_mx_cube(program):
         raise ValueError(
             "MemoryPlanner.PTOAS does not support MX Cube operators: "
@@ -321,6 +357,7 @@ def _run_pass_pipeline(  # noqa: PLR0913
         buffer_ir,
         software_pipeline,
         sync_strategy=sync,
+        _backend=target.backend,
     )
 
     if mplan == _passes.MemoryPlanner.PTOAS:
@@ -338,9 +375,11 @@ def _run_pass_pipeline(  # noqa: PLR0913
     with ctx:
         pm = PassManager.get_strategy(
             strategy,
-            backend=_backend_core.get_backend_instance(effective_backend_type),
+            backend=target.backend,
             verify_backend_capabilities=(operation == "compile" and vlevel != _passes.VerificationLevel.NONE),
             analyze_auto_scopes_for_deps=analyze_auto_scopes_for_deps,
+            input_layout_policy=input_layout_policy,
+            host_world_size=host_world_size,
         )
         with passes_stage:
             transformed_program = pm.run_passes(
@@ -349,7 +388,7 @@ def _run_pass_pipeline(  # noqa: PLR0913
                 output_dir=passes_dump_dir,
             )
 
-    return _PassPipelineResult(transformed_program, mplan, effective_backend_type, rt, sync)
+    return _PassPipelineResult(transformed_program, mplan, target.backend_type, rt, sync)
 
 
 def make_default_output_dir(name: str) -> str:
@@ -397,6 +436,7 @@ def compile(  # noqa: PLR0913
     execution_mode: ExecutionMode | None = None,
     distributed_config: Any = None,
     analyze_auto_scopes_for_deps: bool = False,
+    input_layout_policy: InputLayoutPolicy | None = None,
     emit_source_loc: bool | None = None,
     dump_ptoas_passes: bool = False,
     runtime: _passes.RuntimeKind | None = None,
@@ -489,6 +529,10 @@ def compile(  # noqa: PLR0913
         execution_mode: Simulator or onboard execution. Defaults to SIM when
             platform is absent, otherwise inherits the legacy platform. An
             explicit mode must agree with an explicit platform.
+        input_layout_policy: Per-input ND/NZ permissions for AutoLayout. A
+            distributed policy requires static read-only HOST weight banks or
+            complete matrices on a single device, and a native decision for
+            every offered slot.
         distributed_config: Optional :class:`DistributedConfig` for L3+
             distributed programs.  When ``None`` (default), auto-detected
             from the program: if L3+ functions are found, a default
@@ -531,6 +575,12 @@ def compile(  # noqa: PLR0913
 
     if platform is not None:
         _warn_deprecated_platform("ir.compile")
+    layout_config = _host_input_layout_config(
+        _is_distributed(program), input_layout_policy, distributed_config
+    )
+    host_world_size = len(layout_config.device_ids) if layout_config is not None else None
+    if layout_config is not None:
+        distributed_config = layout_config
     result = _compile_to_files(
         program,
         contract=ArtifactExecutionMode.PROGRAM,
@@ -549,6 +599,8 @@ def compile(  # noqa: PLR0913
         platform=platform,
         execution_mode=execution_mode,
         analyze_auto_scopes_for_deps=analyze_auto_scopes_for_deps,
+        input_layout_policy=input_layout_policy,
+        host_world_size=host_world_size,
         emit_source_loc=emit_source_loc,
         dump_ptoas_passes=dump_ptoas_passes,
         runtime=runtime,
@@ -573,10 +625,11 @@ def compile(  # noqa: PLR0913
                 distributed_config if distributed_config is not None else DistributedConfig(),
                 runtime=result.runtime_name,
             ),
+            _input_layouts=result.distributed_input_layouts,
+            _input_layout_world_size=host_world_size if result.distributed_input_layouts else None,
         )
 
-    driver = get_compile_driver(_backend_core.get_backend_instance(result.backend_type))
-    names = sorted(driver.multi_chip_orch_names(lowered_program))
+    names = sorted(result.driver.multi_chip_orch_names(lowered_program))
     if names:
         children: dict[str, CompiledArtifact] = {}
         for name in names:
@@ -669,6 +722,8 @@ def _compile_to_files(  # noqa: PLR0913
     platform: str | None = None,
     execution_mode: ExecutionMode | None = None,
     analyze_auto_scopes_for_deps: bool = False,
+    input_layout_policy: InputLayoutPolicy | None = None,
+    host_world_size: int | None = None,
     emit_source_loc: bool | None = None,
     dump_ptoas_passes: bool = False,
     runtime: _passes.RuntimeKind | None = None,
@@ -684,17 +739,20 @@ def _compile_to_files(  # noqa: PLR0913
         validate_kernel_host_access,
         validate_lowered_signature,
     )
+    from ._distributed_input_layout import (  # noqa: PLC0415
+        _HOST_PATH,
+        _bind_layout_entry,
+        _invalidate_layout_entry,
+        _validate_input_layouts,
+    )
     from .param_info import _extract_func_param_infos  # noqa: PLC0415
 
     if type(allow_reg_spill) is not bool:
         raise TypeError("allow_reg_spill must be a bool")
-    if _explicit_comm_contexts and contract is not ArtifactExecutionMode.KERNEL:
-        raise ValueError("Explicit communication contexts require the kernel contract")
     logical, aliases = analyze_contract(program, contract, explicit_comm_contexts=_explicit_comm_contexts)
     comm_context_bindings = None
-    backend_type, mode = _resolve_target(backend_type, execution_mode, platform)
-    platform = _platform_string(backend_type, mode)
-    _select_backend(backend_type=backend_type, platform=platform)
+    target = _configure_target(backend_type, execution_mode, platform)
+    platform = _platform_string(target.backend_type, target.execution_mode)
 
     if output_dir is None:
         output_dir = make_default_output_dir(program.name)
@@ -719,7 +777,16 @@ def _compile_to_files(  # noqa: PLR0913
         prof.__enter__()
         owns_profiler = True
 
-    report_dir = os.path.join(output_dir, "report")
+    offered = () if input_layout_policy is None else input_layout_policy.nz_inputs
+    # Keep pass diagnostics beside the destination until a requested layout is
+    # proven. A failed policy validation can then leave an existing build intact.
+    staging = (
+        tempfile.TemporaryDirectory(prefix=".input-layout-", dir=Path(output_dir).resolve().parent)
+        if offered and _is_distributed(program)
+        else None
+    )
+    pass_output = staging.name if staging is not None else output_dir
+    report_dir = os.path.join(pass_output, "report")
     os.makedirs(report_dir, exist_ok=True)
     report_instrument = _passes.ReportInstrument(report_dir)
 
@@ -733,8 +800,7 @@ def _compile_to_files(  # noqa: PLR0913
             program,
             operation="compile",
             strategy=strategy,
-            backend_type=backend_type,
-            platform=platform,
+            target=target,
             verification_level=verification_level,
             diagnostic_phase=diagnostic_phase,
             disabled_diagnostics=disabled_diagnostics,
@@ -744,11 +810,21 @@ def _compile_to_files(  # noqa: PLR0913
             runtime=runtime,
             sync_strategy=sync_strategy,
             analyze_auto_scopes_for_deps=analyze_auto_scopes_for_deps,
+            input_layout_policy=input_layout_policy,
+            host_world_size=host_world_size,
             extra_instruments=(report_instrument,),
             dump_passes=dump_passes,
-            passes_dump_dir=os.path.join(output_dir, "passes_dump"),
+            passes_dump_dir=os.path.join(pass_output, "passes_dump"),
         )
         transformed_program = pipeline.transformed_program
+        distributed_layouts = (
+            _validate_input_layouts(program, transformed_program, offered, host_world_size)
+            if _is_distributed(transformed_program)
+            else {}
+        )
+        if staging is not None:
+            shutil.copytree(pass_output, output_dir, dirs_exist_ok=True)
+            report_dir = os.path.join(output_dir, "report")
         mplan = pipeline.memory_planner
         effective_backend_type = pipeline.backend_type
         effective_runtime = pipeline.runtime
@@ -784,13 +860,10 @@ def _compile_to_files(  # noqa: PLR0913
         if _is_distributed(transformed_program):
             _invalidate_distributed_build(Path(output_dir))
 
-        driver = get_compile_driver(_backend_core.get_backend_instance(effective_backend_type))
-        # Send opt-in keywords only when needed so existing drivers can use their default policy.
-        overrides: _DriverOverrides = {}
-        if kernel_scalar_count:
-            overrides["kernel_entry_scalar_count"] = kernel_scalar_count
-        if pipeline.sync_strategy != _passes.AutoSyncStrategy.EVENT:
-            overrides["sync_strategy"] = pipeline.sync_strategy
+        driver = get_compile_driver(target.backend)
+        overrides = _driver_overrides(kernel_scalar_count, pipeline.sync_strategy)
+        output_path = Path(output_dir)
+        invalidated_layout_entry = _invalidate_layout_entry(output_path, selected=bool(distributed_layouts))
         try:
             with _stage("codegen"):
                 files = driver.generate(
@@ -805,14 +878,29 @@ def _compile_to_files(  # noqa: PLR0913
                     **overrides,
                 )
         except PartialCodegenError as exc:
-            _write_files(exc.files, output_dir)
+            # Leave the invalidation marker in place if codegen emitted a
+            # partial HOST entry along with potentially incompatible kernels.
+            partial = dict(exc.files)
+            if invalidated_layout_entry:
+                partial.pop(_HOST_PATH, None)
+            _write_files(partial, output_dir)
             raise
+        _bind_layout_entry(
+            files,
+            output_path,
+            transformed_program,
+            distributed_layouts,
+            world_size=host_world_size,
+            invalidated=invalidated_layout_entry,
+        )
         _write_files(files, output_dir)
         _ensure_orchestration_headers(output_dir)
     finally:
         if owns_profiler and prof is not None:
             prof.__exit__(None, None, None)
             prof.write_report(report_dir)
+        if staging is not None:
+            staging.cleanup()
 
     # Name the artifact root in resolved absolute form so a user at DEBUG can
     # open the generated .pto / kernels directly. realpath matches
@@ -829,6 +917,8 @@ def _compile_to_files(  # noqa: PLR0913
         logical,
         aliases,
         runtime_implementation_name(effective_runtime, platform),
+        distributed_layouts,
+        driver,
         comm_context_bindings,
     )
 

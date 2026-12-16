@@ -31,6 +31,7 @@ from pypto.pypto_core import DataType
 from pypto.pypto_core import passes as _passes
 
 if TYPE_CHECKING:
+    from pypto.ir.pass_manager import InputLayoutPolicy
     from pypto.pypto_core.ir import TensorLayout
     from pypto.runtime.runner import CompileOptions, RunConfig
 
@@ -205,7 +206,7 @@ def resolve_compile_request(run_config: "RunConfig | CompileOptions | None") -> 
     return kwargs, bypass
 
 
-def compile_option_identity(
+def compile_option_identity(  # noqa: PLR0913 — each option occupies one artifact key field
     *,
     analyze_auto_scopes_for_deps: bool,
     memory_planner: _passes.MemoryPlanner | None,
@@ -217,6 +218,8 @@ def compile_option_identity(
     platform: str | None = None,
     allow_reg_spill: bool = False,
     sync_strategy: _passes.AutoSyncStrategy = _passes.AutoSyncStrategy.EVENT,
+    input_layout_policy: "InputLayoutPolicy | None" = None,
+    layout_host_world_size: int | None = None,
 ) -> tuple[Any, ...]:
     """Name the resolved options that change a compiled artifact.
 
@@ -229,7 +232,7 @@ def compile_option_identity(
         None,
         _passes.MemoryPlanner.PYPTO,
     )
-    return (
+    identity = (
         ("analyze_auto_scopes_for_deps", analyze_auto_scopes_for_deps),
         ("emit_source_loc", emit_source_loc),
         ("memory_planner", None if memory_planner is None else str(memory_planner)),
@@ -243,9 +246,26 @@ def compile_option_identity(
         ("enable_software_pipeline", enable_software_pipeline),
         ("allow_reg_spill", allow_reg_spill),
     )
+    if input_layout_policy is not None:
+        identity += (
+            (
+                "input_layout_policy",
+                (
+                    input_layout_policy.nz_inputs,
+                    input_layout_policy.reusable_tensors,
+                    input_layout_policy.expected_uses,
+                    input_layout_policy.steady_state,
+                ),
+            ),
+        )
+    if layout_host_world_size is not None:
+        identity += (("layout_host_world_size", layout_host_world_size),)
+    return identity
 
 
-def run_config_compile_identity(run_config: "RunConfig | CompileOptions | None") -> tuple[Any, ...]:
+def run_config_compile_identity(
+    run_config: "RunConfig | CompileOptions | None", *, layout_host_world_size: int | None = None
+) -> tuple[Any, ...]:
     """Resolve a config to the common artifact identity, excluding diagnostics.
 
     Callers must also honor :func:`resolve_compile_request`'s bypass result:
@@ -274,6 +294,8 @@ def run_config_compile_identity(run_config: "RunConfig | CompileOptions | None")
             platform=platform,
             allow_reg_spill=kwargs["allow_reg_spill"],
             sync_strategy=sync_strategy,
+            input_layout_policy=kwargs.get("input_layout_policy"),
+            layout_host_world_size=layout_host_world_size,
         ),
     )
 

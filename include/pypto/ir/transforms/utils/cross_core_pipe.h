@@ -137,6 +137,23 @@ int GetPtoasImplicitSlotNum(int dir_mask);
 /// Verify setup dominance and the shared layout of caller-owned GM FIFOs in each Group.
 void ValidateGmFifoContracts(const ProgramPtr& program);
 std::optional<int64_t> GetCommonSlotSizeBytes(const CrossCorePipeMetadata& metadata);
+
+/// Geometry shared by the mixed lowering and the pre-layout storage prediction.
+struct AutomaticPipeStorage {
+  int direction_mask;
+  int slot_size_bytes;
+  int depth;
+  int local_depth;
+
+  [[nodiscard]] int64_t BytesPerConsumer() const {
+    return static_cast<int64_t>(slot_size_bytes) * local_depth;
+  }
+};
+
+std::optional<AutomaticPipeStorage> GetAutomaticPipeStorage(const CrossCorePipeMetadata& metadata,
+                                                            std::optional<int> slot_num_override,
+                                                            std::optional<int> local_slot_num_override,
+                                                            bool supports_local_pipe_depth, const Span& span);
 std::string BuildPipeBufferName(const std::string& func_name, core_affinity::PipeDirection direction);
 
 CallPtr CreateSystemOpCall(const std::string& op_name,

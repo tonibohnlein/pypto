@@ -448,6 +448,45 @@ std::optional<int64_t> GetCommonSlotSizeBytes(const CrossCorePipeMetadata& metad
   return common_slot_size;
 }
 
+std::optional<AutomaticPipeStorage> GetAutomaticPipeStorage(const CrossCorePipeMetadata& metadata,
+                                                            std::optional<int> slot_num_override,
+                                                            std::optional<int> local_slot_num_override,
+                                                            bool supports_local_pipe_depth,
+                                                            const Span& span) {
+  if (metadata.HasAnySetup()) return std::nullopt;
+  const int dir_mask = BuildDirMask(metadata);
+  auto common_slot_size = GetCommonSlotSizeBytes(metadata);
+  if (dir_mask == 0 || !common_slot_size.has_value()) {
+    return std::nullopt;
+  }
+
+  // Always emit the transport depth, avoiding PTOAS's different implicit default.
+  // Local storage follows it unless the supporting backend receives an explicit
+  // local depth. GM allocation continues to consume only the transport signature.
+  if (slot_num_override.has_value()) {
+    INTERNAL_CHECK_SPAN(slot_num_override.value() > 0, span)
+        << "Cross-core slot_num override must be positive: " << slot_num_override.value();
+  }
+  const int effective_slot_num = slot_num_override.value_or(kDefaultAutoPipeSlotNum);
+  if (local_slot_num_override.has_value()) {
+    // Keep allocation and both peer initializers in agreement. Merely shrinking
+    // reserve_buffer would leave PTOAS indexing at the full transport depth.
+    CHECK_SPAN(supports_local_pipe_depth, span)
+        << "pl.cross_core_slot(local_slot_num=...) is only supported on A2/A3; "
+           "omit local_slot_num on A5";
+    CHECK_SPAN(*local_slot_num_override > 0 && *local_slot_num_override <= effective_slot_num, span)
+        << "Cross-core local_slot_num (" << *local_slot_num_override << ") must be positive and <= slot_num ("
+        << effective_slot_num << ")";
+  }
+  const int local_depth = local_slot_num_override.value_or(effective_slot_num);
+  // Bound-check the slot size before multiplying so an oversized inferred size
+  // can't overflow the int64 buffer_size computation.
+  const int64_t slot_size_i64 = common_slot_size.value();
+  INTERNAL_CHECK_SPAN(slot_size_i64 >= 0 && slot_size_i64 <= std::numeric_limits<int>::max(), span)
+      << "Cross-core slot_size out of range: " << slot_size_i64;
+  return AutomaticPipeStorage{dir_mask, static_cast<int>(slot_size_i64), effective_slot_num, local_depth};
+}
+
 std::string BuildPipeBufferName(const std::string& func_name, core_affinity::PipeDirection direction) {
   return func_name +
          ((direction == core_affinity::PipeDirection::C2V) ? "_c2v_slot_buffer" : "_v2c_slot_buffer");
@@ -690,33 +729,15 @@ AutomaticPipeSetup BuildAutomaticPipeSetup(const std::string& func_name, const s
     }
     epilogue = AccPushEpilogue{{"layout", *layouts.begin()}, {"quant", "no_convert"}, {"relu", "no_relu"}};
   }
-  auto common_slot_size = GetCommonSlotSizeBytes(combined);
-  if (dir_mask == 0 || !common_slot_size.has_value()) {
-    return {};
-  }
-
-  // Always emit the transport depth, avoiding PTOAS's different implicit default.
-  // Local storage follows it unless the supporting backend receives an explicit
-  // local depth. GM allocation continues to consume only the transport signature.
-  if (slot_num_override.has_value()) {
-    INTERNAL_CHECK_SPAN(slot_num_override.value() > 0, span)
-        << "Cross-core slot_num override must be positive: " << slot_num_override.value();
-  }
-  const int effective_slot_num = slot_num_override.value_or(kDefaultAutoPipeSlotNum);
-  if (local_slot_num_override.has_value()) {
-    // Keep allocation and both peer initializers in agreement. Merely shrinking
-    // reserve_buffer would leave PTOAS indexing at the full transport depth.
-    CHECK_SPAN(PassContext::CurrentBackend()
-                   ->RequireExtension<backend::AscendCrossCoreSpec>()
-                   .supports_local_pipe_depth,
-               span)
-        << "pl.cross_core_slot(local_slot_num=...) is only supported on A2/A3; "
-           "omit local_slot_num on A5";
-    CHECK_SPAN(*local_slot_num_override > 0 && *local_slot_num_override <= effective_slot_num, span)
-        << "Cross-core local_slot_num (" << *local_slot_num_override << ") must be positive and <= slot_num ("
-        << effective_slot_num << ")";
-  }
-  const int local_depth = local_slot_num_override.value_or(effective_slot_num);
+  const bool supports_local_depth =
+      local_slot_num_override && PassContext::CurrentBackend()
+                                     ->RequireExtension<backend::AscendCrossCoreSpec>()
+                                     .supports_local_pipe_depth;
+  const auto storage = GetAutomaticPipeStorage(combined, slot_num_override, local_slot_num_override,
+                                               supports_local_depth, span);
+  if (!storage) return {};
+  const int effective_slot_num = storage->depth;
+  const int local_depth = storage->local_depth;
   ConsumerFifo aic_fifo;
   ConsumerFifo aiv_fifo;
   const int required_slot_num =
@@ -732,13 +753,8 @@ AutomaticPipeSetup BuildAutomaticPipeSetup(const std::string& func_name, const s
       << required_slot_num
       << " simultaneously retained popped tiles; increase local_slot_num or place/consume "
          "each gathered tile before gathering the next.";
-  // Bound-check the slot size before multiplying so an oversized inferred size
-  // can't overflow the int64 buffer_size computation.
-  const int64_t slot_size_i64 = common_slot_size.value();
-  INTERNAL_CHECK_SPAN(slot_size_i64 >= 0 && slot_size_i64 <= std::numeric_limits<int>::max(), span)
-      << "Cross-core slot_size out of range: " << slot_size_i64;
-  const int slot_size_bytes = static_cast<int>(slot_size_i64);
-  const int64_t buffer_size = slot_size_i64 * local_depth;
+  const int slot_size_bytes = storage->slot_size_bytes;
+  const int64_t buffer_size = storage->BytesPerConsumer();
   AutomaticPipeSetup setup;
 
   std::shared_ptr<Var> aic_v2c_reserve_var;

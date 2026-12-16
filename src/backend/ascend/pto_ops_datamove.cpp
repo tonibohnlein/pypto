@@ -14,6 +14,7 @@
  * @brief PTO codegen registration for data-movement / tile-view / shuffle ops.
  */
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -35,6 +36,7 @@
 #include "pypto/backend/common/buffer_type_support.h"
 #include "pypto/backend/common/gather_compare_scratch.h"
 #include "pypto/backend/common/op_rules.h"
+#include "pypto/backend/common/vec_to_mat_handoff.h"
 #include "pypto/codegen/codegen_base.h"
 #include "pypto/codegen/pto/pto_codegen.h"
 #include "pypto/codegen/pto/pto_type_utils.h"
@@ -44,6 +46,7 @@
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/memory_space.h"
+#include "pypto/ir/memref.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/phase.h"
 #include "pypto/ir/scalar_expr.h"
@@ -102,7 +105,7 @@ static bool FitsTInsertOffset(const ExprPtr& offset, const ExprPtr& target_exten
 // Writes source tile into target tile at a given row/col offset.  Lowering:
 //   1. (optional) pto.tmov target → dst when buffer reuse did not merge them
 //      (preserves any data outside the insertion window).
-//   2. pto.tinsert for supported ND Vec copies, A5 NZ Vec->Mat inserts,
+//   2. pto.tinsert for supported ND Vec copies, native A5 Vec->Mat inserts,
 //      and FIXPIPE Acc->Mat writebacks;
 //      otherwise pto.subview + pto.tmov into the destination window.
 // Arguments: args[0] = target (destination base), args[1] = source, args[2] = offset MakeTuple
@@ -134,6 +137,14 @@ static std::string MakeTileAssembleCodegenPTO(AscendPtoTarget pto_target, const 
                                       result_tile_type->memory_space_ == ir::MemorySpace::Mat;
   const auto source_view = ir::tile_view_semantics::GetEffectiveTileView(*source_tile_type);
   const auto target_view = ir::tile_view_semantics::GetEffectiveTileView(*target_tile_type);
+  auto offset_tuple = ir::As<ir::MakeTuple>(op->args_[2]);
+  INTERNAL_CHECK_SPAN(offset_tuple, op->span_) << "tile.assemble third argument must be a tuple (offset)";
+  INTERNAL_CHECK_SPAN(offset_tuple->elements_.size() >= 2, op->span_)
+      << "tile.assemble offset tuple must have at least 2 elements (row, col), got "
+      << offset_tuple->elements_.size();
+
+  const auto& backend = codegen.GetBackend();
+  const bool native_handoff = IsNativeVecToMatHandoff(backend, *source_tile_type, *target_tile_type);
   const auto* cross_core = codegen.GetBackend().GetExtension<AscendCrossCoreSpec>();
   const bool a5_nz_mat_insert = source_tile_type->memory_space_ == ir::MemorySpace::Vec &&
                                 result_tile_type->memory_space_ == ir::MemorySpace::Mat && cross_core &&
@@ -146,7 +157,7 @@ static std::string MakeTileAssembleCodegenPTO(AscendPtoTarget pto_target, const 
       source_view.pad == ir::PadValue::null;
   // TINSERT copies NZ panels with independent source/destination pitches.
   // Unlike a subview, the padded Vec source need not share Mat's compact mode.
-  if (!cross_space_acc_to_mat && !padded_mat_insert) {
+  if (!cross_space_acc_to_mat && !padded_mat_insert && !native_handoff) {
     CheckSubviewTileCompat(*target_tile_type, *source_tile_type, "tile.assemble");
   } else if (cross_space_acc_to_mat) {
     // Element-type, address-space, and full-config equality with the base are
@@ -167,11 +178,6 @@ static std::string MakeTileAssembleCodegenPTO(AscendPtoTarget pto_target, const 
   std::string dst = codegen.GetCurrentResultTarget();
   std::string dst_type = codegen.GetCurrentResultTileBufTypeString();
 
-  auto offset_tuple = ir::As<ir::MakeTuple>(op->args_[2]);
-  INTERNAL_CHECK_SPAN(offset_tuple, op->span_) << "tile.assemble third argument must be a tuple (offset)";
-  INTERNAL_CHECK_SPAN(offset_tuple->elements_.size() >= 2, op->span_)
-      << "tile.assemble offset tuple must have at least 2 elements (row, col), got "
-      << offset_tuple->elements_.size();
   std::string row_off = codegen.GetExprAsCode(offset_tuple->elements_[0]);
   std::string col_off = codegen.GetExprAsCode(offset_tuple->elements_[1]);
 
@@ -222,7 +228,55 @@ static std::string MakeTileAssembleCodegenPTO(AscendPtoTarget pto_target, const 
                op->span_)
         << diagnostic << "a compile-time valid column count and column offset that are each a multiple of "
         << block_cols << ", spanning at most " << kMaxA5NZInsertPanels << " NZ panels per transfer";
-    codegen.RequireNZInsertSourceAlignment(src, op->span_, block_cols);
+    const auto parent_cols = ir::As<ir::ConstInt>(target_tile_type->shape_[1]);
+    const auto source_cols = ir::As<ir::ConstInt>(source_tile_type->shape_[1]);
+    std::optional<int64_t> max_cols;
+    if (parent_cols && source_cols) {
+      CHECK_SPAN(col_offset->value_ >= 0 && col_offset->value_ <= parent_cols->value_, op->span_)
+          << diagnostic << "a column offset inside the Mat window";
+      max_cols = std::min(source_cols->value_, parent_cols->value_ - col_offset->value_);
+    }
+    codegen.RequireNZInsertSourceAlignment(src, op->span_, block_cols, max_cols);
+  }
+  if (native_handoff && (!a5_nz_mat_insert || source_view.compact == ir::CompactMode::row_plus_one)) {
+    const auto handoff =
+        ClassifyVecToMatHandoff(backend, *source_tile_type, *target_tile_type, *offset_tuple);
+    const std::string kind = "A5 " + DataTypeToString(source_tile_type->dtype_) + " NZ Vec->Mat insertion";
+    CHECK_SPAN(codegen.IsAIVFunction(), op->span_)
+        << "tile.assemble: " << kind << " requires an explicit FunctionType.AIV function";
+    CHECK_SPAN(target == dst, op->span_) << "tile.assemble: " << kind
+                                         << " requires the result to reuse the Mat target "
+                                            "in-place; a preservation copy from Mat is unsupported";
+    CHECK_SPAN(handoff != VecToMatHandoff::RepackNZ, op->span_)
+        << "tile.assemble: " << kind
+        << " requires a Vec NZ source for this window; run "
+           "ResolveBackendOpLayouts before codegen or convert the Vec source to NZ";
+    CHECK_SPAN(handoff != VecToMatHandoff::Unsupported, op->span_)
+        << "tile.assemble: " << kind
+        << " requires a supported two-dimensional, in-bounds window, "
+           "with valid columns and column offset each a compile-time multiple of 16";
+    if (handoff == VecToMatHandoff::DirectND) {
+      // Explicit MemRefs can bypass the allocator's 32-byte address alignment.
+      if (codegen.EmitTileAddr() && target_tile_type->memref_ && *target_tile_type->memref_) {
+        const auto address = ir::As<ir::ConstInt>((*target_tile_type->memref_)->byte_offset_);
+        CHECK_SPAN(address && address->value_ >= 0 && address->value_ % 32 == 0, op->span_)
+            << "tile.assemble: A5 direct ND Vec->Mat insertion requires a 32-byte-aligned Mat address";
+      }
+      CHECK_SPAN(!codegen.GetSubviewMaterialization(dst), op->span_)
+          << "tile.assemble: A5 direct ND Vec->Mat insertion requires the parent Mat tile";
+      codegen.RequireDirectNDHandoffSource(op->args_[1], op->span_);
+    } else if (source_tile_type->dtype_ == DataType::FP16 ||
+               source_view.compact == ir::CompactMode::row_plus_one) {
+      codegen.RequireFullHandoffSource(src, *source_tile_type, op->span_);
+    } else {
+      const auto parent_cols = ir::As<ir::ConstInt>(target_tile_type->shape_[1]);
+      const auto offset_cols = ir::As<ir::ConstInt>(offset_tuple->elements_[1]);
+      const auto source_cols = ir::As<ir::ConstInt>(source_tile_type->shape_[1]);
+      INTERNAL_CHECK_SPAN(parent_cols && offset_cols && source_cols, op->span_)
+          << "Internal error: native NZ insertion must have a static column window";
+      codegen.RequireNZInsertSourceAlignment(
+          src, op->span_, 16, std::min(source_cols->value_, parent_cols->value_ - offset_cols->value_));
+    }
   }
 
   if (source_tile_type->dtype_.IsPackedFp4()) {
@@ -336,7 +390,7 @@ static std::string MakeTileAssembleCodegenPTO(AscendPtoTarget pto_target, const 
     codegen.RequireNZInsertShape(src, {op->span_, block_cols, source_tile_type->shape_[0], valid_cols->value_,
                                        target != dst && full_window_acc_to_mat});
   }
-  if (a5_nz_mat_insert || (fixpipe_insert && has_epilogue)) {
+  if (a5_nz_mat_insert || native_handoff || (fixpipe_insert && has_epilogue)) {
     // PTOAS narrows both TINSERT offsets to uint16_t in EmitC.
     for (size_t axis = 0; axis < 2; ++axis) {
       CHECK_SPAN(FitsTInsertOffset(offset_tuple->elements_[axis], target_tile_type->shape_[axis],
@@ -417,7 +471,7 @@ static std::string MakeTileAssembleCodegenPTO(AscendPtoTarget pto_target, const 
         << "tile.assemble: A2/A3 ND Vec insertion requires a 32-byte-aligned column offset (a multiple of "
         << 32 / dtype.GetByte() << " elements for " << dtype.ToString() << ")";
   }
-  if (fixpipe_insert || vec_insert || a5_nz_mat_insert) {
+  if (fixpipe_insert || vec_insert || a5_nz_mat_insert || native_handoff) {
     std::ostringstream tins;
     tins << "pto.tinsert ins(" << src << ", " << row_off << ", " << col_off;
     if (!src_type.empty()) tins << " : " << src_type << ", index, index";
@@ -2097,6 +2151,16 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
         })
         .f_codegen([](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
           auto& codegen = AsPto(codegen_base);
+          const bool verified_repack = op->HasAttr(kVecToMatRepackAttr);
+          const bool synthesized_repack = verified_repack || op->HasAttr(kVecToMatFifoRepackAttr);
+          if (verified_repack) {
+            auto source = As<ir::TileType>(op->args_[0]->GetType());
+            const auto destination = codegen.GetCurrentResultTileType();
+            INTERNAL_CHECK_SPAN(source && destination, op->span_)
+                << "Internal error: Vec-to-Mat repack requires source and destination tiles";
+            codegen.RequireVecToMatRepackSource(codegen.GetExprAsCode(op->args_[0]), *source, *destination,
+                                                op->span_);
+          }
           const auto scale = ir::GetFixpipeScaleOperand(op);
           const auto scalar = ir::GetFixpipeScalarOperand(op);
           const auto constant = ir::GetOptionalDoubleKwarg(op->kwargs_, "pre_quant");
@@ -2170,6 +2234,7 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
             if (!src_ssa.empty() && src_ssa == codegen.GetCurrentResultTarget()) {
               return std::string("");  // no-op: one handle, the op already wrote in place
             }
+            if (synthesized_repack) codegen.RecordVecToMatRepack(op->span_);
             codegen.Emit("pto.tmov " + GenerateInsOutsClause(op, codegen));
             return std::string("");
           }
@@ -2199,6 +2264,7 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
             }
           }
 
+          if (synthesized_repack) codegen.RecordVecToMatRepack(op->span_);
           codegen.Emit("pto.tmov " + GenerateInsOutsClause(op, codegen));
           return std::string("");
         });

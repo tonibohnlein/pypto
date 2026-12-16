@@ -22,6 +22,7 @@ import pypto.language.distributed as pld
 import pytest
 from pypto import DataType, ir, passes
 from pypto.language.parser.diagnostics import ParserSyntaxError
+from pypto.pypto_core import ir as core_ir
 
 _SPAN = ir.Span.unknown()
 _LAYOUT_MISMATCH = 113
@@ -430,13 +431,15 @@ class Program:
     ("stamp", "host_shape", "error"),
     [
         ("", [256, 256], "expects rank 5, got rank 2"),
+        ('pl.func_attr({"nz_tensor_views_blocked": False})', [256, 256], "expects rank 5, got rank 2"),
+        ('pl.func_attr({"nz_tensor_views_blocked": "true"})', [256, 256], "nz_tensor_views_blocked"),
         (
             'pl.func_attr({"nz_tensor_views_blocked": True})',
             [2, 4, 256, 256],
             "expects extent 6 at axis 0, got 8",
         ),
     ],
-    ids=["authored_rank", "blocked_batch"],
+    ids=["authored_rank", "false_stamp", "invalid_stamp", "blocked_batch"],
 )
 def test_dispatch_preserves_nz_rank_and_folded_batch_checks(stamp, host_shape, error):
     with pytest.raises(ParserSyntaxError, match=error):
@@ -453,6 +456,57 @@ class Program:
         self.chip(w, worker=0)
         return
 """)
+
+
+@pytest.mark.parametrize(
+    ("marker", "attr"), [(True, ""), (False, 'pl.func_attr({"nz_tensor_views_blocked": True})')]
+)
+@pytest.mark.parametrize("shape", [[6, 256, 256], [6, 16, 16, 16, 16]], ids=["logical-host", "physical-host"])
+def test_dispatch_accepts_proven_physical_formal_and_restores_legacy(marker, attr, shape):
+    program = pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def chip(
+        self, w: pl.Tensor[[6, 16, 16, 16, 16], pl.BF16, pl.TensorView(layout=pl.NZ, nz_blocked={marker})]
+    ):
+        {attr}
+        return
+
+    @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+    def host_orch(self, w: pl.Tensor[{shape}, pl.BF16]):
+        self.chip(w, worker=0)
+""")
+    assert _verify(program) == []
+    restored = passes.block_nz_tensor_views()(program)
+    callee = restored.get_function("chip")
+    assert callee is not None
+    assert "nz_tensor_views_blocked" not in callee.attrs
+    tensor = callee.params[0].type
+    assert isinstance(tensor, ir.TensorType) and tensor.tensor_view is not None
+    assert tensor.tensor_view.nz_blocked
+    assert _verify(restored) == []
+    ir.assert_structural_equal(restored, pl.parse_program(ir.python_print(restored)))
+
+
+def test_dispatch_checks_blocked_provenance_for_each_tuple_leaf():
+    shape = [6, 16, 16, 16, 16]
+    physical = ir.TensorType(
+        shape, DataType.BF16, None, ir.TensorView([], ir.TensorLayout.NZ, nz_blocked=True)
+    )
+    logical = _tensor_type(shape, ir.TensorLayout.NZ)
+    callee = _callee("chip", ir.TupleType([physical, logical]))
+    transmitted = _tensor_type([6, 256, 256])
+    mixed = ir.Var("mixed", ir.TupleType([transmitted, _tensor_type(shape)]), _SPAN)
+    core_ir.deduce_call_return_type(callee.params, [mixed], [], callee=callee, worker_dispatch=True)
+
+    two_logical_descriptors = ir.Var("host", ir.TupleType([transmitted, transmitted]), _SPAN)
+    with pytest.raises(ValueError, match=r"b\[1\].*expects rank 5, got rank 3"):
+        core_ir.deduce_call_return_type(
+            callee.params, [two_logical_descriptors], [], callee=callee, worker_dispatch=True
+        )
+    with pytest.raises(ValueError, match=r"b\[0\].*expects rank 5, got rank 3"):
+        core_ir.deduce_call_return_type(callee.params, [mixed], [], callee=callee)
 
 
 def test_dispatch_rejects_a_row_window_for_an_nz_parameter():

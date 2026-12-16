@@ -789,6 +789,67 @@ class Program:
         ir.assert_structural_equal(after, expected)
         assert after.get_function("kernel__windowed") is None
 
+    @pytest.mark.parametrize("blocked", [False, True])
+    def test_assemble_keeps_nz_output_view(self, blocked):
+        view = f"pl.TensorView(layout=pl.NZ, nz_blocked={blocked})"
+        program = pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def write(
+        self,
+        chunk: pl.Out[pl.Tensor[[2, 16, 16, 16, 16], pl.BF16, {view}]],
+    ) -> pl.Tensor[[2, 16, 16, 16, 16], pl.BF16, {view}]:
+        value = pl.tile.create([16, 16], dtype=pl.FP32, target_memory=pl.Mem.Acc)
+        result = pl.tile.store(value, [0, 0, 0, 0, 0], chunk, [1, 1, 1, 16, 16])
+        return result
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(
+        self,
+        chunk: pl.Out[pl.Tensor[[2, 16, 16, 16, 16], pl.BF16, {view}]],
+        parent: pl.Out[pl.Tensor[[6, 16, 16, 16, 16], pl.BF16, {view}]],
+    ) -> pl.Tensor[[6, 16, 16, 16, 16], pl.BF16, {view}]:
+        written = self.write(chunk)
+        assembled = pl.tensor.assemble(parent, written, [2, 0, 0, 0, 0])
+        return assembled
+""")
+        after = passes.optimize_orch_tensors()(program)
+        out_type = _get_function(after, "write").params[0].type
+        assert isinstance(out_type, ir.TensorType) and out_type.tensor_view is not None
+        assert out_type.tensor_view.nz_blocked == blocked
+        assert not out_type.tensor_view.stride
+
+    @pytest.mark.parametrize("first", ["nd", "nz"])
+    def test_assemble_nz_parent_disqualifies_shared_output_stride(self, first):
+        second = "nz" if first == "nd" else "nd"
+        program = pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def write(
+        self, chunk: pl.Out[pl.Tensor[[16, 16], pl.FP32]]
+    ) -> pl.Tensor[[16, 16], pl.FP32]:
+        tile = pl.tile.full([16, 16], dtype=pl.FP32, value=1.0)
+        result = pl.tile.store(tile, [0, 0], chunk)
+        return result
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(
+        self,
+        chunk: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+        nd: pl.Out[pl.Tensor[[32, 32], pl.FP32]],
+        nz: pl.Out[pl.Tensor[[32, 32], pl.FP32, pl.NZ]],
+    ):
+        written = self.write(chunk)
+        _first = pl.tensor.assemble({first}, written, [0, 0])
+        _second = pl.tensor.assemble({second}, written, [0, 0])
+""")
+        after = passes.optimize_orch_tensors()(program)
+        out_type = _get_function(after, "write").params[0].type
+        assert isinstance(out_type, ir.TensorType)
+        assert out_type.tensor_view is None or not out_type.tensor_view.stride
+
     def test_out_param_gets_parent_stride(self):
         """When InCore result feeds tensor.assemble in orch, Out param gets parent strides."""
 
@@ -3766,6 +3827,59 @@ class Program:
         After = _run_to_optimize_orch_tensors(Before)
         _assert_unchanged_by_pass(Before, After)
         assert After.get_function("tile_add__windowed") is None
+
+    @pytest.mark.parametrize("kind", ["nd", "logical", "physical", "legacy"])
+    def test_rank_five_input_window_requires_nz_provenance(self, kind):
+        if kind == "physical":
+            view = "pl.TensorView(layout=pl.NZ, nz_blocked=True)"
+        else:
+            view = "pl.ND" if kind == "nd" else "pl.NZ"
+        stamp = 'pl.func_attr({"nz_tensor_views_blocked": True})' if kind == "legacy" else ""
+        program = pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def read(
+        self,
+        parent: pl.Tensor[[6, 16, 16, 16, 16], pl.BF16, {view}],
+        out: pl.Out[pl.Tensor[[2, 16, 16, 16, 16], pl.BF16]],
+    ) -> pl.Tensor[[2, 16, 16, 16, 16], pl.BF16]:
+        {stamp}
+        window = pl.tile.load(parent, [2, 0, 0, 0, 0], [2, 16, 16, 16, 16], target_memory=pl.Mem.Mat)
+        result = pl.tile.store(window, [0, 0, 0, 0, 0], out)
+        return result
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(
+        self,
+        parent: pl.Tensor[[6, 16, 16, 16, 16], pl.BF16, {view}],
+        out: pl.Out[pl.Tensor[[2, 16, 16, 16, 16], pl.BF16]],
+    ) -> pl.Tensor[[2, 16, 16, 16, 16], pl.BF16]:
+        {stamp}
+        result = self.read(parent, out)
+        return result
+""")
+        after = passes.optimize_orch_tensors()(_with_incore_windowize(program))
+        specialized = after.get_function("read__windowed")
+        if kind == "logical":
+            assert specialized is None
+            flattened = passes.flatten_tile_nd_to_2d()(after)
+            blocked = passes.block_nz_tensor_views()(flattened)
+            source = _get_function(blocked, "read").params[0].type
+            assert isinstance(source, ir.TensorType) and source.tensor_view is not None
+            assert source.tensor_view.nz_blocked
+            assert len(source.shape) == 5
+            for dim, expected in zip(source.shape, [1536, 1, 1, 16, 16]):
+                assert isinstance(dim, ir.ConstInt) and dim.value == expected
+            ir.assert_structural_equal(blocked, passes.block_nz_tensor_views()(blocked))
+        else:
+            assert specialized is not None
+            source = specialized.params[0].type
+            assert isinstance(source, ir.TensorType) and source.tensor_view is not None
+            assert source.tensor_view.nz_blocked == (kind != "nd")
+            assert len(source.tensor_view.stride) == 5
+            for stride, expected in zip(source.tensor_view.stride, [65536, 4096, 256, 16, 1]):
+                assert isinstance(stride, ir.ConstInt) and stride.value == expected
 
     def test_topk_name_does_not_block_eligible_input_window(self):
         @pl.program

@@ -14,7 +14,9 @@ from typing import Any
 import pypto.language as pl
 import pytest
 import torch
+from harness import st
 from harness.core.harness import DataType, PTOTestCase, TensorSpec
+from pypto.ir import OptimizationStrategy
 from pypto.runtime.runner import RunConfig
 
 M, K, N = 64, 256, 64
@@ -260,6 +262,155 @@ class TestQuantizedMatmulMx:
     def test_gm(self, test_runner, platform):
         result = test_runner.run(GmCase(platform=platform))
         assert result.passed, f"Test failed: {result.error}"
+
+
+def _staged_quant_inputs():
+    a, b, b_scale = _mx_matmul_inputs()
+    row = torch.arange(M).reshape(-1, 1)
+    col = torch.arange(K)
+    a *= torch.where((row + col) % 3 == 0, -1.0, 1.0)
+    a[:, 1::2] *= 0.5
+    return {"a": a, "b": b, "b_scale": b_scale}
+
+
+def _staged_quant_golden(tensors):
+    a = tensors["a"]
+    rows, cols = a.shape
+    groups = a.reshape(rows, cols // 32, 32)
+    exponent = torch.log2(groups.abs().amax(dim=2)).floor().int() - 8
+    quant = torch.ldexp(groups, -exponent.unsqueeze(2)).to(torch.float8_e4m3fn)
+    scale_codes = (exponent + 127).to(torch.uint8)
+    packed_scales = scale_codes.reshape(rows // 16, 16, cols // 64, 2).permute(0, 2, 1, 3)
+    return {
+        "a_quant": quant.reshape_as(a),
+        "a_scale": packed_scales.reshape(1, -1).view(torch.float8_e8m0fnu),
+        "out": torch.matmul(a, tensors["b"].to(torch.float32)),
+    }
+
+
+def _compare_staged_quant(actual, expected):
+    for name in ("a_quant", "a_scale"):
+        assert torch.equal(actual[name].view(torch.uint8), expected[name].view(torch.uint8)), name
+    torch.testing.assert_close(actual["out"], expected["out"], rtol=0, atol=0)
+
+
+def _staged_quant_case(name):
+    return st.case(
+        staged_quant_matmul_mx,
+        name=name,
+        inputs=_staged_quant_inputs,
+        golden=_staged_quant_golden,
+        compare=_compare_staged_quant,
+    )
+
+
+@pytest.mark.platforms("a5")
+@pytest.mark.compile(strategy=OptimizationStrategy.Default)
+@st.cases(_staged_quant_case("staged_mx_gm_exact_default"))
+def test_staged_mx_default(case_run):
+    case_run.assert_passed()
+
+
+@pytest.mark.platforms("a5")
+@pytest.mark.compile(strategy=OptimizationStrategy.AutoLayout)
+@st.cases(_staged_quant_case("staged_mx_gm_exact_autolayout"))
+def test_staged_mx_autolayout(case_run):
+    case_run.assert_passed()
+
+
+@pl.program
+class MxRightTranspose:
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(
+        self,
+        a: pl.Tensor[[32, 128], pl.FP8E4M3FN],
+        a_scale: pl.Tensor[[1, 128], pl.FP8E8M0],
+        b: pl.Tensor[[64, 128], pl.FP8E4M3FN],
+        b_scale: pl.Tensor[[1, 256], pl.FP8E8M0],
+        out: pl.Out[pl.Tensor[[32, 64], pl.FP32]],
+    ) -> pl.Tensor[[32, 64], pl.FP32]:
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="mx_right"):
+            a_mx = pl.tensor.view(a_scale, [32, 4], layout=pl.MX_A_ZZ)
+            b_mx = pl.tensor.view(b_scale, [4, 64], layout=pl.MX_B_NN)
+            a_tile = pl.load(a, [0, 0], [32, 128], target_memory=pl.Mem.Mat)
+            sa = pl.load(a_mx, [0, 0], [32, 4], target_memory=pl.Mem.Mat)
+            sb = pl.load(b_mx, [0, 0], [4, 64], target_memory=pl.Mem.Mat)
+            lhs = pl.move(a_tile, pl.Mem.Left)
+            lhs_scale = pl.move(sa, pl.Mem.LeftScale)
+            rhs_scale = pl.move(sb, pl.Mem.RightScale)
+            keys = pl.load(b, [0, 0], [64, 128], target_memory=pl.Mem.Vec)
+            carrier = pl.tile.reinterpret_view(keys, dtype=pl.INT8)
+            transposed = pl.tile.transpose(carrier, 0, 1)
+            keys_kn = pl.tile.reinterpret_view(transposed, dtype=pl.FP8E4M3FN)
+            rhs = pl.move(keys_kn, pl.Mem.Right)
+            out = pl.tile.store(pl.tile.matmul_mx(lhs, lhs_scale, rhs, rhs_scale), [0, 0], out)
+        return out
+
+
+def _mx_right_exponents():
+    group = torch.arange(4)
+    row = torch.arange(32).reshape(-1, 1)
+    col = torch.arange(64)
+    lhs_exponent = (row + 2 * group) % 5 - 2
+    rhs_exponent = (3 * col + 2 * group.reshape(-1, 1) + col // 16) % 7 - 3
+    return lhs_exponent, rhs_exponent
+
+
+def _mx_right_inputs():
+    k = torch.arange(128)
+    group = k // 32
+    row = torch.arange(32).reshape(-1, 1)
+    col = torch.arange(64).reshape(-1, 1)
+    lhs = ((row * 3 + k * (group + 1)) % 9 - 4) * 0.5
+    rhs = ((col * (k % 3 + 1) + k * 3 + group * 5) % 11 - 5) * 0.25
+    lhs_exponent, rhs_exponent = _mx_right_exponents()
+    lhs_codes = (lhs_exponent + 127).to(torch.uint8)
+    rhs_codes = (rhs_exponent + 127).to(torch.uint8)
+    packed_lhs = lhs_codes.reshape(2, 16, 2, 2).permute(0, 2, 1, 3).reshape(1, -1)
+    packed_rhs = rhs_codes.reshape(2, 2, 4, 16).permute(2, 0, 3, 1).reshape(1, -1)
+    return {
+        "a": lhs.to(torch.float8_e4m3fn),
+        "a_scale": packed_lhs.view(torch.float8_e8m0fnu),
+        "b": rhs.to(torch.float8_e4m3fn),
+        "b_scale": packed_rhs.view(torch.float8_e8m0fnu),
+    }
+
+
+def _mx_right_golden(tensors):
+    lhs_exponent, rhs_exponent = _mx_right_exponents()
+    lhs_scale = lhs_exponent.repeat_interleave(32, dim=1)
+    rhs_scale = rhs_exponent.T.repeat_interleave(32, dim=1)
+    lhs = torch.ldexp(tensors["a"].float(), lhs_scale)
+    rhs = torch.ldexp(tensors["b"].float(), rhs_scale)
+    return {"out": lhs @ rhs.T}
+
+
+def _compare_mx_right(actual, expected):
+    torch.testing.assert_close(actual["out"], expected["out"], rtol=0, atol=0)
+
+
+def _mx_right_case(name):
+    return st.case(
+        MxRightTranspose,
+        name=name,
+        inputs=_mx_right_inputs,
+        golden=_mx_right_golden,
+        compare=_compare_mx_right,
+    )
+
+
+@pytest.mark.platforms("a5")
+@pytest.mark.compile(strategy=OptimizationStrategy.Default)
+@st.cases(_mx_right_case("mx_right_int8_carrier_default"))
+def test_mx_right_int8_carrier_default(case_run):
+    case_run.assert_passed()
+
+
+@pytest.mark.platforms("a5")
+@pytest.mark.compile(strategy=OptimizationStrategy.AutoLayout)
+@st.cases(_mx_right_case("mx_right_int8_carrier_autolayout"))
+def test_mx_right_int8_carrier_autolayout(case_run):
+    case_run.assert_passed()
 
 
 if __name__ == "__main__":

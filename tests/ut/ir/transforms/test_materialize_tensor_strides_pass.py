@@ -487,7 +487,7 @@ def test_blocked_nz_gets_row_major_strides():
         @pl.function
         def f(
             self,
-            x: pl.Tensor[[1, 16, 16, 16, 32], pl.INT8, pl.TensorView(stride=[], layout=pl.TensorLayout.NZ)],
+            x: pl.Tensor[[1, 16, 16, 16, 32], pl.INT8, pl.TensorView(layout=pl.NZ, nz_blocked=True)],
         ):
             pl.const(0, pl.INT64)
 

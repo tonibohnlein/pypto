@@ -35,6 +35,7 @@
 #include "pypto/backend/ascend/ascend_kernel_abi.h"
 #include "pypto/backend/ascend/ascend_mx_spec.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
+#include "pypto/backend/ascend/vec_to_mat_boundary.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/backend/common/op_rules.h"
@@ -687,6 +688,14 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
   }
 
   tile_shape_verifier_->ValidateAll();
+  // PTOAS skips automatic synchronization with static flags. A compiler
+  // inserted TMOV would need a new V->MTE3 dependency after the authored flags.
+  if (const auto& repack = fs_->tile.vec_to_mat_repack_span) {
+    CHECK_SPAN(!fs_->tile.has_static_pipe_flags, *repack)
+        << "A5 Vec->Mat handoff with explicit pipeline flags requires an authored Vec NZ repack "
+           "before the flags that make the source available to MTE3";
+  }
+
 
   if (!fs_->cross_core.vf_received_tiles.empty()) {
     CHECK_SPAN(!fs_->tile.has_explicit_pipe_flags, func->span_)
@@ -712,6 +721,21 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
 
   stream_ = std::move(saved_stream);
 
+  const char* kernel_kind = nullptr;
+  if (func->func_type_ == ir::FunctionType::AIC) kernel_kind = "cube";
+  if (func->func_type_ == ir::FunctionType::AIV) kernel_kind = "vector";
+  // The assembler preflight checks the effective sync strategy for both fresh and saved PTO.
+  const bool manual_repack = fs_->tile.has_manual_buffer_tokens && fs_->tile.vec_to_mat_repack_span;
+  if (kernel_kind || manual_repack) {
+    stream_ << " attributes {";
+    if (kernel_kind) stream_ << "pto.kernel_kind = #pto.kernel_kind<" << kernel_kind << ">";
+    if (manual_repack) {
+      if (kernel_kind) stream_ << ", ";
+      stream_ << "pypto.manual_bufid_vec_to_mat_repack";
+    }
+    stream_ << "}";
+  }
+  stream_ << " {\n";
   stream_ << fs_->core.constants_section.str();
   stream_ << prologue_content;
   stream_ << body_content;
@@ -885,18 +909,6 @@ std::vector<TensorParameterView> PTOCodegen::EmitFunctionSignature(const Functio
   }
 
   stream_ << ")";
-  switch (func->func_type_) {
-    case ir::FunctionType::AIC:
-      stream_ << " attributes {pto.kernel_kind = #pto.kernel_kind<cube>}";
-      break;
-    case ir::FunctionType::AIV:
-      stream_ << " attributes {pto.kernel_kind = #pto.kernel_kind<vector>}";
-      break;
-    default:
-      // Other function types like InCore are not expected here and have no kernel_kind.
-      break;
-  }
-  stream_ << " {\n";
   indent_level_++;
   fs_->core.constants_indent = GetIndent();
 
@@ -1424,8 +1436,8 @@ bool PTOCodegen::IsTileViewName(const std::string& ssa_name) const {
 }
 
 void PTOCodegen::RequireNZInsertSourceAlignment(const std::string& ssa_name, const ir::Span& span,
-                                                int64_t column_block) {
-  tile_shape_verifier_->RequireNZInsertSourceAlignment(ssa_name, span, column_block);
+                                                int64_t column_block, std::optional<int64_t> max_cols) {
+  tile_shape_verifier_->RequireNZInsertSourceAlignment(ssa_name, span, column_block, max_cols);
 }
 
 void PTOCodegen::RequireNZInsertShape(const std::string& ssa_name, NZInsertShape requirement) {
@@ -1458,6 +1470,66 @@ void PTOCodegen::CheckCubeInstruction(const ir::CallPtr& op, size_t lhs, size_t 
   tile_shape_verifier_->CheckCubeInstruction(op, lhs, rhs, mx_mode);
 }
 
+void PTOCodegen::RequireDirectNDFifoSource(const ir::CallPtr& push) {
+  CHECK_SPAN(tile_shape_verifier_->IsFullDenseFifoSource(push.get()), push->span_)
+      << "A5 direct ND FIFO requires aligned, dense, initialized source storage with a full live descriptor";
+  RequireDirectNDHandoffSource(push->args_[0], push->span_);
+}
+
+void PTOCodegen::RequireDirectNDHandoffSource(const ir::ExprPtr& source, const ir::Span& span) {
+  const auto type = As<ir::TileType>(source->GetType());
+  INTERNAL_CHECK_SPAN(type, span) << "Internal error: direct ND handoff requires a tile source";
+  if (emit_tile_addr_ && type->memref_ && *type->memref_) {
+    const auto address = As<ir::ConstInt>((*type->memref_)->byte_offset_);
+    CHECK_SPAN(address && address->value_ >= 0 && address->value_ % 32 == 0, span)
+        << "A5 direct ND Vec->Mat handoff requires a 32-byte-aligned source address";
+  }
+  const auto ssa = GetExprAsCode(source);
+  if (const auto* view = GetSubviewMaterialization(ssa)) {
+    // A slice's nominal width can hide its parent's wider row pitch.
+    CHECK_SPAN(view->source_cols == 16 && view->byte_offset_mod_32 == 0, span)
+        << "A5 direct ND Vec->Mat handoff requires packed 32-byte source rows";
+  }
+  RequireFullHandoffSource(ssa, *type, span);
+}
+
+void PTOCodegen::RequireFullHandoffSource(const std::string& ssa_name, const ir::TileType& type,
+                                          const ir::Span& span) {
+  INTERNAL_CHECK_SPAN(type.shape_.size() == 2, span)
+      << "Internal error: A5 Vec->Mat handoff source must be rank 2";
+  auto rows = As<ir::ConstInt>(type.shape_[0]);
+  auto cols = As<ir::ConstInt>(type.shape_[1]);
+  INTERNAL_CHECK_SPAN(rows && cols, span) << "Internal error: A5 Vec->Mat handoff source must be static";
+  const auto view = ir::tile_view_semantics::GetEffectiveTileView(type);
+  CHECK_SPAN(ir::tile_view_semantics::ShapeExprListsEquivalent(view.valid_shape, type.shape_), span)
+      << "A5 Vec->Mat handoff requires a full initial source valid shape";
+  tile_shape_verifier_->RequireHandoffShape(ssa_name, type.shape_, span, /*partial_window=*/false);
+}
+
+void PTOCodegen::RequireVecToMatRepackSource(const std::string& ssa_name, const ir::TileType& source,
+                                             const ir::TileType& destination, const ir::Span& span) {
+  using ir::tile_view_semantics::GetEffectiveTileView;
+  using ir::tile_view_semantics::ShapeExprListsEquivalent;
+  const auto source_view = GetEffectiveTileView(source);
+  if (ShapeExprListsEquivalent(source.shape_, source_view.valid_shape)) {
+    RequireFullHandoffSource(ssa_name, source, span);
+    return;
+  }
+  CHECK_SPAN(IsAIVFunction() && backend::IsA5PartialWindowRepackSource(source, GetScalarOffsetFacts()), span)
+      << "A5 Vec->Mat partial repack requires an explicit AIV BF16 source with full rows and whole panels "
+         "or one valid panel with positive, aligned rows bounded by the physical tile";
+  const auto dest_view = GetEffectiveTileView(destination);
+  CHECK_SPAN(destination.memory_space_ == ir::MemorySpace::Vec && destination.dtype_ == source.dtype_ &&
+                 dest_view.blayout == ir::TileLayout::col_major &&
+                 dest_view.slayout == ir::TileLayout::row_major && dest_view.fractal == 512 &&
+                 dest_view.compact == ir::CompactMode::null &&
+                 ShapeExprListsEquivalent(destination.shape_, source.shape_) &&
+                 ShapeExprListsEquivalent(dest_view.valid_shape, source_view.valid_shape),
+             span)
+      << "A5 Vec->Mat partial repack requires plain NZ with the same physical and valid shapes";
+  tile_shape_verifier_->RequireHandoffShape(ssa_name, source_view.valid_shape, span, /*partial_window=*/true);
+}
+
 void PTOCodegen::RegisterMutableTileName(const std::string& ssa_name) {
   fs_->tile.mutable_tile_names.insert(ssa_name);
 }
@@ -1480,9 +1552,16 @@ void PTOCodegen::RegisterTpopTileName(const std::string& ssa_name, int c2v_pipe)
   }
 }
 
-void PTOCodegen::RecordExplicitPipeFlag() { fs_->tile.has_explicit_pipe_flags = true; }
+void PTOCodegen::RecordExplicitPipeFlag(bool is_static) {
+  fs_->tile.has_explicit_pipe_flags = true;
+  fs_->tile.has_static_pipe_flags |= is_static;
+}
 
 void PTOCodegen::RecordManualBufferToken() { fs_->tile.has_manual_buffer_tokens = true; }
+
+void PTOCodegen::RecordVecToMatRepack(const ir::Span& span) {
+  if (!fs_->tile.vec_to_mat_repack_span) fs_->tile.vec_to_mat_repack_span.emplace(span);
+}
 
 void PTOCodegen::RecordVecReservation(const std::string& handle, int base, int size) {
   fs_->cross_core.vec_reservations[handle] = {base, static_cast<int64_t>(base) + size};

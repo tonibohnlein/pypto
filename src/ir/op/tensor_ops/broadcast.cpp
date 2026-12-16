@@ -39,11 +39,6 @@
 namespace pypto {
 namespace ir {
 
-static bool IsTRowExpandAddDataType(DataType dtype) {
-  return dtype == DataType::INT8 || dtype == DataType::INT16 || dtype == DataType::INT32 ||
-         dtype == DataType::FP16 || dtype == DataType::FP32;
-}
-
 TypePtr DeduceTensorRowExpandType(const std::vector<ExprPtr>& args,
                                   const std::vector<std::pair<std::string, std::any>>& kwargs,
                                   const std::string& op_name) {

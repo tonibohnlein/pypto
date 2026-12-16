@@ -32,6 +32,10 @@
 #include "pypto/ir/transforms/utils/scalar_offset_facts.h"
 #include "pypto/ir/type.h"
 
+namespace pypto::ir {
+class Program;
+}
+
 namespace pypto::ir::tensor_view_semantics {
 
 inline TensorLayout GetTensorLayout(const TensorType& type) {
@@ -54,6 +58,14 @@ inline bool IsStaticContiguousTensor(const TensorType& type) {
     if (__builtin_mul_overflow(expected, dim->value_, &expected)) return false;
   }
   return true;
+}
+
+/// Restore per-view provenance in IR written before that metadata was stored.
+/// Only explicitly stamped legacy functions supply evidence of blocked coordinates.
+std::shared_ptr<const Program> RestoreLegacyBlockedNzViews(const std::shared_ptr<const Program>& program);
+
+inline bool IsNzBlocked(const TensorType& tensor) {
+  return tensor.tensor_view_.has_value() && tensor.tensor_view_->nz_blocked;
 }
 
 /// Compute the product of static shape dimensions; returns -1 if any dim is dynamic.
@@ -131,7 +143,7 @@ constexpr int64_t kNzC0SizeBit = kNzC0SizeByte * 8;
 /// enforces this exactly — ``user-specified layout=nz requires a rank-5 view``.
 constexpr size_t kNzBlockedRank = 5;
 
-/// Set by BlockNzTensorViews when a function's NZ parameters are in physical
+/// Legacy function attribute written by BlockNzTensorViews when a function's NZ parameters are in physical
 /// coordinates. A logical rank-five panel may also end in [16, c0].
 inline constexpr char kNzBlockedAttr[] = "nz_tensor_views_blocked";
 
@@ -353,19 +365,30 @@ inline std::vector<ExprPtr> NzStorePartitionShape(const std::vector<ExprPtr>& va
   return {index(1), groups(valid[1], c0), groups(valid[0], rows), index(rows), index(c0)};
 }
 
-// Both the blocking pass and emitter reject any store that relies on GM clipping.
-inline void ValidateNzStoreWindow(const std::vector<ExprPtr>& offsets, const std::vector<ExprPtr>& sizes,
-                                  const std::vector<ExprPtr>& parent, const NzOffsetFacts& facts,
-                                  const Span& span) {
+inline std::optional<size_t> FirstUnprovenNzStoreAxis(const std::vector<ExprPtr>& offsets,
+                                                      const std::vector<ExprPtr>& sizes,
+                                                      const std::vector<ExprPtr>& parent,
+                                                      const NzOffsetFacts& facts, const Span& span) {
   INTERNAL_CHECK_SPAN(
       offsets.size() == kNzBlockedRank && sizes.size() == kNzBlockedRank && parent.size() == kNzBlockedRank,
       span)
       << "Internal error: NZ store geometry must have rank five";
-  constexpr const char* axes[] = {"batch", "column", "row window", "fractal row", "C0"};
   for (size_t axis = 0; axis < kNzBlockedRank; ++axis) {
-    CHECK_SPAN(scalar_offset_facts::IsProvableWindowWithin(offsets[axis], sizes[axis], parent[axis], facts),
-               span)
-        << "NZ tile.store requires the " << axes[axis] << " partition to fit the GM destination";
+    if (!scalar_offset_facts::IsProvableWindowWithin(offsets[axis], sizes[axis], parent[axis], facts)) {
+      return axis;
+    }
+  }
+  return std::nullopt;
+}
+
+// Both the blocking pass and emitter reject any store that relies on GM clipping.
+inline void ValidateNzStoreWindow(const std::vector<ExprPtr>& offsets, const std::vector<ExprPtr>& sizes,
+                                  const std::vector<ExprPtr>& parent, const NzOffsetFacts& facts,
+                                  const Span& span) {
+  constexpr const char* axes[] = {"batch", "column", "row window", "fractal row", "C0"};
+  if (const auto axis = FirstUnprovenNzStoreAxis(offsets, sizes, parent, facts, span)) {
+    CHECK_SPAN(false, span) << "NZ tile.store requires the " << axes[*axis]
+                            << " partition to fit the GM destination";
   }
 }
 

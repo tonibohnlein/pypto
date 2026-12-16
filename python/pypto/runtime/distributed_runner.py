@@ -55,6 +55,7 @@ if TYPE_CHECKING:
     from simpler.buffer import Tensor as WireTensor
     from simpler.task_interface import TaskArgs
 
+    from pypto.ir._distributed_input_layout import DistributedInputLayout, PreparedDistributedInput
     from pypto.ir.distributed_compiled_program import DistributedCompiledProgram, DistributedConfig
 
     from .runner import RunConfig
@@ -697,6 +698,13 @@ def _default_l3_direct_mpi(platform: str, runtime_name: str, num_sub: int, enabl
         and runtime_name == "tensormap_and_ringbuffer"
         and not (num_sub or enable_sdma)
     )
+
+
+def _snapshot_device_config(dc: DistributedConfig) -> DistributedConfig:
+    """Snapshot live config so the checked rank list also reaches Worker construction."""
+    from pypto.ir.distributed_compiled_program import _copy_distributed_config  # noqa: PLC0415
+
+    return _copy_distributed_config(dc)
 
 
 def _construct_worker(
@@ -1827,15 +1835,18 @@ def _execute_distributed(  # pyright: ignore[reportUnusedFunction]
 
     runtime_env = _ring_config.build_runtime_env(config)
     dc = compiled._distributed_config
+    if compiled.input_layouts:
+        dc = _snapshot_device_config(dc)
     output_dir = compiled.output_dir
 
+    param_infos, _, _ = compiled._get_metadata()
+    compiled._validate_artifact_layouts(param_infos, world_size=len(dc.device_ids))
     chip_callables, runtime_name, chip_sdma = _assemble_chip_callables(compiled)
     entry_fn, alloc_fn = _load_orch_entry(output_dir)
     enable_sdma = _requires_sdma(entry_fn, chip_sdma)
 
     # Build tensor mapping from parameter names. One-shot inputs are host
     # torch.Tensor objects and must be in shared memory before the fork.
-    param_infos, _, _ = compiled._get_metadata()
     tensors: dict[str, torch.Tensor | DeviceTensor | StackedDeviceTensor] = {}
     for info, arg in zip(param_infos, host_args, strict=True):
         if not arg.is_shared():
@@ -2012,6 +2023,24 @@ class ReadOnlyHostTensor:
     tensor: torch.Tensor
 
 
+def _inherited_input_ranges(
+    tensors: Sequence[torch.Tensor | ReadOnlyHostTensor | PreparedDistributedInput] | None,
+) -> tuple[list[torch.Tensor | ReadOnlyHostTensor], set[PreparedDistributedInput]]:
+    from pypto.ir._distributed_input_layout import PreparedDistributedInput  # noqa: PLC0415
+
+    host_ranges: list[torch.Tensor | ReadOnlyHostTensor] = []
+    prepared: set[PreparedDistributedInput] = set()
+    for tensor in tensors or ():
+        if isinstance(tensor, PreparedDistributedInput):
+            if not tensor._tensor.is_shared():
+                raise ValueError("Inherited prepared inputs require prepare_input(..., shared=True)")
+            prepared.add(tensor)
+            host_ranges.append(ReadOnlyHostTensor(tensor._tensor))
+        else:
+            host_ranges.append(tensor)
+    return host_ranges, prepared
+
+
 class DistributedWorker(Worker):
     """L3 distributed execution handle: prepare once, dispatch many.
 
@@ -2120,7 +2149,8 @@ class DistributedWorker(Worker):
         enable_sdma: bool = False,
         callbacks: dict[str, Callable[..., Any]] | None = None,
         sub_worker_overrides: dict[str, Callable[..., Any]] | None = None,
-        inherited_host_tensors: Sequence[torch.Tensor | ReadOnlyHostTensor] | None = None,
+        inherited_host_tensors: Sequence[torch.Tensor | ReadOnlyHostTensor | PreparedDistributedInput]
+        | None = None,
         startup_timeout_s: float | None = None,
         l2_transport: str | None = None,
     ) -> None:
@@ -2138,24 +2168,15 @@ class DistributedWorker(Worker):
             raise ValueError(
                 f"l2_transport must be None (use the L3 default) or 'mailbox', got {l2_transport!r}"
             )
+        self._resident_inputs: dict[
+            tuple[int, int], tuple[DeviceTensor | StackedDeviceTensor, DistributedInputLayout]
+        ] = {}
         callbacks = _coalesce_callbacks(callbacks, sub_worker_overrides)
         window_sources = normalize_window_sources(window_sources)
-        inherited, self._inherited_host_spans = self._resolve_inherited_host_tensors(inherited_host_tensors)
-        self._inherited_host_tensors = inherited
-        # `is_shared()` is kept as a one-way signal: True confirms a torch-managed shared
-        # backing, False is inconclusive. Warn once rather than per tensor, and never
-        # reject or silently fall back to staging — falling back would hide the cost this
-        # facility exists to remove, and rejecting would refuse the valid external mapping.
-        unverifiable = sum(1 for tensor in inherited if not tensor.is_shared())
-        if unverifiable:
-            warnings.warn(
-                f"DistributedWorker: {unverifiable} of {len(inherited)} inherited_host_tensors "
-                "cannot be verified as cross-process visible (torch.is_shared() is False, which "
-                "is inconclusive for external MAP_SHARED mappings). Naming them relies on the "
-                "caller's guarantee; a MAP_PRIVATE backing yields stale or incorrect data.",
-                RuntimeWarning,
-                stacklevel=3,
-            )
+        host_ranges, self._inherited_inputs = _inherited_input_ranges(inherited_host_tensors)
+        self._inherited_host_tensors, self._inherited_host_spans = self._resolve_inherited_host_tensors(
+            host_ranges
+        )
         self._buffer_owner_id: bytes | None = None
         self._buffer_id_seq = 0
         # One Buffer object per canonical inherited host span, not per copy. Reusing only its
@@ -2188,7 +2209,11 @@ class DistributedWorker(Worker):
             raise ValueError("DistributedWorker requires at least one compiled program")
 
         primary = programs[0]
-        self.dc = primary._distributed_config
+        self.dc = (
+            _snapshot_device_config(primary._distributed_config)
+            if any(p.input_layouts for p in programs)
+            else primary._distributed_config
+        )
         self._world_size = len(self.dc.device_ids)
         self._rank_to_worker = tuple(range(self._world_size))
         self._compiled = primary  # primary program: dispatched by ``rt(*args)``
@@ -2225,7 +2250,9 @@ class DistributedWorker(Worker):
             consumed: set[str] = set()
             consumed_sources: set[str] = set()
             for program_index, prog in enumerate(programs):
-                self._check_compatible(prog, primary)
+                self._check_compatible(prog, primary, self.dc)
+                param_infos = tuple(prog._get_metadata()[0])
+                prog._validate_artifact_layouts(param_infos, world_size=self._world_size)
                 chip_callables, prog_runtime, chip_sdma = _assemble_chip_callables(prog)
                 runtime_name = self._unify_runtime(runtime_name, prog_runtime)
                 entry_fn, alloc_fn = _load_orch_entry(prog.output_dir)
@@ -2246,17 +2273,14 @@ class DistributedWorker(Worker):
                 for _frame in self._dispatch_frames:
                     base_tensors: dict[str, Any] = {}
                     if alloc_fn is not None:
-                        _call_alloc_intermediates(
-                            alloc_fn, base_tensors, len(prog._distributed_config.device_ids)
-                        )
+                        _call_alloc_intermediates(alloc_fn, base_tensors, len(self.dc.device_ids))
                     base_tensor_frames.append(base_tensors)
-                infos = prog._get_metadata()[0]
                 self._states[prog] = {
-                    "window_requirements": entry_window_requirements(entry_fn, infos),
+                    "window_requirements": entry_window_requirements(entry_fn, param_infos),
                     "entry_fn": entry_fn,
                     "window_sources": {key: window_sources[key] for key in source_keys},
                     "base_tensor_frames": tuple(base_tensor_frames),
-                    "param_infos": tuple(infos),
+                    "param_infos": param_infos,
                     "device_nums": len(prog._distributed_config.device_ids),
                     "domain_prefix": f"p{program_index}:" if _uses_internal_domains(entry_fn) else "",
                 }
@@ -2280,7 +2304,7 @@ class DistributedWorker(Worker):
             self._uses_direct_mpi = (
                 l2_transport is None
                 and _default_l3_direct_mpi(primary.platform, runtime_name, num_sub, enable_sdma)
-                and not inherited
+                and not self._inherited_host_tensors
                 and not window_sources
                 and not any(
                     state["window_requirements"] or _uses_internal_domains(state["entry_fn"])
@@ -2335,14 +2359,16 @@ class DistributedWorker(Worker):
         _init_local_worker(self._w, runtime_env)
 
     @staticmethod
-    def _check_compatible(prog: DistributedCompiledProgram, primary: DistributedCompiledProgram) -> None:
+    def _check_compatible(
+        prog: DistributedCompiledProgram, primary: DistributedCompiledProgram, dc: DistributedConfig
+    ) -> None:
         """Reject programs that cannot share one L3 worker with *primary*."""
         if prog.platform != primary.platform:
             raise ValueError(
                 "DistributedWorker multi-program mode requires the same platform: "
                 f"{primary.platform!r} != {prog.platform!r}"
             )
-        primary_ids = list(primary._distributed_config.device_ids)
+        primary_ids = list(dc.device_ids)
         if list(prog._distributed_config.device_ids) != primary_ids:
             raise ValueError(
                 "DistributedWorker multi-program mode requires the same device_ids: "
@@ -2662,6 +2688,7 @@ class DistributedWorker(Worker):
             self._require_mpi_tensor(t)
             release_simpler_buffer(self._w, t.buffer, worker_id=self._rank_to_worker[t.worker_id])
             del self._mpi_tensors[key]
+            self._resident_inputs.pop(self._resident_key(t, t.worker_id), None)
 
     def _prepare_mpi_copy(
         self,
@@ -2710,6 +2737,7 @@ class DistributedWorker(Worker):
         handle = self._device_buffer(ptr, worker_id, "free")
         release_simpler_buffer(self._w, handle, worker_id=worker_id)
         del self._device_buffers[(worker_id, ptr)]
+        self._resident_inputs.pop((worker_id, ptr), None)
 
     def committed_device_memory(self, worker_id: int = 0) -> int:
         """Total device HBM (bytes) committed by chip *worker_id*'s ``MemoryAllocator``
@@ -2818,6 +2846,20 @@ class DistributedWorker(Worker):
                     "listed both read-only and writable; one allocation has one access mode."
                 )
             span_read_only[span] = is_marked
+        # `is_shared()` is kept as a one-way signal: True confirms a torch-managed shared
+        # backing, False is inconclusive. Warn once rather than per tensor, and never
+        # reject or silently fall back to staging — falling back would hide the cost this
+        # facility exists to remove, and rejecting would refuse the valid external mapping.
+        unverifiable = sum(1 for tensor in tensors if not tensor.is_shared())
+        if unverifiable:
+            warnings.warn(
+                f"DistributedWorker: {unverifiable} of {len(tensors)} inherited_host_tensors "
+                "cannot be verified as cross-process visible (torch.is_shared() is False, which "
+                "is inconclusive for external MAP_SHARED mappings). Naming them relies on the "
+                "caller's guarantee; a MAP_PRIVATE backing yields stale or incorrect data.",
+                RuntimeWarning,
+                stacklevel=4,
+            )
         return tuple(tensors), tuple(sorted(span_read_only.items()))
 
     def _named_buffer_for_span(self, host_ptr: int, nbytes: int, *, read_only: bool) -> Any:
@@ -2919,9 +2961,14 @@ class DistributedWorker(Worker):
             dst, src_address, nbytes = self._prepare_mpi_copy(
                 dst_dev_ptr, src_host_ptr, dst_offset, src_offset, nbytes, worker_id
             )
+            resident_key = self._resident_key(dst_dev_ptr, dst_dev_ptr.worker_id)
         else:
-            dst = self._device_buffer(dst_dev_ptr, 0 if worker_id is None else worker_id, "copy_to")
+            rank = 0 if worker_id is None else worker_id
+            dst = self._device_buffer(dst_dev_ptr, rank, "copy_to")
             src_address = src_host_ptr
+            resident_key = (rank, dst_dev_ptr)
+        if resident_key in self._resident_inputs:
+            raise ValueError("Cannot overwrite a resident prepared input; upload a new weight version")
         if type(dst_offset) is not int or dst_offset < 0:
             raise ValueError(f"dst_offset must be a non-negative int, got {dst_offset!r}")
         if type(src_offset) is not int or src_offset < 0:
@@ -3153,6 +3200,62 @@ class DistributedWorker(Worker):
             raise
         return StackedDeviceTensor(shards, tuple(host.shape), tuple(ids))
 
+    @staticmethod
+    def _resident_key(tensor: DeviceTensor, worker_id: int) -> tuple[int, int]:
+        if tensor.is_mpi:
+            return worker_id, id(tensor.buffer)
+        return worker_id, tensor.data_ptr - tensor.byte_offset
+
+    def alloc_input_tensor(
+        self,
+        compiled: DistributedCompiledProgram,
+        param_index: int,
+        init: torch.Tensor | PreparedDistributedInput,
+        *,
+        worker_ids: Sequence[int] | None = None,
+        source_layout: str = "ND",
+    ) -> DeviceTensor | StackedDeviceTensor:
+        """Prepare and upload an offered weight as an immutable resident input.
+
+        The tensor is interpreted as logical ND by default. For explicitly
+        packed bytes, use ``source_layout="NZ"`` with the original HOST shape,
+        or pass a snapshot from ``compiled.prepare_input``. The snapshot already
+        carries the chosen physical order and requires no further packing.
+        A complete rank-2 matrix is placed on worker 0 and returns a
+        :class:`DeviceTensor` for use with :meth:`free_tensor`. Omit
+        ``worker_ids`` or pass ``[0]`` in that case. A stacked input uses the
+        placement contract of :meth:`alloc_stacked_tensor` and returns a
+        :class:`StackedDeviceTensor` for use with :meth:`free_stacked_tensor`.
+        """
+        from pypto.ir._distributed_input_layout import PreparedDistributedInput  # noqa: PLC0415
+
+        self._require_open("alloc_input_tensor")
+        if compiled not in self._states:
+            raise ValueError("alloc_input_tensor requires a program prepared on this worker")
+        layout = compiled.input_layouts.get(param_index) if type(param_index) is int else None
+        if layout is None:
+            raise ValueError(f"Distributed input slot {param_index!r} has no selectable layout")
+        if layout._is_single_matrix and worker_ids is not None:
+            ids = tuple(worker_ids)
+            if ids != (0,) or type(ids[0]) is not int:
+                raise ValueError(
+                    f"Rank-2 distributed input {layout.name!r} requires worker_ids=[0], got {ids}"
+                )
+        if isinstance(init, PreparedDistributedInput):
+            if source_layout != "ND":
+                raise ValueError("A prepared distributed input already carries its source layout")
+            physical = init._for_layout(layout)
+        else:
+            physical = layout._materialize(init, source_layout)
+        if layout._is_single_matrix:
+            tensor = self.alloc_tensor(layout.logical_shape, physical.dtype, init=physical, worker_id=0)
+            self._resident_inputs[self._resident_key(tensor, 0)] = (tensor, layout)
+            return tensor
+        stacked = self.alloc_stacked_tensor(physical, worker_ids=worker_ids)
+        for worker_id, shard in zip(stacked.worker_ids, stacked.shards, strict=True):
+            self._resident_inputs[self._resident_key(shard, worker_id)] = (stacked, layout)
+        return stacked
+
     def free_stacked_tensor(self, stacked: StackedDeviceTensor) -> None:
         """Release every shard of *stacked* against its owning worker. Idempotent."""
         for shard, w in zip(stacked.shards, stacked.worker_ids, strict=True):
@@ -3167,6 +3270,7 @@ class DistributedWorker(Worker):
         """
         self._require_open("release_inherited_host_tensor_refs")
         self._inherited_host_tensors = ()
+        self._inherited_inputs.clear()
         # No later copy may name these ranges: the parent has dropped its references, so a
         # copy after this point stages rather than wrapping memory nobody vouches for.
         self._inherited_host_spans = ()
@@ -3299,6 +3403,53 @@ class DistributedWorker(Worker):
                 f"StackedDeviceTensor, or a simpler Tensor."
             )
 
+    def _resolve_input_argument(self, info: Any, arg: Any, layout: DistributedInputLayout | None) -> Any:
+        from pypto.ir._distributed_input_layout import PreparedDistributedInput  # noqa: PLC0415
+
+        if isinstance(arg, PreparedDistributedInput):
+            if layout is None or arg not in self._inherited_inputs:
+                raise ValueError(
+                    f"Parameter {info.name!r} needs a matching prepared input "
+                    "inherited before the worker fork"
+                )
+            return arg._for_layout(layout)
+        if isinstance(arg, StackedDeviceTensor):
+            records = [
+                self._resident_inputs.get(self._resident_key(shard, worker_id))
+                for worker_id, shard in zip(arg.worker_ids, arg.shards, strict=True)
+            ]
+            if layout is not None and all(
+                recorded is not None and recorded[0] is arg and recorded[1] == layout for recorded in records
+            ):
+                return arg
+            if layout is not None or any(recorded is not None for recorded in records):
+                raise ValueError(f"Parameter {info.name!r} has incompatible resident input layout provenance")
+        if isinstance(arg, DeviceTensor) and arg.buffer is not None:
+            if arg.is_mpi:
+                record = self._resident_inputs.get(self._resident_key(arg, arg.worker_id))
+            else:
+                base = arg.data_ptr - arg.byte_offset
+                # The same numeric address can be used by allocations on different ranks.
+                record = next(
+                    (
+                        candidate
+                        for key, candidate in self._resident_inputs.items()
+                        if key[1] == base and self._device_buffers.get(key) is arg.buffer
+                    ),
+                    None,
+                )
+            if record is not None:
+                if record[0] is arg and record[1] == layout:
+                    return arg
+                raise ValueError(f"Parameter {info.name!r} has incompatible resident input layout provenance")
+        if layout is not None:
+            resident = "a tensor" if layout._is_single_matrix else "a stack"
+            raise TypeError(
+                f"Parameter {info.name!r} requires an inherited prepared input or {resident} "
+                "created by alloc_input_tensor()"
+            )
+        return arg
+
     def _submit_compiled(
         self, compiled: DistributedCompiledProgram, *args: Any, config: RunConfig | None = None
     ) -> DistributedRunHandle:
@@ -3354,11 +3505,12 @@ class DistributedWorker(Worker):
                     # Simpler scopes dependencies on these shared per-rank tokens to each run.
                     tensors[".domain_tokens"] = {domain.ref: domain._tokens for domain in domains}
                     pass_state = {**state, "entry_args": entry_args}
-                for info, arg in zip(param_infos, args, strict=True):
+                for index, (info, arg) in enumerate(zip(param_infos, args, strict=True)):
                     if isinstance(arg, DomainTensor):
                         if not state["window_requirements"]:
                             raise TypeError(f"Parameter {info.name!r} does not accept a DomainTensor")
                         continue
+                    arg = self._resolve_input_argument(info, arg, compiled.input_layouts.get(index))
                     if info.shape is None:
                         # Scalar parameter (e.g. seq_len): forwarded as-is to the entry.
                         tensors[info.name] = arg
@@ -3557,6 +3709,8 @@ class DistributedWorker(Worker):
                 self._close_complete = not (self._external_domains or self._external_cleanup)
             self._close_swimlane_session()
         self._inherited_host_tensors = ()
+        self._inherited_inputs.clear()
+        self._resident_inputs.clear()
         self._inherited_host_spans = ()
         with self._named_host_buffer_mu:
             self._named_host_buffers.clear()

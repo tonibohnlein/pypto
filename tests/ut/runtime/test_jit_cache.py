@@ -10,7 +10,7 @@
 """Shared request/identity contract, with AST composition and diagnostic bypass coverage."""
 
 import pytest
-from pypto.ir import DistributedConfig, OptimizationStrategy
+from pypto.ir import DistributedConfig, InputLayoutPolicy, OptimizationStrategy
 from pypto.jit._persistent import _record
 from pypto.jit.cache import SCALAR_SEMANTICS, TensorCacheInfo, make_cache_key
 from pypto.pypto_core import DataType, passes
@@ -277,6 +277,41 @@ class TestSpecializerUsesSharedIdentity:
             ("dep_layouts", ()),
             *shared[4:],
         )
+
+    def test_named_host_policy_reaches_both_identity_callers(self):
+        policy = InputLayoutPolicy(nz_inputs=("w",), reusable_tensors=("w",), expected_uses=8)
+        config = RunConfig(
+            strategy=OptimizationStrategy.AutoLayout,
+            input_layout_policy=policy,
+            distributed_config=DistributedConfig(device_ids=[2, 3]),
+        )
+        shared = run_config_compile_identity(config, layout_host_world_size=2)[3:]
+        key = make_cache_key(
+            source_hash="abc",
+            param_names=[],
+            tensor_shapes={},
+            tensor_dtypes={},
+            dynamic_dims=set(),
+            platform=config.platform,
+            strategy=config.strategy,
+            distributed_config=config.distributed_config,
+            emit_source_loc=resolve_compile_request(config)[0]["emit_source_loc"],
+            memory_planner=resolve_memory_planner(config),
+            input_layout_policy=policy,
+            layout_host_world_size=2,
+        )
+        assert key.compile_opts == (
+            ("scalar_semantics", SCALAR_SEMANTICS),
+            *shared[:4],
+            ("dep_layouts", ()),
+            *shared[4:],
+        )
+        assert shared[-2:] == (
+            ("input_layout_policy", (("w",), ("w",), 8, False)),
+            ("layout_host_world_size", 2),
+        )
+        assert run_config_compile_identity(config)[3:] == shared[:-1]
+        assert not any(key[0] == "input_layout_policy" for key in run_config_compile_identity(None)[3:])
 
     def test_specializer_key_splits_where_the_shared_identity_splits(self):
         def key(**options):

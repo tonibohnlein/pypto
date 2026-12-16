@@ -31,6 +31,7 @@
 #include <set>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "pypto/backend/ascend/ascend_cross_core_plan.h"
@@ -42,7 +43,6 @@
 #include "pypto/core/dtype.h"
 #include "pypto/core/error.h"
 #include "pypto/core/logging.h"
-#include "pypto/ir/cast_saturation.h"
 #include "pypto/ir/core.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
@@ -64,6 +64,8 @@
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/auto_name_utils.h"
+#include "pypto/ir/transforms/utils/declared_allocation.h"
+#include "pypto/ir/transforms/utils/implicit_vec_scratch.h"
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/transforms/utils/memref_collectors.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
@@ -332,10 +334,6 @@ std::optional<uint64_t> StaticSliceViewSpanBytes(const CallPtr& call, const Shap
 // Compiler-owned PTO level3 scratch
 // ============================================================================
 
-// Compiler-owned PTO level3 scratch (A2/A3 under PyPTO/DSA-RP planners only).
-constexpr int64_t kA2A3CiScratchColsInt32 = 192;
-constexpr int64_t kA2A3CiScratchColsInt16 = 448;
-
 ExprPtr MakeStaticShape(const std::vector<int64_t>& dims, const Span& span) {
   std::vector<ExprPtr> elements;
   elements.reserve(dims.size());
@@ -402,9 +400,9 @@ struct PtoScratchSpec {
 /// for them. `tile.col_sum` / `tile.row_expand_add` likewise keep caller tmp.
 class MaterializePtoScratchMutator : public IRMutator {
  public:
-  MaterializePtoScratchMutator(const backend::Backend* target, bool requires_level3_tmp_scratch,
-                               const StmtPtr& addressless_body = nullptr)
-      : backend_(target), requires_level3_tmp_scratch_(requires_level3_tmp_scratch) {
+  explicit MaterializePtoScratchMutator(const backend::Backend* target,
+                                        const StmtPtr& addressless_body = nullptr)
+      : backend_(target) {
     if (addressless_body) private_scratch_.emplace(addressless_body);
   }
 
@@ -455,50 +453,17 @@ class MaterializePtoScratchMutator : public IRMutator {
       }
       return PtoScratchSpec{MakeStaticShape(workspace->shape_, span), DataType::UINT8, "gather", 2};
     }
-    if (IsOp(call, "tile.ci") && call->args_.size() == 2) {
-      if (!requires_level3_tmp_scratch_) return std::nullopt;
-      auto result_type = As<TileType>(call->GetType());
-      INTERNAL_CHECK_SPAN(result_type, span) << "tile.ci result must be TileType before InitMemRef";
-      // PTOAS v0.60 level3 TCI tmp width: 192 FP32 cols for 32-bit dst, 448 for 16-bit dst.
-      const int64_t cols =
-          result_type->dtype_.GetBit() == 32 ? kA2A3CiScratchColsInt32 : kA2A3CiScratchColsInt16;
-      return PtoScratchSpec{MakeStaticShape({1, cols}, span), DataType::FP32, "ci"};
+    const auto query = QueryImplicitVecScratch(call, *backend_);
+    CHECK_SPAN(!std::holds_alternative<std::string>(query), span)
+        << "InitMemRef: " << std::get<std::string>(query);
+    if (const auto* spec = std::get_if<ImplicitVecScratch>(&query)) {
+      return PtoScratchSpec{std::make_shared<MakeTuple>(spec->shape, span), spec->dtype, spec->name};
     }
-
-    if (IsOp(call, "tile.cast") && call->args_.size() == 1) {
-      auto src_type = As<TileType>(call->args_[0]->GetType());
-      INTERNAL_CHECK_SPAN(src_type, span) << "tile.cast source must be TileType before InitMemRef";
-      const DataType dst = call->GetKwarg<DataType>("target_type");
-      // Ask the backend whether this conversion needs scratch. Caller-provided
-      // scratch is preserved because this arm only handles one-argument casts.
-      const bool saturating = GetEmittedSaturationMode(call) == static_cast<int>(SaturationMode::kOn);
-      const auto plan =
-          backend_->PlanOpScratch("tile.cast", {src_type->dtype_, std::nullopt, dst, saturating, src_type});
-      INTERNAL_CHECK_SPAN(plan, span) << "Internal error: tile.cast scratch rule is not registered";
-      if (plan->status == backend::OpScratchStatus::NotRequired) return std::nullopt;
-      CHECK_SPAN(plan->status == backend::OpScratchStatus::Required, span) << "InitMemRef: " << plan->reason;
-      INTERNAL_CHECK_SPAN(plan->spec, span) << "Internal error: required cast scratch has no spec";
-      const auto& spec = *plan->spec;
-      return PtoScratchSpec{MakeStaticShape({spec.rows, spec.cols}, span), spec.dtype, "tcvt"};
-    }
-
-    if (IsOp(call, "tile.sort32") && call->args_.size() == 2) {
-      auto src_type = As<TileType>(call->args_[0]->GetType());
-      INTERNAL_CHECK_SPAN(src_type, span) << "tile.sort32 source must be TileType before InitMemRef";
-      const auto valid_shape = GetValidShape(src_type);
-      INTERNAL_CHECK_SPAN(valid_shape.size() == 2, span)
-          << "tile.sort32 source must have a 2D valid_shape before InitMemRef";
-      auto valid_cols = As<ConstInt>(valid_shape[1]);
-      if (valid_cols && valid_cols->value_ % 32 == 0) return std::nullopt;
-      return PtoScratchSpec{std::make_shared<MakeTuple>(src_type->shape_, span), src_type->dtype_, "sort32"};
-    }
-
     return std::nullopt;
   }
 
   const backend::Backend* backend_;
   std::optional<PrivateScratchAnalysis> private_scratch_;
-  bool requires_level3_tmp_scratch_ = false;
   std::size_t scratch_counter_ = 0;
 };
 
@@ -533,25 +498,6 @@ struct DeclaredAlloc {
 
 /// Base Ptr of a declared allocation -> its slot geometry.
 using DeclaredAllocMap = std::map<const Var*, DeclaredAlloc>;
-
-/// The declared-allocation MemRef `type` carries, or null when it carries none.
-///
-/// `MemRef::is_pinned_` is what tells an author's declaration apart from a
-/// compiler allocation: re-parsing a post-allocation dump also puts MemRefs on
-/// TileTypes, and those are the compiler's. Keying on an explicit field rather
-/// than on "we are standing before InitMemRef" keeps the classification a
-/// property of the data, so a dump can be reparsed and re-run without its
-/// allocations turning into declared ones.
-///
-/// Returning the MemRef (not just its base) spares every caller a second,
-/// unchecked unwrap of the same optional.
-MemRefPtr GetDeclaredAlloc(const TypePtr& type) {
-  auto tile_type = As<TileType>(type);
-  if (!tile_type || !tile_type->memref_.has_value()) return nullptr;
-  const auto& memref = *tile_type->memref_;
-  if (!memref->base_ || !memref->is_pinned_) return nullptr;
-  return memref;
-}
 
 /// A cast must use the same lane count for its source and output, even when
 /// their element widths imply different minimum numbers of lanes per block.
@@ -642,6 +588,19 @@ class DeclaredAllocCollector : public IRVisitor {
                        : std::make_unique<DefaultMemoryAllocatorPolicy>()),
         mx_fp8_bases_(memref_collectors::CollectMxFp8Bases(body, &has_unbound_mx_fp8_)) {
     INTERNAL_CHECK(policy_) << "Backend::CreateMemoryAllocatorPolicy() returned null";
+  }
+
+  [[nodiscard]] uint64_t VecBytes() const {
+    uint64_t bytes = 0;
+    for (const auto& [base, space] : spaces_) {
+      if (space == MemorySpace::Vec) {
+        const uint64_t size = buffers.at(base).TotalSize();
+        CHECK(size <= std::numeric_limits<uint64_t>::max() - bytes)
+            << "Declared Vec allocation size overflow";
+        bytes += size;
+      }
+    }
+    return bytes;
   }
 
   DeclaredAllocMap buffers;
@@ -1472,10 +1431,8 @@ FunctionPtr TransformInitMemRef(const FunctionPtr& func, const ProgramPtr& progr
       NormalizeStmtStructure(transform_utils::SimplifyFunction(func, /*constants_only=*/true));
 
   const auto* ctx = PassContext::Current();
-  const backend::Backend* target = nullptr;
-  if (backend::BackendConfig::IsConfigured()) {
-    target = ctx ? ctx->GetBackend() : backend::GetBackend();
-  }
+  const auto* target =
+      ctx ? ctx->TryGetBackend() : (backend::BackendConfig::IsConfigured() ? backend::GetBackend() : nullptr);
   const auto* spec = target ? target->GetExtension<backend::AscendTargetSpec>() : nullptr;
   const bool requires_level3_tmp_scratch = spec && spec->toolchain.requires_level3_tmp_scratch;
 
@@ -1484,10 +1441,10 @@ FunctionPtr TransformInitMemRef(const FunctionPtr& func, const ProgramPtr& progr
   // requirements come from the backend, while TSORT32 scratch is level-driven.
   const auto planner = GetFunctionMemoryPlanner(func);
   if (target != nullptr && (planner == MemoryPlanner::PyPTO || planner == MemoryPlanner::DsaRP)) {
-    MaterializePtoScratchMutator materializer(target, requires_level3_tmp_scratch);
+    MaterializePtoScratchMutator materializer(target);
     normalized_func = materializer.VisitFunction(normalized_func);
   } else if (planner == MemoryPlanner::PtoAS && requires_level3_tmp_scratch) {
-    MaterializePtoScratchMutator materializer(target, requires_level3_tmp_scratch, normalized_func->body_);
+    MaterializePtoScratchMutator materializer(target, normalized_func->body_);
     normalized_func = materializer.VisitFunction(normalized_func);
   }
 
@@ -1583,6 +1540,14 @@ FunctionPtr TransformInitMemRef(const FunctionPtr& func, const ProgramPtr& progr
 }
 
 }  // namespace
+
+uint64_t DeclaredVecAllocationBytes(const FunctionPtr& func, const backend::Backend* target) {
+  VectorCastAlignment align_vectors(func->GetAttr<bool>(kTensorRowQuantVectorsAttr));
+  if (align_vectors.enabled) align_vectors.VisitStmt(func->body_);
+  DeclaredAllocCollector collector(target, align_vectors, func->body_);
+  collector.VisitStmt(func->body_);
+  return collector.VecBytes();
+}
 
 // Factory function
 namespace pass {

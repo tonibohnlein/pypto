@@ -25,9 +25,12 @@
 #include <vector>
 
 #include "pypto/backend/ascend/ascend_cross_core_plan.h"
+#include "pypto/backend/ascend/ascend_layout_spec.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
+#include "pypto/backend/ascend/vec_to_mat_boundary.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
+#include "pypto/backend/common/vec_to_mat_handoff.h"
 #include "pypto/core/any_cast.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
@@ -68,6 +71,8 @@
 #include "pypto/ir/type_inference.h"
 #include "src/ir/transforms/expand_mixed_kernel/group_abi.h"
 #include "src/ir/transforms/expand_mixed_kernel/resident_mat.h"
+#include "src/ir/transforms/utils/split_fifo_slots.h"
+#include "src/ir/transforms/utils/vec_fifo_source_facts.h"
 
 namespace pypto {
 namespace ir {
@@ -113,6 +118,11 @@ class SplitRegionFinder : public IRVisitor {
 // place MTE3 work on AIC. A recognized resident Mat update binds its peer
 // handle during expansion. Explicit AIV kernels already have both handles.
 class NativeVecToMatTransferValidator : public IRVisitor {
+ public:
+  explicit NativeVecToMatTransferValidator(const backend::Backend* target)
+      : layout_(target ? target->GetExtension<backend::AscendLayoutSpec>() : nullptr),
+        cross_core_(target ? target->GetExtension<backend::AscendCrossCoreSpec>() : nullptr) {}
+
  protected:
   void VisitExpr_(const CallPtr& call) override {
     const bool insert = IsOp(call, "tile.assemble");
@@ -122,15 +132,16 @@ class NativeVecToMatTransferValidator : public IRVisitor {
       auto source = As<TileType>(call->args_[insert ? 1 : 0]->GetType());
       if (source && target && source->GetMemorySpace() == MemorySpace::Vec &&
           target->GetMemorySpace() == MemorySpace::Mat) {
-        const auto* spec = insert && backend::BackendConfig::IsConfigured()
-                               ? PassContext::CurrentBackend()->GetExtension<backend::AscendCrossCoreSpec>()
-                               : nullptr;
-        const bool nz_insert =
-            spec &&
-            spec->RequiresAIVNZMatInsert(source->dtype_, tile_view_semantics::GetEffectiveTileView(*source));
-        CHECK_SPAN(!source->dtype_.IsPackedFp4() && (!nz_insert || call->HasAttr(resident_mat::kReservation)),
+        const bool nz_insert = insert && cross_core_ &&
+                               cross_core_->RequiresAIVNZMatInsert(
+                                   source->dtype_, tile_view_semantics::GetEffectiveTileView(*source));
+        const bool layout_handoff =
+            layout_ && insert && backend::IsNativeVecToMatHandoff(*layout_, *source, *target);
+        CHECK_SPAN(!source->dtype_.IsPackedFp4() &&
+                       (!(nz_insert || layout_handoff) || call->HasAttr(resident_mat::kReservation)),
                    call->span_)
-            << (nz_insert ? "A5 " + DataTypeToString(source->dtype_) + " NZ" : "Packed FP4")
+            << ((nz_insert || layout_handoff) ? "A5 " + DataTypeToString(source->dtype_) + " NZ"
+                                              : "Packed FP4")
             << " Vec-to-Mat transfer in a generic InCore function is unsupported "
                "by mixed-core expansion; use an explicit FunctionType.AIV function to keep both tile "
                "handles on the vector core";
@@ -138,6 +149,10 @@ class NativeVecToMatTransferValidator : public IRVisitor {
     }
     IRVisitor::VisitExpr_(call);
   }
+
+ private:
+  const backend::AscendLayoutSpec* layout_;
+  const backend::AscendCrossCoreSpec* cross_core_;
 };
 
 // Shallow-copy only the statement receiving an erased wrapper's comments.
@@ -517,12 +532,15 @@ CoreAffinity AnalyzeStmtAffinity(const StmtPtr& stmt, std::unordered_map<const S
 // CV Boundary Move Collection
 // ============================================================================
 
+using DefinitionMap = std::unordered_map<const Var*, StmtPtr>;
+
 /// Collect all CV boundary tile.move statements recursively.
 /// Also looks up whether the source tile is defined by a tpop call, so that kwargs
 /// (e.g., split) can be propagated to the replacement tpop.
 void CollectCVBoundaryMoves(const std::vector<StmtPtr>& stmts,
-                            std::map<const Stmt*, CVBoundaryMove>& boundary_moves,
-                            const TpopDefs& tpop_defs) {
+                            std::map<const Stmt*, CVBoundaryMove>& boundary_moves, const TpopDefs& tpop_defs,
+                            const backend::AscendLayoutSpec* target_layout, bool allow_unsplit,
+                            const VecFifoSourceFacts& source_facts) {
   for (const auto& stmt : stmts) {
     if (auto assign = std::dynamic_pointer_cast<const AssignStmt>(stmt)) {
       auto call = std::dynamic_pointer_cast<const Call>(assign->value_);
@@ -534,13 +552,27 @@ void CollectCVBoundaryMoves(const std::vector<StmtPtr>& stmts,
         INTERNAL_CHECK_SPAN(call->args_.size() == 1, call->span_)
             << "Internal error: " << *reshape_name << " must carry exactly one tile argument, got "
             << call->args_.size();
-        boundary_moves[stmt.get()] = CVBoundaryMove{SplitReshapeDirection(*reshape_name),
+        const auto direction = SplitReshapeDirection(*reshape_name);
+        const int split = call->GetKwarg<int>("split", 0);
+        const bool selected = call->HasAttr(backend::kVecToMatSourceSelectedAttr);
+        if (selected) {
+          const auto source = As<TileType>(call->args_[0]->GetType());
+          const auto joined = As<TileType>(assign->var_->GetType());
+          CHECK_SPAN(target_layout && direction == CVDirection::VECTOR_TO_CUBE && split == kSplitUpDown &&
+                         !call->HasKwarg("lane_stride") && source && joined &&
+                         backend::AcceptsSplitFifoSource(
+                             *target_layout, backend::VecToMatTransfer::SplitGather, *source, *joined),
+                     call->span_)
+              << "Selected Vec-to-Mat split gather source no longer matches the joined Mat slot";
+        }
+        boundary_moves[stmt.get()] = CVBoundaryMove{direction,
                                                     assign->var_,
                                                     call->args_[0],
                                                     call->GetType(),
                                                     /*op_driven=*/true,
-                                                    call->GetKwarg<int>("split", 0),
-                                                    call->GetKwarg<int>("lane_stride", 0)};
+                                                    split,
+                                                    call->GetKwarg<int>("lane_stride", 0),
+                                                    selected};
       } else if (call) {
         auto dir = ClassifyMoveDirection(call);
         if (dir != CVDirection::NONE) {
@@ -553,7 +585,24 @@ void CollectCVBoundaryMoves(const std::vector<StmtPtr>& stmts,
           if (auto source_var = std::dynamic_pointer_cast<const Var>(call->args_[0])) {
             if (tpop_defs.count(source_var.get()) > 0) continue;
           }
-          boundary_moves[stmt.get()] = CVBoundaryMove{dir, assign->var_, call->args_[0], call->GetType()};
+          CVBoundaryMove boundary{dir, assign->var_, call->args_[0], call->GetType()};
+          if (allow_unsplit && target_layout && dir == CVDirection::VECTOR_TO_CUBE &&
+              call->HasAttr(backend::kVecToMatSourceSelectedAttr)) {
+            auto source = As<TileType>(boundary.source_tile->GetType());
+            const auto transfer = backend::ResolveVecToMatBoundary(
+                *target_layout, source, As<TileType>(boundary.dest_var->GetType()));
+            boundary.selected_vec_to_mat_handoff =
+                transfer && transfer->CanTransferWithoutRepack(transfer->Classify(*source),
+                                                               source_facts.HasFullDenseSource(call));
+            // Older selections still admit the backend adapter. A solver
+            // binding produced from the current IR must survive untouched.
+            CHECK_SPAN(
+                boundary.selected_vec_to_mat_handoff || !call->HasAttr(backend::kVecToMatFifoHandoffAttr),
+                call->span_)
+                << "Selected Vec-to-Mat FIFO source no longer matches the slot or has no full dense "
+                   "initialized backing at mixed expansion";
+          }
+          boundary_moves[stmt.get()] = std::move(boundary);
         }
       }
     }
@@ -561,7 +610,8 @@ void CollectCVBoundaryMoves(const std::vector<StmtPtr>& stmts,
     // Recurse into compound statements
     if (auto control = As<ControlFlowStmt>(stmt)) {
       control->ForEachBody([&](const ControlFlowBodyPtr& body) {
-        CollectCVBoundaryMoves(body->stmts_->stmts_, boundary_moves, tpop_defs);
+        CollectCVBoundaryMoves(body->stmts_->stmts_, boundary_moves, tpop_defs, target_layout, allow_unsplit,
+                               source_facts);
       });
     }
   }
@@ -775,6 +825,40 @@ CallPtr CreateMove(const ExprPtr& tile, MemorySpace target_memory, const TypePtr
     kwargs.emplace_back("slayout", std::any(eff.slayout));
   }
   return std::make_shared<Call>(op, std::vector<ExprPtr>{tile}, std::move(kwargs), result_type, span);
+}
+
+bool IsManualPipelineSync(const CallPtr& call) {
+  return call && (core_affinity::IsBufferToken(call) ||
+                  (call->args_.empty() && (IsOp(call, "system.set_flag") || IsOp(call, "system.wait_flag"))));
+}
+
+class ManualPipelineSyncFinder : public IRVisitor {
+ public:
+  explicit ManualPipelineSyncFinder(const std::unordered_map<const Stmt*, CoreAffinity>* affinities = nullptr)
+      : affinities_(affinities) {}
+
+  void VisitStmt(const StmtPtr& stmt) override {
+    if (!stmt || found) return;
+    if (affinities_) {
+      const auto it = affinities_->find(stmt.get());
+      if (it != affinities_->end() && it->second == CoreAffinity::CUBE) return;
+    }
+    found = IsManualPipelineSync(transform_utils::GetCallFromStmt(stmt));
+    if (!found) IRVisitor::VisitStmt(stmt);
+  }
+
+  bool found = false;
+
+ private:
+  const std::unordered_map<const Stmt*, CoreAffinity>* affinities_;
+};
+
+CallPtr MarkVecToMatFifoRepack(const CallPtr& move, bool has_manual_sync) {
+  // Keep ordinary adapter IR unchanged. Codegen checks the actual emitted function and PTOAS policy.
+  if (!has_manual_sync) return move;
+  auto repack = MutableCopy(move);
+  repack->attrs_.emplace_back(backend::kVecToMatFifoRepackAttr, true);
+  return repack;
 }
 
 using tile_view_semantics::IsMxScaleView;
@@ -1109,7 +1193,7 @@ void ValidateMxCarrierSize(const TileType& carrier_type, const MxV2CContract& co
 }
 
 StmtPtr AdaptMxV2CPush(const EvalStmtPtr& stmt, const CallPtr& push, const MxV2CContract& contract,
-                       const TileDefMap& definitions) {
+                       bool has_manual_sync, const TileDefMap& definitions) {
   const ExprPtr& source = push->args_[0];
   auto source_type = As<TileType>(source->GetType());
   auto consumer_type = contract.consumer_type;
@@ -1178,7 +1262,8 @@ StmtPtr AdaptMxV2CPush(const EvalStmtPtr& stmt, const CallPtr& push, const MxV2C
                                                  stmt->span_);
     current_type = RequireMxCallType(move, *logical_target, stmt->span_, "tile.move");
     auto moved = std::make_shared<Var>(source_name + "_mx_layout", current_type, stmt->span_);
-    output.push_back(std::make_shared<AssignStmt>(moved, move, stmt->span_));
+    output.push_back(
+        std::make_shared<AssignStmt>(moved, MarkVecToMatFifoRepack(move, has_manual_sync), stmt->span_));
     carrier = moved;
   }
 
@@ -1237,13 +1322,18 @@ StmtPtr AdaptMxV2CPush(const EvalStmtPtr& stmt, const CallPtr& push, const MxV2C
 ///
 class AdaptManualVtoCPush : public IRMutator {
  public:
-  AdaptManualVtoCPush(const MxV2CContracts& mx_contracts, TileDefMap definitions)
-      : mx_contracts_(mx_contracts), definitions_(std::move(definitions)) {}
+  AdaptManualVtoCPush(const MxV2CContracts& mx_contracts, TileDefMap definitions, bool has_manual_sync)
+      : mx_contracts_(mx_contracts),
+        definitions_(std::move(definitions)),
+        has_manual_sync_(has_manual_sync) {}
 
  protected:
   StmtPtr VisitStmt_(const EvalStmtPtr& op) override {
     auto call = As<Call>(op->expr_);
     if (!call || !IsOp(call, "tile.tpush_to_aic") || call->args_.empty()) {
+      return IRMutator::VisitStmt_(op);
+    }
+    if (call->HasAttr(backend::kVecToMatFifoHandoffAttr)) {
       return IRMutator::VisitStmt_(op);
     }
     const ExprPtr& source = call->args_[0];
@@ -1267,7 +1357,7 @@ class AdaptManualVtoCPush : public IRMutator {
       auto contract = mx_contracts_.find(call.get());
       CHECK_SPAN(contract != mx_contracts_.end(), op->span_)
           << "MX V2C tpush has no unique direction/id consumer contract";
-      return AdaptMxV2CPush(op, call, contract->second, definitions_);
+      return AdaptMxV2CPush(op, call, contract->second, has_manual_sync_, definitions_);
     }
     const TileView src_view = tile_view_semantics::GetEffectiveTileView(*src_type);
     const TileView fractal_view =
@@ -1286,7 +1376,8 @@ class AdaptManualVtoCPush : public IRMutator {
     }
     const bool is_nz = (fractal_view.blayout == TileLayout::col_major);
     auto adapted_var = std::make_shared<Var>(src_name + (is_nz ? "_nz" : "_zn"), adapted_type, op->span_);
-    auto adapt_call = CreateMove(source, MemorySpace::Vec, adapted_type, op->span_);
+    auto adapt_call = MarkVecToMatFifoRepack(CreateMove(source, MemorySpace::Vec, adapted_type, op->span_),
+                                             has_manual_sync_);
 
     // Rebuild rather than CreateTpush: a hand-written push carries its own
     // kwargs (`split`, and `id` selecting one of several pipes), and dropping
@@ -1306,6 +1397,7 @@ class AdaptManualVtoCPush : public IRMutator {
  private:
   const MxV2CContracts& mx_contracts_;
   TileDefMap definitions_;
+  bool has_manual_sync_;
 };
 
 // ============================================================================
@@ -2071,7 +2163,8 @@ std::vector<StmtPtr> BuildCoreBody(CoreSide side, const std::vector<StmtPtr>& st
                                    std::unordered_map<const Var*, VarPtr>& tpop_var_remap,
                                    std::unordered_set<const Var*>& superseded_tpop_vars,
                                    const std::map<const Stmt*, GmSyncPush>& gm_sync_pushes,
-                                   const std::map<const Stmt*, std::vector<GmSyncPop>>& gm_sync_pops) {
+                                   const std::map<const Stmt*, std::vector<GmSyncPop>>& gm_sync_pops,
+                                   bool has_manual_sync) {
   const auto& cross_core = PassContext::CurrentBackend()->RequireExtension<backend::AscendCrossCoreSpec>();
   // AIC keeps CUBE, skips VECTOR; AIV keeps VECTOR, skips CUBE
   CoreAffinity keep_affinity = (side == CoreSide::AIC) ? CoreAffinity::CUBE : CoreAffinity::VECTOR;
@@ -2139,13 +2232,16 @@ std::vector<StmtPtr> BuildCoreBody(CoreSide side, const std::vector<StmtPtr>& st
           ExprPtr push_source = bm.source_tile;
           // AIV V->C push: insert tile.move (tmov) to adapt the source into
           // the required fractal layout before tpush.
-          // On Ascend950 both cross as NZ: Left -> NZ, and Right -> NZ too, because
-          // V2C inserts the Vec tile into the Mat FIFO via TINSERT_IMPL<TInsertMode::NZ>.
+          // On A5 the Mat pop reads NZ for both Left and Right destinations.
+          // The pinned FIFO push dispatches TINSERT based on the producer's
+          // layout. One-panel ND is byte-identical to NZ in a proven unsplit
+          // FIFO. Other transfers need a Vec NZ source.
           // A Right operand does end up ZN, but only after the cube side's own
           // Mat -> Right tile.move, one step past this boundary.
           // On Ascend910: don't need to adapt layout! push/pop will be ub -> gm -> mat, ub -> gm can
           // directly use nd
-          if (side == CoreSide::AIV && cross_core.requires_vto_c_fractal_adapt && !is_mx_scale_boundary) {
+          if (side == CoreSide::AIV && cross_core.requires_vto_c_fractal_adapt && !is_mx_scale_boundary &&
+              !bm.selected_vec_to_mat_handoff) {
             auto src_type = std::dynamic_pointer_cast<const TileType>(bm.source_tile->GetType());
             INTERNAL_CHECK_SPAN(src_type, stmt->span_) << "V->C tpush source must have TileType";
             // For op-driven boundaries the cube-side transfer memory is Mat
@@ -2186,13 +2282,23 @@ std::vector<StmtPtr> BuildCoreBody(CoreSide side, const std::vector<StmtPtr>& st
               const bool is_nz = (fractal_view.blayout == TileLayout::col_major);
               auto tmov_var =
                   std::make_shared<Var>(src_name + (is_nz ? "_nz" : "_zn"), tmov_type, stmt->span_);
-              auto tmov_call = CreateMove(bm.source_tile, MemorySpace::Vec, tmov_type, stmt->span_);
+              auto tmov_call = MarkVecToMatFifoRepack(
+                  CreateMove(bm.source_tile, MemorySpace::Vec, tmov_type, stmt->span_), has_manual_sync);
               result.push_back(std::make_shared<AssignStmt>(tmov_var, tmov_call, stmt->span_));
               push_source = tmov_var;
             }
           }
-          result.push_back(std::make_shared<EvalStmt>(
-              CreateTpush(push_op, push_source, stmt->span_, op_split, op_lane_stride), stmt->span_));
+          auto push = CreateTpush(push_op, push_source, stmt->span_, op_split, op_lane_stride);
+          if (bm.selected_vec_to_mat_handoff) {
+            auto selected_push = MutableCopy(push);
+            // An explicit two-lane gather retains its split transport. Codegen
+            // validates the physical lane against both halves of the Mat slot.
+            selected_push->attrs_.emplace_back(
+                bm.op_driven ? backend::kVecToMatSourceSelectedAttr : backend::kVecToMatFifoHandoffAttr,
+                true);
+            push = std::move(selected_push);
+          }
+          result.push_back(std::make_shared<EvalStmt>(push, stmt->span_));
         } else {
           // Op-driven pop: the half/full shape comes from the op result type and
           // the memory from this side's transfer memory; the explicit follow-on
@@ -2313,7 +2419,7 @@ std::vector<StmtPtr> BuildCoreBody(CoreSide side, const std::vector<StmtPtr>& st
         result.push_back(control->MapBodies([&](const ControlFlowBodyPtr& body) {
           return body->WithStmts(BuildCoreBody(side, body->stmts_->stmts_, stmt_map, boundary_moves,
                                                tpop_var_remap, superseded_tpop_vars, gm_sync_pushes,
-                                               gm_sync_pops));
+                                               gm_sync_pops, has_manual_sync));
         }));
       } else {
         result.push_back(stmt);  // Unknown compound, include as-is
@@ -2675,8 +2781,18 @@ ExpandedKernel ExpandMixedFunction(const FunctionPtr& func, bool create_group, c
   AnalyzeStmtsAffinity(stmts, stmt_map, var_affinity, tpop_defs, placement, &simt_gm_aliases);
 
   std::unordered_set<const Var*> aiv_store_seeds;
+  const auto* backend_target = PassContext::CurrentBackend();
   const bool gm_pipe =
-      PassContext::CurrentBackend()->RequireExtension<backend::AscendCrossCoreSpec>().requires_gm_pipe_buffer;
+      backend_target->RequireExtension<backend::AscendCrossCoreSpec>().requires_gm_pipe_buffer;
+  const auto mode = func->GetSplitMode();
+  const auto* target_layout = backend_target->GetExtension<backend::AscendLayoutSpec>();
+  bool allow_unsplit = false;
+  if (!gm_pipe && !had_regions && !func->GetAttr<bool>(kAttrSplitAiv, false) &&
+      (!mode || *mode == SplitMode::None)) {
+    cross_core_pipe::CrossCorePipeMetadata authored;
+    cross_core_pipe::CollectCrossCorePipeMetadata(stmts, authored);
+    allow_unsplit = target_layout && !authored.HasAnySetup() && !authored.HasCrossCoreOps();
+  }
   if (!gm_pipe) {
     stmts = PromoteDirectC2VData(stmts, stmt_map, had_regions || func->GetAttr<bool>(kAttrSplitAiv, false),
                                  func->params_, aiv_store_seeds);
@@ -2687,8 +2803,13 @@ ExpandedKernel ExpandMixedFunction(const FunctionPtr& func, bool create_group, c
     AnalyzeStmtsAffinity(stmts, stmt_map, var_affinity, tpop_defs, placement, &simt_gm_aliases);
   }
 
+  // Original definitions for init value fixup (#533).
+  DefinitionMap original_def_map;
+  BuildDefMap(stmts, original_def_map);
   std::map<const Stmt*, CVBoundaryMove> boundary_moves;
-  CollectCVBoundaryMoves(stmts, boundary_moves, tpop_defs);
+  VecFifoSourceFacts source_facts;
+  if (allow_unsplit) source_facts.Analyze(std::make_shared<SeqStmts>(stmts, func->span_));
+  CollectCVBoundaryMoves(stmts, boundary_moves, tpop_defs, target_layout, allow_unsplit, source_facts);
 
   // Detect GM-mediated cross-lane store/load dependencies (issue #1433) that
   // CollectCVBoundaryMoves misses, and schedule a tpush/tpop fence for each.
@@ -2697,10 +2818,6 @@ ExpandedKernel ExpandMixedFunction(const FunctionPtr& func, bool create_group, c
   if (gm_pipe) {
     CollectGmCrossLaneSyncs(stmts, stmt_map, gm_sync_pushes, gm_sync_pops);
   }
-
-  // Build definition map from original body for init value fixup (#533)
-  std::unordered_map<const Var*, StmtPtr> original_def_map;
-  BuildDefMap(stmts, original_def_map);
 
   // The op-name-derived push lane must agree with where the operand is actually
   // produced, or the pushing lane's body would reference a value it never
@@ -2718,7 +2835,7 @@ ExpandedKernel ExpandMixedFunction(const FunctionPtr& func, bool create_group, c
   // Build AIC body (recursive — handles MIXED compound stmts)
   std::unordered_map<const Var*, VarPtr> aic_tpop_remap;
   auto aic_stmts = BuildCoreBody(CoreSide::AIC, stmts, stmt_map, boundary_moves, aic_tpop_remap,
-                                 superseded_tpop_vars, gm_sync_pushes, gm_sync_pops);
+                                 superseded_tpop_vars, gm_sync_pushes, gm_sync_pops, false);
 
   // Remove ReturnStmt from AIC (AIC doesn't return values)
   std::vector<StmtPtr> aic_stmts_no_return;
@@ -2755,8 +2872,10 @@ ExpandedKernel ExpandMixedFunction(const FunctionPtr& func, bool create_group, c
 
   // Build AIV body (recursive — handles MIXED compound stmts)
   std::unordered_map<const Var*, VarPtr> aiv_tpop_remap;
+  ManualPipelineSyncFinder aiv_sync(&stmt_map);
+  for (const auto& stmt : stmts) aiv_sync.VisitStmt(stmt);
   auto aiv_stmts = BuildCoreBody(CoreSide::AIV, stmts, stmt_map, boundary_moves, aiv_tpop_remap,
-                                 superseded_tpop_vars, gm_sync_pushes, gm_sync_pops);
+                                 superseded_tpop_vars, gm_sync_pushes, gm_sync_pops, aiv_sync.found);
   // Repair may restore a plain alias used by a loop. Stop at the proven Cube
   // store result: the AIV clone below binds that result to the output parameter.
   auto aiv_defined = remap_keys(aiv_tpop_remap);
@@ -3117,6 +3236,116 @@ bool FunctionCallsFunction(const FunctionPtr& func, const std::string& callee_na
 
 }  // namespace
 
+SplitFifoSlots FindSplitFifoSlots(const ProgramPtr& program) {
+  struct Endpoint {
+    PipeFunctionFacts facts;
+    PipeFunctionIndex pipes;
+  };
+  std::unordered_map<std::string, Endpoint> endpoints;
+  for (const auto& [_, f] : program->functions_) {
+    if (f->func_type_ != FunctionType::AIC && f->func_type_ != FunctionType::AIV) continue;
+    PipeFunctionFactsCollector collector(f);
+    collector.VisitStmt(f->body_);
+    auto facts = collector.Take();
+    auto pipes = BuildPipeFunctionIndex(facts);
+    endpoints.emplace(f->name_, Endpoint{std::move(facts), std::move(pipes)});
+  }
+  SplitFifoSlots slots;
+  for (const auto& [_, ep] : endpoints) {
+    if (ep.facts.function->func_type_ != FunctionType::AIV ||
+        !ep.facts.function->GetAttr<bool>(kAttrDualAivDispatch, false))
+      continue;
+    for (const auto& [id, pushes] : ep.pipes.v2c_pushes) {
+      const auto init = ep.pipes.v2c_initializes.find(id);
+      if (init == ep.pipes.v2c_initializes.end() || init->second.size() != 1) continue;
+      const auto& send = init->second.front();
+      auto buffer = [](const Endpoint& owner, const CallPtr& init) -> CallPtr {
+        if (init->args_.size() != 2) return nullptr;
+        const auto it = owner.facts.definitions.find(AsVarLike(init->args_[1]).get());
+        return it == owner.facts.definitions.end() ? nullptr : it->second;
+      };
+      const auto imported = buffer(ep, send);
+      if (!IsOp(imported, "system.import_peer_buffer")) continue;
+      const auto peer = endpoints.find(imported->GetKwarg<std::string>("peer_func"));
+      if (peer == endpoints.end() || peer->second.facts.function->func_type_ != FunctionType::AIC) continue;
+      const auto& remote = peer->second;
+      const auto recv = remote.pipes.v2c_initializes.find(id);
+      const auto pops = remote.pipes.v2c_pops.find(id);
+      if (recv == remote.pipes.v2c_initializes.end() || recv->second.size() != 1 ||
+          pops == remote.pipes.v2c_pops.end() || pops->second.empty())
+        continue;
+      const auto& receive = recv->second.front();
+      const auto reserved = buffer(remote, receive);
+      if (!IsOp(reserved, "system.reserve_buffer") ||
+          reserved->GetKwarg<std::string>("name") != imported->GetKwarg<std::string>("name"))
+        continue;
+      const int bytes = send->GetKwarg<int>("slot_size", 0);
+      const int count = send->GetKwarg<int>("slot_num", 0);
+      if (bytes <= 0 || count <= 0 || bytes != receive->GetKwarg<int>("slot_size", 0) ||
+          count != receive->GetKwarg<int>("slot_num", 0) ||
+          static_cast<int64_t>(count) * bytes > reserved->GetKwarg<int>("size", 0))
+        continue;
+      const auto& slot = pops->second.front().type;
+      if (slot->shape_.size() != 2 || slot->GetMemorySpace() != MemorySpace::Mat ||
+          !std::all_of(pops->second.begin(), pops->second.end(), [&](const auto& pop) {
+            return pop.call->template GetKwarg<int>("split", -1) == kSplitUpDown &&
+                   SameMxTypeContract(*slot, *pop.type);
+          }))
+        continue;
+      for (const auto& push : pushes) {
+        if (push->args_.size() != 1 || push->GetKwarg<int>("split", -1) != kSplitUpDown) continue;
+        const auto src = As<TileType>(push->args_[0]->GetType());
+        if (!src || src->shape_.size() != 2 || src->dtype_ != slot->dtype_ || src->dtype_.GetBit() <= 0 ||
+            src->dtype_.GetBit() % 8 != 0)
+          continue;
+        const int64_t paired_element_bytes = 2 * (src->dtype_.GetBit() / 8);
+        const auto r = As<ConstInt>(src->shape_[0]), c = As<ConstInt>(src->shape_[1]);
+        if (!r || !c || r->value_ <= 0 || r->value_ > INT16_MAX || c->value_ <= 0 ||
+            c->value_ > bytes / paired_element_bytes / r->value_ ||
+            bytes != paired_element_bytes * r->value_ * c->value_ ||
+            !IsConstValue(slot->shape_[0], 2 * r->value_) || !IsConstValue(slot->shape_[1], c->value_))
+          continue;
+        slots.emplace(push.get(), slot);
+      }
+    }
+  }
+  return slots;
+}
+
+namespace {
+
+void VerifySelectedSplitFifo(const ProgramPtr& program, const backend::Backend* target) {
+  class SelectedPushes : public IRVisitor {
+   public:
+    std::vector<CallPtr> calls;
+
+   protected:
+    void VisitExpr_(const CallPtr& call) override {
+      if (IsOp(call, "tile.tpush_to_aic") && call->HasAttr(backend::kVecToMatSourceSelectedAttr)) {
+        calls.push_back(call);
+      }
+      IRVisitor::VisitExpr_(call);
+    }
+  } selected;
+  for (const auto& [_, function] : program->functions_) {
+    if (function->func_type_ == FunctionType::AIV) selected.VisitStmt(function->body_);
+  }
+  if (selected.calls.empty()) return;
+  const auto* spec = target ? target->GetExtension<backend::AscendLayoutSpec>() : nullptr;
+  const auto slots = FindSplitFifoSlots(program);
+  for (const auto& call : selected.calls) {
+    const auto slot = slots.find(call.get());
+    const auto source = call->args_.size() == 1 ? As<TileType>(call->args_[0]->GetType()) : nullptr;
+    CHECK_SPAN(spec && slot != slots.end() && !call->HasKwarg("lane_stride") && source &&
+                   backend::AcceptsSplitFifoSource(*spec, backend::VecToMatTransfer::SplitFifo, *source,
+                                                   *slot->second),
+               call->span_)
+        << "Selected Vec-to-Mat split FIFO source no longer matches the authored Mat slot";
+  }
+}
+
+}  // namespace
+
 namespace pass {
 
 Pass ExpandMixedKernel() {
@@ -3195,6 +3424,11 @@ Pass ExpandMixedKernel() {
     };
     std::unordered_map<std::string, RewriteInfo> rewrite_map;
     std::vector<FunctionPtr> new_functions;
+    const auto* context = PassContext::Current();
+    const auto* target = context ? context->TryGetBackend()
+                                 : (backend::BackendConfig::IsConfigured() ? backend::GetBackend() : nullptr);
+    VerifySelectedSplitFifo(program, target);
+    NativeVecToMatTransferValidator native_transfer_validator(target);
 
     for (const auto& [gvar, original_func] : program->functions_) {
       auto func = original_func;
@@ -3203,7 +3437,6 @@ Pass ExpandMixedKernel() {
         continue;
       }
 
-      NativeVecToMatTransferValidator native_transfer_validator;
       native_transfer_validator.VisitStmt(func->body_);
       func = resident_mat::Lower(func);
 
@@ -3333,7 +3566,9 @@ Pass ExpandMixedKernel() {
     const MxV2CContracts mx_contracts = BuildMxV2CContracts(new_functions);
     for (auto& func : new_functions) {
       if (func->func_type_ != FunctionType::AIV) continue;
-      AdaptManualVtoCPush adapter(mx_contracts, BuildTileDefMap(func->body_));
+      ManualPipelineSyncFinder sync;
+      sync.VisitStmt(func->body_);
+      AdaptManualVtoCPush adapter(mx_contracts, BuildTileDefMap(func->body_), sync.found);
       auto adapted_body = adapter.VisitStmt(func->body_);
       if (adapted_body == func->body_) continue;
       auto adapted = std::make_shared<Function>(*func);

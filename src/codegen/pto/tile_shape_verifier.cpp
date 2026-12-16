@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "pypto/backend/ascend/ascend_cross_core_plan.h"
+#include "pypto/backend/common/vec_to_mat_handoff.h"
 #include "pypto/codegen/pto/pto_codegen.h"
 #include "pypto/codegen/pto/pto_type_utils.h"
 #include "pypto/core/dtype.h"
@@ -42,6 +43,7 @@
 #include "pypto/ir/type_inference.h"
 #include "src/codegen/pto/pto_function_state.h"
 #include "src/codegen/pto/pto_tile_storage_plan.h"
+#include "src/ir/transforms/utils/vec_fifo_source_facts.h"
 
 namespace pypto::codegen {
 
@@ -54,6 +56,8 @@ void TileShapeVerifier::Reset() {
   inside_repeating_shape_loop_ = false;
   has_unbound_validity_update_ = false;
   nz_insert_sources_.clear();
+  full_handoff_sources_.clear();
+  full_dense_fifo_sources_.clear();
   shape_nodes_.assign(1, ShapeNode{});
   shape_position_ = 0;
   cube_validity_mutated_bases_.clear();
@@ -70,9 +74,17 @@ void TileShapeVerifier::PrepareFunction(const ir::FunctionPtr& func) {
    public:
     std::set<const ir::Var*> bases;
     bool has_unbound = false;
+    bool has_selected_nd_fifo = false;
 
    protected:
     void VisitExpr_(const ir::CallPtr& call) override {
+      if (call->HasAttr(backend::kVecToMatFifoHandoffAttr) && !call->args_.empty()) {
+        if (const auto type = As<ir::TileType>(call->args_[0]->GetType())) {
+          const auto view = ir::tile_view_semantics::GetEffectiveTileView(*type);
+          has_selected_nd_fifo |=
+              view.blayout == ir::TileLayout::row_major && view.slayout == ir::TileLayout::none_box;
+        }
+      }
       if (ir::IsOp(call, "tile.set_validshape")) {
         const auto tile = As<ir::TileType>(call->args_[0]->GetType());
         const auto ref = tile ? tile->memref_.value_or(nullptr) : nullptr;
@@ -86,6 +98,11 @@ void TileShapeVerifier::PrepareFunction(const ir::FunctionPtr& func) {
     }
   } updates;
   updates.VisitStmt(func->body_);
+  if (updates.has_selected_nd_fifo) {
+    ir::VecFifoSourceFacts source_facts;
+    source_facts.Analyze(func->body_);
+    full_dense_fifo_sources_ = source_facts.FullDenseSources();
+  }
   cube_validity_mutated_bases_ = std::move(updates.bases);
   has_unbound_validity_update_ = updates.has_unbound;
 }
@@ -105,7 +122,6 @@ void TileShapeVerifier::ExitLoop(const LoopState& state, std::optional<int64_t> 
   inside_repeating_shape_loop_ = state.outer_repeating;
   if (trip_count == 0) {
     // Ignore the body's reaching definitions and FIXPIPE requirements on this path.
-    // The function-wide NZ alignment check still reads the recorded nodes.
     shape_position_ = state.entry;
     while (writeback_shapes_.size() > state.first_writeback) {
       writeback_shapes_.pop_back();
@@ -140,29 +156,44 @@ void TileShapeVerifier::JoinBranch(size_t then_exit) {
 void TileShapeVerifier::ValidateAll() const {
   ValidateFixpipeWritebackShapes();
   ValidateFixpipeInsertShapes();
-  ValidateNZInsertAlignments();
+  ValidateHandoffShapes();
 }
 
-void TileShapeVerifier::ValidateNZInsertAlignments() const {
-  // A later textual update may execute before an insertion on a loop backedge.
-  // Check every potentially nonempty update to the consumed descriptor. An
-  // aligned write in another branch must not erase an unsafe possibility.
-  for (const auto& node : shape_nodes_) {
-    const auto insert = nz_insert_sources_.find(node.descriptor);
-    if (insert == nz_insert_sources_.end()) {
-      continue;
+void TileShapeVerifier::ValidateHandoffShapes() const {
+  for (const auto& source : nz_insert_sources_) {
+    for (const auto pos : GetReachingTileShapeDefinitions(source.descriptor, source.position)) {
+      const auto& shape = shape_nodes_[pos].shape;
+      const auto cols = shape.size() == 2 ? As<ir::ConstInt>(shape.back()) : nullptr;
+      CHECK_SPAN(backend::IsValidA5NZInsertWindow(shape, source.column_block), source.span)
+          << "tile.assemble: A5 NZ Vec->Mat insertion requires every valid column update reaching the "
+             "insert to be a compile-time multiple of "
+          << source.column_block << ", spanning at most " << backend::kMaxA5NZInsertPanels << " NZ panels";
+      CHECK_SPAN(!source.max_cols || ir::tile_view_semantics::HasZeroValidExtent(shape) ||
+                     (cols && cols->value_ <= *source.max_cols),
+                 source.span)
+          << "tile.assemble: A5 NZ Vec->Mat insertion requires every valid column update to fit the Mat "
+             "window";
     }
-    const auto& [column_block, span] = insert->second;
-    CHECK_SPAN(backend::IsValidA5NZInsertWindow(node.shape, column_block), span)
-        << "tile.assemble: A5 NZ Vec->Mat insertion requires every valid column update for a potentially "
-           "nonempty source window (including updates through aliases) to be a compile-time multiple of "
-        << column_block << ", spanning at most " << backend::kMaxA5NZInsertPanels << " NZ panels";
+  }
+  for (const auto& source : full_handoff_sources_) {
+    for (const auto pos : GetReachingTileShapeDefinitions(source.descriptor, source.position)) {
+      CHECK_SPAN(
+          ir::tile_view_semantics::ShapeExprListsEquivalent(shape_nodes_[pos].shape, source.shape),
+          source.span)
+          << "A5 Vec->Mat handoff requires every valid shape update reaching the handoff to preserve the "
+          << (source.partial_window ? "verified partial window" : "full tile");
+    }
   }
 }
 
 void TileShapeVerifier::RequireNZInsertSourceAlignment(const std::string& ssa_name, const ir::Span& span,
-                                                       int64_t column_block) {
-  nz_insert_sources_.emplace(ssa_name, NZInsertAlignment{column_block, span});
+                                                       int64_t column_block, std::optional<int64_t> max_cols) {
+  nz_insert_sources_.push_back({ssa_name, max_cols, column_block, span, shape_position_});
+}
+
+void TileShapeVerifier::RequireHandoffShape(const std::string& descriptor, const std::vector<ir::ExprPtr>& shape,
+                                           const ir::Span& span, bool partial_window) {
+  full_handoff_sources_.push_back({descriptor, shape, span, shape_position_, partial_window});
 }
 
 void TileShapeVerifier::RequireNZInsertShape(const std::string& ssa_name,

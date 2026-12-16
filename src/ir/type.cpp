@@ -99,6 +99,7 @@ void ClearRedundantFullValidShape(std::vector<ExprPtr>& valid_shape, const std::
 void ValidateTensorViewValues(const TensorView& view) {
   CHECK(!view.c0 || (view.layout == TensorLayout::NZ && (*view.c0 == 8 || *view.c0 == 16)))
       << "TensorView c0 must be 8 or 16 and requires NZ layout";
+  CHECK(!view.nz_blocked || view.layout == TensorLayout::NZ) << "nz_blocked requires an NZ TensorView";
   detail::CheckValueOperands(view.stride, Span::unknown(), "TensorView stride");
   detail::CheckValueOperands(view.valid_shape, Span::unknown(), "TensorView valid_shape");
 }
@@ -142,9 +143,10 @@ void ValidateRowPlusOneTile(const std::optional<TileView>& tile_view, const std:
 
   const auto& view = *tile_view;
   CHECK((!memory_space || *memory_space == MemorySpace::Vec) &&
-        (dtype == DataType::FP8E4M3FN || dtype == DataType::BF16 || dtype == DataType::FP32) &&
+        (dtype == DataType::FP8E4M3FN || dtype == DataType::FP16 || dtype == DataType::BF16 ||
+         dtype == DataType::FP32) &&
         view.blayout == TileLayout::col_major && view.slayout == TileLayout::row_major && view.fractal == 512)
-      << "RowPlusOne requires a BF16, FP32 or FP8E4M3FN Vec tile with standard 512-byte NZ layout";
+      << "RowPlusOne requires an FP16, BF16, FP32 or FP8E4M3FN Vec tile with standard 512-byte NZ layout";
   // The native NZ descriptor derives its padded panel pitch from the tile shape.
   CHECK(view.stride.empty()) << "RowPlusOne requires an implicit panel pitch. Omit TileView.stride";
   CHECK(shape.size() == 2) << "RowPlusOne requires a static 2D tile shape";
@@ -156,7 +158,7 @@ void ValidateRowPlusOneTile(const std::optional<TileView>& tile_view, const std:
       << "RowPlusOne requires positive static rows divisible by 16 and columns divisible by " << panel_cols;
   // The native Vec-to-Mat insert addresses panels relative to the full UB tile.
   // A shifted origin would change which row is padding.
-  if ((dtype == DataType::BF16 || dtype == DataType::FP32) && view.start_offset) {
+  if ((dtype == DataType::FP16 || dtype == DataType::BF16 || dtype == DataType::FP32) && view.start_offset) {
     const auto origin = As<ConstInt>(view.start_offset);
     CHECK(origin && origin->value_ == 0)
         << DataTypeToString(dtype) << " RowPlusOne requires zero start_offset";
@@ -416,15 +418,20 @@ ShapedType::ShapedType(DataType dtype, const std::vector<int64_t>& shape, std::o
     : ShapedType(dtype, MakeShapeExprs(shape), std::move(memref)) {}
 
 TensorView::TensorView(std::vector<ExprPtr> stride_, TensorLayout layout_, std::vector<ExprPtr> valid_shape_,
-                       PadValue pad_, std::optional<int64_t> c0_)
-    : stride(std::move(stride_)), layout(layout_), valid_shape(std::move(valid_shape_)), pad(pad_), c0(c0_) {
+                       PadValue pad_, std::optional<int64_t> c0_, bool nz_blocked_)
+    : stride(std::move(stride_)),
+      layout(layout_),
+      valid_shape(std::move(valid_shape_)),
+      pad(pad_),
+      c0(c0_),
+      nz_blocked(nz_blocked_) {
   ValidateTensorViewValues(*this);
 }
 
 TensorView::TensorView(const std::vector<int64_t>& stride_ints, TensorLayout layout_,
                        const std::vector<int64_t>& valid_shape_ints, PadValue pad_,
-                       std::optional<int64_t> c0_)
-    : layout(layout_), pad(pad_), c0(c0_) {
+                       std::optional<int64_t> c0_, bool nz_blocked_)
+    : layout(layout_), pad(pad_), c0(c0_), nz_blocked(nz_blocked_) {
   for (int64_t s : stride_ints) {
     stride.push_back(std::make_shared<ConstInt>(s, DataType::INDEX, Span::unknown()));
   }

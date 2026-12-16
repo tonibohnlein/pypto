@@ -766,6 +766,7 @@ REGISTER_OP("tile.muls")
     .add_argument("rhs", "Scalar (ScalarType)")
     .set_input_memory(0, MemorySpace::Vec)
     .set_output_memory(MemorySpace::Vec)
+    .set_pointwise_validity_args({0})
     .f_deduce_type([](const std::vector<ExprPtr>& args,
                       const std::vector<std::pair<std::string, std::any>>& kwargs) {
       return DeduceTileOpScalarBinaryType(args, kwargs, "tile.muls");
@@ -779,6 +780,7 @@ REGISTER_OP("tile.adds")
     .add_argument("rhs", "Scalar (ScalarType)")
     .set_input_memory(0, MemorySpace::Vec)
     .set_output_memory(MemorySpace::Vec)
+    .set_pointwise_validity_args({0})
     .f_deduce_type([](const std::vector<ExprPtr>& args,
                       const std::vector<std::pair<std::string, std::any>>& kwargs) {
       return DeduceTileOpScalarBinaryType(args, kwargs, "tile.adds");

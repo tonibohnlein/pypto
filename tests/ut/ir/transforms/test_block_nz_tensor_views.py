@@ -31,10 +31,12 @@ import pytest
 from pypto import DataType, ir
 from pypto.backend import BackendType, pto_backend, reset_for_testing, set_backend_type
 from pypto.backend._ptoas_locate import find_ptoas_binary
-from pypto.ir.op import tile
+from pypto.ir.op import tensor_ops, tile
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 from pypto.language.parser.diagnostics import ParserError
 from pypto.pypto_core import codegen, passes
+
+_BLOCKED_NZ = pl.TensorView(layout=pl.NZ, nz_blocked=True)
 
 _PREFIX = [
     passes.inline_functions,
@@ -1686,9 +1688,8 @@ def test_acc_nz_store_uses_valid_window(tile_cols, valid, compact):
             acc: pl.Tile[
                 [64, tile_cols], pl.FP32, pl.Mem.Acc, pl.TileView(valid_shape=[rows, cols], compact=compact)
             ],
-            out: pl.Tensor[[1, 8, row_blocks, 16, 8], pl.FP32, pl.TensorView(layout=pl.TensorLayout.NZ)],
-        ) -> pl.Tensor[[1, 8, row_blocks, 16, 8], pl.FP32, pl.TensorView(layout=pl.TensorLayout.NZ)]:
-            pl.func_attr({"nz_tensor_views_blocked": True})
+            out: pl.Tensor[[1, 8, row_blocks, 16, 8], pl.FP32, _BLOCKED_NZ],
+        ) -> pl.Tensor[[1, 8, row_blocks, 16, 8], pl.FP32, _BLOCKED_NZ]:
             stored = pl.tile.store(acc, [0, 2, 0, 0, 0], out, [1, col_blocks, row_blocks, 16, 8])
             return stored
 
@@ -1714,9 +1715,8 @@ def test_acc_nz_store_row_window_in_one_column_block():
         def main(
             self,
             acc: pl.Tile[[16, 16], pl.INT32, pl.Mem.Acc],
-            out: pl.Tensor[[1, 4, 3, 16, 16], pl.FP16, pl.TensorView(layout=pl.TensorLayout.NZ)],
-        ) -> pl.Tensor[[1, 4, 3, 16, 16], pl.FP16, pl.TensorView(layout=pl.TensorLayout.NZ)]:
-            pl.func_attr({"nz_tensor_views_blocked": True})
+            out: pl.Tensor[[1, 4, 3, 16, 16], pl.FP16, _BLOCKED_NZ],
+        ) -> pl.Tensor[[1, 4, 3, 16, 16], pl.FP16, _BLOCKED_NZ]:
             stored = pl.tile.store(acc, [0, 1, 1, 0, 0], out, [1, 1, 1, 16, 16], pre_quant=0.5)
             return stored
 
@@ -1747,9 +1747,12 @@ def test_nz_store_channel_split_c0(dtype, c0):
         def main(
             self,
             acc: pl.Tile[[32, 32], dtype, pl.Mem.Acc],
-            out: pl.Tensor[[1, output_blocks, 2, 16, c0], dtype, pl.TensorView(layout=pl.NZ, c0=c0)],
-        ) -> pl.Tensor[[1, output_blocks, 2, 16, c0], dtype, pl.TensorView(layout=pl.NZ, c0=c0)]:
-            pl.func_attr({"nz_tensor_views_blocked": True})
+            out: pl.Tensor[
+                [1, output_blocks, 2, 16, c0], dtype, pl.TensorView(layout=pl.NZ, c0=c0, nz_blocked=True)
+            ],
+        ) -> pl.Tensor[
+            [1, output_blocks, 2, 16, c0], dtype, pl.TensorView(layout=pl.NZ, c0=c0, nz_blocked=True)
+        ]:
             stored = pl.tile.store(acc, [0, tile_blocks, 0, 0, 0], out, [1, tile_blocks, 2, 16, c0])
             return stored
 
@@ -1787,9 +1790,8 @@ def test_dynamic_acc_nz_store_blocks_valid_rows(phase):
             self,
             source: pl.Tile[[32, 32], pl.FP32, pl.Mem.Acc],
             raw: pl.Scalar[pl.INDEX],
-            out: pl.Tensor[[1, 4, 4, 16, 16], pl.FP16, pl.NZ],
-        ) -> pl.Tensor[[1, 4, 4, 16, 16], pl.FP16, pl.NZ]:
-            pl.func_attr({"nz_tensor_views_blocked": True})
+            out: pl.Tensor[[1, 4, 4, 16, 16], pl.FP16, _BLOCKED_NZ],
+        ) -> pl.Tensor[[1, 4, 4, 16, 16], pl.FP16, _BLOCKED_NZ]:
             rows = pl.min(pl.max(raw, minimum), 2) * 16
             window = pl.tile.set_validshape(source, rows, 16)
             stored = pl.tile.store(window, [0, 1, 1, 0, 0], out, [1, 1, rows // 16, 16, 16], st_phase=phase)
@@ -2627,6 +2629,9 @@ def test_rejects_unsupported_acc_nz_store(arguments):
 def test_unscaled_nz_writeback_preserves_relu_atomic_and_destination_c0(source, destination):
     c0 = 16
     layout = pl.TensorView(layout=pl.NZ, c0=16) if destination == pl.INT32 else pl.NZ
+    blocked_layout = (
+        pl.TensorView(layout=pl.NZ, c0=16, nz_blocked=True) if destination == pl.INT32 else _BLOCKED_NZ
+    )
     output_blocks = 64 // c0
     tile_blocks = 16 // c0
 
@@ -2647,9 +2652,8 @@ def test_unscaled_nz_writeback_preserves_relu_atomic_and_destination_c0(source, 
         def main(
             self,
             tile: pl.Tile[[64, 16], source, pl.Mem.Acc],
-            out: pl.Tensor[[1, output_blocks, 4, 16, c0], destination, layout],
-        ) -> pl.Tensor[[1, output_blocks, 4, 16, c0], destination, layout]:
-            pl.func_attr({"nz_tensor_views_blocked": True})
+            out: pl.Tensor[[1, output_blocks, 4, 16, c0], destination, blocked_layout],
+        ) -> pl.Tensor[[1, output_blocks, 4, 16, c0], destination, blocked_layout]:
             stored = pl.tile.store(
                 tile,
                 [0, tile_blocks, 0, 0, 0],
@@ -2682,9 +2686,8 @@ def test_acc_nz_store_on_a5(ascend_backend):
         def main(
             self,
             acc: pl.Tile[[64, 16], pl.FP32, pl.Mem.Acc],
-            out: pl.Out[pl.Tensor[[1, 8, 4, 16, 8], pl.FP32, pl.TensorView(layout=pl.TensorLayout.NZ)]],
-        ) -> pl.Tensor[[1, 8, 4, 16, 8], pl.FP32, pl.TensorView(layout=pl.TensorLayout.NZ)]:
-            pl.func_attr({"nz_tensor_views_blocked": True})
+            out: pl.Out[pl.Tensor[[1, 8, 4, 16, 8], pl.FP32, _BLOCKED_NZ]],
+        ) -> pl.Tensor[[1, 8, 4, 16, 8], pl.FP32, _BLOCKED_NZ]:
             stored = pl.tile.store(acc, [0, 2, 0, 0, 0], out, [1, 2, 4, 16, 8])
             return stored
 
@@ -2713,9 +2716,8 @@ def test_isolated_auto_tiling_preserves_nz_row_axis_on_a5(ascend_backend):
             self,
             x: pl.Tensor[[64, 16], pl.FP16],
             w: pl.Tensor[[16, 2048], pl.FP16],
-            out: pl.Out[pl.Tensor[[1, 256, 4, 16, 8], pl.FP32, pl.NZ]],
-        ) -> pl.Tensor[[1, 256, 4, 16, 8], pl.FP32, pl.NZ]:
-            pl.func_attr({"nz_tensor_views_blocked": True})
+            out: pl.Out[pl.Tensor[[1, 256, 4, 16, 8], pl.FP32, _BLOCKED_NZ]],
+        ) -> pl.Tensor[[1, 256, 4, 16, 8], pl.FP32, _BLOCKED_NZ]:
             lhs = pl.tile.load(x, [0, 0], [64, 16], [64, 16], target_memory=pl.Mem.Mat)
             rhs = pl.tile.load(w, [0, 0], [16, 2048], [16, 2048], target_memory=pl.Mem.Mat)
             for row, (row_out,) in pl.pipeline(
@@ -2852,9 +2854,8 @@ def test_dynamic_vec_nz_store_blocks_valid_rows():
                 pl.TileView(blayout=ir.TileLayout.col_major, slayout=ir.TileLayout.row_major, fractal=512),
             ],
             raw: pl.Scalar[pl.INDEX],
-            out: pl.Tensor[[1, 4, 4, 16, 16], pl.INT16, pl.NZ],
-        ) -> pl.Tensor[[1, 4, 4, 16, 16], pl.INT16, pl.NZ]:
-            pl.func_attr({"nz_tensor_views_blocked": True})
+            out: pl.Tensor[[1, 4, 4, 16, 16], pl.INT16, _BLOCKED_NZ],
+        ) -> pl.Tensor[[1, 4, 4, 16, 16], pl.INT16, _BLOCKED_NZ]:
             extent = pl.min(pl.max(raw, 0), 2) * 16
             window = pl.tile.set_validshape(source, extent, 16)
             stored = pl.tile.store(window, [0, 1, 1, 0, 0], out, [1, 1, extent // 16, 16, 16])
@@ -2896,9 +2897,8 @@ def test_dynamic_vec_nz_store_blocks_valid_cols():
                 pl.TileView(blayout=ir.TileLayout.col_major, slayout=ir.TileLayout.row_major, fractal=512),
             ],
             raw: pl.Scalar[pl.INDEX],
-            out: pl.Tensor[[1, 4, 4, 16, 16], pl.INT16, pl.NZ],
-        ) -> pl.Tensor[[1, 4, 4, 16, 16], pl.INT16, pl.NZ]:
-            pl.func_attr({"nz_tensor_views_blocked": True})
+            out: pl.Tensor[[1, 4, 4, 16, 16], pl.INT16, _BLOCKED_NZ],
+        ) -> pl.Tensor[[1, 4, 4, 16, 16], pl.INT16, _BLOCKED_NZ]:
             extent = pl.min(pl.max(raw, 0), 2) * 16
             window = pl.tile.set_validshape(source, 16, extent)
             stored = pl.tile.store(window, [0, 1, 1, 0, 0], out, [1, extent // 16, 1, 16, 16])
@@ -2933,9 +2933,8 @@ def test_dynamic_acc_nz_store_blocks_valid_columns(phase):
             self,
             source: pl.Tile[[32, 64], pl.FP32, pl.Mem.Acc],
             raw: pl.Scalar[pl.INDEX],
-            out: pl.Tensor[[1, 8, 2, 16, 8], pl.FP32, pl.NZ],
-        ) -> pl.Tensor[[1, 8, 2, 16, 8], pl.FP32, pl.NZ]:
-            pl.func_attr({"nz_tensor_views_blocked": True})
+            out: pl.Tensor[[1, 8, 2, 16, 8], pl.FP32, _BLOCKED_NZ],
+        ) -> pl.Tensor[[1, 8, 2, 16, 8], pl.FP32, _BLOCKED_NZ]:
             width = pl.min(pl.max(raw, minimum), 2) * 16
             window = pl.tile.set_validshape(source, 32, width)
             stored = pl.tile.store(window, [0, 1, 0, 0, 0], out, [1, width // 8, 2, 16, 8], st_phase=phase)
@@ -3133,9 +3132,8 @@ def test_bounded_nz_acc_column_offset(in_bounds):
             self,
             count: pl.Scalar[pl.INDEX],
             tile: pl.Tile[[64, 32], pl.FP32, pl.Mem.Acc],
-            out: pl.Tensor[[1, 8, 4, 16, 8], pl.FP32, pl.NZ],
+            out: pl.Tensor[[1, 8, 4, 16, 8], pl.FP32, _BLOCKED_NZ],
         ):
-            pl.func_attr({"nz_tensor_views_blocked": True})
             bounded = pl.min(pl.max(count, 0), limit)
             stored = pl.tile.store(tile, [0, (bounded * 16) // 8, 0, 0, 0], out, [1, 4, 4, 16, 8])
             return stored
@@ -3187,9 +3185,8 @@ def test_bounded_nz_dma_row_offset(in_bounds):
                     valid_shape=[32, 16], blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major
                 ),
             ],
-            out: pl.Tensor[[1, 4, 4, 16, 16], pl.FP16, pl.NZ],
+            out: pl.Tensor[[1, 4, 4, 16, 16], pl.FP16, _BLOCKED_NZ],
         ):
-            pl.func_attr({"nz_tensor_views_blocked": True})
             bounded = pl.min(pl.max(count, 0), limit)
             stored = pl.tile.store(tile, [0, 0, (bounded * 16) // 16, 0, 0], out, [1, 1, 2, 16, 16])
             return stored
@@ -3227,9 +3224,8 @@ def test_bounded_nz_batch_offset(in_bounds):
             self,
             count: pl.Scalar[pl.INDEX],
             tile: pl.Tile[[64, 16], pl.FP32, pl.Mem.Acc],
-            out: pl.Tensor[[3, 8, 4, 16, 8], pl.FP32, pl.NZ],
+            out: pl.Tensor[[3, 8, 4, 16, 8], pl.FP32, _BLOCKED_NZ],
         ):
-            pl.func_attr({"nz_tensor_views_blocked": True})
             bounded = pl.min(pl.max(count, 0), limit)
             stored = pl.tile.store(tile, [bounded, 0, 0, 0, 0], out, [1, 2, 4, 16, 8])
             return stored
@@ -3267,9 +3263,8 @@ def test_bounded_nz_folded_inner_batch_offset(in_bounds):
             self,
             count: pl.Scalar[pl.INDEX],
             tile: pl.Tile[[64, 16], pl.FP32, pl.Mem.Acc],
-            out: pl.Tensor[[6, 8, 4, 16, 8], pl.FP32, pl.NZ],
+            out: pl.Tensor[[6, 8, 4, 16, 8], pl.FP32, _BLOCKED_NZ],
         ):
-            pl.func_attr({"nz_tensor_views_blocked": True})
             bounded = pl.min(pl.max(count, 0), limit)
             stored = pl.tile.store(
                 tile, [pl.const(1, pl.INDEX) * 3 + bounded, 0, 0, 0, 0], out, [1, 2, 4, 16, 8]
@@ -3363,9 +3358,8 @@ def test_shared_nz_kernel_uses_all_launch_widths(last_width):
         def writer(
             self,
             tile: pl.Tile[[16, 16], pl.FP32, pl.Mem.Acc],
-            out: pl.Tensor[[4, 2, 1, 16, 8], pl.FP32, pl.NZ],
-        ) -> pl.Tensor[[4, 2, 1, 16, 8], pl.FP32, pl.NZ]:
-            pl.func_attr({"nz_tensor_views_blocked": True})
+            out: pl.Tensor[[4, 2, 1, 16, 8], pl.FP32, _BLOCKED_NZ],
+        ) -> pl.Tensor[[4, 2, 1, 16, 8], pl.FP32, _BLOCKED_NZ]:
             panel = pl.tile.get_block_idx()
             return pl.tile.store(tile, [panel, 0, 0, 0, 0], out, [1, 2, 1, 16, 8])
 
@@ -3430,9 +3424,8 @@ def test_dynamic_batch_nz_store_uses_runtime_extent(in_bounds):
         def main(
             self,
             tile: pl.Tile[[16, 16], pl.FP32, pl.Mem.Acc],
-            out: pl.Tensor[[batch, 2, 1, 16, 8], pl.FP32, pl.NZ],
+            out: pl.Tensor[[batch, 2, 1, 16, 8], pl.FP32, _BLOCKED_NZ],
         ):
-            pl.func_attr({"nz_tensor_views_blocked": True})
             for panel in pl.range(batch + extra):
                 out = pl.tile.store(tile, [panel, 0, 0, 0, 0], out, [1, 2, 1, 16, 8])
             return out
@@ -3475,9 +3468,8 @@ def test_int32_nz_dma_keeps_32_byte_c0(c0):
                 pl.Mem.Vec,
                 pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major),
             ],
-            out: pl.Tensor[[1, 8, 2, 16, 8], pl.INT32, pl.TensorView(layout=pl.NZ, c0=c0)],
+            out: pl.Tensor[[1, 8, 2, 16, 8], pl.INT32, pl.TensorView(layout=pl.NZ, c0=c0, nz_blocked=True)],
         ):
-            pl.func_attr({"nz_tensor_views_blocked": True})
             stored = pl.tile.store(tile, [0, 2, 0, 0, 0], out, [1, 2, 2, 16, 8])
             return stored
 
@@ -3550,6 +3542,23 @@ def test_rejects_tensor_view_of_nz():
                 return out
 
 
+def test_folds_authored_nz_singleton_view_of_packed_fp4(ascend_backend):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(self, weight: pl.Tensor[[1, 64, 96], pl.FP4E2M1X2, pl.NZ]):
+            matrix = pl.tensor.view(weight, [64, 96])
+            return matrix
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(self, weight: pl.Tensor[[1, 3, 4, 16, 32], pl.FP4E2M1X2, _BLOCKED_NZ]):
+            return weight
+
+    ir.assert_structural_equal(passes.block_nz_tensor_views()(Before), Expected)
+
+
 # -- A sliced shard handed to a separate kernel -------------------------------
 #
 # `BlockNzTensorViews` blocks a leading-axis slice, but the driver shape that
@@ -3610,9 +3619,7 @@ def test_a_sliced_shard_reaches_its_kernel_unstrided():
     assert _values(_elements(slices[0].args[2])) == [1, 0, 0, 0, 0]  # offsets
 
 
-# -- Temporary guard for hw-native-sys/pto-isa#317 ----------------------------
-# Delete this block together with ``CheckNzGmGapFitsBurstStride`` once the
-# upstream truncation is fixed.
+# -- Source stride on multi-burst NZ loads ------------------------------------
 
 
 def _gap_program(rows: int, tile_rows: int):
@@ -3671,41 +3678,88 @@ def test_accepts_the_largest_encodable_gm_gap():
     _run(_gap_program(rows=65536, tile_rows=16))
 
 
-def test_rejects_a_gm_gap_above_the_burst_stride_field():
-    """Above 65535 blocks pto-isa truncates the gap and reads wrong fractals.
+@pytest.mark.parametrize("backend", [BackendType.Ascend910, BackendType.Ascend950])
+def test_oversized_gm_gap_uses_target_capability(backend):
+    reset_for_testing()
+    set_backend_type(backend)
+    _run(_gap_program(rows=65552, tile_rows=16))
 
-    The message must say this is a temporary guard, not an NZ limitation — a
-    user who reads it as "NZ tops out here" would design around a cap that is
-    about to disappear.
-    """
-    assert 65552 - 16 == 65536
-    with pytest.raises(ValueError) as excinfo:
-        _run(_gap_program(rows=65552, tile_rows=16))
-    message = str(excinfo.value)
-    assert "65536 32-byte blocks" in message
-    assert "NOT an expected pl.NZ limitation" in message
-    assert "pto-isa#317" in message
+
+@pytest.mark.parametrize(
+    ("memory", "c0", "inner_offset", "error"),
+    [
+        (pl.Mem.Mat, None, 0, None),
+        (pl.Mem.Vec, None, 0, "only matmul operand loads"),
+        (pl.Mem.Mat, 16, 0, "Explicit NZ C0=16"),
+        (pl.Mem.Mat, None, 1, "must begin at a complete fractal"),
+    ],
+)
+def test_physical_nz_load_requires_a_supported_mat_partition(memory, c0, inner_offset, error, ascend_backend):
+    shape = [1, 2, 2, 16, c0 or 32]
+    partition = [1, 2, 2, 16 - inner_offset, c0 or 32]
+    dtype = pl.INT32 if c0 is not None else pl.INT8
+    view = pl.TensorView(layout=pl.NZ, c0=c0, nz_blocked=True)
+
+    @pl.program
+    class PhysicalWeight:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(self, weight: pl.Tensor[shape, dtype, view]):
+            value = pl.load(weight, [0, 0, 0, inner_offset, 0], partition, target_memory=memory)
+            return value
+
+    if error:
+        with pytest.raises(ValueError, match=error):
+            passes.block_nz_tensor_views()(PhysicalWeight)
+    else:
+        ir.assert_structural_equal(passes.block_nz_tensor_views()(PhysicalWeight), PhysicalWeight)
+
+
+def test_reblocking_rechecks_target_load_window_without_rewriting_coordinates():
+    reset_for_testing()
+    set_backend_type(BackendType.Ascend910)
+    blocked = _run(_gap_program(rows=65552, tile_rows=16))
+    reset_for_testing()
+    set_backend_type(BackendType.Ascend950)
+    ir.assert_structural_equal(passes.block_nz_tensor_views()(blocked), blocked)
+    reset_for_testing()
+    with pytest.raises(ValueError, match="65536 32-byte blocks"):
+        passes.block_nz_tensor_views()(blocked)
+
+
+@pytest.mark.parametrize("rows", [65712, 65728, 152064])
+@pytest.mark.parametrize("backend", [BackendType.Ascend910, BackendType.Ascend950])
+def test_bf16_nz_load_encodes_parent_pitch(rows, backend):
+    """The blocked descriptor's column stride is in BF16 elements, including for a nonzero row offset."""
+
+    @pl.program
+    class WideWeight:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            a: pl.Tensor[[16, 192], pl.BF16],
+            b: pl.Tensor[[rows, 512], pl.BF16, pl.NZ],
+            out: pl.Out[pl.Tensor[[16, 512], pl.FP32]],
+        ):
+            ta = pl.load(a, [0, 0], [16, 192], target_memory=pl.Mem.Mat)
+            tb = pl.load(b, [1024, 0], [192, 512], target_memory=pl.Mem.Mat)
+            return pl.store(pl.matmul(ta, tb), [0, 0], out)
+
+    text = _emit_pto(WideWeight, backend)
+    view = next(line for line in text.splitlines() if "make_tensor_view" in line and "layout<nz>" in line)
+    assert f"%c{rows * 16}_index, %c256_index" in view
+    assert any("partition_view" in line and "%c64_index" in line for line in text.splitlines())
 
 
 def test_a_taller_row_tile_rescues_the_same_tensor():
-    """The gap, not the row extent, is the limit.
-
-    Same 65552-row weight the test above refuses, read in a 32-row tile instead
-    of a 16-row one: the gap drops to 65520 and it compiles. This is why the
-    diagnostic offers a *wider* tile as the workaround.
-    """
+    """The wider row tile fits even without a configured backend."""
+    reset_for_testing()
     assert 65552 - 32 == 65520
     _run(_gap_program(rows=65552, tile_rows=32))
 
 
 def test_a_single_column_block_load_is_exempt_from_the_gap_limit():
-    """``gmGap`` is the stride *between* bursts, so one burst never reads it.
-
-    Verified on device in pto-isa's own tload_gm2mat ST suite: an NZ int16 load
-    with ``gShape1 = 1`` and a 65536-block gap returns bit-exact data, while the
-    identical load at ``gShape1 = 2`` corrupts 1837/4096 elements. Rejecting the
-    single-block case would refuse a load that is actually correct.
-    """
+    """One burst needs no source stride, even without a configured backend."""
+    reset_for_testing()
     assert 65552 - 16 == 65536
     _run(_single_column_block_program(rows=65552, tile_rows=16))
 
@@ -3736,13 +3790,8 @@ def _valid_shape_program(rows: int, tile_rows: int, valid_rows: int):
 
 
 def test_a_narrowed_valid_shape_drives_the_gap_check():
-    """The gap follows ``valid_shape``, not ``shapes``.
-
-    ``shapes`` alone puts this load at 65520 blocks — under the bound — while
-    the partition codegen actually emits (``1x2x1x16x32``, from ``valid_shape``)
-    puts it at 65536. Measuring ``shapes`` would wave through a load that
-    truncates on device, which is the whole failure this guard exists to stop.
-    """
+    """Without a configured backend the emitted valid partition drives the conservative check."""
+    reset_for_testing()
     assert 65552 - 32 == 65520  # what `shapes` alone would report
     assert 65552 - 16 == 65536  # what pto-isa actually computes
     with pytest.raises(ValueError) as excinfo:
@@ -3770,6 +3819,126 @@ def test_rejects_a_dynamic_leading_extent_when_folding(dynamic_axis):
 
     with pytest.raises(ValueError, match=f"axis {dynamic_axis} is dynamic"):
         passes.block_nz_tensor_views()(Before)
+
+
+def test_logical_rank_five_nz_with_block_sized_trailing_dimensions(ascend_backend):
+    @pl.program
+    class Logical:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self, tensor: pl.Tensor[[2, 3, 4, 16, 16], pl.FP16, pl.NZ]
+        ) -> pl.Tensor[[2, 3, 4, 16, 16], pl.FP16, pl.NZ]:
+            return tensor
+
+    blocked = passes.block_nz_tensor_views()(Logical)
+    assert _shape_values(next(iter(blocked.functions.values())).params[0]) == [24, 1, 1, 16, 16]
+    ir.assert_structural_equal(passes.block_nz_tensor_views()(blocked), blocked)
+
+
+@pytest.mark.parametrize(
+    ("layout", "marker", "error"),
+    [
+        ("pl.ND", "True", "nz_blocked requires an NZ TensorView"),
+        ("pl.NZ", "1", "nz_blocked must be a boolean literal"),
+    ],
+)
+def test_nz_blocked_annotation_requires_a_boolean_and_nz_layout(layout, marker, error):
+    with pytest.raises((ParserError, ValueError), match=error):
+        pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def main(
+        self,
+        tensor: pl.Tensor[[1, 1, 1, 16, 16], pl.BF16, pl.TensorView(layout={layout}, nz_blocked={marker})],
+    ):
+        return
+""")
+
+
+def test_blocked_descriptor_survives_roundtrip_and_function_cloning(ascend_backend):
+    @pl.program
+    class Logical:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(self, tensor: pl.Tensor[[64, 64], pl.FP32, pl.NZ]) -> pl.Tensor[[64, 64], pl.FP32, pl.NZ]:
+            return tensor
+
+    blocked = passes.block_nz_tensor_views()(Logical)
+    # Moving the physical descriptor into another function must preserve the
+    # fact that its coordinates are already blocked, also after persistence.
+    for restored in (ir.deserialize(ir.serialize(blocked)), pl.parse_program(blocked.as_python())):
+        assert isinstance(restored, ir.Program)
+        fn = next(iter(restored.functions.values()))
+        fresh = ir.Function("fresh", fn.params, fn.return_types, fn.body, fn.span, fn.func_type)
+        lowered = passes.block_nz_tensor_views()(ir.Program([fresh], "fresh", fn.span))
+        assert _shape_values(next(iter(lowered.functions.values())).params[0]) == [1, 8, 4, 16, 8]
+
+
+@pytest.mark.parametrize("shape", [[64, 64], [1, 8, 4, 16, 16]])
+def test_rejects_invalid_blocked_nz_descriptor(shape, ascend_backend):
+    # A logical rank and a physical shape with the wrong C0 both lack the
+    # canonical NZ geometry required by the claimed coordinate representation.
+    @pl.program
+    class Invalid:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(self, tensor: pl.Tensor[shape, pl.FP32, pl.TensorView(layout=pl.NZ, nz_blocked=True)]):
+            return tensor
+
+    with pytest.raises(ValueError, match="nz_blocked=True requires a physical rank-5 NZ shape"):
+        passes.block_nz_tensor_views()(Invalid)
+
+
+@pytest.mark.parametrize("explicit_stride", [[], [8192, 1024, 256, 16, 1]])
+def test_physical_nz_slice_retains_parent_pitch(explicit_stride, ascend_backend):
+    span = ir.Span.unknown()
+    view = ir.TensorView(stride=explicit_stride, layout=ir.TensorLayout.NZ, nz_blocked=True)
+    parent = ir.Var("parent", ir.TensorType([1, 4, 2, 16, 16], DataType.FP16, tensor_view=view), span)
+    with pytest.raises(ValueError, match="gapped block window"):
+        tensor_ops.slice(parent, [1, 2, 1, 16, 16], [0, 0, 0, 0, 0])
+    if not explicit_stride:
+        packed = tensor_ops.slice(parent, [1, 2, 2, 16, 16], [0, 1, 0, 0, 0])
+        assert _shape_values(packed.type) == [1, 2, 2, 16, 16]
+    window = tensor_ops.slice(parent, [1, 4, 2, 16, 16], [0, 0, 0, 0, 0])
+    fn = ir.Function(
+        "main", [parent], [window.type], ir.ReturnStmt([window], span), span, ir.FunctionType.Orchestration
+    )
+    program = passes.materialize_tensor_strides()(
+        passes.block_nz_tensor_views()(ir.Program([fn], "slice", span))
+    )
+    function = program.get_function("main")
+    assert function is not None
+    result = function.return_types[0]
+    assert isinstance(result, ir.TensorType) and result.tensor_view is not None
+    assert result.tensor_view.nz_blocked
+    assert _values(result.tensor_view.stride) == (explicit_stride or [2048, 512, 256, 16, 1])
+
+
+@pytest.mark.parametrize(
+    ("nd_shape", "target", "physical", "blocked_shape"),
+    [
+        ([2, 512], [1, 2, 2, 16, 16], True, [1, 2, 2, 16, 16]),
+        ([2, 256], [1, 2, 1, 16, 16], False, [2, 1, 1, 16, 16]),
+    ],
+)
+def test_nd_to_nz_backing_alias_survives_blocking(nd_shape, target, physical, blocked_shape, ascend_backend):
+    span = ir.Span.unknown()
+    parent = ir.Var("parent", ir.TensorType(nd_shape, DataType.FP16), span)
+    alias = tensor_ops.view(parent, target, layout=ir.TensorLayout.NZ)
+    alias_type = alias.type
+    assert isinstance(alias_type, ir.TensorType) and alias_type.tensor_view is not None
+    assert alias_type.tensor_view.nz_blocked == physical
+    fn = ir.Function(
+        "main", [parent], [alias.type], ir.ReturnStmt([alias], span), span, ir.FunctionType.InCore
+    )
+    program = ir.Program([fn], "alias", span)
+    for source in (program, pl.parse_program(program.as_python())):
+        blocked = passes.block_nz_tensor_views()(source)
+        function = blocked.get_function("main")
+        assert function is not None
+        result = function.return_types[0]
+        assert isinstance(result, ir.TensorType) and result.tensor_view is not None
+        assert result.tensor_view.nz_blocked
+        assert _shape_values(result) == blocked_shape
 
 
 if __name__ == "__main__":

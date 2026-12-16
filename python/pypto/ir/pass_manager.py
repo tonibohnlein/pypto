@@ -9,9 +9,12 @@
 
 """Pass manager for IR transformations."""
 
+from __future__ import annotations
+
 import os
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from enum import Enum, unique
 from pathlib import Path
 
@@ -101,11 +104,40 @@ def _write_ir_dump(program: core_ir.Program, path: str, prefix: str, explicit_la
 PassFactory = Callable[[], passes.Pass]
 
 
+@dataclass(frozen=True)
+class InputLayoutPolicy:
+    """Loader capabilities for logical ND entry inputs and the packing cost horizon.
+
+    An input named in nz_inputs may also be supplied in NZ. Reusable tensors
+    can amortize one pack across expected_uses invocations. With steady_state,
+    the objective scores one forward and excludes packing for inputs named in
+    both tuples. Keep expected_uses at its default for steady_state.
+    """
+
+    nz_inputs: tuple[str, ...]
+    reusable_tensors: tuple[str, ...] = ()
+    expected_uses: int = 1
+    steady_state: bool = False
+
+    def __post_init__(self) -> None:
+        if type(self.expected_uses) is not int or self.expected_uses < 1:
+            raise ValueError("expected_uses must be a positive integer")
+        if type(self.steady_state) is not bool:
+            raise ValueError("steady_state must be a bool")
+        if self.steady_state and self.expected_uses != 1:
+            raise ValueError("steady_state requires expected_uses=1")
+        for names in (self.nz_inputs, self.reusable_tensors):
+            if type(names) is not tuple or any(type(n) is not str or not n for n in names):
+                raise ValueError("Input layout names must be a tuple of nonempty parameter names")
+
+
 @unique
 class OptimizationStrategy(Enum):
     """Enumeration of optimization strategies."""
 
     Default = "Default"  # Full tensor-oriented PTO pipeline
+    AutoLayout = "AutoLayout"  # Default pipeline with native layout selection
+    AutoLayoutIntermediates = "AutoLayoutIntermediates"  # Select layouts before logical NZ is blocked
 
 
 class PassDumpLevel(Enum):
@@ -163,7 +195,11 @@ class PassManager:
         strategy: OptimizationStrategy,
     ) -> tuple[PassFactory, ...]:
         """Build the immutable pass-factory recipe for an optimization strategy."""
-        if strategy != OptimizationStrategy.Default:
+        if strategy not in (
+            OptimizationStrategy.Default,
+            OptimizationStrategy.AutoLayout,
+            OptimizationStrategy.AutoLayoutIntermediates,
+        ):
             raise ValueError(f"Unsupported optimization strategy: {strategy!r}")
         tensor_prefix_passes: tuple[PassFactory, ...] = (
             passes.lower_graph_for_runtime,
@@ -202,7 +238,9 @@ class PassManager:
         analyze_auto_scopes_for_deps: bool = False,
         backend: _backend_core.Backend | None = None,
         verify_backend_capabilities: bool = False,
-    ) -> "PassManager":
+        input_layout_policy: InputLayoutPolicy | None = None,
+        host_world_size: int | None = None,
+    ) -> PassManager:
         """Get a PassManager configured for the specified strategy.
 
         Args:
@@ -223,6 +261,8 @@ class PassManager:
             strategy,
             backend=backend,
             verify_backend_capabilities=verify_backend_capabilities,
+            input_layout_policy=input_layout_policy,
+            host_world_size=host_world_size,
             analyze_auto_scopes_for_deps=analyze_auto_scopes_for_deps,
         )
 
@@ -233,6 +273,8 @@ class PassManager:
         analyze_auto_scopes_for_deps: bool = False,
         backend: _backend_core.Backend | None = None,
         verify_backend_capabilities: bool = False,
+        input_layout_policy: InputLayoutPolicy | None = None,
+        host_world_size: int | None = None,
     ):
         """Initialize PassManager with a specific strategy.
 
@@ -265,8 +307,37 @@ class PassManager:
         # the active planner to retain automatic dbC only for PTOAS.
         self._construction_planner = ctx.get_memory_planner() if ctx else passes.MemoryPlanner.PYPTO
         self._construction_buffer_ir = ctx.get_enable_buffer_ir() if ctx else True
-        if backend is None and ctx is not None:
-            backend = ctx.try_get_backend()
+        self._construction_backend = backend if backend is not None else self._active_backend()
+        self._pipeline = passes.PassPipeline()
+        for factory in self._get_frontend_pass_factories(strategy):
+            self._pipeline.add_pass(factory())
+            if verify_backend_capabilities and factory is passes.simplify:
+                self._pipeline.add_pass(passes.verify_backend_capabilities(self._construction_backend))
+
+        options = _backend_core.BackendLoweringOptions(
+            self._construction_planner, self._construction_buffer_ir, analyze_auto_scopes_for_deps
+        )
+        if strategy is OptimizationStrategy.Default:
+            if input_layout_policy is not None:
+                raise ValueError("input_layout_policy requires an AutoLayout strategy")
+        else:
+            policy = input_layout_policy or InputLayoutPolicy(nz_inputs=())
+            options.reselect_internal_layouts = strategy is OptimizationStrategy.AutoLayoutIntermediates
+            options.defer_nz_blocking = bool(policy.nz_inputs)
+            options.auto_layout = passes.auto_layout(
+                nz_inputs=policy.nz_inputs,
+                reusable_tensors=policy.reusable_tensors,
+                expected_uses=policy.expected_uses,
+                steady_state=policy.steady_state,
+                host_world_size=host_world_size,
+                reselect_internal_layouts=options.reselect_internal_layouts,
+            )
+        self._construction_backend.populate_lowering_passes(self._pipeline, options)
+
+    @staticmethod
+    def _active_backend() -> _backend_core.Backend:
+        ctx = passes.PassContext.current()
+        backend = ctx.try_get_backend() if ctx is not None else None
         if backend is None:
             # Standalone pipeline inspection must leave global target selection untouched.
             backend = (
@@ -274,19 +345,7 @@ class PassManager:
                 if _backend_core.is_backend_configured()
                 else _backend_core.get_backend_instance(_backend_core.BackendType.Ascend910)
             )
-        self._pipeline = passes.PassPipeline()
-        for factory in self._get_frontend_pass_factories(strategy):
-            self._pipeline.add_pass(factory())
-            if verify_backend_capabilities and factory is passes.simplify:
-                # Simplify drops dead branches before we check frontend ops that lowering may erase.
-                self._pipeline.add_pass(passes.verify_backend_capabilities(backend))
-
-        backend.populate_lowering_passes(
-            self._pipeline,
-            _backend_core.BackendLoweringOptions(
-                self._construction_planner, self._construction_buffer_ir, analyze_auto_scopes_for_deps
-            ),
-        )
+        return backend
 
     @property
     def passes(self) -> tuple[passes.Pass, ...]:
@@ -328,7 +387,7 @@ class PassManager:
     def run_passes(
         self,
         input_ir: core_ir.Program,
-        dump_ir: "bool | PassDumpLevel" = False,
+        dump_ir: bool | PassDumpLevel = False,
         output_dir: str | None = None,
         prefix: str = "pl",
     ) -> core_ir.Program:
@@ -352,12 +411,56 @@ class PassManager:
                 (see _check_planner_consistency).
         """
         self._check_planner_consistency()
-        dump_level = coerce_dump_level(dump_ir)
+        ctx = passes.PassContext.current()
+        active = (
+            ctx.try_get_backend()
+            if ctx is not None
+            else (_backend_core.get_backend() if _backend_core.is_backend_configured() else None)
+        )
+        if active is not None and active is not self._construction_backend:
+            raise RuntimeError(
+                "PassManager backend changed after construction. Build and run it under the same backend."
+            )
+        source = ctx if ctx is not None else passes.PassContext([])
+        return self._run_passes(input_ir, coerce_dump_level(dump_ir), output_dir, prefix, source)
+
+    def _pipeline_context(
+        self,
+        source: passes.PassContext,
+        extra_instruments: Sequence[passes.PassInstrument] = (),
+        *,
+        diagnostic_phase: passes.DiagnosticPhase | None = None,
+    ) -> passes.PassContext:
+        """Copy the execution settings and bind the pipeline's construction target."""
+        return passes.PassContext(
+            [*source.get_instruments(), *extra_instruments],
+            source.get_verification_level(),
+            source.get_diagnostic_phase() if diagnostic_phase is None else diagnostic_phase,
+            source.get_disabled_diagnostics(),
+            source.get_memory_planner(),
+            source.get_enable_pypto_l0c_double_buffer(),
+            source.get_runtime(),
+            source.get_enable_buffer_ir(),
+            source.get_enable_software_pipeline(),
+            report_hardware_loops=source.get_report_hardware_loops(),
+            sync_strategy=source.get_sync_strategy(),
+            _backend=self._construction_backend,
+        )
+
+    def _run_passes(
+        self,
+        input_ir: core_ir.Program,
+        dump_level: PassDumpLevel,
+        output_dir: str | None,
+        prefix: str,
+        ctx: passes.PassContext,
+    ) -> core_ir.Program:
         if dump_level is PassDumpLevel.NONE:
             prof = CompileProfiler.current()
             if prof is not None:
-                return self._run_with_profiling(input_ir, prof)
-            return self._pipeline.run(input_ir)
+                return self._run_with_profiling(input_ir, prof, ctx)
+            with self._pipeline_context(ctx):
+                return self._pipeline.run(input_ir)
 
         # Dump mode: validate parameters, use CallbackInstrument for IR dumping
         if output_dir is None:
@@ -383,13 +486,7 @@ class PassManager:
         pass_index = 0
 
         # Resolve diagnostic checks once for post-pass dump.
-        ctx = passes.PassContext.current()
-        if ctx:
-            disabled = ctx.get_disabled_diagnostics()
-        else:
-            # Match PassContext default: disable UnusedControlFlowResult
-            disabled = passes.DiagnosticCheckSet()
-            disabled.insert(passes.DiagnosticCheck.UnusedControlFlowResult)
+        disabled = ctx.get_disabled_diagnostics()
         all_checks = passes.DiagnosticCheckRegistry.get_all_checks()
         effective_checks = all_checks.difference(disabled)
 
@@ -445,43 +542,22 @@ class PassManager:
         # PostPass/Both setting to PrePipeline only to avoid double-executing
         # post-pass warnings; preserve None (explicit silence) and PostPipeline
         # so callers' diagnostic intent isn't reset.
-        outer_instruments = list(ctx.get_instruments()) if ctx else []
-        level = ctx.get_verification_level() if ctx else passes.get_default_verification_level()
-        # Preserve the caller's planner and legacy compatibility flag in the
-        # nested dump context. The planner must match the fixed pass list, and
-        # dumping IR must not reset caller-visible context state. The flag no
-        # longer enables automatic dbC, but remains stored and forwarded.
-        mplan = ctx.get_memory_planner() if ctx else passes.MemoryPlanner.PYPTO
-        dbc_flag = ctx.get_enable_pypto_l0c_double_buffer() if ctx else False
-        runtime = ctx.get_runtime() if ctx else passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER
-        buffer_ir = ctx.get_enable_buffer_ir() if ctx else True
-        software_pipeline = ctx.get_enable_software_pipeline() if ctx else False
-        sync = ctx.get_sync_strategy() if ctx else passes.AutoSyncStrategy.EVENT
-        outer_phase = ctx.get_diagnostic_phase() if ctx else passes.get_default_diagnostic_phase()
-        if outer_phase == passes.DiagnosticPhase.POST_PASS:
-            inner_phase = passes.DiagnosticPhase.PRE_PIPELINE
-        else:
-            inner_phase = outer_phase
-
-        with passes.PassContext(
-            [*outer_instruments, *extra_instruments],
-            level,
-            inner_phase,
-            disabled,
-            mplan,
-            dbc_flag,
-            runtime,
-            buffer_ir,
-            software_pipeline,
-            sync_strategy=sync,
-        ):
+        outer_phase = ctx.get_diagnostic_phase()
+        inner_phase = (
+            passes.DiagnosticPhase.PRE_PIPELINE
+            if outer_phase == passes.DiagnosticPhase.POST_PASS
+            else outer_phase
+        )
+        with self._pipeline_context(ctx, extra_instruments, diagnostic_phase=inner_phase):
             try:
                 return self._pipeline.run(input_ir)
             finally:
                 if stage_open and prof is not None:
                     prof._end_stage()
 
-    def _run_with_profiling(self, input_ir: core_ir.Program, prof: CompileProfiler) -> core_ir.Program:
+    def _run_with_profiling(
+        self, input_ir: core_ir.Program, prof: CompileProfiler, ctx: passes.PassContext
+    ) -> core_ir.Program:
         """Run the pipeline with per-pass timing recorded into *prof*."""
         pass_names = self.pass_names
         pass_index = 0
@@ -502,37 +578,7 @@ class PassManager:
         timing_instrument = passes.CallbackInstrument(
             before_pass=before_pass, after_pass=after_pass, name="PipelineProfiling"
         )
-        ctx = passes.PassContext.current()
-        outer_instruments = list(ctx.get_instruments()) if ctx else []
-        level = ctx.get_verification_level() if ctx else passes.get_default_verification_level()
-        # Preserve the planner, runtime ABI, and stored legacy compatibility
-        # flag just as the dump path does. Profiling must not change planning
-        # or reset context state; the flag no longer enables automatic dbC.
-        mplan = ctx.get_memory_planner() if ctx else passes.MemoryPlanner.PYPTO
-        dbc_flag = ctx.get_enable_pypto_l0c_double_buffer() if ctx else False
-        runtime = ctx.get_runtime() if ctx else passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER
-        buffer_ir = ctx.get_enable_buffer_ir() if ctx else True
-        software_pipeline = ctx.get_enable_software_pipeline() if ctx else False
-        sync = ctx.get_sync_strategy() if ctx else passes.AutoSyncStrategy.EVENT
-        dphase = ctx.get_diagnostic_phase() if ctx else passes.get_default_diagnostic_phase()
-        if ctx:
-            disabled = ctx.get_disabled_diagnostics()
-        else:
-            disabled = passes.DiagnosticCheckSet()
-            disabled.insert(passes.DiagnosticCheck.UnusedControlFlowResult)
-
-        with passes.PassContext(
-            [*outer_instruments, timing_instrument],
-            level,
-            dphase,
-            disabled,
-            mplan,
-            dbc_flag,
-            runtime,
-            buffer_ir,
-            software_pipeline,
-            sync_strategy=sync,
-        ):
+        with self._pipeline_context(ctx, (timing_instrument,)):
             try:
                 return self._pipeline.run(input_ir)
             finally:

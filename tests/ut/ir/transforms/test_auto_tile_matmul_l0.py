@@ -4435,6 +4435,57 @@ def test_non_page_store_keeps_k_only_fallback(planner, ascend_backend, window):
     ir.assert_structural_equal(After, Expected)
 
 
+@pytest.mark.parametrize("provenance", ["logical", "physical", "legacy"])
+def test_auto_tile_preserves_rank_five_nz_store_coordinates(provenance, ascend_backend):
+    shape = [6, 16, 16, 16, 16]
+    is_logical = provenance == "logical"
+    offsets = [0, 1, 2, 0, 0] if is_logical else [2, 0, 3, 0, 0]
+    window = [1, 1, 1, 16, 16]
+    nz_view = "pl.TensorView(layout=pl.NZ, nz_blocked=True)" if provenance == "physical" else "pl.NZ"
+    stamp = 'pl.func_attr({"nz_tensor_views_blocked": True})' if provenance == "legacy" else ""
+    program = pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        self,
+        lhs: pl.Tile[[16, 2048], pl.FP16, pl.Mem.Mat],
+        rhs: pl.Tile[[2048, 16], pl.FP16, pl.Mem.Mat],
+        out: pl.Out[pl.Tensor[{shape}, pl.BF16, {nz_view}]],
+    ) -> pl.Tensor[{shape}, pl.BF16, {nz_view}]:
+        {stamp}
+        value = pl.tile.matmul(lhs, rhs)
+        output = pl.tile.store(value, {offsets}, out, {window})
+        return output
+""")
+
+    def check_store(graph, expected_offsets):
+        stores = []
+        store_name = ir.get_op("tile.store").name
+
+        class StoreCollector(ir.IRVisitor):
+            def visit_call(self, op):
+                if op.op.name == store_name:
+                    stores.append(op)
+                super().visit_call(op)
+
+        StoreCollector().visit_program(graph)
+        assert len(stores) == 1
+        store = stores[0]
+        for arg, expected in [(store.args[1], expected_offsets), (store.args[3], window)]:
+            assert isinstance(arg, ir.MakeTuple)
+            assert len(arg.elements) == len(expected)
+            for item, coordinate in zip(arg.elements, expected):
+                assert isinstance(item, ir.ConstInt) and item.value == coordinate
+
+    # Run at the L0 boundary before deferred logical NZ blocking.
+    after_tile = passes.auto_tile_matmul_l0()(program)
+    check_store(after_tile, offsets)
+    blocked = passes.block_nz_tensor_views()(after_tile)
+    check_store(blocked, [18, 0, 0, 0, 0] if is_logical else offsets)
+    ir.assert_structural_equal(passes.block_nz_tensor_views()(blocked), blocked)
+
+
 class TestAutoTileMatmulAccPhase:
     """Each physical reduction sets its unit flag once, immediately before drain."""
 

@@ -12,13 +12,19 @@
 4. 对其他非 row-major tile 输入，在 call 前插入 `tile.move(arg, target_memory=<same>, blayout=row_major, slayout=none_box)`。
 5. 对原始结果类型不是 row-major 的 `AssignStmt`，先把修复后的 call 赋给一个 row-major 临时变量，再用 `tile.reshape`（列向量）或 `tile.move`（一般矩阵 tile）恢复原始结果 layout。
 
-本 Pass 是 **后端驱动** 的：被约束的 op 集合及其逐输入要求来自每个 op 的 `BackendOpRegistryEntry`（参见 `pto_ops_elementwise.cpp` 中的 `set_input_layout` / `set_output_layout`）。Pass 自身保持后端无关——新增一个被约束的 op 只需登记它的 layout spec，无需修改本 Pass。
+Elementwise 布局约束来自各算子的 `BackendOpRegistryEntry`（见 `pto_ops_elementwise.cpp` 中的 `set_input_layout` 和 `set_output_layout`）。`AscendLayoutSpec` 扩展还负责判定原生 Vec 到 Mat 的插入路径。
+
+在 A5 的显式 AIV 函数中，`tile.assemble` 写入标准 NZ Mat tile 时，如果 FP16 或 BF16 ND 源数据完全有效且对齐，且源和目标的物理列宽均为 16 个元素，则可直接使用原生插入。这两种布局在单个 NZ 面板内的字节顺序相同。对于更宽的 tile，`Default` 要求平坦源完全有效且形状静态，并在插入前添加 Vec 到 Vec 的 `tile.move` 将源数据打包为 NZ。对于部分有效的 BF16 源，`AutoLayout` 在证明窗口处于边界内时也可选择普通 NZ 打包。单面板允许有界且对齐的行范围；多面板窗口要求所有行有效。修复插入的 `tile.move` 保留源的物理形状和有效形状。
+
+显式指定的普通 NZ 和 RowPlusOne 源各自使用对应的面板步长。使用静态流水线标志时，需要在通知 MTE3 前完成所需的 Vec 重排。
+函数手动管理缓冲区令牌时，编译器只有在 EVENT 同步模式下才能添加打包。
+BUFID 将此函数的同步交给调用方，调用方可以提供自行同步的 NZ 源。
 
 **前置要求**：
 
 - 在 `FlattenTileNdTo2D` 之后运行（假定 tile op 已为 2-D）。
-- 函数必须是 `InCore`；Orchestration / Group 函数被跳过。
-- 必须通过 `BackendConfig::Set(...)` 配置后端，否则本 Pass 为 no-op。
+- 函数必须是设备 kernel。Vec 到 Mat 的修复只应用于显式 AIV 函数。
+- 优先使用 `PassContext` 绑定的后端，其次使用已配置的后端。两者都不可用时跳过修复。
 
 **何时使用**：作为 `Default` tile-PTO pipeline 的一部分，在改变 layout 的若干 Pass（`FlattenTileNdTo2D`、`InferTileMemorySpace`）之后、`ExpandMixedKernel` 之前运行。Pass manager 已经把它放在了正确的位置。
 

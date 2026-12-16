@@ -260,6 +260,47 @@ def test_nz_target_rejected():
 
 
 @pytest.mark.parametrize(
+    ("blocked", "plane", "reordered_plane"),
+    [(False, [4, 256], [2, 512]), (True, [2, 512], [4, 256])],
+)
+def test_nz_backing_alias_uses_source_coordinates(blocked, plane, reordered_plane):
+    source = _tensor_var(
+        [1, 2, 2, 16, 16],
+        dtype=DataType.BF16,
+        view=ir.TensorView([], ir.TensorLayout.NZ, nz_blocked=blocked),
+    )
+    alias = ir.op.tensor.view(source, plane, layout=ir.TensorLayout.ND).type
+    assert isinstance(alias, ir.TensorType)
+    assert _values_of(alias.shape) == plane
+    with pytest.raises(ValueError, match="NZ<->ND backing alias"):
+        ir.op.tensor.view(source, reordered_plane, layout=ir.TensorLayout.ND)
+
+
+def test_logical_nz_view_drops_leading_singleton_axes():
+    src = _tensor_var([1, 1, 64, 96], view=ir.TensorView([], ir.TensorLayout.NZ))
+    output = ir.op.tensor.view(src, [64, 96]).type
+    assert isinstance(output, ir.TensorType) and output.tensor_view is not None
+    assert _values_of(output.shape) == [64, 96]
+    assert output.tensor_view.layout == ir.TensorLayout.NZ
+    assert not output.tensor_view.nz_blocked
+
+
+@pytest.mark.parametrize(
+    ("shape", "projected", "layout_view"),
+    [
+        ([2, 64, 96], [128, 96], ir.TensorView([], ir.TensorLayout.NZ)),
+        ([1, 64, 96], [32, 192], ir.TensorView([], ir.TensorLayout.NZ)),
+        ([1, 64, 95], [64, 95], ir.TensorView([], ir.TensorLayout.NZ)),
+        ([1, 64, 96], [64, 96], ir.TensorView([], ir.TensorLayout.NZ, valid_shape=[1, 32, 96])),
+        ([1, 12, 4, 16, 8], [64, 96], ir.TensorView([], ir.TensorLayout.NZ, nz_blocked=True)),
+    ],
+)
+def test_logical_nz_view_rejects_unproved_matrix_projection(shape, projected, layout_view):
+    with pytest.raises(ValueError, match="does not support an NZ source"):
+        ir.op.tensor.view(_tensor_var(shape, view=layout_view), projected)
+
+
+@pytest.mark.parametrize(
     ("source_layout", "source_shape", "target_layout", "target_shape"),
     [
         pytest.param(ir.TensorLayout.MX_A_ZZ, [32, 4], ir.TensorLayout.ND, [1, 128], id="a-to-nd"),

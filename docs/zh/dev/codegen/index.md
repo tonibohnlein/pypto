@@ -8,6 +8,7 @@
 | 页面 | 内容 |
 | ---- | ---- |
 | [PTO Codegen](00-pto_codegen.md) | 从 PyPTO IR 生成 PTO-ISA 方言的 MLIR |
+| [AutoLayout 算子成本](auto-layout-operation-costs.md) | 合法布局路径、分析式估算，以及配置选择和发射代码的验证方法 |
 | [分块 Tile 尺寸校验](07-boxed-tile-extents.md) | 物理 tile 维度的分配网格校验与诊断 |
 | [编排代码生成](01-orchestration_codegen.md) | 生成向运行时提交任务的主机侧 C++ |
 | [PTO 内核包装器生成](02-kernel_wrapper.md) | 将 ptoas 生成的内核连接到运行时派发 |

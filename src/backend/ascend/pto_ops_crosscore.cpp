@@ -31,8 +31,10 @@
 #include "pypto/backend/ascend/ascend_capabilities.h"
 #include "pypto/backend/ascend/ascend_cross_core_plan.h"
 #include "pypto/backend/ascend/ascend_pto_ops.h"
+#include "pypto/backend/ascend/vec_to_mat_boundary.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/op_rules.h"
+#include "pypto/backend/common/vec_to_mat_handoff.h"
 #include "pypto/codegen/codegen_base.h"
 #include "pypto/codegen/pto/pto_codegen.h"
 #include "pypto/codegen/pto/pto_type_utils.h"
@@ -405,6 +407,42 @@ static std::string MakeTpushCodegenPTO(const char* target, const CallPtr& op,
 
   std::string tile_buf = codegen.GetExprAsCode(op->args_[0]);
   std::string tile_type = codegen.GetExprTypeAnnotation(op->args_[0]);
+  if (op->HasAttr(kVecToMatSourceSelectedAttr)) {
+    const auto source = GetTpushTileType(op->args_[0]);
+    const auto rows =
+        source && source->shape_.size() == 2 ? ir::As<ir::ConstInt>(source->shape_[0]) : nullptr;
+    INTERNAL_CHECK_SPAN(aiv_side && split == ir::kSplitUpDown && codegen.IsDualAivDispatchFunction() &&
+                            !op->HasKwarg("lane_stride") && op->args_.size() == 1 && rows &&
+                            rows->value_ > 0 && rows->value_ <= UINT16_MAX / 2,
+                        op->span_)
+        << "Internal error: selected split FIFO requires two full AIV lane windows";
+    ir::TileType joined({ir::MakeIndexConst(2 * rows->value_, op->span_), source->shape_[1]}, source->dtype_,
+                        std::nullopt, std::nullopt, ir::MemorySpace::Mat);
+    INTERNAL_CHECK_SPAN(AcceptsSplitFifoSource(codegen.GetBackend().RequireExtension<AscendLayoutSpec>(),
+                                               VecToMatTransfer::SplitFifo, *source, joined),
+                        op->span_)
+        << "Selected source cannot populate both halves of the Mat slot";
+    codegen.RequireFullHandoffSource(tile_buf, *source, op->span_);
+  }
+  if (op->HasAttr(kVecToMatFifoHandoffAttr)) {
+    // The no-split TPUSH instantiates a Mat slot using the physical producer
+    // shape. Re-check it after SplitVectorKernel, before emitting the push.
+    auto source = GetTpushTileType(op->args_[0]);
+    INTERNAL_CHECK_SPAN(aiv_side && split == ir::kSplitNone && op->args_.size() == 1 &&
+                            !codegen.IsDualAivDispatchFunction() && source,
+                        op->span_)
+        << "Internal error: selected Vec->Mat handoff must reach an unsplit A5 FIFO";
+    const ir::TileType slot(source->shape_, source->dtype_, std::nullopt, std::nullopt, ir::MemorySpace::Mat);
+    const auto handoff = ClassifyVecToMatFifoHandoff(codegen.GetBackend(), *source, slot);
+    INTERNAL_CHECK_SPAN(handoff == VecToMatHandoff::DirectND || handoff == VecToMatHandoff::DirectNZ,
+                        op->span_)
+        << "Internal error: selected Vec->Mat handoff does not match the physical FIFO slot";
+    if (handoff == VecToMatHandoff::DirectND) {
+      codegen.RequireDirectNDFifoSource(op);
+    } else {
+      codegen.RequireFullHandoffSource(tile_buf, *source, op->span_);
+    }
+  }
   // FixPipe divides the extent it reads. Keeping the compact Acc's valid rows
   // both preserves MAD's pitch and places each half at the start of its lane's slot.
   const bool split_valid_rows =
@@ -927,7 +965,7 @@ void RegisterCrossCoreOps(Backend& backend, AscendPtoTarget pto_target,
 
   auto emit_flag = [](const ir::CallPtr& op, codegen::CodegenBase& base, const char* instruction) {
     auto& codegen = AsPto(base);
-    codegen.RecordExplicitPipeFlag();
+    codegen.RecordExplicitPipeFlag(/*is_static=*/op->args_.empty());
     const int src = op->GetKwarg<int>("src_pipe");
     const int dst = op->GetKwarg<int>("dst_pipe");
     const std::string src_name = "PIPE_" + ir::PipeTypeToString(static_cast<ir::PipeType>(src));

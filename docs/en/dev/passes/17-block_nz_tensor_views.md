@@ -83,7 +83,14 @@ so the logical window is still intact when this pass runs.
 
 ## Behavior
 
-**Phase 1 — block every NZ `TensorType` shape.**
+The pass marks each blocked `TensorView` with `nz_blocked=True`. This
+metadata is preserved in textual and binary IR. A function can then contain
+blocked tensors alongside newly promoted logical NZ tensors, and a second pass
+only rewrites the logical ones and their coordinates. Legacy IR with the
+`nz_tensor_views_blocked` function attribute is migrated to per-view markers
+without rewriting any coordinates.
+
+**Phase 1 — block each logical NZ `TensorType` shape.**
 
 ```text
 # before
@@ -372,69 +379,34 @@ never be silently mis-addressed.
 | `tensor.reshape` flattening the whole tensor to `[N]` | kept as written — see [Flattening an NZ tensor](#flattening-an-nz-tensor) |
 | `tensor.reshape` to any other shape | rejected — it reinterprets coordinates the blocked form does not carry |
 | `tile.store` to an NZ destination | supported under [Accumulator stores](#accumulator-stores) or [NZ DMA stores](#nz-dma-stores) |
-| consumer other than a supported load, store, slice, or whole-tensor flatten | rejected — unsupported NZ coordinates must not pass through unchanged |
+| consumer outside the supported load, store, slice, flatten and view forms | rejected at blocking |
 | explicit tensor stride or partial tensor `valid_shape` | rejected |
 | `tile.load` dynamic `valid_shape[-2]` provably a multiple of 16 (a ragged last tile) | blocked — the row-fractal count becomes `FloorDiv(rows, 16)` |
 | `tile.load` dynamic `valid_shape[-2]` that may end inside a fractal | rejected — a partial fractal has no blocked form |
 | distributed tensor | rejected — `remote_load` has no NZ blocking |
-| `tensor.view` / `tensor.reinterpret_view` of NZ | rejected at op construction |
-| GM row gap above 65535 blocks, on a multi-column-block load | rejected — **temporary**, see [GM row gap](#gm-row-gap-a-temporary-guard) |
+| `tensor.view` of a complete aligned logical NZ matrix that drops only leading singleton axes | folded after both logical types block to the same physical descriptor. Partial validity and explicit stride or C0 are excluded. |
+| `tensor.view` of the NZ backing as an explicit 2-D ND plane | keeps the verified backing alias |
+| other `tensor.view` or `tensor.reinterpret_view` of NZ | rejected at op construction |
+| GM row gap above 65535 blocks on a multi-column-block Mat load | Ascend910 splits the transfer into single bursts. Ascend950 uses a byte stride between burst starts. |
 
-### GM row gap: a temporary guard
+Removing singleton axes from an authored logical NZ tensor keeps its packed
+bytes, including the existing byte carriers of FP4×2. AutoLayout still
+requires an independent layout conversion and input-packing proof before
+selecting NZ for an ND argument.
 
-**This row is not a design limit.** It guards an upstream defect
-([hw-native-sys/pto-isa#317]) and is deleted when that lands — along with
-`CheckNzGmGapFitsBurstStride` in the pass and its three unit tests.
+### GM row gap on NZ loads
 
-`TLoadGm2L1Nz2nz` computes the GM gap between consecutive column blocks as a
-`uint32_t` and hands it to `TLoadInstrGm2L1`'s `uint16_t gmGap` with no range
-test. Above 65535 32-byte blocks it wraps, and the load reads the wrong
-fractals — silently: PTOAS assembles the view, the CCE compiler accepts the
-kernel, and the matmul returns wrong numbers with no error at run time. This
-pass is the last layer that still knows which `pl.NZ` annotation is
-responsible, so the diagnostic belongs here.
+For a dense blocked matrix with `R` rows, a load of `TR` rows leaves a gap of
+`R - TR` blocks of 32 bytes between successive column blocks. The partition
+uses the load's `valid_shape` when present. A narrower valid row extent
+increases the gap. A load of a single column block never steps over the gap.
 
-For a blocked view the gap reduces to the row extent the load leaves behind:
-
-```text
-gmGap = (gStride1 - gShape2*gShape3*gShape4) * sizeof(T) / 32
-      = (R/16 - TR/16) * 16 * c0 * sizeof(T) / 32
-      = R - TR                                       (32-byte blocks)
-```
-
-because `c0 * sizeof(T) == 32` holds for every NZ view by construction — so the
-bound is dtype-independent, and a **wider** row tile is what lowers the gap, not
-a narrower one:
-
-| `R` | row tile | gap | Result |
-| --- | -------- | --- | ------ |
-| 65536 | 16 | 65520 | accepted |
-| 65552 | 16 | **65536** | rejected |
-| 65552 | 32 | 65520 | accepted — same tensor, wider tile |
-
-The other workaround is to annotate a layer-stacked weight rank-3 with the
-stacked axis as the batch (`[LAYERS, K, N]`); its extent then rides `gStride0`
-and a real `for` loop rather than the burst gap.
-
-The window measured is the one codegen turns into the `pto.partition_view` —
-`valid_shape` when the load carries one, else `shapes`
-(`src/backend/ascend/pto_ops_memory.cpp`). That view *is* pto-isa's `gShape`, so
-a narrowed `valid_shape` loads **fewer** row fractals and leaves a **larger**
-gap than `shapes` alone would suggest. A `[65552, 64]` INT8 weight read with
-`shapes=[32, 64]` and `valid_shape=[16, 64]` emits
-`partition_tensor_view<1x2x1x16x32>` and so a gap of 65536, not the 65520
-`shapes` implies. When the loaded row extent is dynamic (a ragged last tile),
-the check takes the worst case, nothing loaded, so a load that passes fits
-for every run-time width.
-
-**A single-column-block load is exempt.** `TLoadGm2L1Nz2nz` passes the load's
-column-block extent as `nBurst`, and the DMA applies `gmGap` only when stepping
-from one burst to the next, so at one burst the truncated field is never read.
-Confirmed on device in pto-isa's own `tload_gm2mat` ST suite: an NZ `int16` load
-with `gShape1 = 1` and a 65536-block gap returns bit-exact data, while the same
-load at `gShape1 = 2` corrupts 1837/4096 elements.
-
-[hw-native-sys/pto-isa#317]: https://github.com/hw-native-sys/pto-isa/issues/317
+On Ascend910, the pinned A2/A3 NZ-to-Mat implementation uses a single DMA
+instruction when the gap fits the stride field. For larger gaps it issues a
+separate burst for each column block and advances the source address using
+64-bit arithmetic. Ascend950 instead encodes up to 40 bits of start-to-start byte stride
+and falls back to separate loads for larger strides. With no configured backend, the pass
+retains the conservative 65535-block check. [PTO-ISA implementation](https://github.com/hw-native-sys/pto-isa/blob/b226bae3f4908b808f460882563df14c4d11b01f/include/pto/npu/a2a3/TLoad.hpp)
 
 ### Leading axes fold into the one batch slot
 

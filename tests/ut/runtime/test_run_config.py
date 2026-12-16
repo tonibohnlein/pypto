@@ -18,6 +18,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from pypto.backend import BackendType
+from pypto.ir import InputLayoutPolicy, OptimizationStrategy
 from pypto.pypto_core.passes import AutoSyncStrategy, MemoryPlanner
 from pypto.runtime import _ring_config
 from pypto.runtime.runner import (
@@ -50,6 +51,17 @@ _INVALID_DUMP_LEVELS = [
     ("2", ValueError),
     (1.5, TypeError),
 ]
+
+
+def test_run_config_forwards_input_layout_policy():
+    policy = InputLayoutPolicy(("w",), ("w",), expected_uses=4)
+    config = RunConfig(strategy=OptimizationStrategy.AutoLayout, input_layout_policy=policy)
+    options = config.compile_options()
+    assert options.input_layout_policy is policy
+    assert options.as_compile_kwargs()["input_layout_policy"] is policy
+    assert config.compile_kwargs() == options.as_compile_kwargs()
+    assert "input_layout_policy" not in RunConfig().compile_kwargs()
+    assert "input_layout_policy" not in CompileOptions().as_compile_kwargs()
 
 
 class TestRunConfigPlatformResolution:

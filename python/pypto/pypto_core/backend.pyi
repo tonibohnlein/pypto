@@ -9,10 +9,10 @@
 
 """Type stubs for backend module."""
 
-from typing import ClassVar, overload
+from typing import ClassVar, Final, overload
 
 from pypto import ir
-from pypto.pypto_core.passes import MemoryPlanner, PassPipeline
+from pypto.pypto_core.passes import MemoryPlanner, Pass, PassPipeline
 from pypto.pypto_core.sync import IsaMacroResources, ResourceCatalog
 
 class BackendType:
@@ -30,6 +30,8 @@ class BackendType:
     def value(self) -> int:
         """The underlying integer value of the enum member."""
         ...
+
+_PTO_TARGET_ARCHES: Final[tuple[tuple[BackendType, str], ...]]
 
 class Mem:
     """Memory component."""
@@ -100,6 +102,9 @@ class SoC:
     def total_core_count(self) -> int: ...
 
 class BackendLoweringOptions:
+    auto_layout: Pass | None
+    reselect_internal_layouts: bool
+    defer_nz_blocking: bool
     memory_planner: MemoryPlanner
     enable_buffer_ir: bool
     analyze_auto_scopes_for_deps: bool

@@ -13,6 +13,7 @@
 
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/lowering_options.h"
+#include "pypto/core/logging.h"
 #include "pypto/ir/transforms/ir_property.h"
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/passes.h"
@@ -21,6 +22,8 @@ namespace pypto::backend {
 
 void PopulateAscendLoweringPasses(const Backend&, ir::PassPipeline& pipeline,
                                   const BackendLoweringOptions& options) {
+  CHECK(options.auto_layout || (!options.reselect_internal_layouts && !options.defer_nz_blocking))
+      << "Deferred or intermediate layout selection requires a native AutoLayout pass";
   pipeline.AddPass(ir::pass::LowerCompositeOps());
   pipeline.AddPass(ir::pass::FlattenTileNdTo2D());
   // Rewrite `pl.NZ` tensors into pto-isa's blocked rank-5 form and
@@ -30,7 +33,10 @@ void PopulateAscendLoweringPasses(const Backend&, ir::PassPipeline& pipeline,
   // annotation and argument ranks cannot both be printed. Flatten skips
   // its ND2NZ window collapse for NZ sources so the logical window is
   // still intact here.
-  pipeline.AddPass(ir::pass::BlockNzTensorViews());
+  if (!options.defer_nz_blocking) {
+    pipeline.AddPass(options.reselect_internal_layouts ? ir::pass::PrepareIntermediateTensorLayouts()
+                                                       : ir::pass::BlockNzTensorViews());
+  }
   // PTOAS v0.74 packs logical MX views. Keep alignment/offset proofs
   // in IR, but leave tensor shapes and windows in logical rank-2 form.
   pipeline.AddPass(ir::pass::LegalizeMxScaleTensorViews());
@@ -41,6 +47,10 @@ void PopulateAscendLoweringPasses(const Backend&, ir::PassPipeline& pipeline,
   pipeline.AddPass(ir::pass::AutoTileMatmulL0());
   pipeline.AddPass(ir::pass::CanonicalizeTileSlice());
   pipeline.AddPass(ir::pass::InferTileMemorySpace());
+  if (options.auto_layout) {
+    pipeline.AddPass(*options.auto_layout);
+    pipeline.AddPass(ir::pass::BlockNzTensorViews());
+  }
   pipeline.AddPass(ir::pass::InsertMxScaleAddr());
   pipeline.AddPass(ir::pass::ResolveBackendOpLayouts());
   // Preserve explicit AIV regions and localize boundary valid extents.

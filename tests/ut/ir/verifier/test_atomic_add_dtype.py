@@ -152,14 +152,15 @@ def test_plain_bf16_write_accepted_on_ascend950(build, none_atomic):
     assert _verify(build(pl.BF16, none_atomic), BackendType.Ascend950) == []
 
 
-def test_pipeline_input_verification_rejects_bf16_atomic_put():
+@pytest.mark.parametrize("strategy", list(OptimizationStrategy))
+def test_pipeline_input_verification_rejects_bf16_atomic_put(strategy):
     """End-to-end: the property is structural, so PassPipeline verifies it at
     ``pipeline_input`` — before any lowering, with the user's own span."""
     backend.reset_for_testing()
     backend.set_backend_type(BackendType.Ascend950)
     prog = _put_program(pl.BF16, pld.AtomicType.Add)
     with pytest.raises(pypto.Error, match="AtomicAddDtypeValid"):
-        PassManager.get_strategy(OptimizationStrategy.Default).run_passes(prog)
+        PassManager.get_strategy(strategy).run_passes(prog)
 
 
 @pytest.mark.parametrize(

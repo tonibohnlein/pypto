@@ -57,6 +57,12 @@ def _function_tokens(canonical_ir: str) -> list[set[str]]:
         if not header.rstrip().endswith("{"):
             continue
         tokens = set(re.findall(r"(?m)^[ \t]*pto\.((?:get|rls)_buf(?:_dyn)?)(?=\[|\s)", body))
+        if tokens and re.search(r"(?<=[{,])\s*pypto\.manual_bufid_vec_to_mat_repack\s*(?=[},])", header):
+            raise ValueError(
+                "A5 Vec-to-Mat handoff with manual buffer tokens and a synthesized repack requires "
+                "sync_strategy=passes.AutoSyncStrategy.EVENT and ptoas_buffer_id_sync=False on both peers, "
+                "or an authored Vec NZ repack ordered before the transfer"
+            )
         # The VF release adapter needs PTOAS to order outstanding stores before TFREE.
         # A manual caller owns its IDs even if another function still runs the allocator.
         if tokens and re.search(r"(?m)^[ \t]*func\.call @__pypto_c2v_release_\d+\(", body):

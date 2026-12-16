@@ -280,3 +280,60 @@ Tile *parameters* are handled by function type, at the start of Phase 1:
 | `AIC` / `AIV` | Accepted, and **seeds** the analysis | These are sub-workers entered from a mixed kernel, so a tile parameter is the ordinary cross-core handoff |
 
 A parameter's space is part of the signature — the caller decides where the tile lives — so this pass never infers it. An `AIC`/`AIV` tile parameter that omits its space is a user error, reported with the annotation to add.
+
+## Optional layout selection in a native pipeline
+
+A native lowering pipeline can supply `pass::AutoLayout()` through
+`BackendLoweringOptions::auto_layout`. It runs after `InferTileMemorySpace`.
+The following `BlockNzTensorViews` pass converts newly selected logical NZ
+tensors to physical coordinates before MX scale addressing and backend layout
+resolution. Named loader offers defer the early blocking pass. The intermediate
+selection option keeps logical coordinates when private NZ storage is eligible
+for reselection.
+
+Extraction checks the load window against the bound backend's NZ encoding
+before pricing it. `ResolveLoadAddressing` establishes the transfer and
+`EstimateLoadPrice` prices that transfer. Every invocation pays its instruction
+issue cost, including L2 rereads. The solver shares an immutable conversion
+when its readers can use one copy. It charges a private adapter at the operator
+that executes it and accounts for the adapter's storage at that use.
+
+The native `auto_layout_solver` probe reads a MessagePack program captured after
+memory-space inference. Use `--backend a2a3` or `--backend a5` to match the
+capture, and `--dump-parity` to inspect candidate configurations, prices and
+solver results. Both the Python-enabled and bindings-free builds provide the
+`pypto_auto_layout_solver_test` and `pypto_auto_layout_pass_test` CTest targets.
+
+The Python `InputLayoutPolicy` grants permission per read-only input.
+`CompiledProgram.prepare_inputs({"w": weight})` prepares a CHIP weight for reuse.
+`DistributedCompiledProgram.prepare_input(slot, weight)` snapshots a HOST weight.
+For HOST, a full rank-two matrix requires one device. Rank-three and rank-four
+weight banks use the leading axis for logical ranks. Every trailing matrix is
+packed independently. A shared snapshot must be prepared before creating the
+worker and passed in `inherited_host_tensors`. Use
+`worker.alloc_input_tensor(compiled, slot, weight)` for a resident upload.
+
+Selected HOST layouts are recorded in schema 5 and validated against the
+generated HOST entry on reload. Device IDs can be remapped at the compiled rank
+count. A different rank count produces a separate JIT specialization. Use the
+program dispatch API for a raw CHIP export that would require input packing, and
+a prepared worker for HOST artifacts with selectable inputs. Named CHIP exports
+from distributed artifacts use their compiled physical signature.
+
+### A5 Vec-to-Mat selection
+
+AutoLayout selects a physical operand for each eligible insertion or FIFO
+transfer. A shared repack creates one pitched allocation that can serve
+compatible readers. A private repack uses a separate allocation at the
+transfer that needs it. Each reader still pays for its own transfer. For
+explicit split FIFOs, the compiler verifies the pair of AIV lanes, Mat slot
+geometry, and initialized source data before selecting an ordinary repack.
+For example, a write that fills only 64 columns of a 128-column slot cannot
+authorize a repack of the entire tile. A full write may still feed an
+ordinary repack when the writer has no direct register recipe.
+
+Direct register writes materialize the selected plain NZ or RowPlusOne pitch
+in the producer. Shared readers must agree on a pitch, and the allocation
+must fit the live Vec footprint. Code generation checks the actual source,
+slot, valid window, and synchronization before emitting a transfer. A
+synthesized repack cannot bypass authored static pipeline flags.

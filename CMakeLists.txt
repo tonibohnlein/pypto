@@ -90,9 +90,13 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     add_compile_options(-fdebug-prefix-map=${CMAKE_SOURCE_DIR}=.)
 endif()
 
-# Find Python and nanobind
-find_package(Python COMPONENTS Interpreter Development REQUIRED)
-find_package(nanobind CONFIG REQUIRED)
+option(PYPTO_BUILD_PYTHON_BINDINGS "Build the PyPTO Python extension" ON)
+if(PYPTO_BUILD_PYTHON_BINDINGS)
+    find_package(Python COMPONENTS Interpreter Development REQUIRED)
+    find_package(nanobind CONFIG REQUIRED)
+elseif(SKBUILD_MODE)
+    message(FATAL_ERROR "Building a PyPTO wheel requires PYPTO_BUILD_PYTHON_BINDINGS=ON")
+endif()
 
 # Include directories
 include_directories(${CMAKE_SOURCE_DIR}/include)
@@ -305,6 +309,14 @@ set(PYPTO_SOURCES
     src/ir/transforms/flatten_tile_nd_to_2d/rewrite_utils.cpp
     src/ir/transforms/flatten_tile_nd_to_2d/transpose.cpp
     src/ir/transforms/flatten_tile_nd_to_2d/verification.cpp
+    src/ir/transforms/auto_layout/auto_layout_pass.cpp
+    src/ir/transforms/auto_layout/extractor.cpp
+    src/ir/transforms/auto_layout/model.cpp
+    src/ir/transforms/auto_layout/nz_register_producer.cpp
+    src/ir/transforms/auto_layout/solver.cpp
+    src/ir/transforms/auto_layout/vec_pipe_storage.cpp
+    src/ir/transforms/auto_layout/vec_to_mat_cost.cpp
+    src/ir/transforms/auto_layout/writer.cpp
     src/ir/transforms/legalize_tile_cast_pass.cpp
     src/ir/transforms/pass_context.cpp
     src/ir/transforms/passes.cpp
@@ -460,6 +472,7 @@ set(PYPTO_SOURCES
     src/backend/ascend/ascend_fixpipe_spec.cpp
     src/backend/ascend/ascend_flat_gather_spec.cpp
     src/backend/ascend/ascend_l0_spec.cpp
+    src/backend/ascend/ascend_layout_spec.cpp
     src/backend/ascend/ascend_local_software_pipeline_spec.cpp
     src/backend/ascend/ascend_mx_spec.cpp
     src/backend/ascend/ascend_reg_spec.cpp
@@ -497,10 +510,19 @@ set(PYPTO_SOURCES
     src/sync/resource_catalog.cpp
 )
 
-# Include Python bindings
-add_subdirectory(python/bindings)
+if(PYPTO_BUILD_PYTHON_BINDINGS)
+    add_subdirectory(python/bindings)
+    add_library(pypto_native ALIAS pypto_native_objects)
+else()
+    # Export the same core symbols for standalone native builds.
+    add_library(pypto_native SHARED ${PYPTO_SOURCES})
+    target_include_directories(pypto_native PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/runtime/src/common)
+    target_link_libraries(pypto_native PUBLIC libbacktrace msgpackc-cxx)
+    add_library(pypto_native_objects ALIAS pypto_native)
+endif()
 
-# Native unit tests run without the Python extension or a device runtime.
+# Native unit tests are available in standalone CMake builds.
 include(CTest)
 if(BUILD_TESTING AND NOT SKBUILD_MODE)
     add_subdirectory(tests/ut/cpp)

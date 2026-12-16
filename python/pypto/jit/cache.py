@@ -23,7 +23,7 @@ from pypto.runtime.jit_cache import TensorCacheInfo, compile_option_identity
 from pypto.runtime.jit_cache import freeze_config_value as _freeze
 
 if TYPE_CHECKING:
-    from pypto.ir.pass_manager import OptimizationStrategy
+    from pypto.ir.pass_manager import InputLayoutPolicy, OptimizationStrategy
     from pypto.pypto_core.ir import TensorLayout
 
 # Stable PyPTO version stamp included in every cache key so that upgrading
@@ -106,6 +106,9 @@ def make_cache_key(  # noqa: PLR0913 — args are the key's components, one per 
     enable_software_pipeline: bool = False,
     allow_reg_spill: bool = False,
     sync_strategy: AutoSyncStrategy = AutoSyncStrategy.EVENT,
+    *,
+    input_layout_policy: "InputLayoutPolicy | None" = None,
+    layout_host_world_size: int | None = None,
 ) -> CacheKey:
     """Build a cache key for a JIT call site.
 
@@ -207,6 +210,8 @@ def make_cache_key(  # noqa: PLR0913 — args are the key's components, one per 
         runtime=runtime,
         platform=platform,
         sync_strategy=sync_strategy,
+        input_layout_policy=input_layout_policy,
+        layout_host_world_size=layout_host_world_size,
         enable_buffer_ir=enable_buffer_ir,
         enable_software_pipeline=enable_software_pipeline,
         allow_reg_spill=allow_reg_spill,

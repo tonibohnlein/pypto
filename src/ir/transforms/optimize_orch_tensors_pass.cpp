@@ -905,7 +905,15 @@ class AssembleParentStridesOptimizer {
         auto parent_tensor_type = As<TensorType>(parent_var->GetType());
         if (!parent_tensor_type) return;
 
-        result_[src_it->second.func_name][src_it->second.return_index] = parent_tensor_type->shape_;
+        auto& shapes = result_[src_it->second.func_name];
+        auto [entry, inserted] = shapes.try_emplace(src_it->second.return_index, parent_tensor_type->shape_);
+        // An NZ destination cannot supply a row-major stride for the shared
+        // Out parameter. Keep that decision when later users have ND parents.
+        if (tensor_view_semantics::GetTensorLayout(*parent_tensor_type) == TensorLayout::NZ) {
+          entry->second.clear();
+        } else if (!inserted && !entry->second.empty()) {
+          entry->second = parent_tensor_type->shape_;
+        }
       }
     }
 
@@ -1018,9 +1026,9 @@ class AssembleParentStridesOptimizer {
         // keep whatever layout the parameter already declared. Hard-coding ND
         // silently retyped an NZ or MX parameter and left the call site's
         // argument disagreeing with it.
-        const TensorLayout param_layout =
-            tensor_type->tensor_view_ ? tensor_type->tensor_view_->layout : TensorLayout::ND;
-        TensorView view(std::move(strides), param_layout);
+        auto view = tensor_type->tensor_view_.value_or(TensorView{});
+        if (view.layout == TensorLayout::NZ) continue;
+        view.stride = std::move(strides);
         auto new_type = std::make_shared<TensorType>(tensor_type->shape_, tensor_type->dtype_,
                                                      tensor_type->memref_, std::move(view));
         auto new_param = std::make_shared<Var>(func->params_[opm.param_index]->name_hint_, new_type,
@@ -2918,7 +2926,8 @@ class SliceInputStridesOptimizer {
 namespace pass {
 
 Pass OptimizeOrchTensors() {
-  auto pass_func = [](const ProgramPtr& program) -> ProgramPtr {
+  auto pass_func = [](const ProgramPtr& input) -> ProgramPtr {
+    auto program = tensor_view_semantics::RestoreLegacyBlockedNzViews(input);
     // Collect InCore function names
     std::unordered_set<std::string> incore_names;
     for (const auto& [gvar, func] : program->functions_) {

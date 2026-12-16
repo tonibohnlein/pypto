@@ -31,6 +31,9 @@ Keep the English and Chinese documentation synchronized.
 | ---- | -------------- |
 | [Pass, PassContext, PassPipeline, and PassManager](00-pass_manager.md) | Organizing and executing passes with property tracking, instrumentation, and strategy-based pipelines |
 
+See [AutoLayout strategies](00-pass_manager.md#autolayout-strategies) for the optional layout selection and input policy.
+See [AutoLayout operation costs](../codegen/auto-layout-operation-costs.md) for the cost model and probe.
+
 ## Default pipeline
 
 | Order | Pass | What it does |

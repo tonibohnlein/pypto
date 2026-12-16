@@ -910,7 +910,7 @@ bool HasRectangularSliceStrides(const TensorTypePtr& parent, size_t window_rank,
     return false;
   }
   const auto& view = *parent->tensor_view_;
-  return (view.layout == TensorLayout::ND || view.layout == TensorLayout::DN) &&
+  return (view.layout == TensorLayout::ND || view.layout == TensorLayout::DN || view.nz_blocked) &&
          view.stride.size() == window_rank;
 }
 
@@ -2454,12 +2454,15 @@ struct TensorCallOperand {
 };
 
 void CollectTensorCallOperands(const TypePtr& formal, const TypePtr& actual, const std::string& name,
-                               bool blocked_dispatch, std::vector<TensorCallOperand>& operands) {
+                               bool worker_dispatch, bool legacy_blocked,
+                               std::vector<TensorCallOperand>& operands) {
   if (auto tensor = AsTensorTypeLike(formal)) {
     auto arg = AsTensorTypeLike(actual);
     if (!arg) return;
     auto& pair = operands.emplace_back(TensorCallOperand{tensor->shape_, arg->shape_, name});
     const auto& view = tensor->tensor_view_;
+    const bool blocked_dispatch =
+        worker_dispatch && (legacy_blocked || tensor_view_semantics::IsNzBlocked(*tensor));
     if (blocked_dispatch && view && view->layout == TensorLayout::NZ &&
         (!arg->tensor_view_ || arg->tensor_view_->layout == TensorLayout::ND) && pair.actual.size() >= 2 &&
         tensor_view_semantics::IsBlockedNzShape(pair.formal, tensor->dtype_, view->c0)) {
@@ -2485,7 +2488,7 @@ void CollectTensorCallOperands(const TypePtr& formal, const TypePtr& actual, con
     if (auto arg = As<TupleType>(actual)) {
       for (size_t i = 0; i < std::min(tuple->types_.size(), arg->types_.size()); ++i) {
         CollectTensorCallOperands(tuple->types_[i], arg->types_[i], name + "[" + std::to_string(i) + "]",
-                                  blocked_dispatch, operands);
+                                  worker_dispatch, legacy_blocked, operands);
       }
     }
   }
@@ -2515,12 +2518,13 @@ std::optional<CallTensorShapeError> FindCallTensorShapeError(const std::vector<V
   const bool bind_symbols = caller_extents && callee.func_type_ != FunctionType::Inline;
   CHECK(params.size() == args.size())
       << "callee_params size (" << params.size() << ") must match args size (" << args.size() << ")";
-  const bool blocked_dispatch = worker_dispatch && callee.HasAttr(tensor_view_semantics::kNzBlockedAttr);
+  const bool legacy_blocked =
+      worker_dispatch && callee.GetAttr<bool>(tensor_view_semantics::kNzBlockedAttr, false);
   std::vector<TensorCallOperand> operands;
   for (size_t i = 0; i < args.size(); ++i) {
     if (params[i] && args[i]) {
       CollectTensorCallOperands(params[i]->GetType(), args[i]->GetType(), params[i]->name_hint_,
-                                blocked_dispatch, operands);
+                                worker_dispatch, legacy_blocked, operands);
     }
   }
   TypeVarMap bindings;

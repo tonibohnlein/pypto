@@ -1787,6 +1787,18 @@ class TestPtoLevel3Scratch:
         assert tmp.dtype == ir.DataType.FP32
         assert tmp.memref is not None
 
+    def test_bound_target_controls_scratch_without_process_config(self):
+        _backend.reset_for_testing()
+        target = _backend.get_backend_instance(BackendType.Ascend910)
+        with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, _backend=target):
+            after = passes.init_mem_ref()(self._ci_program())
+        assert not _backend.is_backend_configured()
+        ci = self._calls(after, ir.get_op("tile.ci").name)
+        assert len(ci) == 1 and len(ci[0].args) == 3
+        scratch = cast(ir.TileType, ci[0].args[2].type)
+        assert scratch.shape == [1, 192]
+        assert scratch.memref is not None
+
     def test_a5_and_ptoas_planner_keep_ci_implicit(self):
         a5 = self._run(self._ci_program(), BackendType.Ascend950)
         ptoas = self._run(self._ci_program(), BackendType.Ascend910, planner=passes.MemoryPlanner.PTOAS)

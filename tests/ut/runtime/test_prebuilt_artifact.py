@@ -26,13 +26,15 @@ from unittest.mock import Mock, patch
 
 import pypto.language as pl
 import pytest
-from pypto import CacheConfig, cache_stats, ir, passes
+from pypto import CacheConfig, DataType, cache_stats, ir, passes
 from pypto._artifact_contract import ArtifactExecutionMode, ExecutionCapabilities
 from pypto._identity import ToolchainIdentity, digest_record
 from pypto.backend import BackendType
+from pypto.ir._distributed_input_layout import _artifact_marker, _layout_records, _make_layout
 from pypto.ir.compiled_artifact import CompiledArtifact
 from pypto.ir.compiled_program import _COMPILED_META_SCHEMA, CompiledProgram
 from pypto.ir.distributed_compiled_program import _META_SCHEMA, DistributedCompiledProgram, DistributedConfig
+from pypto.ir.param_info import _param_info_to_dict, _ParamInfo
 from pypto.jit import _artifact_manifest
 from pypto.jit._artifact_manifest import ArtifactKey, ArtifactSpec, ArtifactState, BuildKind
 from pypto.jit._persistent import JITArtifactStore
@@ -105,6 +107,7 @@ def _generated(
     platform: str = "a2a3sim",
     *,
     distributed_config: DistributedConfig | None = None,
+    selectable: bool = False,
 ) -> None:
     meta: dict[str, Any] = dict(
         schema=_COMPILED_META_SCHEMA,
@@ -122,17 +125,23 @@ def _generated(
     else:
         for name in ("left", "right"):
             _chip(root / "next_levels" / name)
-        meta.update(
-            schema=_META_SCHEMA,
-            distributed_config=asdict(
-                distributed_config
-                or DistributedConfig(device_ids=[0, 1], runtime="test_runtime", aicpu_thread_num=2)
-            ),
+        dc = distributed_config or DistributedConfig(
+            device_ids=[0, 1], runtime="test_runtime", aicpu_thread_num=2
         )
+        meta.update(schema=3, distributed_config=asdict(dc))
+        entry = "def entry(): pass\nentry._pypto_distributed_entry = True"
+        if selectable:
+            world = len(dc.device_ids)
+            weight = _ParamInfo("w", ir.ParamDirection.In, (world, 32, 96), DataType.BF16, "ND")
+            layouts = {0: _make_layout(0, "w", weight, "NZ")}
+            meta.update(
+                schema=_META_SCHEMA,
+                params=[_param_info_to_dict(weight)],
+                input_layouts=_layout_records(layouts),
+            )
+            entry = _artifact_marker([weight], layouts, world).decode() + entry
         _write(root / "distributed_meta.json", json.dumps(meta))
-        _write(
-            root / "orchestration/host_orch.py", "def entry(): pass\nentry._pypto_distributed_entry = True"
-        )
+        _write(root / "orchestration/host_orch.py", entry)
 
 
 def _spec(kind=BuildKind.SINGLE_CHIP):
@@ -1727,7 +1736,12 @@ def distributed_jit_case(tmp_path, fake_runtime, monkeypatch):
         runtime = passes.runtime_kind_to_name(context.get_runtime())
         dc = replace(distributed_config or DistributedConfig(), runtime=runtime)
         root = Path(output_dir)
-        _generated(root, BuildKind.DISTRIBUTED, distributed_config=dc)
+        _generated(
+            root,
+            BuildKind.DISTRIBUTED,
+            distributed_config=dc,
+            selectable=bool(kwargs.get("input_layout_policy")),
+        )
         return DistributedCompiledProgram.from_dir(root)
 
     build = Mock(side_effect=compile_)
@@ -1804,6 +1818,48 @@ def test_distributed_runtime_config_reuses_persistent_artifacts(
         assert restored._distributed_config == expected
     build.assert_not_called()
     binary_build.assert_not_called()
+
+
+@pytest.mark.parametrize("stage", (ArtifactState.GENERATED, ArtifactState.BINARY_READY))
+def test_host_policy_keys_persistent_artifacts_by_rank_count(
+    tmp_path, distributed_jit_case, fake_runtime, stage
+):
+    make_kernel, build = distributed_jit_case
+    kernel = make_kernel()
+    config = RunConfig(
+        execution_mode=ExecutionMode.SIM,
+        cache_config=CacheConfig(enabled=True, root=tmp_path / "cache"),
+        strategy=ir.OptimizationStrategy.AutoLayout,
+        input_layout_policy=ir.InputLayoutPolicy(("w",), ("w",), 4),
+    )
+    two = replace(config, distributed_config=DistributedConfig([0, 1]))
+    remapped = replace(two, distributed_config=DistributedConfig([2, 3]))
+    use = kernel.compile if stage is ArtifactState.GENERATED else kernel.warmup
+    with passes.PassContext([]):
+        single = use(config=config)
+        dual = use(config=two)
+        assert single._artifact_runtime.handle.spec.state is stage
+        assert dual._artifact_runtime.handle.spec.state is stage
+        assert single._artifact_runtime.handle.key != dual._artifact_runtime.handle.key
+        assert single.input_layouts[0].logical_shape == (1, 32, 96)
+        assert dual.input_layouts[0].logical_shape == (2, 32, 96)
+        assert use(config=two) is dual
+        assert build.call_count == 2
+        build.reset_mock(side_effect=True)
+        build.side_effect = AssertionError("unexpected generation")
+        binary_build = fake_runtime.runner._compile_and_assemble
+        binary_build.reset_mock(side_effect=True)
+        binary_build.side_effect = AssertionError("unexpected binary compilation")
+        kernel._artifact_objects.clear()
+        restored = use(config=remapped)
+        kernel._artifact_objects.clear()
+        implicit = use(config=config)
+    assert restored._artifact_runtime.handle == dual._artifact_runtime.handle
+    assert restored._distributed_config.device_ids == [2, 3]
+    assert implicit._artifact_runtime.handle == single._artifact_runtime.handle
+    assert implicit._distributed_config.device_ids == [0]
+    binary_build.assert_not_called()
+    build.assert_not_called()
 
 
 def test_distributed_persistent_key_tracks_pass_context_runtime(tmp_path, distributed_jit_case):

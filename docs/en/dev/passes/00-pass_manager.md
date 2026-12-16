@@ -495,6 +495,37 @@ with passes.PassContext([passes.VerificationInstrument(passes.VerificationMode.A
     result = pm.run_passes(program)
 ```
 
+### AutoLayout strategies
+
+`OptimizationStrategy.AutoLayout` inserts native layout selection after
+[`InferTileMemorySpace`](22-infer_tile_memory_space.md), followed by
+[`BlockNzTensorViews`](17-block_nz_tensor_views.md). With a named input offer,
+this final pass also blocks authored logical NZ views. `AutoLayoutIntermediates`
+lets the solver reconsider eligible private GM allocations, including logical NZ
+storage. External parameters keep their declared layout unless the loader offers
+a supported read-only input.
+
+```python
+policy = ir.InputLayoutPolicy(nz_inputs=("w",), reusable_tensors=("w",), expected_uses=8)
+compiled = ir.compile(
+    program, strategy=ir.OptimizationStrategy.AutoLayout, input_layout_policy=policy
+)
+```
+
+Pass the same options to `RunConfig` for JIT lower or compile. `nz_inputs`
+permits either ND or NZ for each named input. `reusable_tensors` allows the cost
+model to charge eligible packing once over `expected_uses` invocations. To score
+one invocation after reusable weights have been packed, set `steady_state=True`
+and leave `expected_uses=1`.
+
+See [AutoLayout operation costs](../codegen/auto-layout-operation-costs.md) for
+the legal routes, pricing, and verification tools.
+
+Compile resolves the target before assembling the frontend passes. When
+verification is enabled, the backend capability verifier runs immediately
+after the frontend `Simplify` under that target. The backend-specific lowering
+then uses the same target.
+
 ### Strategy Notes
 
 The `Default` pipeline starts with

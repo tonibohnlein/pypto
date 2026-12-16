@@ -836,8 +836,10 @@ std::optional<DirectGmStoreInfo> AnalyzeDirectGmStore(const CallPtr& call, bool 
     return std::nullopt;
   }
 
-  const bool blocked =
+  const bool blocked = tensor_view_semantics::IsNzBlocked(*tensor);
+  const bool matches_blocked_geometry =
       tensor_view_semantics::IsBlockedNzShape(tensor->shape_, tensor->dtype_, tensor->tensor_view_->c0);
+  if (blocked != matches_blocked_geometry) return std::nullopt;
   const size_t rank = tensor->shape_.size();
   if (rank < 2 || offsets->elements_.size() != rank) return std::nullopt;
   const size_t row_axis = blocked ? 2 : rank - 2;
@@ -2752,8 +2754,9 @@ FunctionPtr TransformFunction(const FunctionPtr& func, std::vector<Diagnostic>& 
 namespace pass {
 
 Pass AutoTileMatmulL0() {
-  auto run = [](const ProgramPtr& program) -> ProgramPtr {
-    if (!program) return program;
+  auto run = [](const ProgramPtr& input) -> ProgramPtr {
+    if (!input) return input;
+    auto program = tensor_view_semantics::RestoreLegacyBlockedNzViews(input);
     std::map<GlobalVarPtr, FunctionPtr, GlobalVarPtrLess> new_functions;
     bool any_change = false;
     std::vector<Diagnostic> hints;

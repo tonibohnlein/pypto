@@ -25,6 +25,9 @@ PyPTO IR 变换的参考文档，按阅读顺序组织。实际执行顺序请�
 | ---- | ---- |
 | [Pass、PassContext、PassPipeline 和 PassManager](00-pass_manager.md) | 带属性跟踪、插桩与策略化流水线的 pass 组织与执行框架 |
 
+可选布局选择与输入策略见 [AutoLayout 策略](00-pass_manager.md#autolayout-策略)。
+成本模型和探查工具见 [AutoLayout 算子成本](../codegen/auto-layout-operation-costs.md)。
+
 ## 默认流水线
 
 | 序号 | Pass | 作用 |

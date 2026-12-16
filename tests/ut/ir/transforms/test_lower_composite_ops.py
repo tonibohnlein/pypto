@@ -32,6 +32,13 @@ from pypto.ir.op import tile as _ir_ops_tile
 from pypto.language.parser.diagnostics import ParserError
 from pypto.pypto_core import ir as _ir_core
 
+
+@pytest.fixture
+def default_pass_manager(ascend_backend):
+    """Build the pipeline after selecting the test backend."""
+    return PassManager.get_strategy(OptimizationStrategy.Default)
+
+
 _OP_PLD_TILE_REMOTE_LOAD = ir.get_op("pld.tile.remote_load").name
 _OP_TILE_LOAD = ir.get_op("tile.load").name
 _OP_TILE_TQUANT_MX = ir.get_op("tile.tquant_mx").name

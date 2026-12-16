@@ -16,7 +16,7 @@ import tempfile
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
-from dataclasses import dataclass, fields, is_dataclass, replace
+from dataclasses import dataclass, fields, is_dataclass
 from enum import Enum
 from functools import cache, lru_cache
 from pathlib import Path
@@ -241,10 +241,16 @@ def _effective_distributed_config(target: PersistentTarget) -> Any:
     if not target.distributed:
         return None
 
-    from pypto.ir.distributed_compiled_program import DistributedConfig  # noqa: PLC0415
+    from pypto.ir.distributed_compiled_program import (  # noqa: PLC0415
+        DistributedConfig,
+        _copy_distributed_config,
+    )
 
-    base = target.distributed_config if target.distributed_config is not None else DistributedConfig()
-    return replace(base, device_ids=list(base.device_ids), runtime=target.runtime_name)
+    if target.distributed_config is None:
+        return DistributedConfig(runtime=target.runtime_name)
+    config = _copy_distributed_config(target.distributed_config)
+    config.runtime = target.runtime_name
+    return config
 
 
 def _private_build_value(compiled: Any, distributed_config: Any, *, built_locally: bool) -> Any:

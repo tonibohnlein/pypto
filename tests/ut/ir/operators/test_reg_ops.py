@@ -153,6 +153,24 @@ def test_hf8_load_and_conversion(shape):
     assert reg_type(converted).dtype == DataType.FP32
 
 
+@pytest.mark.parametrize("dtype", [DataType.FP16, DataType.BF16])
+def test_full_plain_nz_block_store_preserves_pad_metadata(dtype):
+    view = ir.TileView(
+        blayout=ir.TileLayout.col_major, slayout=ir.TileLayout.row_major, fractal=512, pad=ir.PadValue.min
+    )
+    dst = ir.Var("dst", ir.TileType([32, 128], dtype, tile_view=view, memory_space=ir.MemorySpace.Vec), SPAN)
+    value = vec(128, dtype=dtype)
+    # The last row in each of the eight panels.
+    last_row = 31 * 16
+    stored = call("store", [dst, integer(last_row), value], block_stride=32)
+    ir.assert_structural_equal(stored.type, dst.type)
+    with pytest.raises(ValueError, match="32-byte aligned"):
+        call("store", [dst, integer(1), value], block_stride=32)
+    with pytest.raises(ValueError, match="capacity"):
+        call("store", [dst, integer(last_row + 16), value], block_stride=32)
+    assert reg_type(call("load", [dst, integer(0)], lanes=64)).dtype == dtype
+
+
 @pytest.mark.parametrize("rows,cols", [(16, 512), (32, 128)])
 def test_row_plus_one_store_physical_bounds(rows, cols):
     view = ir.TileView(

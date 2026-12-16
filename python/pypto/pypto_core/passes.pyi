@@ -8,7 +8,7 @@
 # -----------------------------------------------------------------------------------------------------------
 """Type stubs for PyPTO IR Pass transformations."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from enum import Enum
 from types import TracebackType
 from typing import Any, overload
@@ -320,6 +320,8 @@ class PassContext:
         enable_software_pipeline: bool = False,
         report_hardware_loops: bool = False,
         sync_strategy: AutoSyncStrategy = AutoSyncStrategy.EVENT,
+        *,
+        _backend: Backend | None = None,
     ) -> None:
         """Create a PassContext with instruments and pass configuration (incl. memory planner).
 
@@ -341,6 +343,10 @@ class PassContext:
         ``enable_software_pipeline`` uses explicit prefetch and rotating slots for
         eligible pipeline loops. It requires ``PYPTO`` memory planning and cannot
         be combined with ``enable_buffer_ir``. The default keeps unroll lowering.
+
+        ``_backend`` is the compiler's binding to the configured target.
+        Nested contexts inherit the binding while active. Standalone contexts
+        look up the process configuration when queried.
         """
         ...
 
@@ -364,11 +370,14 @@ class PassContext:
         ...
 
     def get_backend(self) -> Backend:
-        """Return the configured backend; raise ValueError when none is configured."""
+        """Return the context's backend or the process-configured backend.
+
+        Raise ValueError if neither is available.
+        """
         ...
 
     def try_get_backend(self) -> Backend | None:
-        """Return the configured backend, or None if no target has been selected."""
+        """Return the context's backend or the process-configured backend, if available."""
         ...
 
     def get_sync_strategy(self) -> AutoSyncStrategy:
@@ -594,6 +603,10 @@ def convert_tensor_to_tile_ops() -> Pass:
 def optimize_orch_tensors() -> Pass:
     """Create a pass that optimizes tensor buffer usage in orchestration and InCore functions."""
 
+def prepare_intermediate_tensor_layouts() -> Pass:
+    """Prepare logical NZ intermediates for native layout selection."""
+    ...
+
 def block_nz_tensor_views() -> Pass:
     """Create a pass that rewrites logical ``pl.NZ`` tensors into blocked NZ form.
 
@@ -693,6 +706,24 @@ def canonicalize_tile_slice() -> Pass:
     The now-dead ``tile.slice`` is dropped, unifying Mat→Left/Right movement
     on ``tile.extract`` / ``pto.textract``.
     """
+
+def auto_layout(
+    *,
+    allow_external_input_relayout: bool = False,
+    reusable_tensors: Sequence[str] = (),
+    expected_uses: int = 1,
+    reselect_internal_layouts: bool = False,
+    nz_inputs: Sequence[str] = (),
+    host_world_size: int | None = None,
+    steady_state: bool = False,
+) -> Pass:
+    """Select GM and on-chip layouts with the native solver, requiring a writable assignment.
+
+    With ``allow_external_input_relayout=True``, callers must supply the input bytes in
+    the layout selected by the pass. For example, an ND weight selected for NZ must be
+    packed as NZ by the caller before execution.
+    """
+    ...
 
 def infer_tile_memory_space() -> Pass:
     """Infer TileType memory spaces and safe stationary matmul residency.
@@ -1234,6 +1265,7 @@ __all__ = [
     "convert_tensor_to_tile_ops",
     "optimize_orch_tensors",
     "block_nz_tensor_views",
+    "prepare_intermediate_tensor_layouts",
     "block_mx_scale_tensor_views",
     "legalize_mx_scale_tensor_views",
     "flatten_tile_nd_to_2d",
@@ -1241,6 +1273,7 @@ __all__ = [
     "legalize_spmd_launches",
     "auto_tile_matmul_l0",
     "canonicalize_tile_slice",
+    "auto_layout",
     "infer_tile_memory_space",
     "insert_mx_scale_addr",
     "materialize_tensor_strides",

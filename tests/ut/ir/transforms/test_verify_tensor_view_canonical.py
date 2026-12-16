@@ -173,7 +173,7 @@ def test_unblocked_nz_layout_rejected_strict():
 def test_blocked_nz_layout_accepted():
     # The positive counterpart: [256, 512] INT8 blocked to the canonical rank-5
     # [1, 16, 16, 16, 32] with pto-isa's NZ strides [131072, 8192, 512, 32, 1].
-    view = ir.TensorView(_stride(131072, 8192, 512, 32, 1), ir.TensorLayout.NZ)
+    view = ir.TensorView(_stride(131072, 8192, 512, 32, 1), ir.TensorLayout.NZ, nz_blocked=True)
     t = ir.TensorType(_shape(1, 16, 16, 16, 32), DataType.INT8, None, view)
     diags = _verify(_program_with_param_type(t), require_materialized=True)
     assert diags == []

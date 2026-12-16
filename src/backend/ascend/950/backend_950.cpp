@@ -21,6 +21,7 @@
 #include "pypto/backend/ascend/ascend_fixpipe_spec.h"
 #include "pypto/backend/ascend/ascend_flat_gather_spec.h"
 #include "pypto/backend/ascend/ascend_l0_spec.h"
+#include "pypto/backend/ascend/ascend_layout_spec.h"
 #include "pypto/backend/ascend/ascend_lowering_passes.h"
 #include "pypto/backend/ascend/ascend_mx_spec.h"
 #include "pypto/backend/ascend/ascend_pto_ops.h"
@@ -54,6 +55,7 @@ Backend950::Backend950() : Backend(Create950SoC()) {
                                              /*plain_tmov_cast=*/true, /*same_dtype_relu=*/true};
   RegisterExtension(&fixpipe);
   RegisterExtension(&GetAscend950L0Spec());
+  RegisterExtension(&GetAscend950LayoutSpec());
   RegisterExtension(&GetAscend950CrossCoreSpec());
   RegisterExtension<sync::ResourceCatalog>(&GetAscend950SyncResourceCatalog());
   RegisterExtension(&GetAscend950SimtSpec());

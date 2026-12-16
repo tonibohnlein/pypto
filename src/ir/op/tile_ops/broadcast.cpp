@@ -39,7 +39,7 @@
 namespace pypto {
 namespace ir {
 
-static bool IsTRowExpandAddDataType(DataType dtype) {
+bool IsTRowExpandAddDataType(DataType dtype) {
   return dtype == DataType::INT8 || dtype == DataType::INT16 || dtype == DataType::INT32 ||
          dtype == DataType::FP16 || dtype == DataType::FP32;
 }

@@ -15,8 +15,10 @@ the target, family, and missing type.
 
 The Ascend layer defines `AscendTargetSpec` in `backend/ascend/` and shares
 one immutable spec per target. The op rules and extensions are available
-through `PassContext::GetBackend()`. `PassContext::TryGetBackend()` returns
-`nullptr` when no target is configured.
+through `PassContext::GetBackend()`. Compilation and JIT lowering bind the
+resolved backend to their pass contexts. Nested contexts inherit that binding
+while active. Standalone contexts query the process configuration on access,
+and `PassContext::TryGetBackend()` returns `nullptr` if no target is available.
 
 Concrete Ascend backends live in `backend/ascend/910/` and `backend/ascend/950/`.
 Each registers its singleton getter, serialized type name, and enum name with
@@ -51,6 +53,10 @@ Both targets register the following contracts in `backend/ascend/`.
   store limit `acc_to_nz_gm_store_max_cols` is 4095 columns on both 910 and 950.
   `AscendFixpipeSpec` describes the writeback conversion modes, including
   scaled FP32-to-FP32 TSTORE on 950 (not TMOV, TINSERT or TEXTRACT).
+- `AscendLayoutSpec` supplies the NZ GM-to-Mat transfer encoding, GM-to-Mat
+  costs, strided Vec relayout support, Vec broadcast costs, and Acc-to-ND
+  drain model selection. AutoLayout and NZ blocking read the registered
+  extension through the backend bound to the active pass context.
 - `AscendCrossCoreSpec` describes transport and local rings, transfer layout,
   Fixpipe epilogues, and synchronization workarounds. The pure transfer-view
   and consumer-ring planners take this spec explicitly.

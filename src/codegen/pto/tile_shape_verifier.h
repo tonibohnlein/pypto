@@ -19,6 +19,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "pypto/codegen/pto/pto_codegen.h"
@@ -52,7 +53,12 @@ class TileShapeVerifier {
   void JoinBranch(size_t then_exit);
 
   void RequireNZInsertSourceAlignment(const std::string& ssa_name, const ir::Span& span,
-                                      int64_t column_block = 16);
+                                      int64_t column_block, std::optional<int64_t> max_cols);
+  void RequireHandoffShape(const std::string& descriptor, const std::vector<ir::ExprPtr>& shape,
+                           const ir::Span& span, bool partial_window);
+  [[nodiscard]] bool IsFullDenseFifoSource(const ir::Call* push) const {
+    return full_dense_fifo_sources_.count(push) != 0;
+  }
   void RequireNZInsertShape(const std::string& ssa_name, PTOCodegen::NZInsertShape requirement);
   void RecordTileValidShapeUpdate(const std::string& ssa_name, const ir::ExprPtr& rows,
                                   const ir::ExprPtr& cols);
@@ -73,7 +79,7 @@ class TileShapeVerifier {
                                                                     bool* has_undefined_path = nullptr) const;
   void ValidateFixpipeWritebackShapes() const;
   void ValidateFixpipeInsertShapes() const;
-  void ValidateNZInsertAlignments() const;
+  void ValidateHandoffShapes() const;
 
   PTOCodegen& cg_;
   /// Seen mutations use emitted descriptor identity, including through aliases.
@@ -82,11 +88,23 @@ class TileShapeVerifier {
   bool has_unbound_validity_update_ = false;
   /// Actual descriptor names, not IR Vars/MemRefs: aliases share updates,
   /// whereas independently initialized views of the same storage do not.
-  struct NZInsertAlignment {
+  struct NZInsertSource {
+    std::string descriptor;
+    std::optional<int64_t> max_cols;
     int64_t column_block;
     ir::Span span;
+    size_t position;
   };
-  std::map<std::string, NZInsertAlignment> nz_insert_sources_;
+  struct FullHandoffSource {
+    std::string descriptor;
+    std::vector<ir::ExprPtr> shape;
+    ir::Span span;
+    size_t position;
+    bool partial_window = false;
+  };
+  std::vector<NZInsertSource> nz_insert_sources_;
+  std::vector<FullHandoffSource> full_handoff_sources_;
+  std::unordered_set<const ir::Call*> full_dense_fifo_sources_;
   // Node zero is function entry. Writes name the emitted descriptor. Empty
   // names are joins with predecessors from both branches or a loop backedge.
   struct ShapeNode {

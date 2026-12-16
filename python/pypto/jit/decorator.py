@@ -76,7 +76,7 @@ from pypto._identity import digest_record
 from pypto._target import _parse_platform, _platform_string, runtime_implementation_name
 from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.backend._sync_strategy import validate_sync_strategy
-from pypto.ir.compile import make_default_output_dir
+from pypto.ir.compile import _host_input_layout_config, _is_distributed, make_default_output_dir
 from pypto.pypto_core import DataType
 from pypto.pypto_core import ir as _ir
 from pypto.pypto_core import passes as _passes
@@ -226,14 +226,23 @@ class _Specialization(NamedTuple):
 # ---------------------------------------------------------------------------
 
 
-def _run_config_lower_kwargs(run_config: Any) -> dict[str, Any]:
+def _run_config_lower_kwargs(run_config: Any, program: _ir.Program) -> dict[str, Any]:
     """Extract pass-only keyword arguments from a ``pypto.runtime.RunConfig``."""
     kwargs: dict[str, Any] = {
+        "backend_type": run_config.backend_type,
+        "execution_mode": run_config.execution_mode,
         "strategy": run_config.strategy,
         "diagnostic_phase": run_config.diagnostic_phase,
         "disabled_diagnostics": run_config.disabled_diagnostics,
         "analyze_auto_scopes_for_deps": run_config.analyze_auto_scopes_for_deps,
     }
+    if run_config.input_layout_policy is not None:
+        kwargs["input_layout_policy"] = run_config.input_layout_policy
+        layout_config = _host_input_layout_config(
+            _is_distributed(program), run_config.input_layout_policy, run_config.distributed_config
+        )
+        if layout_config is not None:
+            kwargs["host_world_size"] = len(layout_config.device_ids)
     if run_config.memory_planner is not None:
         kwargs["memory_planner"] = run_config.memory_planner
     if run_config.enable_software_pipeline is not None:
@@ -1124,6 +1133,15 @@ class JITFunction:
         )
 
         compile_kwargs, bypass_cache = _resolve_compile_request(run_config)
+        layout_config = _host_input_layout_config(
+            self._func_type == "host",
+            compile_kwargs.get("input_layout_policy"),
+            compile_kwargs.get("distributed_config"),
+        )
+        layout_host_world_size = None
+        if layout_config is not None:
+            compile_kwargs["distributed_config"] = layout_config
+            layout_host_world_size = len(layout_config.device_ids)
         target_platform = _platform_string(compile_kwargs["backend_type"], compile_kwargs["execution_mode"])
         runtime = _resolve_runtime()
         if _kernel_config is not None:
@@ -1230,6 +1248,8 @@ class JITFunction:
             tensor_dtypes={n: m.dtype for n, m in specialization.tensor_meta.items()},
             tensor_layouts={n: m.layout for n, m in specialization.tensor_meta.items()},
             dep_layouts=self._dep_declared_layouts(),
+            input_layout_policy=compile_kwargs.get("input_layout_policy"),
+            layout_host_world_size=layout_host_world_size,
             dynamic_dims={
                 (n, i) for n, m in specialization.tensor_meta.items() for i in m.dynamic_dim_indices()
             },
@@ -1581,8 +1601,9 @@ class JITFunction:
         """Specialize this JIT function and return its post-pass IR.
 
         A ``config=RunConfig(...)`` keyword controls pass execution through its
-        strategy, diagnostics, dependency-analysis, memory-planner, and platform
-        fields. Runtime and artifact fields are ignored. This method does not
+        strategy, diagnostics, dependency-analysis, memory-planner, and target
+        fields. Named HOST input layout selection uses the configured device
+        count. Runtime and artifact fields are otherwise ignored. This method does not
         run code generation, invoke ``ptoas``, execute on a device, write
         artifacts, or access the compiled-program cache.
 
@@ -1611,13 +1632,11 @@ class JITFunction:
             specialization.per_func_dyn,
             pl,
         )
-        lower_kwargs = _run_config_lower_kwargs(run_config) if run_config is not None else {}
-        platform = run_config.platform if run_config is not None else None
+        lower_kwargs = _run_config_lower_kwargs(run_config, pre_pass) if run_config is not None else {}
         try:
             return _run_pass_pipeline(
                 pre_pass,
                 operation="lower",
-                platform=platform,
                 inherit_outer_report_instruments=False,
                 **lower_kwargs,
             ).transformed_program

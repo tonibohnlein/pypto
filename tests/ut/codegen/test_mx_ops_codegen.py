@@ -105,6 +105,68 @@ _PTO_FP8_SPELLING = {pl.FP8E4M3FN: "f8E4M3FN", pl.FP8E5M2: "f8E5M2"}
 _ISA_FP8_SPELLING = {pl.FP8E4M3FN: "float8_e4m3_t", pl.FP8E5M2: "float8_e5m2_t"}
 
 
+@pytest.mark.parametrize("dtype", [pl.FP8E4M3FN, pl.FP8E5M2], ids=["e4m3fn", "e5m2"])
+@pytest.mark.parametrize("strategy", [OptimizationStrategy.Default, OptimizationStrategy.AutoLayout])
+def test_mx_right_transpose_view_and_physical_fallback(tmp_path, dtype, strategy):
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(
+            self,
+            a: pl.Tensor[[32, 128], dtype],
+            a_scale: pl.Tensor[[1, 128], pl.FP8E8M0],
+            b: pl.Tensor[[64, 128], dtype],
+            b_scale: pl.Tensor[[1, 256], pl.FP8E8M0],
+            c: pl.Out[pl.Tensor[[32, 64], pl.FP32]],
+        ) -> pl.Tensor[[32, 64], pl.FP32]:
+            with pl.at(level=pl.Level.CORE_GROUP, name_hint="mx_right"):
+                a_mx = pl.tensor.view(a_scale, [32, 4], layout=pl.MX_A_ZZ)
+                b_mx = pl.tensor.view(b_scale, [4, 64], layout=pl.MX_B_NN)
+                a_tile = pl.load(a, [0, 0], [32, 128], target_memory=pl.Mem.Mat)
+                sa = pl.load(a_mx, [0, 0], [32, 4], target_memory=pl.Mem.Mat)
+                sb = pl.load(b_mx, [0, 0], [4, 64], target_memory=pl.Mem.Mat)
+                lhs = pl.move(a_tile, pl.Mem.Left)
+                lhs_scale = pl.move(sa, pl.Mem.LeftScale)
+                rhs_scale = pl.move(sb, pl.Mem.RightScale)
+                keys = pl.load(b, [0, 0], [64, 128], target_memory=pl.Mem.Vec)
+                carrier = pl.tile.reinterpret_view(keys, dtype=pl.INT8)
+                transposed = pl.tile.transpose(carrier, 0, 1)
+                keys_kn = pl.tile.reinterpret_view(transposed, dtype=dtype)
+                rhs = pl.move(keys_kn, pl.Mem.Right)
+                c = pl.tile.store(pl.tile.matmul_mx(lhs, lhs_scale, rhs, rhs_scale), [0, 0], c)
+            return c
+
+    ir.compile(
+        Program,
+        strategy=strategy,
+        backend_type=BackendType.Ascend950,
+        output_dir=str(tmp_path),
+        skip_ptoas=find_ptoas_binary() is None,
+    )
+    pto = "\n".join(path.read_text() for path in tmp_path.rglob("*.pto"))
+    use_view = dtype == pl.FP8E4M3FN and strategy is OptimizationStrategy.AutoLayout
+    assert pto.count("pto.ttrans ") == (0 if use_view else 1)
+    (matmul,) = [line for line in pto.splitlines() if "pto.tmatmul.mx " in line]
+    left, left_scale, right, right_scale = matmul.split("ins(", 1)[1].split(" : ", 1)[0].split(", ")
+    assert "lhs" in left and "lhs_scale" in left_scale
+    assert "rhs" in right and "rhs_scale" in right_scale
+    assert f"loc=right, dtype={_PTO_FP8_SPELLING[dtype]}, rows=128, cols=64" in matmul
+    assert "rows=32, cols=4" in matmul and "rows=4, cols=64" in matmul
+    if use_view:
+        (right_move,) = [
+            line for line in pto.splitlines() if "pto.tmov ins(" in line and f"outs({right} :" in line
+        ]
+        assert "transpose_view" in right_move and "blayout=row_major, slayout=col_major" in right_move
+    assert "#pto.layout<mx_a_zz>" in pto and "#pto.layout<mx_b_nn>" in pto
+
+
+def test_mx_right_rejects_unsigned_byte_carrier():
+    span = ir.Span.unknown()
+    payload = ir.Var("rhs", ir.TileType([64, 128], pl.FP8E4M3FN, memory_space=pl.Mem.Vec), span)
+    with pytest.raises(ValueError, match="only supports FP8 reinterpretation"):
+        ir.create_op_call("tile.reinterpret_view", [payload], {"dtype": pl.UINT8}, span)
+
+
 def _simulate_mx_load(program, tmp_path, backing, tile_shape, major, scalar_args=()):
     """Execute the generated TLOAD and return the Mat tile in logical order."""
     compiler = shutil.which("g++-15")
@@ -1021,7 +1083,8 @@ class Program:
         assert "__pypto_l2_hint" not in cpp
 
     @pytest.mark.parametrize("dtype, token", [(pl.FP4E2M1X2, "f4E2M1x2"), (pl.FP4E1M2X2, "f4E1M2x2")])
-    def test_native_fp4_matmul_keeps_packed_operands(self, dtype, token, monkeypatch, tmp_path):
+    @pytest.mark.parametrize("strategy", [OptimizationStrategy.Default, OptimizationStrategy.AutoLayout])
+    def test_native_fp4_matmul_keeps_packed_operands(self, dtype, token, strategy, monkeypatch, tmp_path):
         @pl.program
         class Program:
             @pl.function(type=pl.FunctionType.InCore)
@@ -1055,7 +1118,10 @@ class Program:
         assert "pto.tmatmul.mx.acc" in mlir
         _assert_fixed_mx_scale_addresses(mlir)
 
-        optimized = _run_default_pipeline(Program).transformed_program
+        with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO):
+            optimized = _run_pass_pipeline(
+                Program, operation="compile", backend_type=BackendType.Ascend950, strategy=strategy
+            ).transformed_program
         assert uses_native_fp4_mx(optimized)
 
         def unsupported():

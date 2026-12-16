@@ -35,11 +35,17 @@ def _reset_backend_after_test():
     reset_for_testing()
 
 
-def _emit_incore_mlir(program, planner=passes.MemoryPlanner.PYPTO, *, enable_buffer_ir=True) -> str:
+def _emit_incore_mlir(
+    program,
+    planner=passes.MemoryPlanner.PYPTO,
+    *,
+    enable_buffer_ir=True,
+    strategy=OptimizationStrategy.Default,
+) -> str:
     reset_for_testing()
     set_backend_type(BackendType.Ascend950)
     with passes.PassContext([], memory_planner=planner, enable_buffer_ir=enable_buffer_ir):
-        optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program)
+        optimized = PassManager.get_strategy(strategy).run_passes(program)
     parts: list[str] = []
     for func in optimized.functions.values():
         if func.func_type in (pl.FunctionType.Orchestration, pl.FunctionType.Group):
@@ -776,8 +782,9 @@ def _dense_dn_fp4_conversion_program(source, target):
 
 @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
 @pytest.mark.parametrize(("source", "target"), [(pl.fp4e2m1x2, pl.fp4e1m2x2), (pl.fp4e1m2x2, pl.fp4e2m1x2)])
-def test_dense_dn_fp4_cast_uses_static_valid_descriptors(source, target, planner):
-    mlir = _emit_incore_mlir(_dense_dn_fp4_conversion_program(source, target), planner)
+@pytest.mark.parametrize("strategy", [OptimizationStrategy.Default, OptimizationStrategy.AutoLayout])
+def test_dense_dn_fp4_cast_uses_static_valid_descriptors(source, target, planner, strategy):
+    mlir = _emit_incore_mlir(_dense_dn_fp4_conversion_program(source, target), planner, strategy=strategy)
     casts = [line for line in mlir.splitlines() if "pto.tcvt " in line]
     assert len(casts) == 2, mlir
     for cast in casts:
@@ -1396,9 +1403,10 @@ def test_vec_nz_dma_dtype_profiles(arch, source, destination, a2a3, a5):
                     valid_shape=[32, 256], blayout=ir.TileLayout.col_major, slayout=ir.TileLayout.row_major
                 ),
             ],
-            out: pl.Tensor[[1, col_blocks, 2, 16, c0], destination, pl.NZ],
-        ) -> pl.Tensor[[1, col_blocks, 2, 16, c0], destination, pl.NZ]:
-            pl.func_attr({"nz_tensor_views_blocked": True})
+            out: pl.Tensor[
+                [1, col_blocks, 2, 16, c0], destination, pl.TensorView(layout=pl.NZ, nz_blocked=True)
+            ],
+        ) -> pl.Tensor[[1, col_blocks, 2, 16, c0], destination, pl.TensorView(layout=pl.NZ, nz_blocked=True)]:
             stored = pl.tile.store(tile, [0, 0, 0, 0, 0], out, [1, col_blocks, 2, 16, c0])
             return stored
 
@@ -1423,7 +1431,11 @@ def test_vec_nz_codegen_checks_the_already_blocked_partition(offsets, sizes, err
     source = ir.Var("source", ir.TileType([32, 256], pl.FP8E4M3FN, backing, view, ir.MemorySpace.Vec), span)
     out = ir.Var(
         "output",
-        ir.TensorType([1, 8, 2, 16, 32], pl.FP8E4M3FN, tensor_view=ir.TensorView(layout=ir.TensorLayout.NZ)),
+        ir.TensorType(
+            [1, 8, 2, 16, 32],
+            pl.FP8E4M3FN,
+            tensor_view=ir.TensorView(layout=ir.TensorLayout.NZ, nz_blocked=True),
+        ),
         span,
     )
 
