@@ -21,6 +21,7 @@ if __name__ == "__main__":
     # Running the file directly puts only its own directory on the import path.
     sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
 
+from tests.benchmarks import a5_fixpipe_quantization as quant
 from tests.benchmarks import a5_fixpipe_store_cast as probe
 from tests.benchmarks import a5_fixpipe_valid_rows as masked
 
@@ -95,7 +96,11 @@ def test_scoped_pipeline():
         manager = ir.PassManager.get_strategy()
         pos = baseline.index("InferTileMemorySpace")
         assert baseline[pos - 1] == "CanonicalizeTileSlice"
-        assert manager.pass_names == baseline[:pos] + ["FoldFixpipeStoreCast"] + baseline[pos:]
+        expected = list(baseline)
+        expected.remove("LegalizeTileCast")
+        pos = expected.index("InferTileMemorySpace")
+        expected[pos:pos] = ["FoldFixpipeStoreCast", "LegalizeTileCast"]
+        assert manager.pass_names == expected
         with passes.PassContext([]):
             assert ir.PassManager.get_strategy().pass_names == baseline
     with pytest.raises(RuntimeError, match="enable_fixpipe_store_cast"):
@@ -107,6 +112,16 @@ def test_scoped_pipeline():
 def test_a2a3_keeps_vector(output_dtype):
     before = _canonical("vector", output_dtype)
     ir.assert_structural_equal(passes.fold_fixpipe_store_cast()(before), before)
+
+
+@pytest.mark.parametrize("target", [backend.BackendType.Ascend910], indirect=True)
+def test_a2a3_keeps_cast_legalization_order():
+    baseline = ir.PassManager.get_strategy().pass_names
+    with passes.PassContext([], enable_fixpipe_store_cast=True):
+        names = ir.PassManager.get_strategy().pass_names
+        assert [name for name in names if name != "FoldFixpipeStoreCast"] == baseline
+        program = _epilogue(dtype="INT8")
+        ir.assert_structural_equal(passes.fold_fixpipe_store_cast()(program), program)
 
 
 def _epilogue(
@@ -144,7 +159,7 @@ class Program:
 """)
 
 
-@pytest.mark.parametrize("dtype", ["BF16", "FP16"])
+@pytest.mark.parametrize("dtype", ["BF16", "FP16", "INT8", "UINT8"])
 def test_other_geometry(dtype):
     before = _epilogue(dtype=dtype, store=', attrs={"test": 1}')
     after = passes.fold_fixpipe_store_cast()(before)
@@ -153,6 +168,80 @@ def test_other_geometry(dtype):
     last = _statements(after, "kernel")[-1]
     assert isinstance(last, ir.AssignStmt) and isinstance(last.value, ir.Call)
     assert last.value.attrs["test"] == 1
+
+
+@pytest.mark.parametrize("dst", ["i8", "u8"])
+@pytest.mark.parametrize(
+    ("src", "scale"), [("f32", 1.0), ("i32", 1.0), ("f32", 0.25), ("f32", -0.5), ("f32", 8.0)]
+)
+def test_byte_writeback_matches_explicit_control(src, dst, scale):
+    with passes.PassContext([], enable_fixpipe_store_cast=True):
+        before = _before_fold(quant.program(src, dst, scale, "vec"))
+        expected = _before_fold(quant.program(src, dst, scale, "fix"))
+        fold = passes.fold_fixpipe_store_cast()
+        after = fold(before)
+        ir.verify_structural_bindings(after)
+        ir.assert_structural_equal(after, expected)
+        ir.assert_structural_equal(fold(after), after)
+
+
+@pytest.mark.parametrize("scale", [0.0, 0.3, 0.75, quant.INDEX_SCALE])
+def test_byte_writeback_preserves_unproven_product(scale):
+    with passes.PassContext([], enable_fixpipe_store_cast=True):
+        before = _before_fold(quant.program("f32", "i8", scale, "vec"))
+        ir.assert_structural_equal(passes.fold_fixpipe_store_cast()(before), before)
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_byte_writeback_respects_source_rounding(tmp_path, explicit):
+    step = 'half = pl.tile.cast(acc, target_type=pl.FP16, mode="rint")' if explicit else ""
+    source = "half" if explicit else "acc"
+    program = pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, a: pl.Tensor[[32, 64], pl.BF16], b: pl.Tensor[[64, 128], pl.BF16],
+               y: pl.Out[pl.Tensor[[32, 128], pl.INT8]]):
+        lhs = pl.tile.load(a, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
+        rhs = pl.tile.load(b, [0, 0], [64, 128], target_memory=pl.Mem.Mat)
+        acc = pl.tile.matmul(lhs, rhs)
+        {step}
+        v = pl.tile.cast({source}, target_type=pl.INT8, mode="rint", saturation_mode="on")
+        out = pl.tile.store(v, [0, 0], y)
+""")
+    with passes.PassContext([], enable_fixpipe_store_cast=True):
+        ir.compile(
+            program,
+            output_dir=str(tmp_path),
+            backend_type=backend.BackendType.Ascend950,
+            skip_ptoas=True,
+            dump_passes=False,
+        )
+    (pto,) = tmp_path.rglob("kernel.pto")
+    text = pto.read_text()
+    assert text.count("pto.tcvt ") == (2 if explicit else 0)
+    (store,) = [line for line in text.splitlines() if "pto.tstore " in line]
+    assert ("loc=acc" in store and ": i64" in store) == (not explicit)
+
+
+@pytest.mark.parametrize("factor", ["scale", "0.25"])
+def test_byte_writeback_keeps_runtime_scale_or_shared_multiply(factor):
+    reuse = "copy = pl.tile.adds(scaled, 1.0)" if factor == "0.25" else ""
+    before = pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, a: pl.Tensor[[16, 32], pl.BF16], b: pl.Tensor[[32, 64], pl.BF16],
+               y: pl.Out[pl.Tensor[[16, 64], pl.INT8]], scale: pl.Scalar[pl.FP32]):
+        lhs = pl.tile.load(a, [0, 0], [16, 32], target_memory=pl.Mem.Mat)
+        rhs = pl.tile.load(b, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
+        acc = pl.tile.matmul(lhs, rhs)
+        scaled = pl.tile.muls(acc, {factor})
+        v = pl.tile.cast(scaled, target_type=pl.INT8, mode="rint")
+        out = pl.tile.store(v, [0, 0], y)
+        {reuse}
+""")
+    ir.assert_structural_equal(passes.fold_fixpipe_store_cast()(before), before)
 
 
 def test_store_origin_and_unused_rows_do_not_affect_legality():
@@ -279,7 +368,9 @@ def test_nd_store_uses_valid_columns_of_padded_product(dtype, cols, stride, orig
     "kwargs",
     [
         {"dtype": "FP8E4M3FN"},
-        {"dtype": "INT8"},
+        {"dtype": "INT8", "cast": ', mode="rint", saturation_mode="off"'},
+        {"dtype": "UINT8", "cast": ', mode="round"'},
+        {"dtype": "INT8", "cast": ', mode="trunc"'},
         {"dtype": "FP16", "cast": ', mode="round"'},
         {"dtype": "FP16", "cast": ', mode="rint", saturation_mode="on"'},
         {"cast": ""},

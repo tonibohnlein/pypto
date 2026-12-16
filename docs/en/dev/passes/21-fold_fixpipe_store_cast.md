@@ -1,17 +1,20 @@
 # FoldFixpipeStoreCast Pass
 
-`passes.fold_fixpipe_store_cast()` folds a terminal FP32 → BF16 or FP32 → FP16
-`rint` cast into an unscaled Ascend950 Acc → GM store. It is experimental and **off by default**.
+`passes.fold_fixpipe_store_cast()` folds a terminal `rint` cast into an Ascend950
+Acc → GM store. It supports FP32 → BF16 or FP16 and saturating FP32 or
+INT32 → INT8 or UINT8. It is experimental and **off by default**.
 Set `enable_fixpipe_store_cast=True` on the enclosing `passes.PassContext` for
 the Default pipeline. The JIT cache distinguishes this setting.
 
-The corpus counts and A5 performance results below come from the original
-AutoLayout experiment on PyPTO base `69912240a`. This port uses the default
-pipeline on `main`. Its reproduction commands use that pipeline, and the
-earlier timings apply only to the original builds.
+The corpus counts and BF16 model timings come from the original AutoLayout
+experiment on PyPTO base `69912240a`. The synthetic byte results use the
+opt-in Default pipeline on the branch based on `6cc040d`.
 
-The Ascend program pass runs after slice canonicalization and before memory
-inference can introduce a Vec move. It preserves SSAForm, SplitIncoreOrch,
+With this option on A5, the pipeline runs `AutoTileMatmulL0` and
+`CanonicalizeTileSlice` before the fold. It then runs `LegalizeTileCast`
+on all remaining casts before `InferTileMemorySpace`. The default order
+is unchanged. The fold can therefore distinguish an explicit FP16
+intermediate from a direct byte cast. It preserves SSAForm, SplitIncoreOrch,
 IncoreTileOps, TileOps2D and NormalizedStmtStructure. The [L0 pass](20-auto_tile_matmul_l0.md)
 shares the rounding and saturation check for Acc → Mat `tinsert`. GM stores need
 their own destination and use checks. The pass does not change tiling.
@@ -44,10 +47,20 @@ next_out = tile.store(value, [m0, 0], out)
 
 ## Eligibility
 
-The key question is whether the store can read the **same FP32 Acc value**
-and perform the requested conversion while writing exactly the same GM words.
 Start at the store in an InCore function. Walk backward through single-use
-aliases and an optional valid-shape update to an explicit BF16 or FP16 `rint` cast.
+aliases and an optional valid-shape update to an explicit `rint` cast.
+Preserve the source conversion, the Acc value and the GM write region.
+
+- For FP32 → BF16 or FP16 retain the unscaled narrowing and implicit saturation.
+- For INT8 or UINT8 require default or explicit saturation on. The pass supplies
+  `pre_quant=1.0` to implement a direct cast. It can also absorb a single-use
+  FP32 `tile.muls` by a constant normal signed power of two. Such factors
+  are encoded exactly and a shift of the binary exponent introduces no
+  rounding near byte thresholds. Tiny products round to zero and large
+  products saturate. Runtime factors and other multipliers stay on Vector.
+- A direct byte cast rounds once. Results can differ by one from a Vector
+  lowering through FP16. Never bypass a source-level intermediate cast.
+
 Count uses across the function, including loop initializers, yields, returns
 and expression-valued metadata. Scalar index arithmetic can intervene. Stop
 at another tile operation, a call, communication or a control-flow boundary.
@@ -60,7 +73,7 @@ Skip explicitly placed scopes. Analyze ordinary loop and branch bodies locally.
   require an in-place update of the same loop argument with an accumulator
   or scratch seed. Query backend support using the proven Acc type and keep
   the in-scope SSA value in the store.
-- Require a dense FP32 tile or a zero-copy Acc slice. Verify the physical
+- Require a dense FP32 or INT32 tile or a zero-copy Acc slice. Verify the physical
   box boundary, bounds and unchanged column pitch for a slice.
 - After tiling, query `AscendFixpipeSpec::SupportsNdStoreShape` for each
   physical tile. A5 PTO-ISA `CheckStaticAcc` permits 1–8192 rows and
@@ -77,7 +90,7 @@ Skip explicitly placed scopes. Analyze ordinary loop and branch bodies locally.
 - Require a plain unscaled store to a dense output parameter matching the cast dtype.
   Preserve offsets, including dynamic origins. The original store's bounds
   apply to the valid region, excluding physical padding.
-- Keep default `round`, explicit saturation, phased accumulation,
+- Keep default `round`, incompatible saturation, phased accumulation,
   explicit cache policies, ReLU, NZ and unsupported views
   on their existing paths. A5 supports local BF16 atomic adds, but the fold
   leaves atomic stores unchanged. The cast fold is disabled on A2/A3.
@@ -338,6 +351,197 @@ and partition dtype as well as the `FIX_L0C_TO_OUT.f32` mnemonic.
 PTO-ISA's `docs/isa/state-and-types/type-system.md` permits denormal flushing
 and signaling NaN quieting. PyPTO's cast API leaves non-finite details to the target.
 Record NaN words and require bit equality between paths even when payloads are unspecified.
+
+## Scaled stores and quantization
+
+A5 supports 11 scaled store dtype pairs in `SupportsAscendGmPreQuant`.
+The automatic byte path additionally requires the source rounding and
+saturation semantics described above.
+
+### A5 measurements
+
+At PyPTO `6cc040d` and PTO-ISA `b226bae3`, the probe compared 35 combinations
+of dtype pair and scale on a physical A5. It used separate binaries for the
+ordinary Vector path, explicit `pre_quant` and raw accumulator capture, with
+automatic folding disabled throughout. Scale 1 compares a plain cast against
+an explicit scale of 1. Other scales multiply in FP32 before the optional
+cast, converting INT32 to FP32 first. Each FP32 row compares 3,072 elements
+per scale and each INT32 row compares 2,048. Counts include signed zeros and
+NaN payloads. All observed differences had finite accumulator inputs.
+
+| Acc → output | Scales in order | Different elements per scale |
+| ------------ | --------------- | ---------------------------- |
+| FP32 → INT8 | 1, 0.25, 0.3, 0.75, −0.5 | 27, 21, 39, 20, 24 |
+| FP32 → UINT8 | 1, 0.25 | 37, 11 |
+| FP32 → BF16 | 0.25, 0.3, 0.75, −0.5 | 7, 213, 6, 6 |
+| FP32 → FP16 | 0.25, 0.3, 0.75, −0.5, index scale | 0, 1731, 0, 0, 268 |
+| FP32 → FP32 | 0.25, 0.3, 0.75, −0.5, index scale | 7, 2424, 6, 6, 2424 |
+| FP32 → FP8E4M3FN or HF8 | 1, 0.25 | 0, 0 for each format |
+| INT32 → INT8 | 1, 0.25, 1/1024 | 0, 0, 2 |
+| INT32 → UINT8 | 1, 0.25, 1/1024 | 0, 0, 1 |
+| INT32 → BF16 | 1, 0.25 | 0, 0 |
+| INT32 → FP16 | 1, 0.25 | 122, 22 |
+
+The 13 combinations with no observed differences need a proof over the
+input domain. The other 22 have counterexamples.
+
+- **Intermediate rounding.** `LegalizeTileCast` inserts FP16 before FP32 → INT8.
+  The value 0.5001220703125 rounds to 0.5, then to 0. FIXPIPE with scale 1
+  returns 1. Even an exact scale can fail. For INT32 −69088 scaled by 1/1024,
+  Vector returns −68 and FIXPIPE returns −67.
+- **Scale precision.** The DeepSeek index scale is 0.011048543456039806.
+  With Acc 1 the FP32 Vector result is 0.011048543266952038 and FIXPIPE
+  returns 0.01104736328125. A5 uses the upper ten fraction bits of the
+  FP32 scale, as modeled by `debug/torch_codegen.py`.
+- **Underflow and overflow.** At FP32 Acc 2⁻¹²⁶ and scale 0.25, Vector stores
+  2⁻¹²⁸ in BF16 and FIXPIPE stores zero. At INT32 Acc −65536 and scale 1,
+  Vector stores negative infinity in FP16 and FIXPIPE stores −65504.
+
+The raw INT32 captures matched the host product. Six tiny FP32 products
+became zero on A5. The comparison retains these lanes and uses the device
+capture to identify each witness. These are synthetic inputs, including
+boundary values. The counts do not estimate model error rates.
+
+### Which result is more accurate?
+
+Use the actual Acc capture as the input. Round the source coefficient to
+FP32 and compute its product in binary64, which can represent the product
+of two finite FP32 values exactly. The primary reference rounds an explicit
+FP32 multiply to FP32 before converting to the destination. A second
+reference rounds the exact product only once. Both use nearest-even and
+clamp integer outputs. FP16 overflow follows the unsaturated IEEE conversion.
+For HF8 accept either nearest neighbor at an exact tie. Compare numerically
+here and keep the separate bit comparison above.
+
+Of 97,280 pairs, exclude 9,600 nonfinite inputs and 1,882 results beyond
+the finite FP8 ranges from numerical scoring. No excluded pair differed.
+The two references agree on the winner for **all 7,424 disagreements**.
+
+| Operation | Only FIXPIPE matches | Only Vector matches |
+| --------- | -------------------- | ------------------- |
+| FP32 → INT8 or UINT8, plain cast | 64 | 0 |
+| Other byte conversions with exactly encoded factors | 79 | 0 |
+| FP32 → INT8, factor 0.3 | 9 | 30 |
+| FP32 → FP32, BF16 or FP16 with scaling | 0 | 7098 |
+| INT32 → FP16 overflow | 0 | 144 |
+
+For the primary reference both paths matched on 78,365 pairs and both
+missed on nine. For example, at −61.69189453125 times FP32 0.3 both stored
+−18 instead of −19. The single-rounding reference found 18 additional
+shared misses. These counts depend on the probe's deliberate selection of
+boundary inputs and scales.
+
+A second A5 run checked every one of the 255 transitions between adjacent
+integers for each byte type. For each midpoint the probe supplied the FP32
+predecessor, the midpoint and the FP32 successor. The captured products
+matched the intended inputs exactly. For **each** of INT8 and UINT8,
+FIXPIPE with scale 1 matched all 765 results. Vector missed 127 predecessors
+and 128 successors. Both paths got every exact tie right. The additional
+integer and saturation controls passed.
+
+The [cast legalizer](19-legalize_tile_cast.md) documents double rounding.
+The opt-in pass implements the source-level conversion before this expansion.
+A kernel that explicitly casts to FP16 first retains both conversions.
+
+### Automatic byte conversion on A5
+
+The synthetic comparison built the same kernel with the pass off and on,
+plus an explicit FIXPIPE store. The automatic path matched the explicit
+one on all 12 cases. Across 51,456 finite results the baseline missed 663
+nearest-even saturated values and the folded path missed none. This includes
+all byte thresholds, ordinary inputs and additional scaled probes.
+
+A separate timing run used 512 independent 64×64 by 64×128 products with
+a shared right operand. FP32 accumulates BF16 products and INT32 accumulates
+INT8 products. The program writes 4,194,304 elements per invocation. The
+benchmark checks both outputs against host references and the emitted stores
+against the expected lowering. With the pass enabled the generated code has
+one direct Acc store and no separate Vector cast.
+
+| Acc → output | Factor | Off (µs) | On (µs) | Off repeat (µs) | Speedup | Corrected elements |
+| ------------ | ------ | -------- | ------- | --------------- | ------- | ------------------ |
+| FP32 → INT8 | 1 | 700.48 | 331.43 | 692.28 | 2.11× | 49,975 |
+| FP32 → UINT8 | 1 | 671.80 | 329.78 | 665.68 | 2.04× | 25,520 |
+| FP32 → INT8 | 0.25 | 680.52 | 329.86 | 680.99 | 2.06× | 12,484 |
+| INT32 → INT8 | 1 | 674.45 | 329.35 | 677.66 | 2.05× | 0 |
+| INT32 → UINT8 | 1 | 685.59 | 329.09 | 672.49 | 2.08× | 0 |
+
+Use the median of six block medians of device-wall time. Each block has
+eight warmups and 60 measured launches. Run off, on and a second copy of
+the off measurement in all six orders. Speedup divides off by on. An
+earlier independent run of the first three cases measured 2.13×, 2.04×
+and 2.02×. These results measure the synthetic projection only.
+
+With the environment below, build and verify both sets of binaries before
+requesting hardware. Run the reference and timing checks after device release.
+
+```bash
+mkdir -p "$PWD/build_output" || exit 1
+export accuracy=tests/benchmarks/a5_fixpipe_accuracy.py
+export timing=tests/benchmarks/a5_fixpipe_byte_store.py
+run_dir="$(mktemp -d "$PWD/build_output/byte.XXXXXXXX")" || exit 1
+export run_dir
+python "$accuracy" "$run_dir/fold" fold-build || exit 1
+python "$timing" "$run_dir/timing" build || exit 1
+task-submit --device auto --device-num 1 --max-time 180 --timeout 0 \
+    --run 'python "$accuracy" "$run_dir/fold" fold-dispatch && python "$timing" "$run_dir/timing" dispatch' || exit 1
+python "$accuracy" "$run_dir/fold" fold-check || exit 1
+python "$timing" "$run_dir/timing" check
+```
+
+### Opportunity survey and design
+
+Starting from 13,972 stores in the 358 PyPTO-Lib captures above, follow
+assignments, loop yields, views, casts and arithmetic back to matrix products.
+1,838 stores reached a product in this traversal. These are structural counts
+from the saved IR. They exclude uncaptured entries and unsupported paths.
+
+- DeepSeek index weights use the index scale at four source locations.
+  DSpark `prefill_indexer.py` lines 653 and 684 and MTP line 262 account for
+  11 FP32 stores. MTP line 603 accounts for four FP16 stores. Both routes
+  have counterexamples with that scale.
+- 36 INT32 paths at eight locations apply both row and column factors.
+  One FIXPIPE store accepts a scalar or packed per-column controls.
+  Combining both factors would also need to preserve multiplication order.
+- Four GLM occurrences scale after a BF16 round trip. That rounding affects
+  the result. Two DSpark stores already specify `pre_quant` and ReLU.
+  No direct byte or FP8 output cast from Acc reached a store in this scan.
+
+Source inspection of the 17 PyPTO example files containing matrix multiply
+calls found no additional simple candidate. For example, flash attention
+scales scores before reductions.
+
+### Reproduce the scaled comparison
+
+Use the same build environment as the legality check below. Build and
+validate all 72 binaries on the host. Submit only execution to TaskQueue.
+After device release, `check` validates guard rows and writes per-pair
+counts and example differences to `comparison.json`.
+
+```bash
+mkdir -p "$PWD/build_output" || exit 1
+export probe=tests/benchmarks/a5_fixpipe_quantization.py
+probe_dir="$(mktemp -d "$PWD/build_output/quant.XXXXXXXX")" || exit 1
+export probe_dir
+python "$probe" "$probe_dir" build || exit 1
+task-submit --device auto --device-num 1 --max-time 120 --timeout 0 \
+    --run 'python "$probe" "$probe_dir" dispatch' || exit 1
+python "$probe" "$probe_dir" check
+```
+
+Run `score` on the saved matrix to write `accuracy.json`. Use a fresh
+directory for the threshold sweep and its `boundaries.json` results.
+
+```bash
+export accuracy=tests/benchmarks/a5_fixpipe_accuracy.py
+python "$accuracy" "$probe_dir" score || exit 1
+boundary_dir="$(mktemp -d "$PWD/build_output/thresholds.XXXXXXXX")" || exit 1
+export boundary_dir
+python "$accuracy" "$boundary_dir" build || exit 1
+task-submit --device auto --device-num 1 --max-time 120 --timeout 0 \
+    --run 'python "$accuracy" "$boundary_dir" dispatch' || exit 1
+python "$accuracy" "$boundary_dir" check
+```
 
 ## Reproduce the legality check
 

@@ -1,14 +1,16 @@
 # FoldFixpipeStoreCast Pass
 
-`passes.fold_fixpipe_store_cast()` 将末尾的 FP32 → BF16 或 FP32 → FP16 `rint` 转换
-折叠到 Ascend950 无缩放的 Acc → GM 存储中。
+`passes.fold_fixpipe_store_cast()` 将末尾的 `rint` 转换折叠到 Ascend950 Acc → GM 存储中。
+支持 FP32 转 BF16 或 FP16，以及 FP32 或 INT32 饱和转换为 INT8 或 UINT8。
 这是**默认关闭**的实验功能。默认流水线可通过外层 `passes.PassContext` 的
 `enable_fixpipe_store_cast=True` 开启。JIT 缓存会区分该设置。
 
-下文的语料统计和 A5 性能结果来自以 PyPTO `69912240a` 为基线的 AutoLayout 实验。
-本次移植和复现命令使用 `main` 的默认流水线。原计时数据仅适用于当时的构建。
+下文的语料统计和 BF16 模型计时来自以 PyPTO `69912240a` 为基线的 AutoLayout 实验。
+合成八位整数测试基于 `6cc040d` 分支，在 Default 流水线中显式启用本 pass。
 
-该 Ascend 程序级 pass 在切片规范化之后、内存推断插入 Vec 搬运之前运行。
+在 A5 上启用时，流水线先执行 `AutoTileMatmulL0` 和 `CanonicalizeTileSlice`，然后折叠存储。
+剩余类型转换由 `LegalizeTileCast` 在 `InferTileMemorySpace` 前处理。默认流水线顺序不变。
+这样可以区分显式 FP16 中间转换与直接八位整数转换。
 它保持 SSAForm、SplitIncoreOrch、IncoreTileOps、TileOps2D 和 NormalizedStmtStructure。
 [原有 L0 pass](20-auto_tile_matmul_l0.md) 的 Acc → Mat `tinsert` 路径与此处共用舍入和饱和检查。
 GM 存储需要独立的目标与使用点检查。此 pass 不改变分块。
@@ -38,8 +40,16 @@ next_out = tile.store(value, [m0, 0], out)
 
 ## 适用条件
 
-核心条件是存储能否直接读取**同一份 FP32 Acc 数据**，执行指定的转换，并写入完全相同的 GM 位置。
-从 InCore 函数中的存储开始，沿单次使用的别名和可选的有效范围设置，回溯到显式 BF16 或 FP16 `rint` 转换。
+从 InCore 函数中的存储开始，沿单次使用的别名和可选的有效范围设置，回溯到显式 `rint` 转换。
+保持源程序转换语义、Acc 值和 GM 写入范围。
+
+- FP32 转 BF16 或 FP16 使用无缩放窄化和隐式饱和设置。
+- INT8 或 UINT8 要求默认或显式开启饱和。直接转换使用 `pre_quant=1.0`。
+  还可吸收一次单次使用的 FP32 `tile.muls`，要求常量为可表示为正规数的正负二次幂。
+  这些系数可以精确编码，移动二进制指数不会在八位整数舍入边界引入舍入误差。
+  极小乘积舍入为零，极大乘积饱和。运行时系数和其他系数保留 Vector 路径。
+- 直接八位整数转换只舍入一次，与经过 FP16 的 Vector 路径可能相差 1。保留源码中显式的中间转换。
+
 在整个函数内统计使用点，包括循环初始值、循环和分支的产出、返回值和表达式元数据。
 中间允许标量索引运算。遇到其他分块算子、调用、通信或控制流边界就停止回溯。
 跳过显式指定执行位置的作用域。在普通循环和分支内部进行局部分析。
@@ -48,7 +58,7 @@ next_out = tile.store(value, [m0, 0], out)
   仅指定加载或临时分配的目标空间不足以证明来源。沿等价绑定和非空归约循环的产出追溯。
   若循环次数动态变化，要求对同一循环参数原地累加，初值来自 Acc 或临时分配。
   用已证明的 Acc 类型查询后端能力，改写后的存储仍使用当前作用域中的 SSA 值。
-- 要求稠密 FP32 分块或零拷贝 Acc 切片。切片须满足物理块对齐、范围合法且列间距不变。
+- 要求稠密 FP32 或 INT32 分块或零拷贝 Acc 切片。切片须满足物理块对齐、范围合法且列间距不变。
 - 分块后，通过 `AscendFixpipeSpec::SupportsNdStoreShape` 查询各物理分块的存储能力。
   A5 PTO-ISA 的 `CheckStaticAcc` 将 ND 存储限制在 1–8192 行、1–4095 列。
   `TStoreAccND` 以元素为单位，使用 32 位有符号整数表示稠密目标的行步长。
@@ -59,7 +69,7 @@ next_out = tile.store(value, [m0, 0], out)
   描述符不变时允许多个读取者。紧凑 Acc 的行数决定块间距，必须保留原始有效行数。
 - 只接受写入与转换目标类型一致的稠密输出参数的普通无缩放存储。保留两个偏移，包括动态起点。
   原存储的边界检查仅针对有效区域，不含物理填充。
-- 默认 `round`、显式饱和、分阶段累加、显式缓存策略、ReLU、NZ 和不支持的视图均保留原路径。
+- 默认 `round`、不兼容的饱和模式、分阶段累加、显式缓存策略、ReLU、NZ 和不支持的视图均保留原路径。
   A5 支持本地 BF16 原子加，折叠过程保留原子存储的原路径。A2/A3 不启用转换折叠。
 
 不同的输出参数可能共享同一块 GM 存储。将可能重叠的写入归为一组，仅当组内所有写入都符合条件时，
@@ -265,6 +275,159 @@ A5 `TStore.hpp` 选择 `GetCastPreQuantModeGm<float, bfloat16_t>()`，禁用 ReL
 没有独立的舍入或饱和参数。检查 `FIX_L0C_TO_OUT.f32` 时还须核对寄存器和分区类型。
 PTO-ISA 的 `docs/isa/state-and-types/type-system.md` 允许非正规数清零和信号 NaN 静默化。
 PyPTO 的转换 API 将非有限数细节交给目标。记录 NaN 位模式并要求各路径逐位一致。
+
+## 带缩放的存储和量化
+
+A5 对 `SupportsAscendGmPreQuant` 中的 11 种源类型和目标类型组合
+均支持带缩放的存储。自动八位整数转换还要求符合上文的源程序舍入和饱和语义。
+
+### A5 测量
+
+在 PyPTO `6cc040d` 和 PTO-ISA `b226bae3` 上，探针在 A5 真机上比较了 35 种类型与缩放系数组合。
+常规 Vector 路径、显式 `pre_quant` 路径和原始累加器采集分别编译，全程关闭自动折叠。
+系数为 1 时，比较普通转换和显式系数 1 的存储。其他系数在可选的类型转换之前以 FP32 相乘，
+INT32 输入先转为 FP32。每个系数分别比较 3072 个 FP32 或 2048 个 INT32 累加器元素。
+比较包含零的符号和 NaN 载荷。所有差异对应的累加器输入均为有限值。
+
+| Acc → 输出 | 缩放系数（按顺序） | 各系数对应的差异元素数 |
+| ---------- | ------------------ | ---------------------- |
+| FP32 → INT8 | 1、0.25、0.3、0.75、−0.5 | 27、21、39、20、24 |
+| FP32 → UINT8 | 1、0.25 | 37、11 |
+| FP32 → BF16 | 0.25、0.3、0.75、−0.5 | 7、213、6、6 |
+| FP32 → FP16 | 0.25、0.3、0.75、−0.5、索引系数 | 0、1731、0、0、268 |
+| FP32 → FP32 | 0.25、0.3、0.75、−0.5、索引系数 | 7、2424、6、6、2424 |
+| FP32 → FP8E4M3FN 或 HF8 | 1、0.25 | 每种格式均为 0、0 |
+| INT32 → INT8 | 1、0.25、1/1024 | 0、0、2 |
+| INT32 → UINT8 | 1、0.25、1/1024 | 0、0、1 |
+| INT32 → BF16 | 1、0.25 | 0、0 |
+| INT32 → FP16 | 1、0.25 | 122、22 |
+
+13 种未观察到差异的组合仍需证明在整个输入域上等价。其余 22 种组合已找到反例。
+
+- **中间舍入。** `LegalizeTileCast` 在 FP32 → INT8 之间插入 FP16 转换。
+  0.5001220703125 先舍入到 0.5，再舍入到 0。系数为 1 的 FIXPIPE 返回 1。
+  精确可表示的系数也可能产生差异。INT32 值 −69088 乘以 1/1024 时，Vector 返回 −68，FIXPIPE 返回 −67。
+- **系数精度。** DeepSeek 索引系数为 0.011048543456039806。Acc 为 1 时，Vector 的 FP32 结果为
+  0.011048543266952038，FIXPIPE 返回 0.01104736328125。
+  A5 使用 FP32 系数尾数的高十位，参见 `debug/torch_codegen.py`。
+- **下溢和上溢。** FP32 Acc 为 2⁻¹²⁶、系数为 0.25 时，Vector 向 BF16 写入 2⁻¹²⁸，FIXPIPE 写入零。
+  INT32 Acc 为 −65536、系数为 1 时，Vector 向 FP16 写入负无穷，FIXPIPE 写入 −65504。
+
+原始 INT32 采集值与主机矩阵乘积一致。六个极小的 FP32 乘积在 A5 上变为零。
+比较保留这些元素，并使用设备采集值标识反例。合成输入包含边界值，差异计数不能用于估算模型误差率。
+
+### 哪条路径更准确？
+
+以设备采集的 Acc 为输入，将源系数舍入到 FP32。两个有限 FP32 值的乘积可以由 binary64 精确表示。
+主参考值先按源程序将显式 FP32 乘法结果舍入到 FP32，再转换到目标类型。
+第二个参考值只对精确乘积做一次舍入。两个参考均使用就近舍入、平局取偶，整数输出做饱和处理。
+FP16 上溢按 IEEE 非饱和转换处理。HF8 正好处于中点时接受任一相邻最近值。
+此处按数值比较，另保留上面的逐位比较。
+
+97280 对结果中，数值评分排除了 9600 个非有限输入和 1882 个超出 FP8 有限范围的结果，
+被排除的结果均无路径差异。对于**全部 7424 处差异**，两个参考对哪条路径正确的判断完全一致。
+
+| 操作 | 仅 FIXPIPE 匹配 | 仅 Vector 匹配 |
+| ---- | --------------- | -------------- |
+| FP32 → INT8 或 UINT8，普通转换 | 64 | 0 |
+| 其他系数可精确编码的八位整数转换 | 79 | 0 |
+| FP32 → INT8，系数 0.3 | 9 | 30 |
+| FP32 → FP32、BF16 或 FP16，带缩放 | 0 | 7098 |
+| INT32 → FP16 上溢 | 0 | 144 |
+
+按主参考，78365 对结果均正确，九对均错误。例如，−61.69189453125 乘以 FP32 系数 0.3，
+两条路径均写入 −18，参考结果为 −19。只舍入一次时另有 18 对均错误。
+计数取决于探针特意选择的边界输入和系数。
+
+第二次 A5 实验对每种八位整数类型都检查了相邻整数间的全部 255 个转换边界。
+每个中点分别测试前一个 FP32 值、中点本身和后一个 FP32 值。采集的矩阵乘积与预期输入完全一致。
+INT8 和 UINT8 **各自**的 765 个结果中，系数为 1 的 FIXPIPE 全部正确。
+Vector 在中点前错了 127 次，在中点后错了 128 次。两条路径均正确处理了所有中点，
+附加的整数和饱和对照也均通过。
+
+[类型转换合法化](19-legalize_tile_cast.md)已记录双重舍入问题。
+可选的折叠在合法化展开之前实现源程序要求的转换。显式转换到 FP16 后再做八位整数转换时保留两次转换。
+
+### A5 自动八位整数转换
+
+合成对照实验对同一内核分别关闭和开启本 pass，并与显式 FIXPIPE 存储比较。
+全部 12 种组合中，自动折叠均与显式存储相同。51456 个有限结果中，基线有 663 个结果偏离
+就近舍入、平局取偶的饱和参考值，折叠后无偏差。输入覆盖所有八位整数舍入边界、普通数据和额外缩放测试。
+
+单独的计时实验使用 512 个共享右操作数的 64×64 乘 64×128 矩阵乘法。
+BF16 输入累加到 FP32，INT8 输入累加到 INT32。每次调用写出 4194304 个元素。
+用主机参考值校验两种输出并检查生成的存储指令。启用后仅有一次直接 Acc 存储，无单独的 Vector 转换。
+
+| Acc → 输出 | 系数 | 关闭 (µs) | 开启 (µs) | 重复关闭 (µs) | 加速比 | 修正元素数 |
+| ---------- | ---- | --------- | --------- | ------------- | ------ | ---------- |
+| FP32 → INT8 | 1 | 700.48 | 331.43 | 692.28 | 2.11× | 49975 |
+| FP32 → UINT8 | 1 | 671.80 | 329.78 | 665.68 | 2.04× | 25520 |
+| FP32 → INT8 | 0.25 | 680.52 | 329.86 | 680.99 | 2.06× | 12484 |
+| INT32 → INT8 | 1 | 674.45 | 329.35 | 677.66 | 2.05× | 0 |
+| INT32 → UINT8 | 1 | 685.59 | 329.09 | 672.49 | 2.08× | 0 |
+
+设备墙钟时间取六组中位数的中位数。每组预热 8 次、测量 60 次。
+关闭、开启、重复关闭三种测量遍历全部六种排列。加速比为关闭时间除以开启时间。
+前一次独立实验中前三种组合分别加速 2.13×、2.04× 和 2.02×。这些结果仅衡量合成投影内核。
+
+使用下文的构建环境，在申请设备前完成两套二进制文件的编译和验证。释放设备后再校验数值和分析计时。
+
+```bash
+mkdir -p "$PWD/build_output" || exit 1
+export accuracy=tests/benchmarks/a5_fixpipe_accuracy.py
+export timing=tests/benchmarks/a5_fixpipe_byte_store.py
+run_dir="$(mktemp -d "$PWD/build_output/byte.XXXXXXXX")" || exit 1
+export run_dir
+python "$accuracy" "$run_dir/fold" fold-build || exit 1
+python "$timing" "$run_dir/timing" build || exit 1
+task-submit --device auto --device-num 1 --max-time 180 --timeout 0 \
+    --run 'python "$accuracy" "$run_dir/fold" fold-dispatch && python "$timing" "$run_dir/timing" dispatch' || exit 1
+python "$accuracy" "$run_dir/fold" fold-check || exit 1
+python "$timing" "$run_dir/timing" check
+```
+
+### 机会调查和设计
+
+从上述 358 份 PyPTO-Lib 捕获程序的 13972 个存储出发，沿赋值、循环返回值、视图、
+类型转换和算术操作回溯，1838 个存储可以追溯到矩阵乘积。该结构统计限于已保存的 IR 和遍历支持的路径。
+
+- DeepSeek 在四处使用索引系数。DSpark `prefill_indexer.py` 第 653、684 行和 MTP 第 262 行
+  共对应 11 个 FP32 存储。MTP 第 603 行对应四个 FP16 存储。两条路径在此系数下均有反例。
+- 八处的 36 条 INT32 路径同时使用逐行和逐列系数。一次 FIXPIPE 存储只接受标量或打包的逐列控制字。
+  合并两个系数还需保持乘法顺序。
+- GLM 的四个实例在转为 BF16 再转回后缩放，必须保留该舍入。DSpark 的两个存储已显式指定
+  `pre_quant` 和 ReLU。扫描未发现从 Acc 直接转为八位整数或 FP8 后存储的路径。
+
+检查 PyPTO 中调用矩阵乘法的 17 个示例文件，未发现额外的简单候选。例如，Flash Attention在归约之前缩放分数。
+
+### 复现带缩放的比较
+
+使用下文数值检查的构建环境。在主机上编译和验证全部 72 个二进制文件。只将执行阶段提交至 TaskQueue。
+设备释放后，`check` 验证保护行，并将每种组合的差异计数和反例写入 `comparison.json`。
+
+```bash
+mkdir -p "$PWD/build_output" || exit 1
+export probe=tests/benchmarks/a5_fixpipe_quantization.py
+probe_dir="$(mktemp -d "$PWD/build_output/quant.XXXXXXXX")" || exit 1
+export probe_dir
+python "$probe" "$probe_dir" build || exit 1
+task-submit --device auto --device-num 1 --max-time 120 --timeout 0 \
+    --run 'python "$probe" "$probe_dir" dispatch' || exit 1
+python "$probe" "$probe_dir" check
+```
+
+在保存的测量目录运行 `score` 生成 `accuracy.json`。使用新目录进行边界测试，并将结果保存至 `boundaries.json`。
+
+```bash
+export accuracy=tests/benchmarks/a5_fixpipe_accuracy.py
+python "$accuracy" "$probe_dir" score || exit 1
+boundary_dir="$(mktemp -d "$PWD/build_output/thresholds.XXXXXXXX")" || exit 1
+export boundary_dir
+python "$accuracy" "$boundary_dir" build || exit 1
+task-submit --device auto --device-num 1 --max-time 120 --timeout 0 \
+    --run 'python "$accuracy" "$boundary_dir" dispatch' || exit 1
+python "$accuracy" "$boundary_dir" check
+```
 
 ## 复现数值检查
 

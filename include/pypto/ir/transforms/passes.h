@@ -765,9 +765,9 @@ Pass AutoTileMatmulL0();
  */
 Pass CanonicalizeTileSlice();
 
-/// Fold eligible terminal BF16 or FP16 cast/store sequences into Ascend950 Acc writeback.
+/// Fold eligible terminal floating-point or saturating byte casts into Ascend950 Acc writeback.
 /// Configure the backend before applying this pass to InCore functions.
-/// Run after CanonicalizeTileSlice and before InferTileMemorySpace.
+/// Run after CanonicalizeTileSlice and before LegalizeTileCast.
 Pass FoldFixpipeStoreCast();
 
 /**

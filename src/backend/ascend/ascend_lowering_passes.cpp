@@ -11,6 +11,7 @@
 
 #include "pypto/backend/ascend/ascend_lowering_passes.h"
 
+#include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/lowering_options.h"
 #include "pypto/ir/transforms/ir_property.h"
@@ -19,7 +20,7 @@
 
 namespace pypto::backend {
 
-void PopulateAscendLoweringPasses(const Backend&, ir::PassPipeline& pipeline,
+void PopulateAscendLoweringPasses(const Backend& target, ir::PassPipeline& pipeline,
                                   const BackendLoweringOptions& options) {
   pipeline.AddPass(ir::pass::LowerCompositeOps());
   pipeline.AddPass(ir::pass::FlattenTileNdTo2D());
@@ -34,15 +35,17 @@ void PopulateAscendLoweringPasses(const Backend&, ir::PassPipeline& pipeline,
   // PTOAS v0.74 packs logical MX views. Keep alignment/offset proofs
   // in IR, but leave tensor shapes and windows in logical rank-2 form.
   pipeline.AddPass(ir::pass::LegalizeMxScaleTensorViews());
-  // Expand non-native tile.cast (src,dst) pairs into shortest native
-  // cast chains (e.g. A5 INT32→FP16 → INT32→FP32→FP16) before
-  // AutoTileMatmulL0 may FIXPIPE-fold already-native f32→bf16/f16.
-  pipeline.AddPass(ir::pass::LegalizeTileCast());
+  // A direct byte cast and an explicit FP16 intermediate become indistinguishable
+  // after legalization. Let the opt-in A5 fold inspect the original cast first.
+  const bool defer_casts = options.enable_fixpipe_store_cast &&
+                           target.GetExtension<AscendTargetSpec>() == &GetAscend950TargetSpec();
+  if (!defer_casts) pipeline.AddPass(ir::pass::LegalizeTileCast());
   pipeline.AddPass(ir::pass::AutoTileMatmulL0());
   pipeline.AddPass(ir::pass::CanonicalizeTileSlice());
   if (options.enable_fixpipe_store_cast) {
     pipeline.AddPass(ir::pass::FoldFixpipeStoreCast());
   }
+  if (defer_casts) pipeline.AddPass(ir::pass::LegalizeTileCast());
   pipeline.AddPass(ir::pass::InferTileMemorySpace());
   pipeline.AddPass(ir::pass::InsertMxScaleAddr());
   pipeline.AddPass(ir::pass::ResolveBackendOpLayouts());

@@ -6,6 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -26,6 +27,8 @@ if __name__ == "__main__":
     # Running the file directly puts only its own directory on the import path.
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
+from tests.benchmarks import a5_fixpipe_accuracy as accuracy
+from tests.benchmarks import a5_fixpipe_quantization as quant
 from tests.benchmarks import a5_fixpipe_store_cast as probe
 from tests.benchmarks import a5_fixpipe_valid_rows as masked
 
@@ -90,6 +93,108 @@ def test_two_window_store_cast_routes(tmp_path, arm, output_dtype):
     count = 2 if arm == "vector" else 0
     assert text.count("pto.tpush_to_aiv(") == text.count("pto.tcvt ") == count
     assert text.count("round_mode RINT") == text.count("saturation_mode OFF") == count
+
+
+@pytest.mark.parametrize(
+    ("src", "dst", "scale", "conversions"),
+    [("f32", "i8", 1.0, 2), ("i32", "i8", 2**-10, 3), ("f32", "f16", quant.INDEX_SCALE, 1)],
+)
+def test_scaled_store_probe_routes(tmp_path, src, dst, scale, conversions):
+    for arm in ("vec", "fix"):
+        with passes.PassContext([], enable_fixpipe_store_cast=False):
+            ir.compile(
+                quant.program(src, dst, scale, arm),
+                output_dir=str(tmp_path / arm),
+                backend_type=backend.BackendType.Ascend950,
+                skip_ptoas=True,
+                dump_passes=False,
+            )
+        text = "\n".join(f.read_text() for f in (tmp_path / arm / "kernels").rglob("*.pto"))
+        (store,) = [line for line in text.splitlines() if "pto.tstore " in line]
+        if arm == "vec":
+            assert "loc=vec" in store and ": i64" not in store
+            assert text.count("pto.tcvt ") == conversions
+            assert ("pto.tmuls " in text) == (scale != 1.0)
+        else:
+            assert "loc=acc" in store and ": i64" in store
+            assert "pto.tcvt " not in text and "pto.tmuls " not in text
+
+
+def test_scaled_store_probe_guards(tmp_path, monkeypatch):
+    monkeypatch.delenv("TASKQUEUE_INSIDE", raising=False)
+    with pytest.raises(RuntimeError, match="TaskQueue"):
+        quant.dispatch(tmp_path)
+    monkeypatch.setenv("TASKQUEUE_INSIDE", "1")
+    for stage in (
+        quant.build,
+        quant.verify,
+        quant.check,
+        accuracy.score,
+        accuracy.build_boundaries,
+        accuracy.check_boundaries,
+    ):
+        with pytest.raises(RuntimeError, match="outside TaskQueue"):
+            stage(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("value", "dest", "expected"),
+    [
+        (0.5001220703125, "i8", 1),
+        (-2.5, "i8", -2),
+        (127.5, "i8", 127),
+        (-1.0, "u8", 0),
+        (255.5, "u8", 255),
+        (65520.0, "f16", float("inf")),
+        (2**-128, "bf16", 2**-128),
+        (1.0 + 2**-8, "bf16", 1.0),
+        (2**-150, "f32", 0.0),
+        (448, "e4m3", 448),
+        (2**-22, "hf8", 2**-22),
+    ],
+)
+def test_fixpipe_accuracy_reference(value, dest, expected):
+    assert accuracy.targets(value, dest) == (expected,)
+
+
+def test_fixpipe_accuracy_preserves_explicit_multiply_rounding():
+    exact = 15 * accuracy.fp32(0.3)
+    assert accuracy.targets(exact, "i8") == (5,)
+    assert accuracy.targets(accuracy.fp32(exact), "i8") == (4,)
+
+
+def test_fixpipe_boundary_fixture():
+    ((left, right), (left_ties, right_ties)) = accuracy.boundary_inputs()
+    below, above = (left.float() @ right.float()).chunk(2)
+    ties, integers = (left_ties.float() @ right_ties.float()).chunk(2)
+    assert torch.equal(integers.flatten(), torch.arange(-256, 256, dtype=torch.float32))
+    assert torch.equal(ties, integers + 0.5)
+    assert torch.equal(torch.nextafter(ties, integers), below)
+    assert torch.equal(torch.nextafter(ties, integers + 1), above)
+
+
+def test_scaled_store_probe_checks_bits_and_guard_rows(tmp_path, monkeypatch):
+    monkeypatch.delenv("TASKQUEUE_INSIDE", raising=False)
+    monkeypatch.setattr(quant, "CASES", {"f32": {"f32": (0.25,)}})
+    torch.save(torch.zeros(1, 16, 64), tmp_path / "f32-reference.pt")
+    for case in quant.matrix():
+        path = tmp_path / quant.key(*case)
+        path.mkdir()
+        words = torch.full((1, 48, 64 * 4), 0x55, dtype=torch.uint8)
+        words[:, 16:32] = 0
+        if case[-1] == "fix":
+            words.view(torch.float32)[0, 16, 0] = -0.0
+        torch.save(words, path / "words.pt")
+
+    quant.check(tmp_path)
+    (record,) = json.loads((tmp_path / "comparison.json").read_text())
+    assert record["different"] == 1 and record["index"] == [0, 0, 0]
+    fixed = tmp_path / quant.key("f32", "f32", 0.25, "fix") / "words.pt"
+    words = torch.load(fixed, weights_only=True)
+    words[0, 15, 0] = 0
+    torch.save(words, fixed)
+    with pytest.raises(AssertionError, match="f32-f32-0.25-fix"):
+        quant.check(tmp_path)
 
 
 @pytest.mark.parametrize("mislabeled", ["product.pt", "vector-0.pt"])

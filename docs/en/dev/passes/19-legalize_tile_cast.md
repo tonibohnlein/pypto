@@ -142,9 +142,9 @@ of the destination away from a directly rounded conversion:
 | `INT32 -> FP32 -> BF16` | BF16's range covers all of INT32, but FP32 holds only 24 significand bits, so the first hop rounds inputs above 2^24 | 3 in 200000 uniform INT32 differ by 1 BF16 ULP |
 | `FP32 -> FP16 -> INT8` | FP16 rounds before the integer hop | boundary values only |
 
-This is not a regression against a better option: the ISA offers no direct
-conversion for these pairs at all, so the chain is the only available lowering.
-It also matches the reference — `torch`'s own `int32 -> bfloat16` agrees with the
+These pairs have no direct Vector instruction. On Ascend950 the opt-in
+[store fold](21-fold_fixpipe_store_cast.md) can implement a terminal byte cast
+using FIXPIPE before legalization. For `int32 -> bfloat16`, Torch agrees with the
 chain on all of 2000000 uniform INT32 samples, because torch bridges through
 fp32 the same way.
 

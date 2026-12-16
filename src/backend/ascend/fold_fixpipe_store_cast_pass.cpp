@@ -10,9 +10,11 @@
  */
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -60,7 +62,7 @@ int64_t Constant(const ExprPtr& expr) {
 bool ProducesAccumulator(const CallPtr& call) {
   if (!call) return false;
   const auto type = As<TileType>(call->GetType());
-  if (!type || type->dtype_ != DataType::FP32 || type->GetMemorySpace() != MemorySpace::Acc) return false;
+  if (!type || type->GetMemorySpace() != MemorySpace::Acc) return false;
   const auto* entry = LookupOpEntry(call->op_);
   if (!entry || call->GetKwarg<int>("acc_phase", 0) != 0) return false;
   const auto& spec = entry->GetMemorySpec();
@@ -450,7 +452,7 @@ class StoreFacts final : public IRVisitor {
 };
 
 bool DenseAcc(const TileTypePtr& tile) {
-  if (!tile || tile->dtype_ != DataType::FP32 || tile->memref_ || tile->shape_.size() != 2 ||
+  if (!tile || tile->memref_ || tile->shape_.size() != 2 ||
       (tile->GetMemorySpace() && tile->GetMemorySpace() != MemorySpace::Acc)) {
     return false;
   }
@@ -473,7 +475,7 @@ VarPtr AccSource(const VarPtr& source, const StoreFacts& facts) {
   const auto product = facts.products.find(source.get());
   if (product != facts.products.end()) {
     const auto acc = As<TileType>(product->second->GetType());
-    if (!DenseAcc(acc) || !SameShape(tile, acc)) return nullptr;
+    if (!DenseAcc(acc) || acc->dtype_ != tile->dtype_ || !SameShape(tile, acc)) return nullptr;
     const auto src_view = tile_view_semantics::GetEffectiveTileView(*tile);
     const auto acc_view = tile_view_semantics::GetEffectiveTileView(*acc);
     if (src_view.compact != acc_view.compact ||
@@ -494,7 +496,8 @@ VarPtr AccSource(const VarPtr& source, const StoreFacts& facts) {
   const auto parent = As<TileType>(base->GetType());
   const auto offsets = As<MakeTuple>(slice->args_[2]);
   const auto shape = As<MakeTuple>(slice->args_[1]);
-  if (!DenseAcc(parent) || parent->tile_view_ || !offsets || offsets->elements_.size() != 2 || !shape ||
+  if (!DenseAcc(parent) || parent->dtype_ != tile->dtype_ || parent->tile_view_ || !offsets ||
+      offsets->elements_.size() != 2 || !shape ||
       !tile_view_semantics::ShapeExprListsEquivalent(shape->elements_, tile->shape_)) {
     return nullptr;
   }
@@ -539,11 +542,26 @@ struct Plan {
 
 struct CastPath {
   AssignStmtPtr validity;
+  AssignStmtPtr cast;
+  AssignStmtPtr multiply;
   std::vector<const AssignStmt*> remove;
 };
 
-AssignStmtPtr FindCast(const std::vector<StmtPtr>& stmts, size_t index, VarPtr current,
-                       const StoreFacts& facts, CastPath& path) {
+bool IsByteCast(const CallPtr& cast) {
+  const auto dst = cast->GetKwarg<DataType>("target_type");
+  return dst == DataType::INT8 || dst == DataType::UINT8;
+}
+
+bool MatchesRounding(const CallPtr& cast) {
+  if (!IsByteCast(cast)) return cast->kwargs_.size() == 2 && IsImplicitSaturationRintCast(cast);
+  if (!IsRintCast(cast) || GetSaturationMode(cast) != static_cast<int>(SaturationMode::kOn)) return false;
+  return std::all_of(cast->kwargs_.begin(), cast->kwargs_.end(), [](const auto& kwarg) {
+    return kwarg.first == "target_type" || kwarg.first == "mode" || kwarg.first == "saturation_mode";
+  });
+}
+
+VarPtr FindCastSource(const std::vector<StmtPtr>& stmts, size_t index, VarPtr current,
+                      const StoreFacts& facts, CastPath& path) {
   // Walk the single-use path within this block. Only scalar arithmetic can
   // intervene. In particular do not move a read across another tile op,
   // submit, call, synchronization, scope or control-flow boundary.
@@ -565,7 +583,7 @@ AssignStmtPtr FindCast(const std::vector<StmtPtr>& stmts, size_t index, VarPtr c
     }
     const auto call = As<Call>(stmt->value_);
     if (!call || !LookupOpEntry(call->op_) || !call->attrs_.empty()) return nullptr;
-    if (!path.validity && IsOp(call, "tile.set_validshape") && call->args_.size() == 3 &&
+    if (!path.cast && !path.validity && IsOp(call, "tile.set_validshape") && call->args_.size() == 3 &&
         call->kwargs_.empty()) {
       // InitMemRef must still validate a user-pinned alias against its
       // source, even when the validity update itself would be redundant.
@@ -575,13 +593,50 @@ AssignStmtPtr FindCast(const std::vector<StmtPtr>& stmts, size_t index, VarPtr c
       current = AsVarLike(call->args_[0]);
       continue;
     }
-    if (!IsOp(call, "tile.cast") || call->args_.size() != 1 || call->kwargs_.size() != 2 ||
-        !IsImplicitSaturationRintCast(call)) {
-      return nullptr;
+    // Never bypass a second cast. In particular a user-written FP16
+    // intermediate must round before the byte cast.
+    if (!path.cast) {
+      if (!IsOp(call, "tile.cast") || call->args_.size() != 1 || !MatchesRounding(call)) return nullptr;
+      path.cast = stmt;
+      current = AsVarLike(call->args_[0]);
+      if (!IsByteCast(call) || AccSource(current, facts)) return current;
+      continue;
     }
-    return stmt;
+    if (!IsOp(call, "tile.muls") || call->args_.size() != 2 || !call->kwargs_.empty()) return nullptr;
+    path.multiply = stmt;
+    return AsVarLike(call->args_[0]);
   }
   return nullptr;
+}
+
+bool MatchesVectorResult(const VarPtr& var, const TileTypePtr& tile, DataType dtype) {
+  const auto result = As<TileType>(var->GetType());
+  if (!SameShape(result, tile) || result->dtype_ != dtype || result->memref_ ||
+      result->GetMemorySpace() != MemorySpace::Vec) {
+    return false;
+  }
+  auto expected = tile_view_semantics::GetEffectiveTileView(*tile);
+  expected.fractal = TileView{}.fractal;
+  return tile_view_semantics::GetEffectiveTileView(*result) == expected;
+}
+
+// The A5 scale field keeps only ten fraction bits. Normal signed powers of
+// two are exact and moving the multiply cannot introduce a new rounding at
+// any byte threshold. Underflow rounds to zero and overflow saturates.
+std::optional<double> ByteScale(const CastPath& path, const TileTypePtr& tile) {
+  // INT32 values in the byte range are exactly representable in FP32.
+  // Every other INT32 value clamps to the same endpoint after conversion.
+  if (!path.multiply) return 1.0;
+  if (tile->dtype_ != DataType::FP32 || !MatchesVectorResult(path.multiply->var_, tile, DataType::FP32)) {
+    return std::nullopt;
+  }
+  const auto mul = As<Call>(path.multiply->value_);
+  const auto factor = As<ConstFloat>(mul->args_[1]);
+  if (!factor || factor->dtype() != DataType::FP32) return std::nullopt;
+  const auto scale = static_cast<float>(factor->value_);
+  int exponent = 0;
+  if (!std::isnormal(scale) || std::frexp(std::abs(scale), &exponent) != 0.5F) return std::nullopt;
+  return scale;
 }
 
 void PlanStore(const std::vector<StmtPtr>& stmts, size_t index, const StoreFacts& facts,
@@ -590,33 +645,32 @@ void PlanStore(const std::vector<StmtPtr>& stmts, size_t index, const StoreFacts
   const auto store = As<Call>(write->value_);
   if (!store->kwargs_.empty() || !facts.CubeAvailable(store)) return;
   CastPath path;
-  const auto cast = FindCast(stmts, index, AsVarLike(store->args_[0]), facts, path);
-  if (!cast) return;
-  const auto call = As<Call>(cast->value_);
-  const auto source = AsVarLike(call->args_[0]);
+  const auto source = FindCastSource(stmts, index, AsVarLike(store->args_[0]), facts, path);
   const auto acc = AccSource(source, facts);
   if (!acc) return;
+  const auto call = As<Call>(path.cast->value_);
   const auto tile = As<TileType>(source->GetType());
-  const auto converted = As<TileType>(cast->var_->GetType());
   const auto output_dtype = call->GetKwarg<DataType>("target_type");
-  if (output_dtype == tile->dtype_ || !CubeWritebackSupportsDataType(tile->dtype_, output_dtype) ||
-      !SameShape(converted, tile) || converted->dtype_ != output_dtype || converted->memref_ ||
-      converted->GetMemorySpace() != MemorySpace::Vec ||
+  if (output_dtype == tile->dtype_ || !MatchesVectorResult(path.cast->var_, tile, output_dtype) ||
       !PlainDestination(store, tile, output_dtype, facts,
                         target.RequireExtension<backend::AscendFixpipeSpec>())) {
     return;
   }
-  auto expected = tile_view_semantics::GetEffectiveTileView(*tile);
-  expected.fractal = TileView{}.fractal;
-  if (tile_view_semantics::GetEffectiveTileView(*converted) != expected) return;
-
   auto replacement = MutableCopy(store);
+  if (IsByteCast(call)) {
+    const auto scale = ByteScale(path, tile);
+    if (!scale) return;
+    replacement->kwargs_.emplace_back("pre_quant", *scale);
+  } else if (!CubeWritebackSupportsDataType(tile->dtype_, output_dtype)) {
+    return;
+  }
   replacement->args_[0] = acc;
   if (target.CheckOpSupport(replacement).status != backend::OpSupportStatus::Supported) return;
   replacement->args_[0] = source;
   if (const auto& validity = path.validity) {
     if (!facts.CubeAvailable(validity->value_)) return;
     const auto valid = As<Call>(validity->value_);
+    const auto expected = tile_view_semantics::GetEffectiveTileView(*tile);
     const std::vector<ExprPtr> shape{valid->args_[1], valid->args_[2]};
     if (tile_view_semantics::ShapeExprListsEquivalent(expected.valid_shape, shape)) {
       path.remove.push_back(validity.get());
@@ -645,7 +699,8 @@ void PlanStore(const std::vector<StmtPtr>& stmts, size_t index, const StoreFacts
   result->value_ = replacement;
   plan.replace.emplace_back(write.get(), result);
   plan.remove.insert(plan.remove.end(), path.remove.begin(), path.remove.end());
-  plan.remove.push_back(cast.get());
+  plan.remove.push_back(path.cast.get());
+  if (path.multiply) plan.remove.push_back(path.multiply.get());
   ++plan.stores;
 }
 
