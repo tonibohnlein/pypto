@@ -557,6 +557,7 @@ class DefMapVisitor : public IRVisitor {
 
 struct VecJoin {
   IfStmtPtr branch;
+  size_t position;
   VarPtr then_value;
   VarPtr else_value;
 };
@@ -566,19 +567,20 @@ struct VecJoin {
 std::optional<VecJoin> FindVecJoin(const VarDef& definition) {
   if (definition.kind != VarDef::kIfReturn) return std::nullopt;
   const auto branch = As<IfStmt>(definition.control_stmt);
-  if (branch->return_vars_.size() != 1 || !branch->HasElse()) return std::nullopt;
+  if (!branch->HasElse()) return std::nullopt;
+  const size_t position = definition.return_idx;
   const auto& then_values = branch->then_body_->yield_values_;
   const auto& else_values = branch->else_body_->yield_values_;
-  if (then_values.size() != 1 || else_values.size() != 1) return std::nullopt;
-  const auto then_value = AsVarLike(then_values.front());
-  const auto else_value = AsVarLike(else_values.front());
+  if (position >= then_values.size() || position >= else_values.size()) return std::nullopt;
+  const auto then_value = AsVarLike(then_values[position]);
+  const auto else_value = AsVarLike(else_values[position]);
   if (!then_value || !else_value) return std::nullopt;
   const auto a = GetTileTypeWithMemRef(then_value->GetType());
   const auto b = GetTileTypeWithMemRef(else_value->GetType());
   // An inner repair can separate arms which still share a provisional
   // window here. Compare their final windows during bottom-up yield fixup.
   if (!SameKnownTileMemorySpace(a, b) || a->GetMemorySpace() != MemorySpace::Vec) return std::nullopt;
-  return VecJoin{branch, then_value, else_value};
+  return VecJoin{branch, position, then_value, else_value};
 }
 
 class BranchGatherStorageIndex : public DefMapVisitor {
@@ -596,7 +598,6 @@ class BranchGatherStorageIndex : public DefMapVisitor {
     for (const auto& [stmt, vars] : reads) {
       for (const auto& var : vars) {
         handles.insert(var);
-        ++use_counts[var.get()];
       }
     }
     for (const auto& var : handles) {
@@ -619,6 +620,13 @@ class BranchGatherStorageIndex : public DefMapVisitor {
   std::set<const Var*> explicit_bases;
 
  protected:
+  // Count occurrences, not statements. A yield of (g, g) has two readers
+  // even though the def-use index records one set of reads per arm.
+  void VisitVarLike_(const VarPtr& value) override {
+    ++use_counts[value.get()];
+    DefMapVisitor::VisitVarLike_(value);
+  }
+
   void VisitStmt_(const AssignStmtPtr& assign) override {
     if (auto pinned = GetPinnedAllocBase(assign)) explicit_bases.insert(pinned.get());
     if (const auto call = As<Call>(assign->value_); call && call->HasAttr(kPipelineMembershipAttr)) {
@@ -1434,12 +1442,12 @@ class LoopInputIsolation : public IRVisitor {
   std::vector<StmtPtr> allocations;
 
   void Plan(const StmtPtr& body, const std::vector<VarPtr>& parameters, bool recurrence_only,
-            bool functional_dsa) {
+            bool protect_vec_joins) {
     recurrence_only_ = recurrence_only;
     names_.Collect(body, parameters);
     DefMapVisitor demand;
     demand.Run(body);
-    if (functional_dsa && recurrence_only) {
+    if (protect_vec_joins && recurrence_only) {
       // A divergent Vec join still names its then input until yield repair. Index
       // provisional bases once so renames and forwarding carries are covered.
       for (const auto& [value, def] : demand.defs) {
@@ -1838,8 +1846,8 @@ class TopDownRetargeter {
     return std::move(rewrites_);
   }
 
-  std::map<const IfStmt*, bool> ProtectObservedVecTargets(const StmtPtr& body,
-                                                          const std::vector<VarPtr>& parameters) {
+  std::map<const IfStmt*, BranchPlan::Positions> ProtectObservedVecTargets(
+      const StmtPtr& body, const std::vector<VarPtr>& parameters) {
     BranchGatherStorageIndex index;
     index.Run(body);
     std::vector<VecJoin> joins;
@@ -1849,9 +1857,9 @@ class TopDownRetargeter {
     if (joins.empty()) return {};
     index.IndexStorage(body, parameters);
     BuildAnalysis(index);
-    std::map<const IfStmt*, bool> protected_joins;
-    for (const auto& [branch, then_value, other] : joins) {
-      const auto& result = branch->return_vars_.front();
+    std::map<const IfStmt*, BranchPlan::Positions> protected_joins;
+    for (const auto& [branch, position, then_value, other] : joins) {
+      const auto& result = branch->return_vars_[position];
       const auto then_tile = GetTileTypeWithMemRef(then_value->GetType());
       const auto other_tile = GetTileTypeWithMemRef(other->GetType());
       const auto result_tile = GetTileTypeWithMemRef(result->GetType());
@@ -1873,7 +1881,8 @@ class TopDownRetargeter {
         continue;
       }
       // Do not write through an incoming value observed independently after
-      // the join. Prefer the gather's already-private full allocation.
+      // the join. A unique use and sole definition of the gather allocation
+      // exclude sibling reads and writes even for a multi-result branch.
       const auto* base = other_ref->base_.get();
       const auto alloc = index.alloc_sizes.find(base);
       const auto producer = defs_.find(other);
@@ -1888,7 +1897,7 @@ class TopDownRetargeter {
           !index.explicit_bases.count(base) && !index.use_counts.count(base) &&
           index.use_counts.at(other.get()) == 1 && alloc != index.alloc_sizes.end() &&
           alloc->second == other_ref->size_ && index.definitions_by_base.at(base).size() == 1;
-      protected_joins.emplace(branch.get(), reuse);
+      protected_joins[branch.get()].emplace(position, reuse);
     }
     return protected_joins;
   }
@@ -3383,8 +3392,9 @@ FunctionPtr TransformMaterializeSemanticAliases(const FunctionPtr& func) {
     new_body = NormalizeIdentityCopyBuffersBeforeYieldFixup(new_body);
     new_body = RetypeApplier({}).VisitStmt(new_body);
   }
-  const bool functional_dsa =
-      (ctx == nullptr || !ctx->GetEnableBufferIR()) && GetFunctionMemoryPlanner(func) == MemoryPlanner::DsaRP;
+  const auto planner = GetFunctionMemoryPlanner(func);
+  const bool protect_vec_joins =
+      (ctx == nullptr || !ctx->GetEnableBufferIR()) && planner != MemoryPlanner::PtoAS;
   {
     const bool buffer_ir = ctx != nullptr && ctx->GetEnableBufferIR();
     LoopInputIsolation isolation;
@@ -3392,7 +3402,8 @@ FunctionPtr TransformMaterializeSemanticAliases(const FunctionPtr& func) {
     // copy them back into a loop's initializer. Isolate live old initializers
     // on the Functional path too, before choosing the carry's storage.
     isolation.Plan(new_body, func->params_,
-                   /*recurrence_only=*/!buffer_ir && !simt_detail::ContainsLaunch(new_body), functional_dsa);
+                   /*recurrence_only=*/!buffer_ir && !simt_detail::ContainsLaunch(new_body),
+                   protect_vec_joins);
     if (!isolation.initializers.empty()) {
       RetypeApplier applier(std::move(isolation.rewrites), std::move(isolation.initializers),
                             std::move(isolation.entries));
@@ -3416,7 +3427,7 @@ FunctionPtr TransformMaterializeSemanticAliases(const FunctionPtr& func) {
   bool has_vec_join = false;
   // Detect candidates from the existing accumulator analysis. Only their
   // functions need a fresh observation index after storage selection.
-  new_body = CoalesceAccumulatorIfPhis(new_body, functional_dsa ? &has_vec_join : nullptr);
+  new_body = CoalesceAccumulatorIfPhis(new_body, protect_vec_joins ? &has_vec_join : nullptr);
   // Accumulator-phi retargeting can expose bare SSA aliases or in-place outputs
   // whose types still name the pre-retarget allocation. Those are semantic
   // aliases too, so normalize them before any planner observes lifetimes or
@@ -3476,18 +3487,23 @@ FunctionPtr TransformMaterializeSemanticAliases(const FunctionPtr& func) {
     // Retargeted producers no longer use their original allocations. Removing
     // those now is also necessary for PTOAS, which skips MemoryReuse entirely.
     new_body = RemoveUnusedAllocStatements(new_body, memref_collectors::CollectUsedBasePtrs(new_body));
-  } else if (functional_dsa) {
+  } else if (planner == MemoryPlanner::DsaRP || has_vec_join) {
     // Identity-copy normalization brackets YieldFixup on both sides; see the
     // matching step in TransformMemoryReuse for why each side is needed.
     new_body = NormalizeIdentityCopyBuffersBeforeYieldFixup(new_body);
 
-    DsaBranchPlan branch_plan;
+    // Separate observed inputs before either planner computes lifetimes.
+    // PYPTO defers ordinary carry and branch reconciliation until after packing.
+    BranchPlan branch_plan;
+    branch_plan.protect_only = planner != MemoryPlanner::DsaRP;
     if (has_vec_join) {
       branch_plan.protected_joins = TopDownRetargeter().ProtectObservedVecTargets(new_body, func->params_);
     }
-    new_body = FixupYields(new_body, func->params_, /*fixup_if_stmts=*/true,
-                           /*canonical_branch_storage=*/false, &branch_plan);
-    new_body = NormalizeIdentityCopyBuffers(new_body);
+    if (!branch_plan.protect_only || !branch_plan.protected_joins.empty()) {
+      new_body = FixupYields(new_body, func->params_, /*fixup_if_stmts=*/true,
+                             /*canonical_branch_storage=*/false, &branch_plan);
+      if (!branch_plan.protect_only) new_body = NormalizeIdentityCopyBuffers(new_body);
+    }
     if (!branch_plan.branch_moves.empty()) {
       // Index final storage bindings after nested fixes and alias reanchoring.
       BranchGatherStorageIndex index;

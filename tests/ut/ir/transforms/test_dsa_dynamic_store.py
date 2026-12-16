@@ -17,6 +17,23 @@ from pypto.backend import BackendType
 pytestmark = pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910], indirect=True)
 
 
+@pytest.mark.parametrize("trips", [1, 2])
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+def test_mat_only_loop_without_vec_facts(trips, planner, ascend_backend):
+    # Exercise production allocation directly. Diagnostic access recording
+    # would populate the definition index even for this Mat-only loop.
+    function = pl.parse(f"""@pl.function(type=pl.FunctionType.AIC)
+def main(x: pl.Tensor[[32,16],pl.BF16]):
+    for i in pl.range({trips}):
+        a = pl.load(x,[i*16,0],[16,16],target_memory=pl.Mem.Mat)
+""")
+    assert isinstance(function, ir.Function)
+    with passes.PassContext([], memory_planner=planner, enable_buffer_ir=False):
+        program = ir.Program([function], "main", function.span)
+        result = ir.PassManager(ir.OptimizationStrategy.Default).run_passes(program)
+    assert result.get_function("main") is not None
+
+
 def _program(width, caller, *, store_cols=None, metadata=True, with_scale=False):
     store_shape = "cols" if store_cols is None else str(store_cols)
     store_view = f"pl.tile.set_validshape(result, 1, {store_shape})" if metadata else "result"

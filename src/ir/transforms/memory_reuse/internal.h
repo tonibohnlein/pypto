@@ -92,16 +92,18 @@ StmtPtr ReuseSoftwarePipelineInputs(const StmtPtr& body, const LifetimeAnalysisR
 StmtPtr AlignLoopCarriesToInit(const StmtPtr& body);
 StmtPtr NormalizeIdentityCopyBuffersBeforeYieldFixup(const StmtPtr& body);
 StmtPtr NormalizeIdentityCopyBuffers(const StmtPtr& body);
-// Includes any scratch allocations required to reconcile cyclic carry copies.
-struct DsaBranchPlan {
-  // A protected join may use the gather's private allocation as its destination.
-  // Otherwise assign the result an independent allocation for the two copies.
-  std::map<const IfStmt*, bool> protected_joins;
+struct BranchPlan {
+  // Each protected result gets private storage. A true entry proves that
+  // its else-arm gather already has a suitable private destination.
+  using Positions = std::map<size_t, bool>;
+  std::map<const IfStmt*, Positions> protected_joins;
+  // PYPTO still reconciles other yields after packing in MemoryReuse.
+  bool protect_only = false;
   std::set<StmtPtr> branch_moves;
 };
 
 StmtPtr FixupYields(const StmtPtr& body, const std::vector<VarPtr>& parameters, bool fixup_if_stmts,
-                    bool canonical_branch_storage = false, DsaBranchPlan* branch_plan = nullptr);
+                    bool canonical_branch_storage = false, BranchPlan* branch_plan = nullptr);
 StmtPtr RemoveUnusedAllocStatements(const StmtPtr& body, const std::set<const Var*>& used_bases);
 StmtPtr StripPipelineMembership(const StmtPtr& body);
 

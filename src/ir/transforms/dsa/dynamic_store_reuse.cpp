@@ -294,8 +294,10 @@ class DynamicStoreRecognizer {
         continue;
       }
       if (c->HasAttr(kPipelineMembershipAttr)) return Decline("software_pipeline_membership");
-      const auto site = analysis_.AssignmentSite(
+      const auto assignment = analysis_.AssignmentSite(
           a->var_.get(), IsOp(c, "tile.store") ? AccessKind::Read : AccessKind::Write);
+      if (!assignment) return Decline("unknown_assignment_site");
+      const auto& site = *assignment;
       const bool load = IsOp(c, "tile.load");
       if (load || IsOp(c, "tile.full")) {
         const auto value = a->var_;
@@ -425,6 +427,9 @@ void RecognizeDynamicStores(const FunctionPtr& func, CallerGmDisjointness& calle
                             const reuse_access::AccessAnalysis& analysis,
                             reuse_access::ReusePenaltyPolicy& policy, DynamicStoreDecisions* decisions,
                             ReuseRecognitionWork* work) {
+  // A repeating loop alone does not imply Vec traffic. In particular a Mat-only
+  // function may have no definition index unless diagnostic recording is on.
+  if (!analysis.TracksVecAccesses()) return;
   DynamicStoreRecognizer(func, caller, plan, analysis, policy, decisions, work).Run();
 }
 

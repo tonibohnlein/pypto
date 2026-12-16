@@ -220,7 +220,7 @@ class YieldFixupMutator : public StorageBoundaryMutator {
   /// to re-point — a copy-free path that an IR-level `tile.move` would displace
   /// with an extra buffer plus a `pto.tmov`. Loop carries have no such codegen
   /// path, so they still need the move.
-  explicit YieldFixupMutator(bool fixup_if_stmts, bool canonical_branch_storage, DsaBranchPlan* branch_plan)
+  explicit YieldFixupMutator(bool fixup_if_stmts, bool canonical_branch_storage, BranchPlan* branch_plan)
       : fixup_if_stmts_(fixup_if_stmts),
         canonical_branch_storage_(canonical_branch_storage),
         branch_plan_(branch_plan) {}
@@ -310,6 +310,16 @@ class YieldFixupMutator : public StorageBoundaryMutator {
     auto result = IRMutator::VisitLoopStmt_(op);
     auto loop = As<LoopStmt>(result);
     if (!loop || loop->iter_args_.empty()) return result;
+    if (branch_plan_ && branch_plan_->protect_only) {
+      // The carry descriptor already follows the repaired initializer. Its
+      // return must follow as well, even before legacy backedge writeback.
+      auto outputs = loop->return_vars_;
+      for (size_t i = 0; i < outputs.size() && i < loop->iter_args_.size(); ++i) {
+        ForwardRepairedResult(loop->iter_args_[i]->initValue_, outputs[i]);
+      }
+      if (outputs == loop->return_vars_) return result;
+      return loop->WithLoopState(loop->iter_args_, loop->body_, std::move(outputs));
+    }
     if (canonical_branch_storage_) return FixupCanonicalLoop(loop);
 
     const auto& body = loop->body_;
@@ -407,10 +417,19 @@ class YieldFixupMutator : public StorageBoundaryMutator {
     if (branch_plan_) {
       const auto protected_join = branch_plan_->protected_joins.find(op.get());
       if (protected_join != branch_plan_->protected_joins.end()) {
-        const auto then_tile = GetTileTypeWithMemRef(if_stmt->then_body_->yield_values_.front()->GetType());
-        const auto else_tile = GetTileTypeWithMemRef(if_stmt->else_body_->yield_values_.front()->GetType());
-        if (!SamePhysicalWindow(GetDefinedMemRef(then_tile), GetDefinedMemRef(else_tile)))
-          return FixupProtectedVecIf(if_stmt, protected_join->second);
+        if_stmt = FixupProtectedVecIf(if_stmt, protected_join->second);
+        result = if_stmt;
+      }
+      if (branch_plan_->protect_only) {
+        auto outputs = if_stmt->return_vars_;
+        const auto& values = if_stmt->then_body_->yield_values_;
+        for (size_t i = 0; i < outputs.size() && i < values.size(); ++i) {
+          ForwardRepairedResult(values[i], outputs[i]);
+        }
+        if (outputs == if_stmt->return_vars_) return result;
+        auto updated = MutableCopy(if_stmt);
+        updated->return_vars_ = std::move(outputs);
+        return updated;
       }
     }
 
@@ -662,7 +681,7 @@ class YieldFixupMutator : public StorageBoundaryMutator {
 
   bool fixup_if_stmts_ = true;
   bool canonical_branch_storage_ = false;
-  DsaBranchPlan* branch_plan_ = nullptr;
+  BranchPlan* branch_plan_ = nullptr;
   std::set<const Var*> repaired_tile_aliases_;
   struct BranchView {
     CallPtr call;
@@ -928,28 +947,56 @@ class YieldFixupMutator : public StorageBoundaryMutator {
     return result;
   }
 
-  StmtPtr FixupProtectedVecIf(const IfStmtPtr& branch, bool reuse_gather) {
-    const auto& result_var = branch->return_vars_.front();
-    const auto result_tile = GetTileTypeWithMemRef(result_var->GetType());
-    INTERNAL_CHECK_SPAN(branch->HasElse(), branch->span_) << "A protected Vec join requires an else arm";
-    const auto else_tile = GetTileTypeWithMemRef(branch->else_body_->yield_values_.front()->GetType());
-    auto target = GetDefinedMemRef(else_tile);
-    if (!reuse_gather) {
-      const auto then_tile = GetTileTypeWithMemRef(branch->then_body_->yield_values_.front()->GetType());
-      const auto size =
-          std::max({target->size_, GetDefinedMemRef(then_tile)->size_, GetDefinedMemRef(result_tile)->size_});
-      const auto base =
-          std::make_shared<Var>(names_.Fresh("mem_branch_result_"), GetPtrType(), branch->span_);
-      target = std::make_shared<MemRef>(base, int64_t{0}, size, branch->span_);
-      pending_allocs_.push_back(CreateAllocStatement(target, MemorySpace::Vec));
+  // Before PYPTO packing, propagate only the storage identity of repaired
+  // inputs. A view of a forwarded result must already extend its new lifetime.
+  // Leave ordinary copies and their ordering to post-packing yield repair.
+  void ForwardRepairedResult(const ExprPtr& value, VarPtr& result) {
+    const auto source = AsVarLike(value);
+    if (!source || !repaired_tile_aliases_.count(source.get())) return;
+    const auto input = GetTileTypeWithMemRef(source->GetType());
+    const auto output = GetTileTypeWithMemRef(result->GetType());
+    if (!SameKnownTileMemorySpace(input, output)) return;
+    if (!SamePhysicalWindow(GetDefinedMemRef(input), GetDefinedMemRef(output))) {
+      const auto type = CloneTypeWithMemRef(output, GetDefinedMemRef(input));
+      auto replacement = std::make_shared<Var>(result->name_hint_, type, result->span_);
+      var_remap_[result.get()] = replacement;
+      result = replacement;
     }
+    repaired_tile_aliases_.insert(result.get());
+  }
+
+  IfStmtPtr FixupProtectedVecIf(const IfStmtPtr& branch, const BranchPlan::Positions& positions) {
+    INTERNAL_CHECK_SPAN(branch->HasElse(), branch->span_) << "A protected Vec join requires an else arm";
+    // Examine the final windows after nested joins have been repaired. Only
+    // selected positions get copies. Read them before any legacy sibling copy
+    // can overwrite a source, and leave all other yields to normal fixup.
+    std::vector<VarPtr> destinations(branch->return_vars_.size());
     auto result = MutableCopy(branch);
-    const auto type = CloneTypeWithMemRef(result_tile, target, MemorySpace::Vec);
-    const auto replacement = std::make_shared<Var>(result_var->name_hint_, type, result_var->span_);
-    result->return_vars_.front() = replacement;
-    var_remap_[result_var.get()] = replacement;
-    repaired_tile_aliases_.insert(replacement.get());
-    return FixupCanonicalIf(result);
+    for (const auto& [i, reuse_gather] : positions) {
+      const auto& result_var = branch->return_vars_[i];
+      const auto result_tile = GetTileTypeWithMemRef(result_var->GetType());
+      const auto then_tile = GetTileTypeWithMemRef(branch->then_body_->yield_values_[i]->GetType());
+      const auto else_tile = GetTileTypeWithMemRef(branch->else_body_->yield_values_[i]->GetType());
+      auto target = GetDefinedMemRef(else_tile);
+      if (SamePhysicalWindow(GetDefinedMemRef(then_tile), target)) continue;
+      if (!reuse_gather) {
+        const auto size = std::max(
+            {target->size_, GetDefinedMemRef(then_tile)->size_, GetDefinedMemRef(result_tile)->size_});
+        const auto base =
+            std::make_shared<Var>(names_.Fresh("mem_branch_result_"), GetPtrType(), branch->span_);
+        target = std::make_shared<MemRef>(base, int64_t{0}, size, branch->span_);
+        pending_allocs_.push_back(CreateAllocStatement(target, MemorySpace::Vec));
+      }
+      const auto type = CloneTypeWithMemRef(result_tile, target, MemorySpace::Vec);
+      const auto replacement = std::make_shared<Var>(result_var->name_hint_, type, result_var->span_);
+      destinations[i] = replacement;
+      result->return_vars_[i] = replacement;
+      var_remap_[result_var.get()] = replacement;
+      repaired_tile_aliases_.insert(replacement.get());
+    }
+    result->then_body_ = FixupCanonicalBoundary(branch->then_body_, destinations, branch->span_);
+    result->else_body_ = FixupCanonicalBoundary(branch->else_body_, destinations, branch->span_);
+    return result;
   }
 
   StmtPtr FixupCanonicalLoop(const LoopStmtPtr& loop) {
@@ -980,6 +1027,7 @@ class YieldFixupMutator : public StorageBoundaryMutator {
     std::vector<MemRefPtr> destinations(targets.size());
     std::vector<CarryCopy> copies;
     for (size_t i = 0; i < targets.size(); ++i) {
+      if (!targets[i]) continue;  // Unprotected sibling in a functional Vec join.
       auto target_tile = GetTileTypeWithMemRef(targets[i]->GetType());
       if (!target_tile) continue;
       CHECK_SPAN(yield && i < values.size(), span)
@@ -1976,7 +2024,7 @@ StmtPtr NormalizeIdentityCopyBuffers(const StmtPtr& body) {
 }
 
 StmtPtr FixupYields(const StmtPtr& body, const std::vector<VarPtr>& parameters, bool fixup_if_stmts,
-                    bool canonical_branch_storage, DsaBranchPlan* branch_plan) {
+                    bool canonical_branch_storage, BranchPlan* branch_plan) {
   YieldFixupMutator fixup(fixup_if_stmts, canonical_branch_storage, branch_plan);
   auto result = fixup.Run(body, parameters);
   return InsertAllocsIntoBody(result, fixup.TakePendingAllocs());

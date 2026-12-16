@@ -306,18 +306,21 @@ physical address for ptoas `PlanMemory`. See
   must agree on the full static tile descriptor. The destination must be
   disjoint from the gather inputs, with its other handles defined in the then
   arm. Explicit storage bindings and manual pipe synchronization keep the copy.
-  A compiler-owned single-result Vec join initially inherits the then
-  arm's window. Check both arms after repairing inner joins, since those
+- On the functional `PYPTO` and `DSA_RP` paths, each compiler-owned Vec
+  result of a conditional initially inherits its then-arm window. Check
+  each position after repairing inner joins, since those
   repairs can separate formerly identical windows. This applies to
   ordinary tile producers and sliced input windows as well as gathers. If the
   then value is read independently after the join, the result uses separate
   storage, including when the incoming tile has a declared allocation. The
-  incoming tile retains its binding. This check follows the inherited storage
-  through nested conditionals and forwarding loops. When a loop updates the
+  incoming tile retains its binding. Copy protected results before any
+  sibling transfer can overwrite a source. Each use of a result keeps its
+  destination live, even when that destination was defined before the branch.
+  Views, nested conditionals and forwarding loops follow the repaired storage. When a loop updates the
   join result and an older handle is still read afterward, the pass isolates
   the loop input before assigning a destination to the loop body producer.
-  With automatic synchronization, a compatible private gather allocation can
-  serve as the result, with a copy in the then arm. With manual synchronization,
+  With automatic synchronization, a compatible private gather allocation
+  yielded only once can serve as the result, with a copy in the then arm. With manual synchronization,
   both arms copy into a fresh result.
 - On the legacy `PTOAS` path, if both branches yield the same tile byte window
   (allocation, offset, size, slot count, and slot index), and both yields and the

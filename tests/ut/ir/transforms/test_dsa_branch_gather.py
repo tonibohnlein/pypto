@@ -440,5 +440,106 @@ class Observed:
         )
 
 
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+@pytest.mark.parametrize(
+    ("then_values", "else_values", "live", "forward"),
+    [
+        ("a", "c", "a", False),
+        ("a", "c", "a", True),
+        ("a,b", "c,d", "a", False),
+        ("a,b", "c,d", "a", True),
+        ("b,a", "c,d", "a", False),
+        ("a,b", "b,a", "ab", False),
+        ("a,b", "g,g", "ab", False),
+        ("a,a", "c,d", "a", False),
+        ("a,b,a", "c,b,d", "ab", False),
+    ],
+)
+def test_preserve_live_vec_join_results(planner, then_values, else_values, live, forward, ascend_backend):
+    # Original rows in "live" are observed after the join. Even when two results forward the
+    # same input on one path, the other path can select different rows.
+    names = "rst"[: len(then_values.split(","))]
+    load_b = "b = pl.load(x,[1,0],[1,8],target_memory=pl.Mem.Vec)"
+    # Forward r through two joins and a view. An unrelated load must not
+    # reuse either the repaired r or the inherited sibling destination b.
+    through = """if p:
+    w = pl.yield_(r)
+else:
+    w = pl.yield_(r)
+for j, (carry,) in pl.range(2, init_values=(w,)):
+    z = pl.yield_(carry)
+v = pl.tile.slice(z, [1,8], [0,0])
+e = pl.load(x,[4,0],[1,8],target_memory=pl.Mem.Vec)
+oe = pl.store(e,[4,0],out)"""
+    gather = 'g = pl.tile.mgather(x, c, coalesce="elem")'
+    incoming_b = (forward and "b" in then_values) or "b" in live
+    reads = names.replace("r", "v") if forward else names
+    stores = "\n".join(f"o{i} = pl.store({value}, [{i},0], out)" for i, value in enumerate(reads + live))
+    before = pl.parse_program(f"""@pl.program
+class Observed:
+    @pl.function(type=pl.FunctionType.AIV)
+    def main(self, x: pl.Tensor[[5,8],pl.INT32], p: pl.Scalar[pl.BOOL],
+             out: pl.Out[pl.Tensor[[5,8],pl.INT32]]) -> pl.Tensor[[5,8],pl.INT32]:
+        for i in pl.range(2):
+            a = pl.load(x,[0,0],[1,8],target_memory=pl.Mem.Vec)
+            {load_b if incoming_b else ""}
+            if p:
+                {load_b if not incoming_b and "b" in then_values else ""}
+                {",".join(names)} = pl.yield_({then_values})
+            else:
+                c = pl.load(x,[2,0],[1,8],target_memory=pl.Mem.Vec)
+                d = pl.load(x,[3,0],[1,8],target_memory=pl.Mem.Vec)
+                {gather if "g" in else_values else ""}
+                {",".join(names)} = pl.yield_({else_values})
+{indent(through if forward else "", " " * 12)}
+{indent(stores, " " * 12)}
+        return out
+""")
+    with passes.PassContext([], memory_planner=planner, enable_buffer_ir=False):
+        program = PassManager(OptimizationStrategy.Default).run_passes(before)
+
+    # Replay the allocated one-row tiles by physical address. Checking only
+    # distinct SSA handles would miss a destructive move onto a live input.
+    def address(tile):
+        offset = _memref(tile).byte_offset_
+        assert isinstance(offset, ir.ConstInt)
+        return offset.value
+
+    for predicate, selected in ((True, then_values), (False, else_values)):
+        memory = {}
+        outputs = []
+
+        def execute(statements):
+            for stmt in statements:
+                if isinstance(stmt, ir.IfStmt):
+                    arm = stmt.then_body if predicate else stmt.else_body
+                    assert arm is not None
+                    execute(arm.stmts.stmts)
+                elif isinstance(stmt, ir.ForStmt):
+                    # Only the identity carry appears in the nested loop.
+                    execute(stmt.body.stmts.stmts)
+                elif isinstance(stmt, ir.AssignStmt) and isinstance(stmt.value, ir.Call):
+                    call = stmt.value
+                    if call.op.name == _LOAD:
+                        coords = call.args[1]
+                        assert isinstance(coords, ir.MakeTuple)
+                        row = coords.elements[0]
+                        assert isinstance(row, ir.ConstInt)
+                        memory[address(stmt.var)] = row.value
+                    elif call.op.name == _MGATHER:
+                        # Give the gather a unique symbolic payload. Two
+                        # sibling uses cannot both borrow its destination.
+                        memory[address(stmt.var)] = 6
+                    elif call.op.name == _MOVE:
+                        memory[address(stmt.var)] = memory[address(call.args[0])]
+                    elif call.op.name == _STORE:
+                        outputs.append(memory[address(call.args[0])])
+
+        execute(_main_loop(program).body.stmts.stmts)
+        assert outputs == ([4] if forward else []) + [
+            "abcdefg".index(v) for v in selected.split(",") + list(live)
+        ]
+
+
 if __name__ == "__main__":
     pytest.main([__file__])

@@ -230,8 +230,9 @@ class AccessAnalysis {
   bool IsLoopInduction(const Var* var, const AccessEndpoint& endpoint) const;
   const std::vector<IndexReadSite>& IndexReadSites() const { return index_read_sites_; }
   bool IndexReadSitesOverflow() const { return index_read_sites_.size() > kIndexReadSiteLimit; }
+  bool TracksVecAccesses() const { return use_directional_policy_; }
   // Structural rules use operand 0 of a store and result 0 of a fresh writer.
-  Site AssignmentSite(const Var* result, AccessKind phase) const;
+  std::optional<Site> AssignmentSite(const Var* result, AccessKind phase) const;
   std::optional<size_t> DefinitionOrder(const Var* var) const;
   std::optional<size_t> DefinitionNode(const Var* var) const;
   std::optional<size_t> IntervalOf(const VarPtr& value) const { return footprints_.FindInterval(value); }

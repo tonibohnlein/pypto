@@ -1316,10 +1316,12 @@ bool AccessAnalysis::HasSyncBetween(size_t earlier, size_t later) const {
   return it != manual_sync_.end() && *it < later;
 }
 
-Site AccessAnalysis::AssignmentSite(const Var* result, AccessKind phase) const {
-  const auto& definition = definition_nodes_.at(result);
-  return {definition.node, definition.expression,
-          phase == AccessKind::Read ? OperandPosition::Argument : OperandPosition::Result, 0, phase};
+std::optional<Site> AccessAnalysis::AssignmentSite(const Var* result, AccessKind phase) const {
+  const auto it = definition_nodes_.find(result);
+  if (it == definition_nodes_.end()) return std::nullopt;
+  const auto& definition = it->second;
+  return Site{definition.node, definition.expression,
+              phase == AccessKind::Read ? OperandPosition::Argument : OperandPosition::Result, 0, phase};
 }
 
 std::optional<size_t> AccessAnalysis::DefinitionOrder(const Var* var) const {
