@@ -43,6 +43,7 @@
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/physical_access.h"
+#include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
@@ -693,6 +694,132 @@ std::optional<ReuseByteRows> FootprintAnalysis::MadWriteBytes(const Operand& ope
   }
   return BoxedAccumulatorPrefix(
       *acc, {m, n}, std::min<uint64_t>(GetDefinedMemRef(acc)->size_, plan_.intervals[operand.interval].size));
+}
+
+namespace {
+using tensor_view_semantics::kNzC0SizeByte;
+using tensor_view_semantics::kNzFractalRow;
+
+bool HasOrdinaryNzLayout(const TileType& tile, const TileView& view) {
+  const auto dtype = tile.dtype_;
+  const bool supported = (dtype.IsInt() && IsByteAddressableUnpacked(dtype) && dtype.GetByte() <= 4) ||
+                         dtype == DataType::FP16 || dtype == DataType::BF16 || dtype == DataType::FP32;
+  return supported && view.blayout == TileLayout::col_major && view.slayout == TileLayout::row_major &&
+         view.fractal == 512 && view.pad == PadValue::null;
+}
+
+std::optional<StaticRectangle> GetPartitionRectangle(const ExprPtr& tuple) {
+  const auto dimensions = As<MakeTuple>(tuple);
+  return dimensions ? GetStaticRectangle(dimensions->elements_) : std::nullopt;
+}
+
+// One C0 group contains physical_rows rows of 32 bytes. Keep the optional
+// last group separate instead of treating a valid rectangle as a byte prefix.
+std::array<ReuseByteRows, 2> NzPayload(StaticRectangle shape, StaticRectangle start, StaticRectangle extent,
+                                       uint64_t element_bytes, uint64_t base) {
+  const uint64_t group_pitch = static_cast<uint64_t>(shape[0]) * kNzC0SizeByte;
+  const uint64_t columns = static_cast<uint64_t>(extent[1]) * element_bytes;
+  const uint64_t rows = extent[0];
+  const uint64_t groups = columns / kNzC0SizeByte;
+  const uint64_t tail = columns % kNzC0SizeByte;
+  const uint64_t offset =
+      base + (start[1] * element_bytes / kNzC0SizeByte) * group_pitch + start[0] * kNzC0SizeByte;
+  return {ReuseByteRows{offset, groups, group_pitch, rows * kNzC0SizeByte},
+          ReuseByteRows{offset + groups * group_pitch, tail ? rows : 0, kNzC0SizeByte, tail}};
+}
+}  // namespace
+
+std::optional<std::array<ReuseByteRows, 2>> FootprintAnalysis::MatLoadPayload(const CallPtr& call,
+                                                                              const Operand& write) const {
+  const auto* target = backend_->GetExtension<backend::AscendTargetSpec>();
+  const auto valid = StaticOperandDescriptor(write.value, MemorySpace::Mat);
+  if (buffer_ir_selected_ || !target || !target->toolchain.has_staged_tile_transfer_contract || !valid ||
+      !IsOp(call, "tile.load") || (call->args_.size() != 3 && call->args_.size() != 4)) {
+    return std::nullopt;
+  }
+  const auto tile = As<TileType>(write.value->GetType());
+  const auto tensor = As<TensorType>(call->args_.front()->GetType());
+  const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
+  const auto shape = GetStaticRectangle(tile->shape_);
+  const auto offsets = As<MakeTuple>(call->args_[1]);
+  if (!tensor || tensor->shape_.size() != 2 || tensor->dtype_ != tile->dtype_ || !offsets ||
+      offsets->elements_.size() != 2 || !HasOrdinaryNzLayout(*tile, view) ||
+      shape != GetPartitionRectangle(call->args_[2]) || valid != GetPartitionRectangle(call->args_.back())) {
+    return std::nullopt;
+  }
+  const auto gm_width = ConstantValue(tensor->shape_[1]);
+  const auto* gm_view = tensor->tensor_view_ ? &*tensor->tensor_view_ : nullptr;
+  const auto stride = gm_view && !gm_view->stride.empty() ? GetStaticRectangle(gm_view->stride)
+                                                          : std::optional<StaticRectangle>{};
+  if (tensor_view_semantics::GetTensorLayout(*tensor) != TensorLayout::ND || !gm_width || *gm_width <= 1 ||
+      (*valid)[1] > *gm_width ||
+      (gm_view &&
+       (gm_view->pad != PadValue::null ||
+        (!gm_view->stride.empty() && (!stride || (*stride)[1] != 1 || (*stride)[0] < *gm_width))))) {
+    return std::nullopt;
+  }
+  const auto bytes = tile->dtype_.GetByte();
+  const auto c0 = kNzC0SizeByte / bytes;
+  const auto [rows, cols] = *shape;
+  if (rows % kNzFractalRow || cols % c0 || rows > 16384 || (*valid)[1] > 65535) return std::nullopt;
+  // PTO-ISA b226bae3f TLoadGm2L1Nd2nz programs the GM partition's valid
+  // rectangle and uses TileData::Rows for the destination C0 pitch. The
+  // A2/A3 large-source-stride fallback issues one row at a time with the
+  // same destination layout. Only the logical payload is guaranteed here.
+  const auto payload = NzPayload(*shape, {0, 0}, *valid, bytes, 0);
+  const auto extent = plan_.intervals[write.interval].size;
+  if (!std::all_of(payload.begin(), payload.end(),
+                   [&](const auto& range) { return range.FitsWithin(extent); }))
+    return std::nullopt;
+  return payload;
+}
+
+std::optional<ReuseByteRows> FootprintAnalysis::MatReadFootprint(const CallPtr& call, const Operand& read,
+                                                                 const Operand& write) const {
+  const auto source_valid = StaticOperandDescriptor(read.value, MemorySpace::Mat);
+  const auto source = As<TileType>(read.value->GetType());
+  const auto result = As<TileType>(write.value->GetType());
+  if (!source_valid || read.index != 0 || !result || result->dtype_ != source->dtype_ ||
+      (result->memory_space_ != MemorySpace::Left && result->memory_space_ != MemorySpace::Right) ||
+      !StaticOperandDescriptor(write.value, *result->memory_space_)) {
+    return std::nullopt;
+  }
+  const auto src_view = tile_view_semantics::GetEffectiveTileView(*source);
+  const auto dst_view = tile_view_semantics::GetEffectiveTileView(*result);
+  const bool left = result->memory_space_ == MemorySpace::Left;
+  if (!HasOrdinaryNzLayout(*source, src_view) || dst_view.fractal != 512 || dst_view.pad != PadValue::null ||
+      dst_view.slayout != (left ? TileLayout::row_major : TileLayout::col_major)) {
+    return std::nullopt;
+  }
+  StaticRectangle start{0, 0};
+  const auto shape = GetStaticRectangle(source->shape_);
+  const auto moved = GetStaticRectangle(result->shape_);
+  if (IsOp(call, "tile.extract") && call->args_.size() == 4) {
+    const auto row = ConstantValue(call->args_[1]);
+    const auto col = ConstantValue(call->args_[2]);
+    if (!row || !col || moved != GetPartitionRectangle(call->args_[3])) return std::nullopt;
+    start = {*row, *col};
+  } else if (!IsOp(call, "tile.move") || call->args_.size() != 1 || shape != moved) {
+    return std::nullopt;
+  }
+  const auto bytes = source->dtype_.GetByte();
+  const auto c0 = kNzC0SizeByte / bytes;
+  // NZ to Right transposes the box. Both TMOV and TEXTRACT dispatch the
+  // one-byte transpose to TExtractToBCompact even with CompactMode::Null.
+  if (!left && bytes == 1) return std::nullopt;
+  // The Left nontranspose uses C0 column alignment. The Right transpose
+  // requires 16 columns even when four-byte elements make C0 only eight.
+  const auto column_alignment = left ? c0 : kNzFractalRow;
+  if (!shape || !moved || !FitsRectangle(*moved, start, *shape) || (*shape)[0] % kNzFractalRow ||
+      (*shape)[1] % column_alignment || start[0] % kNzFractalRow || start[1] % column_alignment ||
+      (*moved)[0] % kNzFractalRow || (*moved)[1] % column_alignment || start[0] > 65535 || start[1] > 65535) {
+    return std::nullopt;
+  }
+  // The noncompact TExtractToA/B paths in PTO-ISA b226bae3f use static
+  // destination extents. A valid-shape tail on these descriptors does not
+  // shorten the MTE1 read. Compact/indirect/window reads are left unknown.
+  const auto payload = NzPayload(*shape, start, *moved, bytes, 0);
+  return payload.front().CoalesceAdjacent(plan_.intervals[read.interval].size);
 }
 
 std::optional<OperandFootprint> FootprintAnalysis::DescribePhysicalFootprint(

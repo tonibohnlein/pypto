@@ -804,4 +804,26 @@ ReadCompletion StoreReadCompletion(const DirectionalAccess& old, const Direction
   return {"potentially_outstanding", CompletionState::PotentiallyOutstanding};
 }
 
+ReadCompletion ForwardStoreReadCompletion(const DirectionalAccess& old, const DirectionalAccess& next,
+                                          const AccessAnalysis& analysis, const ExecutionChoice& first) {
+  if (CompletionOrdered(analysis.Order(), old.endpoint, next.endpoint)) {
+    return {"proved_ordered_completion", CompletionState::Complete};
+  }
+  if (analysis.HasSyncBetween(old.endpoint.global_order, next.endpoint.global_order)) {
+    return {"unmodelled_sync", CompletionState::Unknown};
+  }
+  if (analysis.HasAllPipeFenceBetween(old.endpoint.global_order, next.endpoint.global_order)) {
+    if (analysis.AllPipeFences().size() > kDirectionalAccessLimit) {
+      return {"fence_analysis_limit", CompletionState::Unknown};
+    }
+    if (const auto* reason = CoversCompletion(old, next, analysis, first, first, false)) {
+      return {reason, CompletionState::Complete};
+    }
+    if (HasUnresolvedFence(old, next, {first, first}, false, analysis)) {
+      return {"unknown_fence_guard", CompletionState::Unknown};
+    }
+  }
+  return {"potentially_outstanding", CompletionState::PotentiallyOutstanding};
+}
+
 }  // namespace pypto::ir::dsa_adapter::reuse_access

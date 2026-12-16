@@ -44,6 +44,7 @@ enum class ReusePenaltyOrigin : uint8_t {
   GuardedAccStore,
   DynamicStore,
   AccumulatorFix,
+  MatTransferRefill,
 };
 
 [[nodiscard]] const char* ReusePenaltyOriginName(ReusePenaltyOrigin origin);
@@ -79,7 +80,7 @@ struct ReuseRecognitionWork {
   size_t candidate_pairs = 0;
   /// Endpoint pairs tested by promotion rules and store/next-generation writer checks.
   size_t endpoint_tests = 0;
-  /// Whole-root control index construction, before candidate enumeration.
+  /// Whole-root control index and bounded concrete-visit analysis work.
   size_t guard_nodes = 0;
   size_t execution_scenarios = 0;
   size_t fence_probes = 0;

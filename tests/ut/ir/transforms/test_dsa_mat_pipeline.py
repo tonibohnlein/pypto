@@ -47,9 +47,10 @@ class Module:
     return _allocate(program, expected_pairs=expected_pairs)
 
 
-def test_three_stage_stream_adjacency(ascend_backend):
+@pytest.mark.parametrize(("stages", "expected_pairs"), [(2, 2), (3, 4)])
+def test_repeated_full_stream_adjacency(ascend_backend, stages, expected_pairs):
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
-        _pipeline(32, 3072, stages=3, expected_pairs=4)
+        _pipeline(32, 3072, stages=stages, expected_pairs=expected_pairs)
 
 
 def _mat_overlap_fixture(mode: str) -> ir.Program:
@@ -308,6 +309,226 @@ class Independent:
 """)
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
         _allocate(program, expected_pairs=4)
+
+
+def test_full_mat_and_l0_turnover_keep_their_existing_edges(ascend_backend):
+    program = pl.parse("""\
+@pl.program
+class FullTurnover:
+    @pl.function(type=pl.FunctionType.AIC)
+    def kernel(self, x: pl.Tensor[[32, 32], pl.BF16], weights: pl.Tensor[[32, 16], pl.BF16],
+               out: pl.Out[pl.Tensor[[32, 16], pl.FP32]]) -> pl.Tensor[[32, 16], pl.FP32]:
+        rhs_mat = pl.load(weights, [0, 0], [32, 16], target_memory=pl.Mem.Mat)
+        rhs = pl.tile.move(rhs_mat, target_memory=pl.Mem.Right)
+        first = pl.load(x, [0, 0], [16, 32], target_memory=pl.Mem.Mat)
+        first_l0 = pl.tile.move(first, target_memory=pl.Mem.Left)
+        a = pl.tile.matmul(first_l0, rhs)
+        second = pl.load(x, [16, 0], [16, 32], target_memory=pl.Mem.Mat)
+        second_l0 = pl.tile.move(second, target_memory=pl.Mem.Left)
+        b = pl.tile.matmul(second_l0, rhs)
+        out = pl.store(a, [0, 0], out)
+        return pl.store(b, [16, 0], out)
+""")
+    assert isinstance(program, ir.Program)
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        manager = ir.PassManager(ir.OptimizationStrategy.Default)
+        pipeline = passes.PassPipeline()
+        for step in manager.passes[: manager.pass_names.index("AllocateMemoryAddr")]:
+            pipeline.add_pass(step)
+        prepared = pipeline.run(program)
+        fn = prepared.get_function("kernel")
+        assert fn is not None
+        ids = {
+            item["name"].split("__ssa_v")[0]: idx
+            for idx, item in enumerate(testing.get_dsa_allocation_plan(fn)["intervals"])
+        }
+        decision = testing.get_dsa_allocation_decision(fn, program=prepared)
+        assert decision["placement"]["status"] == "feasible"
+        for old, new, pipes in (
+            ("first", "second", ("MTE1", "MTE2")),
+            ("first_l0", "second_l0", ("M", "MTE1")),
+        ):
+            a, b = ids[old], ids[new]
+            proof = testing.explain_dsa_reuse_penalties(fn, a, b, program=prepared)
+            reference = testing.explain_dsa_reuse_penalties(
+                fn, b, a, reference_enumeration=True, program=prepared
+            )
+            assert proof["edge_origin"] == "legacy"
+            (handoff,) = proof["activations"]
+            old_access = proof["accesses"][handoff["old_access"]]
+            new_access = proof["accesses"][handoff["new_access"]]
+            assert (old_access["issue_pipe"], new_access["issue_pipe"]) == pipes
+            assert proof["activations"] == reference["activations"]
+            assert proof["production_edges"] == reference["production_edges"] == decision["production_edges"]
+
+
+def _mat_refill_fixture(mode: str, rows: int, cols: int, valid_rows: str, valid_cols: int) -> ir.Program:
+    # Distinct loads and move destinations give a three-panel stream. An
+    # ordinary fully valid Right operand between two Left events is independent.
+    dtype = "FP32" if mode.startswith("fp32_right_") else "INT8" if mode == "int8_right" else "BF16"
+    side = "Right" if "right" in mode else "Left"
+    stride = ", pl.TensorView(stride=[192, 1])" if mode == "strided" else ""
+    head = f"""\
+@pl.function(type=pl.FunctionType.AIC)
+def kernel(x: pl.Tensor[[128, 128], pl.{dtype}{stride}], extent: pl.Scalar[pl.INDEX],
+           predicate: pl.Scalar[pl.BOOL], bounds: pl.Tensor[[2], pl.INT32]):
+    other = pl.load(x, [0, 64], [{rows}, {cols}], target_memory=pl.Mem.Mat)
+"""
+
+    def panel(name):
+        return (
+            f"{name} = pl.load(x, [{rows}, 0], [{rows}, {cols}], "
+            f"[{valid_rows}, {valid_cols}], target_memory=pl.Mem.Mat)\n"
+            f"{name}_moved = pl.tile.move({name}, target_memory=pl.Mem.{side})\n"
+        )
+
+    first = panel("first")
+    if mode == "disjoint_extract":
+        first = first.replace("[5, 32]", "[32, 64]").replace(
+            "pl.tile.move(first, target_memory=pl.Mem.Left)",
+            "pl.tile.extract(first, 16, 32, [16, 32], target_memory=pl.Mem.Left)",
+        )
+    if mode.startswith("fp32_right_"):
+        # A partial source asks precise inference for a compact extract.
+        # Keep the older load full so both offsets test the noncompact ISA path.
+        column = 8 if mode == "fp32_right_unaligned" else 16
+        first = first.replace("[5, 32]", "[16, 32]").replace(
+            "pl.tile.move(first, target_memory=pl.Mem.Right)",
+            f"pl.tile.extract(first, 0, {column}, [16, 16], target_memory=pl.Mem.Right)",
+        )
+    if mode == "pinned":
+        for name, slot in (("reserved", 0), ("first", 1)):
+            annotation = (
+                f'{name}: pl.Tile[[16, 32], pl.BF16, pl.MemRef("retained", slots=2)[{slot}], pl.Mem.Mat, '
+                "pl.TileView(valid_shape=[5, 32])]"
+            )
+            if name == "reserved":
+                first = (
+                    f"{annotation} = pl.load(x, [0, 0], [16, 32], [5, 32], target_memory=pl.Mem.Mat)\n"
+                    + first
+                )
+            else:
+                first = first.replace("first =", f"{annotation} =", 1)
+    if mode == "last_read":
+        first += "again = pl.tile.move(first, target_memory=pl.Mem.Left)\n"
+    if side == "Left":
+        first += "unrelated = pl.tile.move(other, target_memory=pl.Mem.Right)\n"
+    if mode == "fence":
+        first += "pl.system.barrier(pipe=pl.PipeType.ALL)\n"
+    if mode == "manual_wait":
+        first += "pl.system.syncall()\n"
+    second, third = panel("second"), panel("third")
+    body = first + second + third
+    if mode == "branch":
+        body = "if predicate:\n" + indent(first, "    ") + "else:\n" + indent(second, "    ") + third
+    if mode.startswith("dynamic_"):
+        guard = "i >= extent" if mode == "dynamic_dead_visit" else "i >= 2"
+        body = body.replace(f"[{rows}, 0]", "[i, 0]")
+        body = f"for i in pl.range(extent):\n    if {guard}:\n" + indent(body, "        ")
+    if mode == "nested_divisor":
+        # Neither the nearby literals nor powers of two and their successors
+        # fill the integer interval [40, 50). Read the same small immutable
+        # tensor at two indices while executing the selected branch.
+        prefix = """\
+outer_stop = pl.cast(pl.tensor.read(bounds, [0]), pl.INDEX)
+for i in pl.range(outer_stop):
+    inner_stop = pl.cast(pl.tensor.read(bounds, [1]), pl.INDEX)
+    for j in pl.range(inner_stop):
+        if (j >= 2) and (inner_stop // 10 == 4):
+"""
+        body = prefix + indent(body, "            ")
+    fn = pl.parse(head + indent(body, "    "))
+    assert isinstance(fn, ir.Function)
+    return ir.Program([fn], "mat_refill", fn.span)
+
+
+@pytest.mark.parametrize(
+    ("mode", "rows", "cols", "valid_rows", "valid_cols"),
+    [
+        ("ordinary", 16, 32, "5", 17),
+        ("strided", 32, 64, "9", 64),
+        ("last_read", 16, 32, "5", 32),
+        ("fence", 16, 32, "5", 32),
+        ("manual_wait", 16, 32, "5", 32),
+        ("branch", 16, 32, "5", 32),
+        ("dynamic", 16, 32, "extent", 32),
+        ("dynamic_live_visit", 16, 32, "5", 32),
+        ("dynamic_dead_visit", 16, 32, "5", 32),
+        ("nested_divisor", 16, 32, "5", 32),
+        ("disjoint_extract", 32, 64, "5", 32),
+        ("zero", 16, 32, "0", 32),
+        ("int8_right", 32, 64, "5", 64),
+        ("fp32_right_aligned", 16, 32, "5", 32),
+        ("fp32_right_unaligned", 16, 32, "5", 32),
+        ("pinned", 16, 32, "5", 32),
+    ],
+)
+def test_partial_mat_forward_refill(ascend_backend, mode, rows, cols, valid_rows, valid_cols):
+    program = _mat_refill_fixture(mode, rows, cols, valid_rows, valid_cols)
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        manager = ir.PassManager(ir.OptimizationStrategy.Default)
+        pipeline = passes.PassPipeline()
+        for step in manager.passes[: manager.pass_names.index("AllocateMemoryAddr")]:
+            pipeline.add_pass(step)
+        prepared = pipeline.run(program)
+        fn = prepared.get_function("kernel")
+        assert fn is not None
+        ids = {
+            item["name"].split("__ssa_v")[0]: idx
+            for idx, item in enumerate(testing.get_dsa_allocation_plan(fn)["intervals"])
+        }
+        a, b, c = (ids[name] for name in ("reserved" if mode == "pinned" else "first", "second", "third"))
+        decision = testing.get_dsa_allocation_decision(fn, program=prepared)
+        proof = testing.explain_dsa_reuse_penalties(fn, a, b, program=prepared)
+        reference = testing.explain_dsa_reuse_penalties(
+            fn, b, a, reference_enumeration=True, program=prepared
+        )
+        assert proof["activations"] == reference["activations"]
+        assert proof["production_edges"] == reference["production_edges"] == decision["production_edges"]
+        assert testing.explain_dsa_reuse_penalties(fn, a, c, program=prepared)["edge_origin"] != (
+            "mat_transfer_refill"
+        )
+        if mode == "pinned":
+            retained = _mat_offsets(passes.allocate_memory_addr()(prepared))["retained"]
+            assert len(retained) == 2 and retained[1] - retained[0] == 1024
+            assert testing.explain_dsa_reuse_penalties(fn, b, c, program=prepared)["edge_origin"] == (
+                "mat_transfer_refill"
+            )
+    supported = mode in {
+        "ordinary",
+        "strided",
+        "last_read",
+        "dynamic_live_visit",
+        "nested_divisor",
+        "disjoint_extract",
+        "fp32_right_aligned",
+    }
+    assert (proof["edge_origin"] == "mat_transfer_refill") is supported
+    if not supported:
+        return
+    offsets = decision["placement"]["selected_offsets"]
+    assert offsets is not None
+    if mode != "disjoint_extract":
+        assert offsets[a] != offsets[b] and offsets[b] != offsets[c]
+    windows = {event["window"] for event in proof["activations"]}
+    if mode == "disjoint_extract":
+        assert windows == {(a, a + 512, b, b + 160) for a in (2560, 3584) for b in (0, 1024)}
+        assert all(write_end <= read_start for read_start, _, _, write_end in windows)
+    if mode == "ordinary":
+        # A partial column contributes five narrow fragments at C0 row pitch.
+        assert windows == {(0, 1024, 0, 160)} | {(0, 1024, 512 + 32 * i, 514 + 32 * i) for i in range(5)}
+    if mode == "strided":
+        # GM stride is 192 elements. Physical destination pitch is 32 rows × 32 bytes.
+        assert windows == {(0, 4096, 1024 * i, 1024 * i + 288) for i in range(4)}
+    if mode == "last_read":
+        reads = [
+            access for access in proof["accesses"] if access["op"] == "tile.move" and access["interval"] == a
+        ]
+        final_read = reads[-1]["expression"]
+        assert all(
+            proof["accesses"][event["old_access"]]["expression"] == final_read
+            for event in proof["activations"]
+        )
 
 
 def _allocate(

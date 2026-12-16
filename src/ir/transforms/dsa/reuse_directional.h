@@ -93,6 +93,11 @@ ReadCompletion StoreReadCompletion(const DirectionalAccess& old, const Direction
                                    const AccessAnalysis& analysis, bool carried,
                                    const HandoffScenario& scenario = {});
 
+// The caller proved a forward visit in one common execution prefix. Syncs
+// outside that visit are irrelevant to whether this read is still pending.
+ReadCompletion ForwardStoreReadCompletion(const DirectionalAccess& old, const DirectionalAccess& next,
+                                          const AccessAnalysis& analysis, const ExecutionChoice& first);
+
 // When the pair revisits a loop body, either lifetime direction can hand off.
 std::optional<PairHandoff> DirectionalPenalty(const AllocationPlan& plan, const AccessAnalysis& analysis,
                                               const DirectionalRoles& earlier, const DirectionalRoles& later,

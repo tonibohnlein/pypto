@@ -70,6 +70,9 @@ struct StructuralGuardProbe {
   const Call* read = nullptr;
   bool needs_sample = false;
   bool queries_launch = false;
+  bool sample_dynamic_loops = false;
+  std::optional<int64_t> uniform_tensor_value = std::nullopt;
+  std::set<int64_t>* divisors = nullptr;
 
   void RecordLiteral(int64_t value) {
     if (!candidates || candidates->size() >= kSampleLimit) return;
@@ -124,13 +127,22 @@ std::optional<int64_t> EvaluateGuardImpl(const ExprPtr& expression, const Execut
         if (probe->sample && FitsInteger(*probe->sample, type->dtype_)) return probe->sample;
       }
     }
+    if (probe && probe->sample_dynamic_loops) {
+      if (const auto* join = analysis.ScalarJoinOf(var.get())) {
+        const auto condition = EvaluateGuardImpl(join->condition, choice, analysis, budget, probe);
+        if (!condition) return std::nullopt;
+        return EvaluateGuardImpl(*condition ? join->yes : join->no, choice, analysis, budget, probe);
+      }
+    }
     return EvaluateGuardImpl(analysis.DefinitionOf(var), choice, analysis, budget, probe);
   }
   if (probe) {
     if (const auto cast = As<Cast>(expression)) {
       const auto type = As<ScalarType>(cast->GetType());
       const auto input = As<ScalarType>(cast->operand_->GetType());
-      if (type && input && IsLosslessIntegerCast(input->dtype_, type->dtype_))
+      if (type && input &&
+          (IsLosslessIntegerCast(input->dtype_, type->dtype_) ||
+           (probe->sample_dynamic_loops && input->dtype_ == DataType::BOOL && type->dtype_.IsInt())))
         return EvaluateGuardImpl(cast->operand_, choice, analysis, budget, probe);
     }
     const auto call = As<Call>(expression);
@@ -145,6 +157,21 @@ std::optional<int64_t> EvaluateGuardImpl(const ExprPtr& expression, const Execut
     if (IsOp(call, "tensor.read") && call->args_.size() == 2) {
       const auto param = AsVarLike(call->args_[0]);
       const auto type = As<ScalarType>(call->GetType());
+      if (probe->sample_dynamic_loops) {
+        if (!param || !type || !FitsInteger(probe->uniform_tensor_value.value_or(0), type->dtype_) ||
+            !analysis.IsReadOnlyTensorParameter(param.get())) {
+          return std::nullopt;
+        }
+        const auto tensor = As<TensorType>(param->GetType());
+        const auto index = As<MakeTuple>(call->args_[1]);
+        if (!index || !tensor || index->elements_.size() != tensor->shape_.size()) return std::nullopt;
+        for (size_t i = 0; i < index->elements_.size(); ++i) {
+          const auto axis = EvaluateGuardImpl(index->elements_[i], choice, analysis, budget, probe);
+          const auto length = ConstantValue(tensor->shape_[i]);
+          if (!axis || !length || *axis < 0 || *axis >= *length) return std::nullopt;
+        }
+        return probe->uniform_tensor_value;
+      }
       // All references along the path must use the same read. Distinct
       // reads could alias or have dependent contents.
       if (param && analysis.IsParameter(param.get()) && type && type->dtype_.IsInt() &&
@@ -165,12 +192,17 @@ std::optional<int64_t> EvaluateGuardImpl(const ExprPtr& expression, const Execut
   if (!binary) return std::nullopt;
   const auto lhs = EvaluateGuardImpl(binary->left_, choice, analysis, budget, probe);
   const auto rhs = EvaluateGuardImpl(binary->right_, choice, analysis, budget, probe);
+  if (probe && probe->divisors && rhs && *rhs > 1 && As<FloorDiv>(expression) &&
+      probe->divisors->size() < 4) {
+    probe->divisors->insert(*rhs);
+  }
   if (!lhs || !rhs) return std::nullopt;
   switch (expression->GetKind()) {
     case ObjectKind::Sub:
     case ObjectKind::Min:
     case ObjectKind::Max:
     case ObjectKind::FloorDiv:
+    case ObjectKind::FloorMod:
     case ObjectKind::Add:
     case ObjectKind::Mul: {
       if (!probe && (expression->GetKind() != ObjectKind::Add || !choice.allow_checked_addition))
@@ -185,9 +217,11 @@ std::optional<int64_t> EvaluateGuardImpl(const ExprPtr& expression, const Execut
       }
       if (As<Min>(expression)) return std::min(*lhs, *rhs);
       if (As<Max>(expression)) return std::max(*lhs, *rhs);
-      if (As<FloorDiv>(expression)) {
-        if (*lhs < 0 || *rhs <= 0) return std::nullopt;
-        return *lhs / *rhs;
+      if (As<FloorDiv>(expression) || As<FloorMod>(expression)) {
+        if (*lhs < 0 || *rhs <= 0 || (As<FloorMod>(expression) && !probe->sample_dynamic_loops)) {
+          return std::nullopt;
+        }
+        return As<FloorDiv>(expression) ? *lhs / *rhs : *lhs % *rhs;
       }
       int64_t result;
       if (As<Sub>(expression)) {
@@ -840,6 +874,163 @@ bool CanIssueHandoff(const AccessAnalysis& analysis, const Site& terminal, const
     return false;
   }
   return !PathBlocker(*old, *next, carried, analysis, true);
+}
+
+namespace {
+std::optional<int64_t> EvaluateSample(const ExprPtr& value, const ExecutionChoice& choice,
+                                      const AccessAnalysis& analysis, StructuralGuardProbe& probe,
+                                      size_t& budget) {
+  // An expression gets a fixed bound as well as sharing the function budget.
+  const size_t allowance = std::min<size_t>(budget, 384);
+  size_t remaining = allowance;
+  const auto evaluated = EvaluateGuardImpl(value, choice, analysis, remaining, &probe);
+  budget -= allowance - remaining;
+  return evaluated;
+}
+
+bool ProbeDynamicVisit(const AccessEndpoint& access, const AccessAnalysis& analysis, size_t depth,
+                       const ExecutionChoice& choice, GuardIndices& indices, StructuralGuardProbe& probe,
+                       size_t ancestor_visits, size_t& budget) {
+  if (!budget) return false;
+  --budget;
+  if (depth == access.loop_stack.size()) {
+    for (const auto& branch : access.branch_path) {
+      const auto guard = EvaluateSample(analysis.Guards().at(branch.id), choice, analysis, probe, budget);
+      if (!guard || (*guard != 0) == branch.alternative) return false;
+    }
+    return true;
+  }
+  const auto* loop = analysis.Loops().at(access.loop_stack[depth]).statement;
+  const auto start = EvaluateSample(loop->start_, choice, analysis, probe, budget);
+  const auto stop = EvaluateSample(loop->stop_, choice, analysis, probe, budget);
+  const auto step = EvaluateSample(loop->step_, choice, analysis, probe, budget);
+  if (!start || !stop || !step || *step <= 0) return false;
+  auto index = *start;
+  const auto visit_limit = depth + 1 == access.loop_stack.size() ? kLoopIterationLimit : ancestor_visits;
+  for (size_t i = 0; i < visit_limit && index < *stop && budget; ++i) {
+    indices.emplace_back(loop->loop_var_.get(), index);
+    const bool witnessed =
+        ProbeDynamicVisit(access, analysis, depth + 1, choice, indices, probe, ancestor_visits, budget);
+    indices.pop_back();
+    if (witnessed) return true;
+    if (__builtin_add_overflow(index, *step, &index)) break;
+  }
+  return false;
+}
+
+std::vector<int64_t> SampleTensorValues(const std::vector<int64_t>& nearby,
+                                        const std::set<int64_t>& divisors) {
+  constexpr size_t kTensorSampleLimit = 64;
+  std::vector<int64_t> values = nearby;
+  std::set<int64_t> seen(nearby.begin(), nearby.end());
+  const auto append = [&](int64_t value) {
+    if (values.size() < kTensorSampleLimit && seen.insert(value).second) values.push_back(value);
+  };
+  // A floor division by a non-power of two may make a narrow guard interval
+  // fall entirely between geometric probes. Try the discovered divisor's
+  // boundaries for the small quotients and nearby guard literals too.
+  const auto sample_quotient = [&](int64_t quotient) {
+    if (quotient <= 0) return;
+    for (const auto divisor : divisors) {
+      int64_t value;
+      if (__builtin_mul_overflow(divisor, quotient, &value)) continue;
+      append(value);
+      if (value < std::numeric_limits<int64_t>::max()) append(value + 1);
+    }
+  };
+  for (int64_t quotient = 1; quotient <= 4; ++quotient) sample_quotient(quotient);
+  // Use scale and its successor to cover intervals between the sampled
+  // boundaries. This search does not depend on a tensor or tile shape.
+  for (int64_t power = 2; power <= (int64_t{1} << 16); power *= 2) {
+    append(power);
+    append(power + 1);
+  }
+  for (const auto value : nearby) sample_quotient(value);
+  return values;
+}
+
+bool HasSampledForwardVisit(const AccessEndpoint& access, const AccessAnalysis& analysis, size_t& budget) {
+  if (analysis.BooleanParameters().size() > kBooleanParameterLimit) return false;
+  const int64_t blocks = analysis.StructuralBlockCount();
+  std::set<int64_t> constants{0, 1};
+  std::set<int64_t> divisors;
+  StructuralGuardProbe discovery{std::nullopt, &constants, std::nullopt};
+  discovery.sample_dynamic_loops = true;
+  discovery.divisors = &divisors;
+  for (const auto id : access.loop_stack) {
+    const auto* loop = analysis.Loops().at(id).statement;
+    for (const auto& bound : {loop->start_, loop->stop_, loop->step_}) {
+      EvaluateSample(bound, {}, analysis, discovery, budget);
+    }
+  }
+  for (const auto& branch : access.branch_path) {
+    EvaluateSample(analysis.Guards().at(branch.id), {}, analysis, discovery, budget);
+  }
+  // Bound sampling separately from expression work. The initial probes use
+  // simple nonnegative magnitudes, then values found in control expressions.
+  std::vector<int64_t> samples{1, 0};
+  for (const auto value : constants) {
+    if (value != 0 && value != 1) samples.push_back(value);
+  }
+  const auto tensor_samples = SampleTensorValues(samples, divisors);
+  const auto candidates = BooleanChoices(analysis.BooleanParameters());
+  const std::set<int64_t> workers{0, std::max<int64_t>(0, blocks - 1)};
+  if (blocks > 1) {
+    samples.erase(std::remove(samples.begin(), samples.end(), blocks), samples.end());
+    samples.insert(samples.begin(), blocks);
+  }
+  // Try the first visit of every ancestor across all inputs before scanning
+  // later ancestor visits. Give each trial its own cap so a deep nest does
+  // not monopolize the shared scope budget.
+  for (const size_t ancestor_visits : {size_t{1}, kLoopIterationLimit}) {
+    if (ancestor_visits > 1 && access.loop_stack.size() < 2) break;
+    for (const auto worker : workers) {
+      const auto launch = blocks > 0 ? std::optional<BlockLaunch>{{worker, blocks}} : std::nullopt;
+      for (const auto scalar : samples) {
+        for (const auto tensor_value : tensor_samples) {
+          for (auto choice : candidates) {
+            if (!budget) return false;
+            GuardIndices indices;
+            choice.enclosing_indices = &indices;
+            StructuralGuardProbe probe{scalar, nullptr, launch};
+            probe.sample_dynamic_loops = true;
+            probe.uniform_tensor_value = tensor_value;
+            const size_t allowance = std::min<size_t>(budget, 4096);
+            size_t remaining = allowance;
+            const bool witnessed =
+                ProbeDynamicVisit(access, analysis, 0, choice, indices, probe, ancestor_visits, remaining);
+            budget -= allowance - remaining;
+            if (witnessed) return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+}  // namespace
+
+bool CanIssueWithSampledForwardPath(const AccessAnalysis& analysis, const Site& terminal, const Site& initial,
+                                    std::optional<bool>& visit_witness, size_t& sample_budget) {
+  const auto* old = analysis.OperationAt(terminal);
+  const auto* next = analysis.OperationAt(initial);
+  if (!old || !next || analysis.HasEarlyExit() || analysis.ExceedsDirectionalControlDepth() ||
+      terminal.expression >= initial.expression || old->loop_stack != next->loop_stack ||
+      old->branch_path != next->branch_path ||
+      analysis.HasSyncBetween(terminal.expression, initial.expression) ||
+      analysis.HasAllPipeFenceBetween(terminal.expression, initial.expression) ||
+      CompletionOrdered(analysis.Order(), *old, *next) || PathBlocker(*old, *next, false, analysis, false)) {
+    return false;
+  }
+  bool dynamic = false;
+  for (const auto id : old->loop_stack) {
+    const auto& loop = analysis.Loops().at(id);
+    if (!loop.statement || loop.statement->kind_ != ForKind::Sequential || loop.trip_count == 0) return false;
+    dynamic |= !loop.trip_count.has_value();
+  }
+  if (!dynamic && CanIssueHandoff(analysis, terminal, initial)) return true;
+  if (!visit_witness) visit_witness = HasSampledForwardVisit(*old, analysis, sample_budget);
+  return *visit_witness;
 }
 
 std::vector<DrainOverlapVisit> DrainOverlapVisits(const AccessAnalysis& analysis, const AccessEndpoint& drain,

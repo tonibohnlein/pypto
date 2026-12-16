@@ -68,6 +68,8 @@ class OrderIndex {
  public:
   static constexpr size_t kNoChain = std::numeric_limits<size_t>::max();
 
+  size_t NodeCount() const { return clocks_.size(); }
+
   size_t AddNode(size_t region) {
     regions_.push_back(region);
     clocks_.emplace_back();

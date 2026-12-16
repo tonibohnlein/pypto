@@ -214,7 +214,9 @@ For an accumulator handoff, the optional `program` argument supplies caller stor
 `gm_disjoint_parameters` lists (FIX destination, MAD input load source) parameter indices proved
 disjoint across every call in that program, including forwarding wrappers and asynchronous submits.
 A fresh `tensor.create` has distinct storage from a different live creation or incoming argument.
-Two external arguments, missing arguments and unresolved views leave the relation unknown.
+At a sequential call site, a direct fresh argument is also disjoint from an existing tensor
+whose definition dominates the creation, even if a branch join leaves its exact origin unknown.
+Two external arguments, missing arguments and unresolved views that could alias leave the relation unknown.
 Caller proofs examine up to 32 call edges per path. The cache uses the remaining
 depth for each query, and a recursive cycle leaves the relation unknown.
 Caller evidence clears the GM check only when it covers every outstanding GM load.
@@ -223,13 +225,21 @@ An all-pipe fence before FIX can instead prove that earlier input loads have com
 On the A2/A3 Tile path, DSA-RP can add one `accumulator_fix` preference from a terminal
 boxed FIX read to an independent MAD that first initializes the entire incoming Acc
 allocation. The preference uses the exact paired FIX and MAD byte windows. Existing
-whole-root preferences take precedence. The witness identifies the FIX input and MAD
-write, including when the MAD first initializes in a counted sequential loop.
-The planner checks FIX completion independently of GM data dependence and prices the
-handoff only when FIX may remain outstanding. A partial write, a live accumulator input
-(`accumulates_live_value`), unresolved control, or unresolved issue dependence prevents
-the new preference. The supplemental search admits up to 128 candidate pairs and
-shares the lazy caller storage index across the program.
+whole-root preferences take precedence. The witness identifies the FIX input and MAD write
+in one visit of their shared sequential loop prefix. The shared body is conditional on
+entry. Any additional MAD loops must be
+proved to reach their first visit, with an executing first MAD that initializes the entire
+incoming allocation. A common induction value remains symbolic when evaluating the
+initializer.
+
+The planner checks for completion between the FIX read and the first MAD. Synchronization
+outside that interval is irrelevant to this check. An intervening fence or unmodeled
+synchronization can prevent the preference. The issue proof separately checks that the
+MAD's operands and indices are available along this path, that preceding loop visits do
+not overwrite operand storage, and that outstanding GM input loads are disjoint from the
+store. Partial writes, a live accumulator input (`accumulates_live_value`), and unresolved
+control, completion or issue dependence prevent the preference. The supplemental search
+admits up to 128 candidate pairs and shares the lazy caller storage index across the program.
 
 An operand's optional `physical_footprint` reports byte bounds for
 ordinary A2/A3 Tile-path Vec-to-ND stores, dense literal fills and boxed accumulator MADs. Each reported
@@ -527,6 +537,26 @@ generation. A conditional initializer must hold on the first reduction visit.
 The recognizer orders roots by first payload and sorts drain ranges within
 each root. It prices each qualifying adjacent pair once, regardless of view
 order, consumer count or reduction length.
+
+On the A2/A3 Tile path, `mat_transfer_refill` can price the terminal MTE1 read of a
+MAT root against the next MTE2 refill in the same execution scope and matrix operand
+stream. This covers refills involving a partial `tile.load` when the physical payload
+is known. The planner considers the immediate refill even if an independent transfer
+to the other matrix operand intervenes. A bounded positive witness can prove a common
+visit through dynamic sequential loops. An intervening fence, unresolved GM write or
+unclassified effect can prevent the witness.
+
+For ordinary rank-two ND-to-NZ loads, the destination has one 32-byte row per C0
+group and one group per C0 of columns, with a group pitch of 32 bytes times the
+physical tile height. A partial column group contributes only its valid lanes. The
+noncompact MAT-to-L0 read uses the static transfer rectangle. An NZ-to-Right
+transpose requires 16-element column alignment, including with four-byte elements.
+The one-byte Right transpose uses the compact ISA path. The shared placement and
+explanation record pairs of proven allocation-relative byte ranges. Load padding
+is excluded from the payload. Unknown validity, unsupported layouts and compact read
+paths cannot prove a range.
+The guaranteed payload does not establish whole-allocation initialization or complete
+another access. This rule uses the same unit penalty as other ordinary handoffs.
 
 MAT transfer placement is a separate, empirical A2/A3 preference. Index
 MTE2 loads by loop, pipeline, GM source and stage. Adjacent stages with

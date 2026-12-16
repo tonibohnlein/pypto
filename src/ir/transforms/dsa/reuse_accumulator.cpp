@@ -143,15 +143,18 @@ AccumulatorGenerations ClassifyAccumulatorGenerations(const CallPtr& call, const
 namespace {
 MadIssueEvidence AnalyzeMadIssue(const AccumulatorAccess& store, const AccumulatorAccess& first,
                                  const AccessAnalysis& analysis, const FunctionPtr& callee,
-                                 CallerGmDisjointness& caller_storage, bool same_path_definitions = false) {
+                                 CallerGmDisjointness& caller_storage, bool same_path_definitions = false,
+                                 bool common_visit = false) {
   const auto& mad = first.endpoint;
   struct IssueContext {
     const AccessAnalysis& analysis;
     const Var* earlier_result;
     size_t earlier_node;
     size_t issue_node;
+    const AccessEndpoint& store;
     const AccessEndpoint& mad;
     bool same_path_definitions;
+    bool common_visit;
     mutable std::optional<size_t> blocking_node;
     mutable std::optional<size_t> blocking_interval;
     mutable const char* stability_blocker = "unknown_issue_budget";
@@ -166,6 +169,7 @@ MadIssueEvidence AnalyzeMadIssue(const AccumulatorAccess& store, const Accumulat
       });
     }
     bool IsConditionalDefinition(const Var* var) const {
+      if (common_visit) return !analysis.DefinitionCoversPath(var, mad);
       if (!analysis.IsConditionalDefinition(var, mad)) return false;
       if (!same_path_definitions) return true;
       // The exact joint proof permits an earlier producer on this MAD's
@@ -179,8 +183,12 @@ MadIssueEvidence AnalyzeMadIssue(const AccumulatorAccess& store, const Accumulat
       const auto& fences = analysis.AllPipeFences();
       if (fences.size() > kDirectionalAccessLimit) return false;
       return std::any_of(fences.begin(), fences.end(), [&](const auto& fence) {
-        return load_node < fence.node && fence.node < earlier_node && fence.branch_path.empty() &&
-               fence.loop_stack.empty();
+        if (load_node >= fence.node || fence.node >= earlier_node) return false;
+        if (!common_visit) return fence.branch_path.empty() && fence.loop_stack.empty();
+        return fence.loop_stack.size() <= store.loop_stack.size() &&
+               std::equal(fence.loop_stack.begin(), fence.loop_stack.end(), store.loop_stack.begin()) &&
+               std::includes(store.branch_path.begin(), store.branch_path.end(), fence.branch_path.begin(),
+                             fence.branch_path.end());
       });
     }
     std::optional<bool> Stable(const VarPtr& var, size_t& budget) const {
@@ -194,14 +202,36 @@ MadIssueEvidence AnalyzeMadIssue(const AccumulatorAccess& store, const Accumulat
         return false;
       }
       const auto definition = analysis.DefinitionNode(var.get());
-      const auto written = analysis.MayWriteBetween(*interval, definition, issue_node, budget, blocking_node,
-                                                    blocking_interval);
+      size_t end = issue_node;
+      if (common_visit) {
+        // A producer above a common repeating loop can have its bytes
+        // overwritten after this MAD on the previous visit. The extra MAD
+        // loops are proved to be on their first visit, so have no such tail.
+        for (const auto id : store.loop_stack) {
+          const auto& loop = analysis.Loops().at(id);
+          if ((!definition || *definition < loop.node) && (!loop.trip_count || *loop.trip_count > 1)) {
+            end = std::max(end, loop.end_node);
+            break;
+          }
+        }
+      }
+      const auto written =
+          analysis.MayWriteBetween(*interval, definition, end, budget, blocking_node, blocking_interval);
       stability_blocker = written ? "unknown_intervening_write" : "unknown_issue_budget";
       return written ? std::optional{!*written} : std::nullopt;
     }
     const char* StabilityBlocker() const { return stability_blocker; }
-  } context{analysis,     store.result.get(), store.endpoint.node,   mad.node, mad, same_path_definitions,
-            std::nullopt, std::nullopt,       "unknown_issue_budget"};
+  } context{analysis,
+            store.result.get(),
+            store.endpoint.node,
+            mad.node,
+            store.endpoint,
+            mad,
+            same_path_definitions,
+            common_visit,
+            std::nullopt,
+            std::nullopt,
+            "unknown_issue_budget"};
   IssueDependency issue;
   if (analysis.IssueWritesOverflow()) issue.Block("unknown_write_index_limit");
   const auto& call = first.call;
@@ -264,6 +294,49 @@ bool HasPipelineIssue(const AccumulatorAccess& access, const AccessAnalysis& ana
          std::any_of(access.endpoint.loop_stack.begin(), access.endpoint.loop_stack.end(),
                      [&](size_t id) { return analysis.Loops().at(id).has_pipeline_membership; });
 }
+// The store dominates the MAD's enclosing reduction, so a store visit and
+// the first visit of every extra loop form one dynamic path. Keep common
+// induction variables symbolic: a dynamic common loop is conditional on
+// entry, but cannot turn an IV-dependent initializer into a constant.
+std::optional<AccumulatorMode> FirstHandoffMode(const AccessEndpoint& store, const AccumulatorAccess& mad,
+                                                const AccessAnalysis& analysis, ExecutionChoice& first,
+                                                std::vector<std::pair<const Var*, int64_t>>& indices) {
+  const auto& write = mad.endpoint;
+  if (store.loop_stack.size() > write.loop_stack.size() ||
+      !std::equal(store.loop_stack.begin(), store.loop_stack.end(), write.loop_stack.begin()) ||
+      !std::includes(write.branch_path.begin(), write.branch_path.end(), store.branch_path.begin(),
+                     store.branch_path.end()) ||
+      !analysis.HasStructuralExecution(store)) {
+    return std::nullopt;
+  }
+  first.enclosing_indices = &indices;
+  first.allow_checked_addition = true;
+  size_t budget = kGuardExpressionLimit;
+  for (size_t i = store.loop_stack.size(); i < write.loop_stack.size(); ++i) {
+    const auto& loop = analysis.Loops().at(write.loop_stack[i]);
+    if (!loop.statement || loop.statement->kind_ != ForKind::Sequential || loop.trip_count == 0) {
+      return std::nullopt;
+    }
+    const auto start = EvaluateGuard(loop.statement->start_, first, analysis, budget);
+    if (!loop.trip_count) {
+      const auto stop = EvaluateGuard(loop.statement->stop_, first, analysis, budget);
+      const auto step = EvaluateGuard(loop.statement->step_, first, analysis, budget);
+      if (!start || !stop || !step || *step <= 0 || *start >= *stop) return std::nullopt;
+    }
+    if (start) indices.emplace_back(loop.statement->loop_var_.get(), *start);
+  }
+  for (const auto& branch : write.branch_path) {
+    if (std::binary_search(store.branch_path.begin(), store.branch_path.end(), branch)) continue;
+    const auto taken = EvaluateGuard(analysis.Guards().at(branch.id), first, analysis, budget);
+    if (!taken || (*taken != 0) == branch.alternative) return std::nullopt;
+  }
+  if (mad.mode != AccumulatorMode::Conditional) return mad.mode;
+  if (mad.call->args_.size() < 4) return std::nullopt;
+  const auto init = EvaluateGuard(mad.call->args_[3], first, analysis, budget);
+  if (!init) return std::nullopt;
+  return *init ? AccumulatorMode::Initialize : AccumulatorMode::Accumulate;
+}
+
 // A conditional MAD is a fresh generation only if its first visit
 // overwrites the accumulator. Unknown induction values cannot prove this.
 bool InitializesStage(const AccumulatorAccess& mad, const AccessAnalysis& analysis) {
@@ -435,23 +508,25 @@ std::optional<AccumulatorHandoff> AnalyzeAccumulatorHandoff(
   const auto& store = *terminal;
   const auto& mad = *initial;
   if (!IsStatementIssue(store.endpoint) || !IsStatementIssue(mad.endpoint) ||
-      !store.endpoint.loop_stack.empty() || !store.endpoint.branch_path.empty() ||
-      !mad.endpoint.branch_path.empty() || store.endpoint.node >= mad.endpoint.node) {
+      store.endpoint.node >= mad.endpoint.node) {
     return std::nullopt;
   }
 
   const bool roots_supported = !old_root->second.unsupported && !new_root->second.unsupported &&
                                analysis.Summaries()[prior].unsupported_accesses == 0 &&
                                analysis.Summaries()[following].unsupported_accesses == 0 &&
-                               !HasPipelineIssue(store, analysis) && !HasPipelineIssue(mad, analysis);
-  const auto mode = mad.endpoint.loop_stack.empty()
-                        ? mad.mode
-                        : ClassifyAccumulatorGenerations(mad.call, mad.endpoint, mad.mode, analysis).first;
+                               !store.call->HasAttr(kPipelineMembershipAttr) &&
+                               !mad.call->HasAttr(kPipelineMembershipAttr);
+  // Pipeline tags on other operations in the loop do not change this
+  // already-lowered forward path. Tagged endpoints use the staged proof.
+  ExecutionChoice first;
+  std::vector<std::pair<const Var*, int64_t>> indices;
+  const auto mode = FirstHandoffMode(store.endpoint, mad, analysis, first, indices);
   if (mode != AccumulatorMode::Initialize && mode != AccumulatorMode::Accumulate) return std::nullopt;
 
   const DirectionalAccess old{store.endpoint, PipeType::FIX, std::nullopt};
   const DirectionalAccess next{mad.endpoint, PipeType::M, std::nullopt};
-  const auto completion = StoreReadCompletion(old, next, analysis, false);
+  const auto completion = ForwardStoreReadCompletion(old, next, analysis, first);
   const uint64_t size = plan.intervals[following].size;
   MadIssueEvidence issue;
   // Skip caller queries if completion or coverage already rules out placement.
@@ -460,12 +535,12 @@ std::optional<AccumulatorHandoff> AnalyzeAccumulatorHandoff(
       (query == AccumulatorQuery::Explanation ||
        (roots_supported && completion.state == CompletionState::PotentiallyOutstanding &&
         mad.bytes.begin == 0 && mad.bytes.end == size))) {
-    issue = AnalyzeMadIssue(store, mad, analysis, callee, caller_storage);
+    issue = AnalyzeMadIssue(store, mad, analysis, callee, caller_storage, false, true);
   }
   return AccumulatorHandoff{store.endpoint.GetSite(),
                             mad.endpoint.GetSite(),
                             analysis.Order().HappensBefore(old.endpoint.node, next.endpoint.node),
-                            mode,
+                            *mode,
                             store.bytes,
                             mad.bytes,
                             size,
@@ -622,7 +697,6 @@ void RecognizeAccumulatorHandoffs(const FunctionPtr& callee, const AllocationPla
   }
   PriceExposedDrains(plan, analysis, policy);
   RecognizeStagedDrains(plan, analysis, policy, work);
-  if (analysis.HasUnmodelledSync()) return;
   constexpr size_t kPairLimit = 128;
   std::vector<size_t> stores;
   std::vector<size_t> mads;
@@ -631,12 +705,10 @@ void RecognizeAccumulatorHandoffs(const FunctionPtr& callee, const AllocationPla
         IsExternalRoot(plan, interval, analysis)) {
       continue;
     }
-    if (root.terminal_fix && root.terminal_fix->endpoint.branch_path.empty() &&
-        root.terminal_fix->endpoint.loop_stack.empty()) {
+    if (root.terminal_fix) {
       if (stores.size() <= kPairLimit) stores.push_back(interval);
     }
     if (root.first_mad && root.first_mad->mode != AccumulatorMode::Accumulate &&
-        root.first_mad->endpoint.branch_path.empty() &&
         root.first_mad->bytes.Contains({0, plan.intervals[interval].size})) {
       if (mads.size() <= kPairLimit) mads.push_back(interval);
     }

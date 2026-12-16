@@ -879,5 +879,44 @@ def test_acc_issue_partial_mad_has_no_shadow_window(ascend_backend):
     assert not _explain_pair(function, "prior", "seed")["accumulator_handoffs"]
 
 
+@pytest.mark.parametrize("later_alias", [False, True])
+def test_acc_handoff_caller_tensor_created_after_join(ascend_backend, later_alias):
+    kernel = _issue_dependency_source("post_load").replace("def main(", "def kernel(self, ")
+    select = """\
+if predicate:
+    selected = pl.yield_(left)
+else:
+    selected = pl.yield_(right)
+"""
+    allocate = "target = pl.create_tensor([16, 16], dtype=pl.FP32)\n"
+    if later_alias:
+        # The join can now return a view of target. Its two possible
+        # origins remain unknown, and the allocation predates that view.
+        select = """\
+if predicate:
+    alias = pl.reinterpret_view(target, pl.BF16, shape=[16, 32])
+    selected = pl.yield_(pl.slice(alias, [16, 16], [0, 0]))
+else:
+    selected = pl.yield_(right)
+"""
+    body = allocate + select if later_alias else select + allocate
+    caller = """\
+@pl.function(type=pl.FunctionType.Orchestration)
+def launch(self, left: pl.Tensor[[16, 16], pl.BF16], right: pl.Tensor[[16, 16], pl.BF16],
+           predicate: pl.Scalar[pl.BOOL]):
+""" + indent(body + "self.kernel(selected, right, target, 1)\n", "    ")
+    program = pl.parse("@pl.program\nclass Module:\n" + indent(kernel + "\n" + caller, "    "))
+    assert isinstance(program, ir.Program)
+    function = program.get_function("kernel")
+    assert isinstance(function, ir.Function)
+    proof = _explain_pair(function, "prior", "seed", program=program)
+    (witness,) = proof["accumulator_handoffs"]
+    assert witness["gm_disjoint_parameters"] == ([] if later_alias else [(2, 0)])
+    assert (proof["edge_origin"] == "accumulator_fix") is not later_alias
+    assert proof["production_edges"] == testing.recognize_dsa_reuse_penalties(
+        function, reference_enumeration=True, program=program
+    )
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

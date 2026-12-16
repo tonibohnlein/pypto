@@ -57,6 +57,10 @@ const char* ExecutionBlocker(const AccessEndpoint& terminal, const AccessEndpoin
 // the same execution and completion facts as frontier-based handoffs.
 bool CanIssueHandoff(const AccessAnalysis& analysis, const Site& terminal, const Site& initial,
                      bool carried = false);
+// A bounded concrete interpreter supplies a positive visit only for the
+// supplemental MAT rule. The caller shares its witness and fuel across pairs.
+bool CanIssueWithSampledForwardPath(const AccessAnalysis& analysis, const Site& terminal, const Site& initial,
+                                    std::optional<bool>& visit_witness, size_t& sample_budget);
 struct DrainOverlapVisit {
   uint16_t joint_unfenced;
   uint16_t drain_must;

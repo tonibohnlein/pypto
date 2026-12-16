@@ -162,7 +162,8 @@ class AccessAnalysis::Builder final : public IRVisitor {
     if (TracksAccessFacts()) {
       facts_.definition_nodes_.emplace(op->var_.get(), DefinitionSite{node_stack_.back(), global_order_});
     }
-    if (track_issue_dependencies_ && (!branch_path_.empty() || !loop_stack_.empty())) {
+    if ((track_issue_dependencies_ || facts_.track_matrix_operands_) &&
+        (!branch_path_.empty() || !loop_stack_.empty())) {
       facts_.definition_scopes_.emplace(op->var_.get(), std::make_pair(branch_path_, loop_stack_));
     }
     RecordValue(op->value_, op->var_);
@@ -207,17 +208,29 @@ class AccessAnalysis::Builder final : public IRVisitor {
           !op->else_body_->stmts_->stmts_.empty()) {
         facts_.order_.RecordJoin(region_, yes, no);
       }
+      if (facts_.track_matrix_operands_) {
+        for (size_t i = 0; i < op->return_vars_.size(); ++i) {
+          const auto& result = op->return_vars_[i];
+          if (As<ScalarType>(result->GetType())) {
+            facts_.scalar_joins_.emplace(result.get(),
+                                         ScalarJoin{op->condition_, op->then_body_->yield_values_[i],
+                                                    op->else_body_->yield_values_[i]});
+          }
+        }
+      }
     }
   }
 
   void VisitStmt_(const ForStmtPtr& op) override {
     if (recorder_ && recorder_->loop == op.get()) recorder_->loop_id = next_control_id_;
     const auto count = GetTripCount(op);
-    facts_.loops_.emplace(next_control_id_, CountedLoop{op.get(), count, node_stack_.back()});
+    const auto id = next_control_id_;
+    facts_.loops_.emplace(id, CountedLoop{op.get(), count, node_stack_.back()});
     // Nonsequential scheduling still blocks the directional policy even if
     // its range has just one element.
     facts_.has_repeating_loop_ |= op->kind_ != ForKind::Sequential || !count || *count > 1;
     VisitLoop(op->body_);
+    facts_.loops_.at(id).end_node = facts_.order_.NodeCount();
   }
 
   void VisitStmt_(const WhileStmtPtr& op) override {
@@ -258,7 +271,7 @@ class AccessAnalysis::Builder final : public IRVisitor {
   }
 
   void RecordEscapingTiles(const ExprPtr& value) {
-    if (!facts_.use_directional_policy_ && !TracksMatExplanation()) return;
+    if (!facts_.use_directional_policy_ && !facts_.track_matrix_operands_) return;
     if (const auto interval = facts_.footprints_.FindInterval(AsVarLike(value))) {
       facts_.escaping_tiles_.insert(*interval);
     } else if (const auto tuple = As<MakeTuple>(value)) {
@@ -870,9 +883,13 @@ class AccessAnalysis::Builder final : public IRVisitor {
   }
 
   void RecordGmWrite(const Var* storage, bool include_production = true) {
-    if ((!facts_.use_directional_policy_ && !TracksMatExplanation()) ||
+    if ((!facts_.use_directional_policy_ && !facts_.track_matrix_operands_) ||
         facts_.exceeds_directional_control_depth_) {
       return;
+    }
+    if (facts_.track_matrix_operands_) {
+      facts_.mat_gm_write_orders_.push_back(global_order_);
+      if (storage) facts_.mat_gm_written_roots_.insert(storage);
     }
     if (TracksMatExplanation() && !node_stack_.empty() &&
         facts_.mat_gm_writes_.size() <= kDirectionalAccessLimit) {
@@ -900,11 +917,16 @@ class AccessAnalysis::Builder final : public IRVisitor {
       return;
     }
     const auto call = As<Call>(value);
-    if (TracksMatExplanation() && call) {
+    if (facts_.track_matrix_operands_ && call) {
       const auto* entry = LookupOpEntry(call->op_);
       if (!entry || entry->GetCrossCoreRole()) RecordGmWrite(nullptr, false);
+      if (!entry) {
+        for (const auto& operand : call->args_) {
+          if (const auto* root = GmStorageKey(operand)) facts_.mat_gm_written_roots_.insert(root);
+        }
+      }
     }
-    if ((!loop_stack_.empty() && facts_.use_directional_policy_) || TracksMatExplanation()) {
+    if ((!loop_stack_.empty() && facts_.use_directional_policy_) || facts_.track_matrix_operands_) {
       if (call) {
         for (const auto& operand : call->args_) VisitExpr(operand);
       } else {
@@ -930,6 +952,9 @@ class AccessAnalysis::Builder final : public IRVisitor {
         const auto interval = facts_.footprints_.FindInterval(var);
         if (!interval) continue;
         touched.insert(*interval);
+        if (facts_.track_matrix_operands_ && plan_.intervals[*interval].memory_space == MemorySpace::Mat) {
+          facts_.mat_refill_transfers_[*interval].incomplete = true;
+        }
         if (auto details = facts_.mat_transfer_details_.find(*interval);
             details != facts_.mat_transfer_details_.end()) {
           details->second.incomplete = true;
@@ -997,10 +1022,70 @@ class AccessAnalysis::Builder final : public IRVisitor {
     return whole_move || whole_extract ? WholeMatBytes(read) : std::nullopt;
   }
 
+  void RecordMatRefillTransfer(const CallPtr& call, const std::vector<Operand>& reads,
+                               const std::vector<Operand>& writes, std::optional<PipeType> pipe,
+                               std::optional<AccessRoute> route) {
+    auto& transfers = facts_.mat_refill_transfers_;
+    for (const auto& write : writes) {
+      const auto& allocation = plan_.intervals[write.interval];
+      if (allocation.memory_space != MemorySpace::Mat) continue;
+      auto& transfer = transfers[write.interval];
+      if (transfer.load || pipe != PipeType::MTE2 || !IsOp(call, "tile.load")) {
+        transfer.incomplete = true;
+        continue;
+      }
+      auto load = MakeEndpoint(AccessKind::Write, std::nullopt);
+      load.operand_position = OperandPosition::Result;
+      load.operand_index = write.index;
+      facts_.operations_.try_emplace(load.node, load);
+      transfer.load = load.GetSite();
+      const auto tile = As<TileType>(write.value->GetType());
+      const auto ref = GetDefinedMemRef(tile);
+      if (write.value != allocation.variable || !ref || ref->is_pinned_ ||
+          plan_.declared_allocation_sizes.count(ref->base_.get())) {
+        transfer.incomplete = true;
+        continue;
+      }
+      transfer.partial = !FootprintAnalysis::IsFullyValidTile(tile);
+      transfer.payload = facts_.footprints_.MatLoadPayload(call, write);
+    }
+    for (const auto& read : reads) {
+      if (plan_.intervals[read.interval].memory_space != MemorySpace::Mat) continue;
+      auto& transfer = transfers[read.interval];
+      if (!transfer.load || !route || route->resource != AccessResource::L1ToL0 || writes.size() != 1) {
+        transfer.incomplete = true;
+        continue;
+      }
+      const auto space = plan_.intervals[writes.front().interval].memory_space;
+      if ((space != MemorySpace::Left && space != MemorySpace::Right) ||
+          (transfer.side && transfer.side != space)) {
+        transfer.incomplete = true;
+        continue;
+      }
+      auto use = MakeEndpoint(AccessKind::Read, route);
+      use.operand_index = read.index;
+      facts_.operations_.try_emplace(use.node, use);
+      const auto* load = facts_.OperationAt(*transfer.load);
+      if (!load || load->loop_stack != use.loop_stack || load->branch_path != use.branch_path) {
+        transfer.incomplete = true;
+        continue;
+      }
+      transfer.side = space;
+      transfer.read = use.GetSite();
+      transfer.read_bytes = facts_.footprints_.MatReadFootprint(call, read, writes.front());
+      transfer.incomplete |= !transfer.read_bytes.has_value();
+    }
+  }
+
   void RecordMatTransfer(const CallPtr& call, const std::vector<Operand>& reads,
                          const std::vector<Operand>& writes) {
     if (!facts_.track_matrix_operands_ || facts_.exceeds_directional_control_depth_ || call->args_.empty())
       return;
+    const auto pipe = facts_.backend_.TryInferPipe(call);
+    const auto route = !writes.empty() && pipe == PipeType::MTE1
+                           ? ClassifyOperationRoute(call, {writes.front().value})
+                           : std::nullopt;
+    RecordMatRefillTransfer(call, reads, writes, pipe, route);
     auto& transfers = facts_.staged_transfers_;
     for (const auto& write : writes) {
       const auto& allocation = plan_.intervals[write.interval];
@@ -1010,9 +1095,7 @@ class AccessAnalysis::Builder final : public IRVisitor {
         it->second.source = nullptr;
         continue;
       }
-      if (!IsOp(call, "tile.load") || write.value != allocation.variable ||
-          facts_.backend_.TryInferPipe(call) != PipeType::MTE2)
-        continue;
+      if (!IsOp(call, "tile.load") || write.value != allocation.variable || pipe != PipeType::MTE2) continue;
       const auto tile = As<TileType>(write.value->GetType());
       const auto ref = GetDefinedMemRef(tile);
       if (!FootprintAnalysis::IsFullyValidTile(tile) || ref->slot_index_ || ref->slot_count_ != 1 ||
@@ -1031,9 +1114,6 @@ class AccessAnalysis::Builder final : public IRVisitor {
       }
     }
     if (transfers.empty() || reads.empty()) return;
-    const auto route = !writes.empty() && facts_.backend_.TryInferPipe(call) == PipeType::MTE1
-                           ? ClassifyOperationRoute(call, {writes.front().value})
-                           : std::nullopt;
     if ((!route || route->resource != AccessResource::L1ToL0) && facts_.mat_transfer_details_.empty()) return;
     for (const auto& read : reads) {
       auto it = transfers.find(read.interval);
@@ -1094,6 +1174,8 @@ class AccessAnalysis::Builder final : public IRVisitor {
       facts_.loops_.at(loop_stack_.front()).has_pipeline_membership = true;
     }
     if (!buffer_ir_selected_ && IsAllPipeBarrier(call)) {
+      if (track_issue_dependencies_ || facts_.track_matrix_operands_)
+        facts_.all_pipe_fence_orders_.push_back(global_order_);
       // Keep loop membership even when the bounded fence index overflows.
       // The control-depth limit bounds the work for each barrier.
       if (!facts_.exceeds_directional_control_depth_) {
@@ -1115,7 +1197,7 @@ class AccessAnalysis::Builder final : public IRVisitor {
     std::vector<VarPtr> write_arguments;
     for (size_t argument_index = 0; argument_index < call->args_.size(); ++argument_index) {
       const VarPtr var = AsVarLike(call->args_[argument_index]);
-      if ((facts_.use_directional_policy_ || TracksMatExplanation()) &&
+      if ((facts_.use_directional_policy_ || facts_.track_matrix_operands_) &&
           !facts_.exceeds_directional_control_depth_ && var && AsTensorTypeLike(var->GetType()) &&
           ((IsOp(call, "tile.store") && argument_index == 2) ||
            ArgEffectWrites(GetArgumentEffect(call, argument_index)))) {
@@ -1396,6 +1478,12 @@ AccessAnalysis::AccessAnalysis(const FunctionPtr& function, const AllocationPlan
         return interval.memory_space == MemorySpace::Left || interval.memory_space == MemorySpace::Right;
       });
   if (track_matrix_operands_) {
+    for (size_t i = 0; i < function->params_.size(); ++i) {
+      if (function->param_directions_[i] == ParamDirection::In &&
+          As<TensorType>(function->params_[i]->GetType())) {
+        read_only_tensor_parameters_.emplace(function->params_[i].get(), GmStorageKey(function->params_[i]));
+      }
+    }
     structural_block_count_ = backend_.GetCoreCount(CoreType::CUBE);
   } else if (use_directional_policy_) {
     structural_block_count_ = backend_.GetCoreCount(CoreType::VECTOR);
@@ -1431,6 +1519,16 @@ bool AccessAnalysis::IsLoopInduction(const Var* var, const AccessEndpoint& endpo
 bool AccessAnalysis::HasSyncBetween(size_t earlier, size_t later) const {
   const auto it = std::upper_bound(manual_sync_.begin(), manual_sync_.end(), earlier);
   return it != manual_sync_.end() && *it < later;
+}
+
+bool AccessAnalysis::HasAllPipeFenceBetween(size_t earlier, size_t later) const {
+  const auto it = std::upper_bound(all_pipe_fence_orders_.begin(), all_pipe_fence_orders_.end(), earlier);
+  return it != all_pipe_fence_orders_.end() && *it < later;
+}
+
+bool AccessAnalysis::HasMatGmWriteBetween(size_t earlier, size_t later) const {
+  const auto it = std::upper_bound(mat_gm_write_orders_.begin(), mat_gm_write_orders_.end(), earlier);
+  return it != mat_gm_write_orders_.end() && *it < later;
 }
 
 std::optional<Site> AccessAnalysis::AssignmentSite(const Var* result, AccessKind phase) const {
@@ -1484,6 +1582,15 @@ bool AccessAnalysis::IsConditionalDefinition(const Var* var, const AccessEndpoin
     }
   }
   return false;
+}
+
+bool AccessAnalysis::DefinitionCoversPath(const Var* var, const AccessEndpoint& issue) const {
+  const auto found = definition_scopes_.find(var);
+  if (found == definition_scopes_.end()) return definition_nodes_.count(var) != 0;
+  const auto& [branches, loops] = found->second;
+  return loops.size() <= issue.loop_stack.size() &&
+         std::equal(loops.begin(), loops.end(), issue.loop_stack.begin()) &&
+         std::includes(issue.branch_path.begin(), issue.branch_path.end(), branches.begin(), branches.end());
 }
 
 const char* AccessAnalysis::DirectionalPolicyBlocker() const {

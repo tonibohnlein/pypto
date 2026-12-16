@@ -497,6 +497,150 @@ void RecognizeStagedVec(const AllocationPlan& plan, const AccessAnalysis& analys
   }
 }
 
+bool IndependentMatRefill(const AccessAnalysis& analysis, const AccessEndpoint& old,
+                          const AccessEndpoint& next) {
+  if (analysis.HasMatGmWriteBetween(old.global_order, next.global_order)) return false;
+  const auto [load, result] = GetStatementCall(next.statement);
+  const auto old_result = GetStatementCall(old.statement).second;
+  if (!load || !result || !old_result) return false;
+  const auto source = AsVarLike(load->args_.front());
+  if (!source) return false;
+  // Scalar address producers already defined on this path cannot depend on
+  // the MTE1 issue. Later definitions must be transparent to the SSA walk.
+  struct Context {
+    const AccessAnalysis& analysis;
+    const AccessEndpoint& incoming;
+    size_t earlier_node;
+    size_t issue_node;
+    const Var* earlier_result;
+    bool IsParameter(const Var* var) const {
+      const auto definition = analysis.DefinitionNode(var);
+      return analysis.IsParameter(var) ||
+             (As<ScalarType>(var->GetType()) && definition && *definition < earlier_node &&
+              analysis.DefinitionCoversPath(var, incoming));
+    }
+    bool IsLoopInduction(const Var* var) const {
+      // All of these loops were qualified on the same concrete visit, even
+      // if their trip counts are dynamic.
+      return std::any_of(incoming.loop_stack.begin(), incoming.loop_stack.end(), [&](size_t id) {
+        return analysis.Loops().at(id).statement->loop_var_.get() == var;
+      });
+    }
+    ExprPtr Definition(const VarPtr& var) const { return analysis.DefinitionOf(var); }
+    std::optional<size_t> DefinitionNode(const Var* var) const { return analysis.DefinitionNode(var); }
+    bool IsConditionalDefinition(const Var* var) const {
+      return !analysis.DefinitionCoversPath(var, incoming);
+    }
+    std::optional<bool> Stable(const VarPtr&, size_t&) const { return false; }
+    const char* StabilityBlocker() const { return "unknown_mat_refill_address"; }
+    bool PredecessorLoadCompleted(size_t) const { return false; }
+  } context{analysis, next, old.node, next.node, old_result.get()};
+  IssueDependency issue;
+  issue.Visit(load, context);
+  return !issue.blocker && !issue.reaches_earlier_result && issue.gm_load_bases.size() == 1 &&
+         issue.gm_load_bases.count(source.get());
+}
+
+std::vector<HandoffEvent> MatRefillWindows(size_t interval, const MatRefillTransfer& old,
+                                           const MatRefillTransfer& next, uint64_t next_size) {
+  const auto& read = *old.read_bytes;
+  std::vector<HandoffEvent> events;
+  // Both accesses supply lower bounds. Enumerate their actual runs, keeping
+  // their relative offsets distinct. The cap bounds solver and trace work.
+  for (const auto& range : *next.payload) {
+    if (!range.rows || !range.width) continue;
+    const auto write = range.CoalesceAdjacent(next_size);
+    if (!write || read.rows > (kDirectionalAccessLimit - events.size()) / write->rows) return {};
+    for (uint64_t row = 0; row < read.rows; ++row) {
+      const auto from = read.offset + row * read.pitch;
+      for (uint64_t group = 0; group < write->rows; ++group) {
+        const auto to = write->offset + group * write->pitch;
+        const dsa::PairedReuseWindow window{{from, from + read.width}, {to, to + write->width}};
+        events.push_back({*old.read, *next.load, interval, IterationRelation::Forward, std::nullopt, window});
+      }
+    }
+  }
+  return events;
+}
+
+void RecognizeMatRefills(const AllocationPlan& plan, const AccessAnalysis& analysis,
+                         ReusePenaltyPolicy& policy, ReuseRecognitionWork* work) {
+  if (analysis.HasEarlyExit() || analysis.ExceedsDirectionalControlDepth()) return;
+  using Scope = std::tuple<std::vector<size_t>, std::vector<BranchChoice>, MemorySpace>;
+  struct Event {
+    size_t order;
+    size_t interval;
+    bool read;
+  };
+  const auto& transfers = analysis.MatRefillTransfers();
+  std::map<Scope, std::vector<Event>> scopes;
+  for (const auto& [id, transfer] : transfers) {
+    if (!transfer.load) continue;
+    const auto* load = analysis.OperationAt(*transfer.load);
+    if (!load) continue;
+    const auto record = [&](MemorySpace side) {
+      auto& stream = scopes[{load->loop_stack, load->branch_path, side}];
+      stream.push_back({load->global_order, id, false});
+      if (transfer.read && !transfer.incomplete && !analysis.TileEscapes(id)) {
+        stream.push_back({transfer.read->expression, id, true});
+      }
+    };
+    if (transfer.side && !transfer.incomplete) {
+      record(*transfer.side);
+    } else {
+      // An unclassified refill may belong to either operand stream. It
+      // delimits the conservative search even without a byte proof.
+      record(MemorySpace::Left);
+      record(MemorySpace::Right);
+    }
+  }
+  // Sort each common scope once, then offer at most one pair per load. A
+  // refill ends this search opportunity, without proving any read completed.
+  size_t function_sample_budget = 262'144;
+  constexpr size_t kScopeSampleBudget = 32'768;
+  for (auto& [scope, events] : scopes) {
+    const auto allowance = std::min(kScopeSampleBudget, function_sample_budget);
+    size_t sample_budget = allowance;
+    std::sort(events.begin(), events.end(), [](const auto& a, const auto& b) { return a.order < b.order; });
+    std::optional<size_t> terminal;
+    std::optional<bool> visit_witness;
+    for (const auto& event : events) {
+      if (event.read) {
+        terminal = event.interval;
+        continue;
+      }
+      const auto prior = std::exchange(terminal, std::nullopt);
+      if (!prior) continue;
+      const auto& old = transfers.at(*prior);
+      const auto& next = transfers.at(event.interval);
+      if ((!old.partial && !next.partial) || !next.payload || !next.read || next.incomplete ||
+          analysis.TileEscapes(event.interval) || !HasStrictForwardGap(plan, *prior, event.interval) ||
+          !policy.Eligible({*prior, event.interval})) {
+        continue;
+      }
+      if (work) {
+        ++work->candidate_pairs;
+        ++work->endpoint_tests;
+      }
+      const auto* read = analysis.OperationAt(*old.read);
+      const auto* load = analysis.OperationAt(*next.load);
+      if (!read || !load ||
+          !CanIssueWithSampledForwardPath(analysis, *old.read, *next.load, visit_witness, sample_budget) ||
+          !IndependentMatRefill(analysis, *read, *load)) {
+        continue;
+      }
+      auto windows = MatRefillWindows(*prior, old, next, plan.intervals[event.interval].size);
+      if (windows.empty() && work) ++work->bounded_analysis_fallbacks;
+      policy.Submit({*prior, event.interval}, {ReusePenaltyOrigin::MatTransferRefill, std::move(windows)});
+    }
+    function_sample_budget -= allowance - sample_budget;
+    if (work) {
+      work->guard_nodes += allowance - sample_budget;
+      if (!sample_budget && visit_witness == false) ++work->bounded_analysis_fallbacks;
+    }
+  }
+}
+
 bool HasMatIssueOpportunity(const AllocationPlan& plan, const AccessAnalysis& analysis, size_t a, size_t b,
                             const Site& older_read) {
   const auto& transfers = analysis.StagedTransfers();
@@ -735,6 +879,10 @@ ReuseRecognition RecognizeFromAccesses(const FunctionPtr& func, const backend::B
     RecognizeDynamicStores(func, caller, allocation_plan, analysis, policy,
                            trace ? &trace->dynamic_stores : nullptr, work);
   }
+  if (target && target->toolchain.has_staged_tile_transfer_contract &&
+      !func->GetAttr<bool>(kAttrBufferIrSelected, false)) {
+    RecognizeMatRefills(allocation_plan, analysis, policy, work);
+  }
   // Newly admitted writers must not replace a witness selected by any
   // incumbent family, including those outside the indexed pair search.
   for (auto& [pair, witness] : deferred) policy.Submit(pair, std::move(witness));
@@ -762,6 +910,8 @@ const char* ReusePenaltyOriginName(ReusePenaltyOrigin origin) {
       return "guarded_acc_store";
     case ReusePenaltyOrigin::MatrixOperandRefill:
       return "matrix_operand_refill";
+    case ReusePenaltyOrigin::MatTransferRefill:
+      return "mat_transfer_refill";
     case ReusePenaltyOrigin::DynamicStore:
       return "dynamic_store";
   }

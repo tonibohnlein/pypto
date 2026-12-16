@@ -130,10 +130,30 @@ struct MatTransferDetails {
   bool incomplete = false;
 };
 
+// A single MAT definition and last statically described MTE1 read. A
+// transfer with unknown bytes can still delimit the next refill on its side.
+struct MatRefillTransfer {
+  std::optional<Site> load;
+  std::optional<std::array<ReuseByteRows, 2>> payload;
+  std::optional<Site> read;
+  std::optional<ReuseByteRows> read_bytes;
+  std::optional<MemorySpace> side;
+  bool partial = false;
+  bool incomplete = false;
+};
+
+struct ScalarJoin {
+  ExprPtr condition;
+  ExprPtr yes;
+  ExprPtr no;
+};
+
 struct CountedLoop {
   const ForStmt* statement;
   std::optional<uint64_t> trip_count;
   size_t node;
+  // Exclusive endpoint of the loop subtree in issue-node order.
+  size_t end_node = 0;
   // Lowered software-pipeline regions can look sequential in the IR.
   bool has_pipeline_membership = false;
   // Includes barriers in nested regions of this loop.
@@ -201,6 +221,7 @@ class AccessAnalysis {
 
   const std::vector<AllocationAccessSummary>& Summaries() const { return summaries_; }
   const auto& StagedTransfers() const { return staged_transfers_; }
+  const auto& MatRefillTransfers() const { return mat_refill_transfers_; }
   const auto& MatTransfersForExplanation() const { return mat_transfer_details_; }
   const auto& MatGmWritesForExplanation() const { return mat_gm_writes_; }
   const OrderIndex& Order() const { return order_; }
@@ -235,11 +256,22 @@ class AccessAnalysis {
   bool HasEarlyExit() const { return early_exit_count_ != 0; }
   bool HasUnmodelledSync() const { return !manual_sync_.empty(); }
   bool HasSyncBetween(size_t earlier, size_t later) const;
+  bool HasAllPipeFenceBetween(size_t earlier, size_t later) const;
+  bool HasMatGmWriteBetween(size_t earlier, size_t later) const;
   bool IsLoopInvariantValue(const Var* var, const CountedLoop& loop) const;
   bool ExceedsDirectionalControlDepth() const { return exceeds_directional_control_depth_; }
   bool IsParameterInterval(size_t interval) const { return parameter_intervals_.count(interval) != 0; }
   bool TileEscapes(size_t interval) const { return escaping_tiles_.count(interval) != 0; }
   bool IsParameter(const Var* var) const { return parameters_.count(var) != 0; }
+  bool IsReadOnlyTensorParameter(const Var* var) const {
+    const auto it = read_only_tensor_parameters_.find(var);
+    return it != read_only_tensor_parameters_.end() && !mat_gm_written_roots_.count(it->second);
+  }
+  const ScalarJoin* ScalarJoinOf(const Var* var) const {
+    const auto it = scalar_joins_.find(var);
+    return it == scalar_joins_.end() ? nullptr : &it->second;
+  }
+  int64_t StructuralBlockCount() const { return structural_block_count_; }
   // Multiple parameters naming one GM base do not establish unique caller provenance.
   std::optional<size_t> UniqueTensorParameter(const Var* base) const {
     const auto it = tensor_parameters_.find(base);
@@ -259,6 +291,7 @@ class AccessAnalysis {
                                       size_t& budget, std::optional<size_t>& blocking_node,
                                       std::optional<size_t>& blocking_interval) const;
   bool IsConditionalDefinition(const Var* var, const AccessEndpoint& issue) const;
+  bool DefinitionCoversPath(const Var* var, const AccessEndpoint& issue) const;
 
   const char* DirectionalPolicyBlocker() const;
 
@@ -277,6 +310,11 @@ class AccessAnalysis {
   class Builder;
   std::map<size_t, AccessEndpoint> operations_;
   std::map<size_t, StagedTransfer> staged_transfers_;
+  std::map<size_t, MatRefillTransfer> mat_refill_transfers_;
+  std::vector<size_t> mat_gm_write_orders_;
+  std::unordered_set<const Var*> mat_gm_written_roots_;
+  std::unordered_map<const Var*, const Var*> read_only_tensor_parameters_;
+  std::unordered_map<const Var*, ScalarJoin> scalar_joins_;
   std::map<size_t, MatTransferDetails> mat_transfer_details_;
   std::vector<AccessEndpoint> mat_gm_writes_;
   bool track_matrix_operands_ = false;
@@ -307,6 +345,8 @@ class AccessAnalysis {
   int64_t structural_block_count_ = 0;
   std::map<std::vector<size_t>, FenceIntervals> fence_intervals_;
   std::vector<AccessEndpoint> all_pipe_fences_;
+  // Keep interval membership even when the detailed fence index overflows.
+  std::vector<size_t> all_pipe_fence_orders_;
   std::vector<const Var*> boolean_parameters_;
   std::unordered_set<const Var*> scalar_parameters_;
   std::unordered_set<const Var*> parameters_;

@@ -50,6 +50,64 @@ def _analyze(args: str, body: str, pair: tuple[str, str], kind: str = "AIV"):
     return result
 
 
+@pytest.mark.parametrize(
+    ("common", "between", "first_guard", "initializer", "separates"),
+    [
+        ("", "", "", "k == 3", True),
+        ("for item in pl.range(limit):", "", "", "k == 3", True),
+        ("for item in pl.range(limit):\n    for pair in pl.range(3):", "", "", "k == 3", True),
+        ("for item in pl.range(limit):", "pl.system.syncall()", "", "k == 3", False),
+        ("for item in pl.range(limit):", "pl.system.barrier(pipe=pl.PipeType.ALL)", "", "k == 3", False),
+        ("for item in pl.range(limit):", "", "k > 3", "k == 3", False),
+        ("for item in pl.range(limit):", "", "", "k == 5", False),
+        ("for item in pl.range(limit):", "", "", "k == item", False),
+    ],
+)
+def test_fix_to_initializing_mad_on_common_visit(common, between, first_guard, initializer, separates):
+    # Both products use reductions. The two syncs outside the handoff do not
+    # complete the old FIX before the incoming reduction starts.
+    args = (
+        "lhs: pl.Tensor[[16, 16], pl.BF16], rhs: pl.Tensor[[16, 16], pl.BF16], "
+        "out: pl.InOut[pl.Tensor[[32, 16], pl.FP32]], limit: pl.Scalar[pl.INDEX]"
+    )
+    inputs = """\
+a = pl.load(lhs, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
+b = pl.load(rhs, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
+left = pl.move(a, target_memory=pl.Mem.Left)
+right = pl.move(b, target_memory=pl.Mem.Right)
+pl.system.syncall()
+"""
+    handoff = """\
+old = pl.tile.create([16, 16], dtype=pl.FP32, target_memory=pl.Mem.Acc)
+for z in pl.range(2):
+    prior = pl.tile.matmul_acc(old, left, right, init_cond=z == 0)
+    old = prior
+pl.system.barrier(pipe=pl.PipeType.ALL)
+drained = pl.store(old, [0, 0], out)
+"""
+    if between:
+        handoff += between + "\n"
+    handoff += "seed = pl.tile.create([16, 16], dtype=pl.FP32, target_memory=pl.Mem.Acc)\n"
+    handoff += "for k in pl.range(3, 9, 2):\n"
+    write = f"""\
+updated = pl.tile.matmul_acc(seed, left, right, init_cond=({initializer}))
+result = pl.store(updated, [16, 0], drained)
+"""
+    if first_guard:
+        write = f"if {first_guard}:\n" + indent(write, "    ")
+    handoff += indent(write, "    ")
+    if common:
+        handoff = common + "\n" + indent(handoff, "    " * len(common.splitlines()))
+    proof, offsets, _ = _analyze(args, inputs + handoff + "pl.system.syncall()\n", ("old", "seed"), "AIC")
+    assert (proof["edge_origin"] == "accumulator_fix") is separates
+    if separates:
+        assert abs(offsets[0] - offsets[1]) == 1024
+        (event,) = proof["activations"]
+        assert event["window"] == (0, 1024, 0, 1024)
+        witness = proof["accumulator_handoffs"][0]
+        assert (event["old_access"], event["new_access"]) == (witness["old_access"], witness["new_access"])
+
+
 @pytest.mark.parametrize("reference", [False, True])
 def test_batch_explanations_preserve_pair_local_records(reference: bool):
     fn = pl.parse("""@pl.function(type=pl.FunctionType.AIV)

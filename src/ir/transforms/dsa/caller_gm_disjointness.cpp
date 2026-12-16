@@ -38,18 +38,31 @@
 namespace pypto::ir::dsa_adapter {
 namespace {
 
+struct TensorDefinition {
+  size_t region;
+  size_t order;
+  bool fresh;
+};
+
 struct Caller {
   FunctionPtr function;
   std::vector<VarPtr> roots;
   std::unordered_map<const Var*, size_t> tensor_parameters;
   std::vector<ExprPtr> actuals;
   std::optional<std::vector<std::optional<size_t>>> origins;
+  std::unordered_map<const Var*, std::optional<TensorDefinition>> tensor_definitions;
+  // Each structured region occupies one interval in preorder. A definition
+  // inside it cannot dominate a later site after the region exits.
+  std::vector<size_t> region_ends{0};
+  size_t next_order = 0;
 };
 
 struct Site {
   Caller* caller;
   size_t begin;
   size_t count;
+  size_t order;
+  bool sequential;
 };
 
 constexpr size_t kMaxCallerDepth = 32;
@@ -66,13 +79,15 @@ class CallerGmDisjointness::Index : public IRVisitor {
       auto& caller = callers_[func.get()];
       caller.function = func;
       caller.roots = func->params_;
+      current_ = &caller;
       for (size_t i = 0; i < func->params_.size(); ++i) {
         const auto& param = func->params_[i];
         // Only ordinary tensor arguments participate in this caller proof.
         if (As<TensorType>(param->GetType())) caller.tensor_parameters.emplace(param.get(), i);
+        RecordTensorDefinition(param);
       }
-      current_ = &caller;
       VisitStmt(func->body_);
+      caller.region_ends[0] = caller.next_order;
     }
   }
 
@@ -114,18 +129,90 @@ class CallerGmDisjointness::Index : public IRVisitor {
     IRVisitor::VisitStmt_(op);
   }
   void VisitStmt_(const AssignStmtPtr& op) override {
-    if (IsOp(As<Call>(op->value_), "tensor.create")) current_->roots.push_back(op->var_);
+    const bool fresh = IsOp(As<Call>(op->value_), "tensor.create");
+    if (fresh) current_->roots.push_back(op->var_);
     IRVisitor::VisitStmt_(op);
+    RecordTensorDefinition(op->var_, fresh);
+  }
+  void VisitStmt_(const IfStmtPtr& op) override {
+    IRVisitor::VisitStmt_(op);
+    // The result is defined at the join even if the storage origin differs
+    // between arms. Only its existence is needed for the fresh-allocation proof.
+    for (const auto& result : op->return_vars_) RecordTensorDefinition(result);
+  }
+  void VisitLoopStmt_(const LoopStmtPtr& op) override {
+    const auto counted = As<ForStmt>(op);
+    const bool sequential = counted && counted->kind_ == ForKind::Sequential;
+    if (!sequential) ++nonsequential_depth_;
+    IRVisitor::VisitLoopStmt_(op);
+    if (!sequential) --nonsequential_depth_;
+  }
+  void VisitStmt(const StmtPtr& stmt) override {
+    if (!As<ScopeStmt>(stmt)) {
+      IRVisitor::VisitStmt(stmt);
+      return;
+    }
+    const size_t parent = EnterRegion();
+    IRVisitor::VisitStmt(stmt);
+    ExitRegion(parent);
+  }
+  void VisitControlFlowBody(const ControlFlowBodyPtr& body) override {
+    const size_t parent = EnterRegion();
+    IRVisitor::VisitControlFlowBody(body);
+    ExitRegion(parent);
   }
 
  private:
   const ProgramPtr& program_;
   Caller* current_ = nullptr;
+  size_t region_ = 0;
+  size_t nonsequential_depth_ = 0;
   std::unordered_map<const Function*, Caller> callers_;
   std::unordered_map<const Function*, std::vector<Site>> sites_;
   using ParameterPair = std::tuple<std::string, size_t, size_t>;
   std::set<ParameterPair> active_;
   std::map<std::pair<ParameterPair, size_t>, bool> memo_;
+
+  size_t EnterRegion() {
+    const size_t parent = region_;
+    region_ = current_->region_ends.size();
+    current_->region_ends.push_back(0);
+    return parent;
+  }
+
+  void ExitRegion(size_t parent) {
+    current_->region_ends[region_] = current_->next_order;
+    region_ = parent;
+  }
+
+  void RecordTensorDefinition(const VarPtr& var, bool fresh = false) {
+    if (!var || !As<TensorType>(var->GetType())) return;
+    auto [entry, inserted] = current_->tensor_definitions.try_emplace(
+        var.get(), TensorDefinition{region_, current_->next_order++, fresh});
+    // A non-SSA rebinding does not have a known dominating definition.
+    if (!inserted) entry->second.reset();
+  }
+
+  static bool FreshAfterExisting(const Site& site, size_t a, size_t b) {
+    if (!site.sequential) return false;
+    const auto& caller = *site.caller;
+    const auto definition = [&](size_t i) -> std::optional<TensorDefinition> {
+      const auto var = AsVarLike(caller.actuals[site.begin + i]);
+      const auto found = caller.tensor_definitions.find(var.get());
+      return found == caller.tensor_definitions.end() ? std::nullopt : found->second;
+    };
+    auto earlier = definition(a);
+    auto later = definition(b);
+    if (!earlier || !later) return false;
+    if (earlier->order > later->order) std::swap(earlier, later);
+    // Existing storage cannot refer to this later tensor.create on the same
+    // structured visit. Require both dominance links and the direct allocation
+    // result at the call: a view or join made after creation can alias it.
+    const auto dominates = [&](const TensorDefinition& def, size_t order) {
+      return def.order < order && order < caller.region_ends[def.region];
+    };
+    return later->fresh && dominates(*earlier, later->order) && dominates(*later, site.order);
+  }
 
   bool DisjointAtAllSites(const FunctionPtr& callee, size_t a, size_t b, size_t depth) {
     const auto sites = sites_.find(callee.get());
@@ -142,7 +229,11 @@ class CallerGmDisjointness::Index : public IRVisitor {
       }
       const auto x = (*caller.origins)[site.begin + a];
       const auto y = (*caller.origins)[site.begin + b];
-      if (!x || !y || x == y) return false;
+      if (!x || !y) {
+        if (!FreshAfterExisting(site, a, b)) return false;
+        continue;
+      }
+      if (x == y) return false;
       const size_t params = caller.function->params_.size();
       // A fresh local is disjoint from every incoming parameter and other
       // fresh allocation. Two forwarded parameters must be proved upstream.
@@ -160,7 +251,8 @@ class CallerGmDisjointness::Index : public IRVisitor {
     // site still counts and prevents a proof for missing arguments.
     const auto ctx = transform_utils::TrailingCommCtxParamCount(target);
     const size_t count = args.size() >= ctx && args.size() <= target->params_.size() ? args.size() - ctx : 0;
-    sites_[target.get()].push_back({current_, current_->actuals.size(), count});
+    sites_[target.get()].push_back(
+        {current_, current_->actuals.size(), count, current_->next_order++, nonsequential_depth_ == 0});
     current_->actuals.insert(current_->actuals.end(), args.begin(),
                              args.begin() + static_cast<std::ptrdiff_t>(count));
   }
