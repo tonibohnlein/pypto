@@ -341,6 +341,74 @@ their prior PTO and generated C++ where present. Fifteen weight and loop
 controls on the two targets reproduced their prior post-pass IR and PTO.
 The Ascend910 checks are compile-only. No 910 timing was collected.
 
+### A5 PyPTO-Lib coverage after simplification
+
+The 2026-12-15 sweep compared `1767fd9` with its Default strategy on
+PyPTO-Lib `77d40ed`. Of 26 primary cases, 12 ran faster, 11 emitted identical
+in-core binaries and orchestration C++, and three remained unresolved.
+The same classification held for device wall time. These are separate
+single-device measurements. The GDN layer and block already include the
+individual stages.
+
+| Workload | Effective time saved vs Default (paired 95% interval) |
+| --- | --- |
+| Qwen GDN `wy_fast`, 1,024 tokens | 49.49% [48.94, 50.05] |
+| Qwen GDN `chunk_o` | 5.69% [5.24, 6.14] |
+| GDN layer / block | 7.25% [7.02, 7.47] / 4.15% [3.91, 4.38] |
+| DeepSeek pooled FP8 scorer, four queries, N128 | 40.76% [40.69, 40.82] |
+| Same scorer, one query, N128 | 51.05% [50.90, 51.21] |
+| Four queries, N32 / N64 / N96 | 34.24% [34.20, 34.28] / 58.89% [58.87, 58.92] / 43.67% [43.54, 43.80] |
+| GLM KDA Q projection | 10.13% [9.49, 10.78] |
+| DeepSeek ViT up / down projections | 6.94% [6.46, 7.42] / 3.39% [3.27, 3.51] |
+
+All five scorers reproduced the earlier winning binaries. The N128 result
+reproduces the historical 40.77% saving within uncertainty. The earlier
+four-query comparison used a reordered baseline. Only N128 is a library
+call width. Each scorer processes 1,024 query tokens and 1,024 keys.
+
+The 21 previous-layout comparisons replayed `5ce31d8` post-pass IR through
+the same downstream compiler. Eighteen inputs matched byte for byte and
+three matched structurally and in printed IR. Eighteen outputs had identical
+code. Only `solve_tril` changed, including inside the layer and block.
+The first two of three pushes switched from standard to padded NZ.
+At 4,096 tokens it took 0.63% longer [0.54, 0.72] than the prior layout,
+below the 1% screen. The layer still saved 5.50% [5.38, 5.62] vs Default.
+The other unresolved primary cases were `chunk_h` and MTP. The identical
+MXFP8 `group` control omits an identity slice in both arms because the
+original explicit-stride view failed compilation.
+
+#### Check coverage offline
+
+The [paired block medians](../../../../tests/benchmarks/a5_vec_to_mat/lib_coverage.csv)
+cover the 26 cases and six extra runs. The latter check three forced route
+comparisons, two longer inputs and the library ring heap. At equal padded
+pitch, direct writes saved 27.24% in `wy_fast`, while repacking saved 7.53%
+in `chunk_o`.
+
+```bash
+python tests/benchmarks/a5_vec_to_mat/lib_coverage.py
+python tests/benchmarks/a5_vec_to_mat/lib_coverage.py --metric device_wall_us
+```
+
+Pass another CSV in the same format as a positional argument to check
+for missing comparisons and previously resolved wins requiring review.
+Within each run and case, align space-separated block medians by position.
+`control` repeats the Default handle. `same_as_auto` records matching
+in-core hashes and caller source. Use `plain` and `padded` for repacks,
+`flatdirect` and `direct` for standard and padded direct writes.
+Each arm passed the reference and bitwise peer checks. Each block rotated
+arm positions across inputs, with 10 warmups and 12 timed dispatches
+per arm. Effective time spans orchestration and scheduling on device.
+Compute percentage savings within each block and a two-sided Student t
+interval across blocks. Require the interval to clear both ±1% and the
+symmetric band spanning the control interval. Intervals are per comparison.
+
+Hardware runs used TaskQueue, Ascend950PR V100, ONBOARD, the PYPTO planner,
+runtime `9302b03`, PTO-ISA `01439aa`, PTOAS 0.80 and CANN 9.3.0-beta.1.
+Software 25.9.0 and firmware 9.2.0.103.201 reported compatibility NOK.
+The local `build_output/lib-benchmark` archive holds device drivers, raw
+traces and reproduction instructions. The offline check requires only Python.
+
 ## Previous implementation at `5ce31d8c`
 
 ### Replay and calibration boundary
