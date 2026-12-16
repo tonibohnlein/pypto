@@ -317,7 +317,15 @@ physical address for ptoas `PlanMemory`. See
   windows must also agree on the source bytes for their intersection.
   For example, when one arm yields `(a, a)` and the other yields `(a, b)`,
   the first result keeps `a` and the second gets separate storage even
-  if no later instruction reads `a` directly. Copy protected results before
+  if no later instruction reads `a` directly. When several positions require
+  fresh storage, results with the same descriptor and the same value in
+  each arm share one destination and one transfer per arm. Group these
+  pairs after inner repairs, regardless of tuple order. Keep a forwarded
+  value in place first, otherwise prefer the group with the most results.
+  Equal addresses
+  alone do not prove equal values. If a later loop needs independent updates
+  to overlapping join results, isolate the carries before retargeting the
+  loop producers. Copy protected results before
   any sibling transfer can overwrite a source. Each use of a result keeps its
   destination live, even when that destination was defined before the branch.
   Views, nested conditionals and forwarding loops follow the repaired storage. When a loop updates the

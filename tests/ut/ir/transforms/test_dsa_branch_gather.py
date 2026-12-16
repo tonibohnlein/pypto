@@ -462,13 +462,18 @@ class Observed:
         ("a,a", "a,g", "", False),
         ("a,b,a", "c,a,d", "", False),
         ("a,a,a", "c,d,a", "", False),
+        ("a,a,a", "c,d,d", "a", False),
+        ("a,a,a", "c,d,c", "a", True),
+        ("a,a,a", "g,c,g", "", False),
+        ("a,a,a,a", "c,d,c,d", "a", True),
+        ("a,b,a,b", "c,c,c,d", "ab", False),
         ("a,a", "c,a", "", True),
     ],
 )
 def test_preserve_live_vec_join_results(planner, then_values, else_values, live, forward, ascend_backend):
     # "live" lists extra reads of inputs or results after the join. Even when two
     # results forward the same input on one path, the other path can select different rows.
-    names = "rst"[: len(then_values.split(","))]
+    names = "rstu"[: len(then_values.split(","))]
     load_b = "b = pl.load(x,[1,0],[1,8],target_memory=pl.Mem.Vec)"
     # Forward r through two joins and a view. An unrelated load must not
     # reuse either the repaired r or the inherited sibling destination b.
@@ -489,7 +494,7 @@ oe = pl.store(e,[4,0],out)"""
 class Observed:
     @pl.function(type=pl.FunctionType.AIV)
     def main(self, x: pl.Tensor[[5,8],pl.INT32], p: pl.Scalar[pl.BOOL],
-             out: pl.Out[pl.Tensor[[5,8],pl.INT32]]) -> pl.Tensor[[5,8],pl.INT32]:
+             out: pl.Out[pl.Tensor[[6,8],pl.INT32]]) -> pl.Tensor[[6,8],pl.INT32]:
         for i in pl.range(2):
             a = pl.load(x,[0,0],[1,8],target_memory=pl.Mem.Vec)
             {load_b if incoming_b else ""}
@@ -551,10 +556,67 @@ class Observed:
         expected = values + [bindings.get(v, v) for v in live]
         assert outputs == ([4] if forward else []) + ["abcdefg".index(v) for v in expected]
 
-    if then_values == "a,a" and else_values == "c,c":
-        # Identical mappings on both paths still share a single destination.
-        branch = next(stmt for stmt in _main_loop(program).body.stmts.stmts if isinstance(stmt, ir.IfStmt))
-        assert address(branch.return_vars[0]) == address(branch.return_vars[1])
+    branch = next(stmt for stmt in _main_loop(program).body.stmts.stmts if isinstance(stmt, ir.IfStmt))
+    mappings = list(zip(then_values.split(","), else_values.split(","), strict=True))
+    # Equal results share even when displaced from the inherited window.
+    assert len({address(var) for var in branch.return_vars}) == len(set(mappings))
+
+
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+@pytest.mark.parametrize("order", ["rst", "str", "srt"])
+@pytest.mark.parametrize("rows", [16, 40])
+@pytest.mark.parametrize("update", [False, True])
+def test_repeated_vec_mapping_fits_in_any_order(ascend_backend, planner, order, rows, update):
+    # Five 40 KiB allocations exceed the A2/A3 Vec limit. Four fit.
+    names = ",".join(order)
+    values = ",".join("b" if name == "r" else "c" for name in order)
+    # Read r first. No later read of a or r forces either carry to be isolated.
+    loop = """for j, (one,two) in pl.range(2, init_values=(s,t)):
+    doubled = pl.tile.add(one, one)
+    cleared = pl.tile.sub(two, two)
+    u,v = pl.yield_(doubled,cleared)"""
+    before = pl.parse_program(f"""@pl.program
+class Repeated:
+    @pl.function(type=pl.FunctionType.AIV)
+    def main(self, x: pl.Tensor[[{3 * rows},256],pl.INT32], p: pl.Scalar[pl.BOOL],
+             out: pl.Out[pl.Tensor[[{3 * rows},256],pl.INT32]]) -> pl.Tensor[[{3 * rows},256],pl.INT32]:
+        for i in pl.range(2):
+            a = pl.load(x,[0,0],[{rows},256],target_memory=pl.Mem.Vec)
+            if p:
+                {names} = pl.yield_(a,a,a)
+            else:
+                b = pl.load(x,[{rows},0],[{rows},256],target_memory=pl.Mem.Vec)
+                c = pl.load(x,[{2 * rows},0],[{rows},256],target_memory=pl.Mem.Vec)
+                {names} = pl.yield_({values})
+            v0 = pl.store(r,[0,0],out)
+{indent(loop if update else "", " " * 12)}
+            v1 = pl.store({"u" if update else "s"},[{rows},0],v0)
+            v2 = pl.store({"v" if update else "t"},[{2 * rows},0],v1)
+        return out
+""")
+    with passes.PassContext([], memory_planner=planner, enable_buffer_ir=False):
+        program = PassManager(OptimizationStrategy.Default).run_passes(before)
+    branch = next(stmt for stmt in _main_loop(program).body.stmts.stmts if isinstance(stmt, ir.IfStmt))
+    outputs = dict(zip(order, branch.return_vars, strict=True))
+    assert ir.MemRef.same_allocation(_memref(outputs["s"]), _memref(outputs["t"]))
+    if update:
+        nested = next(stmt for stmt in _main_loop(program).body.stmts.stmts if isinstance(stmt, ir.ForStmt))
+        first, second = (_memref(arg) for arg in nested.iter_args)
+        assert isinstance(first.byte_offset_, ir.ConstInt) and isinstance(second.byte_offset_, ir.ConstInt)
+        assert abs(first.byte_offset_.value - second.byte_offset_.value) >= rows * 256 * 4
+        return
+    assert branch.else_body is not None
+    assignments = [
+        stmt
+        for arm in (branch.then_body, branch.else_body)
+        for stmt in arm.stmts.stmts
+        if isinstance(stmt, ir.AssignStmt) and isinstance(stmt.value, ir.Call)
+    ]
+    assert sum(isinstance(stmt.value, ir.Call) and stmt.value.op.name == _MOVE for stmt in assignments) == 3
+    for stmt in assignments:
+        ref = _memref(stmt.var)
+        assert isinstance(ref.byte_offset_, ir.ConstInt)
+        assert ref.byte_offset_.value + ref.size_ <= 4 * rows * 256 * 4
 
 
 if __name__ == "__main__":

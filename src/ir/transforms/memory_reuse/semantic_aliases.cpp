@@ -1682,9 +1682,11 @@ class LoopInputIsolation : public IRVisitor {
         if ((nested_observation || protect_join) && memory && IsTileMoveEverSupported(*memory, *memory)) {
           isolate.insert(i);
         }
-        continue;
-      }
-      if (incoming_bases_.count(base) != 0 || nested_observation || observed_after()) {
+        // Equivalent conditional results can share storage until two loop
+        // carries need to update them independently. Include their provisional
+        // windows in the overlap sweep before retargeting any loop producer.
+        if (!join_result_bases_.count(base) || isolate.count(i)) continue;
+      } else if (incoming_bases_.count(base) != 0 || nested_observation || observed_after()) {
         isolate.insert(i);
       }
       auto offset = As<ConstInt>(memref->byte_offset_);
@@ -1707,7 +1709,9 @@ class LoopInputIsolation : public IRVisitor {
       for (const auto& [offset, index] : ranges) {
         auto tile = GetTileTypeWithMemRef(loop->iter_args_[index]->initValue_->GetType());
         if (!first && offset < end) {
-          isolate.insert(owner);
+          // On the functional path the first unobserved initializer can
+          // remain in place. Give subsequent overlapping carries a copy.
+          if (!recurrence_only_) isolate.insert(owner);
           isolate.insert(index);
         }
         const auto next_end = static_cast<__int128>(offset) + GetDefinedMemRef(tile)->size_;

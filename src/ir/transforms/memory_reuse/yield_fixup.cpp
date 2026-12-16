@@ -965,18 +965,40 @@ class YieldFixupMutator : public StorageBoundaryMutator {
     repaired_tile_aliases_.insert(result.get());
   }
 
+  // Group by repaired SSA values in both arms (including plain renames),
+  // never by shared addresses alone. Preserve each result's storage contract.
+  std::vector<size_t> VecJoinGroups(const IfStmtPtr& branch, const BranchPlan::Positions& positions) const {
+    std::map<std::tuple<VarPtr, VarPtr, bool>, size_t> groups;
+    std::vector<size_t> leader(branch->return_vars_.size());
+    std::iota(leader.begin(), leader.end(), size_t{0});
+    for (const auto& [i, position] : positions) {
+      if (position.reuse_gather) continue;
+      const auto key =
+          std::make_tuple(BranchValue(branch->then_body_->yield_values_[i]),
+                          BranchValue(branch->else_body_->yield_values_[i]), position.preserve_input);
+      const auto [it, inserted] = groups.emplace(key, i);
+      if (!inserted &&
+          structural_equal(branch->return_vars_[i]->GetType(), branch->return_vars_[it->second]->GetType())) {
+        leader[i] = it->second;
+      }
+    }
+    return leader;
+  }
+
   // Each connected group of inherited windows can keep one consistent
   // source-to-destination mapping. Prefer stationary results: changing the
   // destination of a sibling must never overwrite a forwarded value. Compare
   // each mapping to one representative, not every pair of tuple positions.
   static std::set<size_t> VecDestinationsToSeparate(const IfStmtPtr& branch,
-                                                    const BranchPlan::Positions& positions) {
+                                                    const BranchPlan::Positions& positions,
+                                                    const std::vector<size_t>& leader) {
     const auto& left = branch->then_body_->yield_values_;
     const auto& right = branch->else_body_->yield_values_;
     const size_t count = branch->return_vars_.size();
     std::set<size_t> separate;
     std::vector<MemRefPtr> targets(count), sources(count);
     for (const auto& [i, position] : positions) {
+      if (leader[i] != i) continue;
       auto target = GetDefinedMemRef(GetTileTypeWithMemRef(left[i]->GetType()));
       auto source = GetDefinedMemRef(GetTileTypeWithMemRef(right[i]->GetType()));
       if (position.preserve_input && !SamePhysicalWindow(target, source)) {
@@ -988,11 +1010,17 @@ class YieldFixupMutator : public StorageBoundaryMutator {
     }
     if (positions.size() < 2) return separate;
     const auto regions = CarryRangeIndex(targets).OverlapRegions(count);
-    std::vector<size_t> anchor(count, count);
+    // Absent a stationary result, retain the mapping that lets the most
+    // siblings keep their original binding (including later carry inputs).
+    std::vector<size_t> uses(count), anchor(count, count);
+    for (auto first : leader) ++uses[first];
     for (size_t i = 0; i < count; ++i) {
       if (!targets[i]) continue;
       auto& kept = anchor[regions[i]];
-      if (kept == count || SamePhysicalWindow(targets[i], sources[i])) kept = i;
+      if (kept == count || SamePhysicalWindow(targets[i], sources[i]) ||
+          (!SamePhysicalWindow(targets[kept], sources[kept]) && uses[i] > uses[kept])) {
+        kept = i;
+      }
     }
     for (size_t i = 0; i < count; ++i) {
       if (!targets[i] || SamePhysicalWindow(targets[i], sources[i])) continue;
@@ -1002,6 +1030,9 @@ class YieldFixupMutator : public StorageBoundaryMutator {
         continue;
       if (!CopiesAgreeOnOverlap(right[i], left[i], right[kept], left[kept])) separate.insert(i);
     }
+    for (size_t i = 0; i < count; ++i) {
+      if (leader[i] != i && separate.count(leader[i])) separate.insert(i);
+    }
     return separate;
   }
 
@@ -1010,8 +1041,10 @@ class YieldFixupMutator : public StorageBoundaryMutator {
     // Examine the final windows after nested joins have been repaired. Only
     // selected positions get copies. Read them before any legacy sibling copy
     // can overwrite a source, and leave all other yields to normal fixup.
-    const auto separate = VecDestinationsToSeparate(branch, positions);
+    const auto leader = VecJoinGroups(branch, positions);
+    const auto separate = VecDestinationsToSeparate(branch, positions, leader);
     if (separate.empty()) return branch;
+    std::vector<std::pair<size_t, size_t>> duplicates;
     std::vector<VarPtr> destinations(branch->return_vars_.size());
     auto result = MutableCopy(branch);
     for (size_t i : separate) {
@@ -1020,7 +1053,10 @@ class YieldFixupMutator : public StorageBoundaryMutator {
       const auto then_tile = GetTileTypeWithMemRef(branch->then_body_->yield_values_[i]->GetType());
       const auto else_tile = GetTileTypeWithMemRef(branch->else_body_->yield_values_[i]->GetType());
       auto target = GetDefinedMemRef(else_tile);
-      if (!positions.at(i).reuse_gather) {
+      if (leader[i] != i) {
+        target = GetDefinedMemRef(GetTileTypeWithMemRef(destinations[leader[i]]->GetType()));
+        duplicates.emplace_back(i, leader[i]);
+      } else if (!positions.at(i).reuse_gather) {
         const auto size = std::max(
             {target->size_, GetDefinedMemRef(then_tile)->size_, GetDefinedMemRef(result_tile)->size_});
         const auto base =
@@ -1035,8 +1071,18 @@ class YieldFixupMutator : public StorageBoundaryMutator {
       var_remap_[result_var.get()] = replacement;
       repaired_tile_aliases_.insert(replacement.get());
     }
-    result->then_body_ = FixupCanonicalBoundary(branch->then_body_, destinations, branch->span_);
-    result->else_body_ = FixupCanonicalBoundary(branch->else_body_, destinations, branch->span_);
+    // Schedule one transfer per destination. Preserve all result handles and
+    // their uses, so the shared allocation stays live through the last use.
+    for (const auto& pair : duplicates) destinations[pair.first] = nullptr;
+    const auto repair = [&](const ControlFlowBodyPtr& arm) {
+      auto body = FixupCanonicalBoundary(arm, destinations, branch->span_);
+      if (duplicates.empty()) return body;
+      auto values = body->yield_values_;
+      for (const auto& [i, first] : duplicates) values[i] = values[first];
+      return body->WithYieldValues(std::move(values));
+    };
+    result->then_body_ = repair(branch->then_body_);
+    result->else_body_ = repair(branch->else_body_);
     return result;
   }
 
