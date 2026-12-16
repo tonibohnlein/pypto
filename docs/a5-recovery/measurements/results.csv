@@ -1,0 +1,41 @@
+kernel,source,previous_pct,base_us,auto_us,saved_pct,lo,hi,band,decision,device_saved_pct,device_lo,device_hi,device_decision,raw
+wy_fast,historical,49.49499,172.058,87.922,48.89953,48.16733,49.63173,1,win,40.45656,39.85904,41.05407,win,wy_fast/sweep.json
+chunk_o,historical,5.68912,244.731,230.652,5.75109,5.44096,6.06122,1,win,5.04008,4.57229,5.50788,win,chunk_o/sweep.json
+chunk_h,historical,3.33166,111.371,107.162,3.66439,0.62213,6.70666,5.31567,unresolved,2.19476,-0.30147,4.69099,unresolved,chunk_h/sweep.json
+solve_tril,historical,-0.74809,470.167,472.953,-0.59514,-1.08208,-0.10821,1,unresolved,-0.54941,-1.10273,0.0039,unresolved,solve_tril/sweep.json
+gdn_layer,historical,7.24612,1112.3,1032.767,7.14804,6.80178,7.4943,1,win,6.8491,6.50268,7.19553,win,gdn_layer/sweep.json
+gdn_block,historical,4.14615,1973.885,1893.187,4.08731,3.81697,4.35765,1,win,4.02837,3.76233,4.29441,win,gdn_block/sweep.json
+index_single,historical,51.05442,5755.372,2820.64,50.9936,50.7321,51.2551,1,win,50.61774,50.35964,50.87583,win,index_single/repeat.json
+index_128,historical,40.75568,1794.303,1066.426,40.56628,40.36447,40.76809,1,win,39.69168,39.49414,39.88921,win,index_128/more.json
+index_32,historical,34.2364,2684.657,1768.309,34.1325,34.09245,34.17255,1,win,33.58263,33.54716,33.61811,win,index_32/more.json
+index_64,historical,58.89411,3070.574,1267.613,58.71743,58.65939,58.77548,1,win,57.9428,57.88258,58.00302,win,index_64/more.json
+index_96,historical,43.67029,2135.652,1204.125,43.61339,43.4444,43.78238,1,win,42.79138,42.61957,42.96319,win,index_96/more.json
+glm,historical,10.13479,113.237,101.586,10.27278,9.1063,11.43926,1.75366,win,7.89608,7.09199,8.70016,win,glm/more.json
+vision,historical,6.94322,1086.076,1012.701,6.75548,6.56742,6.94354,1,win,6.44982,6.2512,6.64844,win,vision/more.json
+down,historical,3.39034,615.784,594.851,3.39895,3.2301,3.5678,1,win,3.2085,3.09205,3.32495,win,down/more.json
+mtp,historical,2.91459,61.905,61.063,1.12348,-2.7638,5.01076,4.05245,unresolved,0.26454,-2.56924,3.09833,unresolved,mtp/more.json
+Qwen A8W8 gate,qwen3_14b/prefill_fwd_a8w8/gate_proj_matmul,,334.407,305.6,8.61384,8.26074,8.96695,1,win,7.73723,7.4244,8.05006,win,gate_index/sweep.json
+Dense MLP gate/up,glm5_3_flash/isolated/dense_gate,,7336.159,6894.466,6.02077,6.01418,6.02736,1,win,5.99424,5.98059,6.0079,win,iso_dense_gate/sweep.json
+MHC partial linear,glm5_3_flash/isolated/mhc,,56.263,53.676,4.45902,1.47416,7.44387,3.37886,unresolved,2.52553,0.71671,4.33434,unresolved,iso_mhc/sweep.json
+Vision attention output,glm5_3_flash/isolated/b_out,,2787.616,2634.729,5.48451,5.43864,5.53038,1,win,5.4157,5.3721,5.4593,win,replay_b_out/sweep.json
+Vision block QKV,glm5_3_flash/isolated/b_qkv,,5566.912,5257.673,5.55496,5.52714,5.58278,1,win,5.51624,5.48951,5.54296,win,replay_b_qkv/sweep.json
+Vision block gate,glm5_3_flash/isolated/b_up,,6955.177,6574.643,5.47123,5.44679,5.49567,1,win,5.44669,5.42406,5.46931,win,replay_b_up/sweep.json
+Dense MLP down,glm5_3_flash/isolated/dense_down,,4132.348,3882.651,6.04247,5.98865,6.09629,1,win,5.98057,5.933,6.02814,win,replay_dense_down/sweep.json
+Merger down,glm5_3_flash/isolated/f_down,,69141.184,65330.579,5.51134,5.50728,5.5154,1,win,5.51033,5.5067,5.51396,win,replay_f_down/sweep.json
+Merger downsample,glm5_3_flash/isolated/f_patch,,27614.909,26102.894,5.47536,5.46631,5.4844,1,win,5.47028,5.45971,5.48085,win,replay_f_patch/sweep.json
+Merger projection,glm5_3_flash/isolated/f_proj,,27623.431,26087.497,5.56026,5.54998,5.57053,1,win,5.55299,5.54341,5.56257,win,replay_f_proj/sweep.json
+Merger gate,glm5_3_flash/isolated/f_up,,66049.465,62388.751,5.54238,5.53553,5.54924,1,win,5.53971,5.53275,5.54667,win,replay_f_up/sweep.json
+MTP projection,glm5_3_flash/isolated/mtp,,55171.025,52146.659,5.4818,5.4765,5.4871,1,win,5.47799,5.47257,5.4834,win,replay_mtp/sweep.json
+Vision MLP down,glm5_3_flash/isolated/v_down,,11075.487,10468.448,5.48092,5.42009,5.54176,1,win,5.46537,5.40582,5.52493,win,replay_v_down/sweep.json
+Vision attention QKV,glm5_3_flash/isolated/v_qkv,,5566.395,5262.353,5.46209,5.42992,5.49426,1,win,5.43149,5.39848,5.4645,win,replay_v_qkv/sweep.json
+Vision MLP gate,glm5_3_flash/isolated/v_up,,6952.376,6578.833,5.37288,5.35157,5.39418,1,win,5.35035,5.33148,5.36922,win,replay_v_up/sweep.json
+Vision MLP up,glm5_3_flash/isolated/v_up2,,6958.668,6568.085,5.61288,5.58613,5.63964,1,win,5.58974,5.5635,5.61598,win,replay_v_up2/sweep.json
+sparse_attn_test,deepseek_v4_flash_mtp/decode_sparse_attn_swa/sparse_attn_test,,200.712,200.745,-0.03657,-1.28047,1.20734,1.77229,unresolved,0.00721,-1.06592,1.08034,unresolved,scan_deepseek_v4_flash_mtp_decode_sparse_attn_swa_sparse_attn_test/sweep.json
+mla_prolog_test,glm5_3_flash/attention/mla_prolog_test,,19631.334,18410.802,6.21726,6.20239,6.23213,1,win,6.20673,6.18901,6.22445,win,scan_glm5_3_flash_attention_mla_prolog_test/sweep.json
+mtp_projection_test,glm5_3_flash/mtp/mtp_projection_test,,52634.165,49636.967,5.6944,5.6873,5.70149,1,win,5.69154,5.68507,5.69801,win,scan_glm5_3_flash_mtp_mtp_projection_test/sweep.json
+vision_stem,glm5_3_flash/vision/vision_stem,,1658.039,1569.944,5.31316,5.27071,5.35561,1,win,5.21195,5.1545,5.26939,win,scan_glm5_3_flash_vision_vision_stem/sweep.json
+mla_epilog_decode_test,glm5_3_flash/attention/mla_epilog_decode_test,,10737.739,10009.615,6.78096,6.73892,6.82299,1,win,6.75938,6.71777,6.80099,win,spec_glm5_3_flash_attention_mla_epilog_decode_test/sweep.json
+mla_epilog_prefill_test,glm5_3_flash/attention/mla_epilog_prefill_test,,5385.74,5021.119,6.7701,6.76158,6.77863,1,win,6.71751,6.7083,6.72672,win,spec_glm5_3_flash_attention_mla_epilog_prefill_test/sweep.json
+kda_output_test,glm5_3_flash/kda/kda_output_test,,206.242,202.896,1.60308,0.2373,2.96885,2.5083,unresolved,1.39167,-0.0344,2.81773,unresolved,spec_glm5_3_flash_kda_kda_output_test/sweep.json
+linear_test,glm5_3_flash/linear/linear_test,,7303.254,6869.551,5.93815,5.78571,6.09059,1,win,5.91203,5.76418,6.05989,win,spec_glm5_3_flash_linear_linear_test/sweep.json
+vision_patch_embed_test,glm5_3_flash/vision/vision_patch_embed_test,,3100.816,2924.077,5.69973,5.64014,5.75932,1,win,5.6125,5.54341,5.6816,win,spec_glm5_3_flash_vision_vision_patch_embed_test/sweep.json

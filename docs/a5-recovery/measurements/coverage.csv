@@ -1,0 +1,183 @@
+scope,module,entry,specialization,IR,status,folder,note
+census,deepseek_v4_1_flash/compressor.py,c1a_compressor_test,signature,unchanged,unchanged IR,,
+census,deepseek_v4_1_flash/compressor.py,c2a_compressor_test,signature,unchanged,unchanged IR,,
+census,deepseek_v4_1_flash/decode_c1a_full.py,l2_decode_c1a_full,signature,unchanged,unchanged IR,,
+census,deepseek_v4_1_flash/decode_c1a_reindex.py,l2_decode_c1a_reindex,signature,error,unresolved specialization,,AIV sliced tensor argument requires static physical strides; pass the full parent tensor and use parent-relative indices instead [<jit:l2_decode_c1a_reindex>:1835:9]
+census,deepseek_v4_1_flash/decode_c1a_reuse.py,l2_decode_c1a_reuse,signature,unchanged,unchanged IR,,
+census,deepseek_v4_1_flash/decode_c2a_full.py,l2_decode_c2a_full,signature,unchanged,unchanged IR,,
+census,deepseek_v4_1_flash/decode_c2a_reuse.py,l2_decode_c2a_reuse,signature,unchanged,unchanged IR,,
+census,deepseek_v4_1_flash/decode_indexer.py,qli_validation,candidates and sorted-index on/off,unchanged,unchanged IR,,
+census,deepseek_v4_1_flash/decode_swa.py,l2_decode_swa,signature,unchanged,unchanged IR,,
+census,deepseek_v4_1_flash/dspark_attn.py,dspark_context_kv_test,signature,unchanged,unchanged IR,,
+census,deepseek_v4_1_flash/dspark_attn.py,l2_dspark_attn,signature,changed,both builds blocked,scan_deepseek_v4_1_flash_dspark_attn_l2_dspark_attn,Error: VPTO emission pipeline failed.
+census,deepseek_v4_1_flash/engram.py,l2_engram_masked_gate,signature,unchanged,unchanged IR,,
+census,deepseek_v4_1_flash/engram.py,l2_engram_rows,signature,unchanged,unchanged IR,,
+census,deepseek_v4_1_flash/engram.py,l2_engram_rows_pypto,signature,error,unresolved specialization,,pl.tensor operation 'view': tensor.view: shape reinterpret requires a packed source when the source has explicit stride
+census,deepseek_v4_1_flash/expert_routed.py,local_compute_test,signature,unchanged,unchanged IR,,
+census,deepseek_v4_1_flash/expert_shared.py,l2_expert_shared,signature,unchanged,unchanged IR,,
+census,deepseek_v4_1_flash/gate.py,l2_gate,signature,unchanged,unchanged IR,,
+census,deepseek_v4_1_flash/hc.py,l2_hc_pre,signature,unchanged,unchanged IR,,
+census,deepseek_v4_1_flash/hc.py,l2_hc_post,signature,unchanged,unchanged IR,,
+census,deepseek_v4_1_flash/hc.py,l2_hc_post_regscope,signature,unchanged,unchanged IR,,
+census,deepseek_v4_1_flash/hc.py,l2_hc_head,signature,unchanged,unchanged IR,,
+census,deepseek_v4_1_flash/markov.py,markov_sample_test,signature,unchanged,unchanged IR,,
+census,deepseek_v4_1_flash/markov.py,l2_markov_output,signature,changed,distributed signature,,
+census,deepseek_v4_1_flash/o_proj.py,o_proj_hc_post_validation,signature,unchanged,unchanged IR,,
+census,deepseek_v4_1_flash/prefill_c1a_full.py,l2_prefill_c1a_full,signature,error,unresolved specialization,,AIV sliced tensor argument requires static physical strides; pass the full parent tensor and use parent-relative indices instead [<jit:l2_prefill_c1a_full>:2096:9]
+census,deepseek_v4_1_flash/prefill_c1a_full.py,l2_prefill_c1a_full_cp,signature,unchanged,unchanged IR,,
+census,deepseek_v4_1_flash/prefill_c1a_reindex.py,l2_prefill_c1a_reindex,signature,changed,both builds blocked,scan_deepseek_v4_1_flash_prefill_c1a_reindex_l2_prefill_c1a_reindex,Error: VPTO emission pipeline failed.
+census,deepseek_v4_1_flash/prefill_c1a_reindex.py,l2_prefill_c1a_reindex_cp,signature,changed,distributed signature,,
+census,deepseek_v4_1_flash/prefill_c1a_reuse.py,l2_prefill_c1a_reuse,signature,unchanged,unchanged IR,,
+census,deepseek_v4_1_flash/prefill_c1a_reuse.py,l2_prefill_c1a_reuse_cp,signature,unchanged,unchanged IR,,
+census,deepseek_v4_1_flash/prefill_c2a_full.py,l2_prefill_c2a_full,signature,error,unresolved specialization,,AIV sliced tensor argument requires static physical strides; pass the full parent tensor and use parent-relative indices instead [<jit:l2_prefill_c2a_full>:2337:9]
+census,deepseek_v4_1_flash/prefill_c2a_full.py,l2_prefill_c2a_full_cp,signature,unchanged,unchanged IR,,
+census,deepseek_v4_1_flash/prefill_swa.py,l2_prefill_swa,signature,unchanged,unchanged IR,,
+census,deepseek_v4_1_flash/prefill_swa.py,l2_prefill_swa_cp,signature,unchanged,unchanged IR,,
+census,deepseek_v4_1_flash/qkv_proj_rope.py,proj_q_a_validation,signature,unchanged,unchanged IR,,
+census,deepseek_v4_1_flash/qkv_proj_rope.py,qkv_native,signature,error,unresolved specialization,,"@pl.jit function 'qkv_native': cannot specialize from the signature because parameter 'payload' has a bare 'pl.Tensor' annotation with no shape. Give it a full 'pl.Tensor[[...], dtype]' annotation, or pass sample tensors to lower("
+census,deepseek_v4_1_flash/qkv_proj_rope.py,qkv_cpp,signature,error,unresolved specialization,,"@pl.jit function 'qkv_cpp': cannot specialize from the signature because parameter 'payload' has a bare 'pl.Tensor' annotation with no shape. Give it a full 'pl.Tensor[[...], dtype]' annotation, or pass sample tensors to lower(*sa"
+census,deepseek_v4_1_flash/sample.py,sample_test,signature,unchanged,unchanged IR,,
+census,deepseek_v4_1_flash/sparse_attention.py,l2_gather_sparse_attention,signature,unchanged,unchanged IR,,
+census,deepseek_v4_flash_dspark/decode_compressor_ratio128.py,compressor_test,signature,unchanged,unchanged IR,,
+census,deepseek_v4_flash_dspark/decode_compressor_ratio4.py,compressor_test,signature,unchanged,unchanged IR,,
+census,deepseek_v4_flash_dspark/decode_indexer.py,indexer_test,signature,unchanged,unchanged IR,,
+census,deepseek_v4_flash_dspark/decode_indexer_compressor.py,compressor_test,signature,unchanged,unchanged IR,,
+census,deepseek_v4_flash_dspark/decode_sparse_attn_csa.py,sparse_attn_csa_test,signature,unchanged,unchanged IR,,
+census,deepseek_v4_flash_dspark/decode_sparse_attn_hca.py,sparse_attn_hca_test,signature,unchanged,unchanged IR,,
+census,deepseek_v4_flash_dspark/decode_sparse_attn_swa.py,sparse_attn_swa_test,signature,unchanged,unchanged IR,,
+census,deepseek_v4_flash_dspark/dspark_attention.py,dspark_attention_test,signature,unchanged,unchanged IR,,
+census,deepseek_v4_flash_dspark/dspark_context_kv.py,dspark_context_kv_test,signature,unchanged,unchanged IR,,
+census,deepseek_v4_flash_dspark/dspark_markov.py,markov_sample,signature,unchanged,unchanged IR,,
+census,deepseek_v4_flash_dspark/expert_routed.py,expert_routed_test,signature,unchanged,unchanged IR,,
+census,deepseek_v4_flash_dspark/markov_head.py,markov_head_test,signature,unchanged,unchanged IR,,
+census,deepseek_v4_flash_dspark/prefill_indexer.py,prefill_indexer_test,signature,unchanged,unchanged IR,,
+census,deepseek_v4_flash_dspark/prefill_indexer.py,prefill_indexer_selection_test,signature,unchanged,unchanged IR,,
+census,deepseek_v4_flash_dspark/prefill_indexer_compressor.py,prefill_indexer_compressor_test,signature,unchanged,unchanged IR,,
+census,deepseek_v4_flash_dspark/prefill_metadata.py,prefill_metadata_test,signature,unchanged,unchanged IR,,
+census,deepseek_v4_flash_dspark/prefill_sparse_attn.py,prefill_sparse_attn_test,launcher,changed,both builds blocked,scan_deepseek_v4_flash_dspark_prefill_sparse_attn_prefill_sparse_attn_test,ValueError: Direct C2V promotion cannot mix an automatic write phase with authored cross-core events; use explicit tile moves or explicit AIC/AIV kernels [pypto-lib/models/deepseek_v4_flash_dspark/prefill_sparse_attn.py:849:25]
+census,deepseek_v4_flash_dspark/qkv_proj_rope.py,qkv_proj_rope_test,signature,unchanged,unchanged IR,,
+census,deepseek_v4_flash_dspark/qkv_proj_rope.py,q_kv_split_test,signature,unchanged,unchanged IR,,
+census,deepseek_v4_flash_lowlat/decode_compressor_ratio128.py,compressor_test,signature,unchanged,unchanged IR,,
+census,deepseek_v4_flash_lowlat/decode_compressor_ratio4.py,compressor_test,signature,unchanged,unchanged IR,,
+census,deepseek_v4_flash_lowlat/decode_indexer.py,indexer_test,signature,unchanged,unchanged IR,,
+census,deepseek_v4_flash_lowlat/decode_indexer_compressor.py,compressor_test,signature,unchanged,unchanged IR,,
+census,deepseek_v4_flash_lowlat/decode_sparse_attn_hca.py,sparse_attn_test,signature,error,unresolved specialization,,"Unsupported function call: o_proj_grouped(o_packed, merge_tid, wo_a, wo_b, wo_b_scale, attn_out)"
+census,deepseek_v4_flash_lowlat/decode_sparse_attn_swa.py,sparse_attn_test,launcher,unchanged,unchanged IR,,
+census,deepseek_v4_flash_lowlat/expert_routed.py,expert_routed_test,signature,unchanged,unchanged IR,,
+census,deepseek_v4_flash_lowlat/expert_routed_persistent_balanced.py,expert_routed_persistent_balanced_test,signature,unchanged,unchanged IR,,
+census,deepseek_v4_flash_lowlat/gate.py,gate_test,signature,unchanged,unchanged IR,,
+census,deepseek_v4_flash_lowlat/hc_head.py,hc_head_test,signature,unchanged,unchanged IR,,
+census,deepseek_v4_flash_lowlat/hc_post.py,hc_post_test,signature,unchanged,unchanged IR,,
+census,deepseek_v4_flash_lowlat/hc_pre.py,hc_pre_test,signature,unchanged,unchanged IR,,
+census,deepseek_v4_flash_lowlat/lookup_embedding.py,lookup_embedding_test,signature,unchanged,unchanged IR,,
+census,deepseek_v4_flash_lowlat/prefill_ops/prefill_indexer.py,prefill_indexer_test,signature,error,unresolved specialization,,"ValueError: @pl.jit: missing inferred tensor metadata for parameter 'kv_cache_i8_flat' of '_causal_prefill_idx_score_leaf_wave_body'. This usually means the tensor's shape/dtype could not be statically determined, or that the call site passing it was not resolved (no ca"
+census,deepseek_v4_flash_lowlat/prefill_ops/prefill_indexer_compressor.py,prefill_indexer_compressor_test,signature,unchanged,unchanged IR,,
+census,deepseek_v4_flash_lowlat/prefill_ops/prefill_metadata.py,prefill_metadata_test,signature,unchanged,unchanged IR,,
+census,deepseek_v4_flash_lowlat/prefill_ops/prefill_sparse_attn.py,prefill_sparse_attn_test,signature,error,unresolved specialization,,"ValueError: @pl.jit: missing inferred tensor metadata for parameter 'ori_kv_flat' of '_causal_gather_ori_kv_body'. This usually means the tensor's shape/dtype could not be statically determined, or that the call site passing it was not resolved (no call to '_causal_gath"
+census,deepseek_v4_flash_lowlat/prefill_ops/qkv_proj_rope.py,qkv_proj_rope_test,signature,unchanged,unchanged IR,,
+census,deepseek_v4_flash_lowlat/prefill_ops/qkv_proj_rope.py,q_kv_split_test,signature,unchanged,unchanged IR,,
+census,deepseek_v4_flash_lowlat/qkv_proj_rope.py,qkv_proj_rope_test,signature,unchanged,unchanged IR,,
+census,deepseek_v4_flash_lowlat/rmsnorm.py,rms_norm_test,signature,unchanged,unchanged IR,,
+census,deepseek_v4_flash_lowlat/sample.py,sample_test,signature,unchanged,unchanged IR,,
+census,deepseek_v4_flash_mtp/decode_compressor_ratio128.py,compressor_test,signature,unchanged,unchanged IR,,
+census,deepseek_v4_flash_mtp/decode_compressor_ratio4.py,compressor_test,signature,unchanged,unchanged IR,,
+census,deepseek_v4_flash_mtp/decode_indexer.py,indexer_test,signature,unchanged,unchanged IR,,
+census,deepseek_v4_flash_mtp/decode_indexer_compressor.py,compressor_test,signature,unchanged,unchanged IR,,
+census,deepseek_v4_flash_mtp/decode_sparse_attn_swa.py,sparse_attn_test,launcher,changed,measured,scan_deepseek_v4_flash_mtp_decode_sparse_attn_swa_sparse_attn_test,
+census,deepseek_v4_flash_mtp/expert_routed.py,expert_routed_test,signature,unchanged,unchanged IR,,
+census,deepseek_v4_flash_mtp/prefill_compressor_ratio128.py,prefill_compressor_ratio128_test,signature,unchanged,unchanged IR,,
+census,deepseek_v4_flash_mtp/prefill_compressor_ratio4.py,prefill_compressor_ratio4_test,signature,unchanged,unchanged IR,,
+census,deepseek_v4_flash_mtp/prefill_compressor_ratio4.py,prefill_compressor_state_forward_test,signature,unchanged,unchanged IR,,
+census,deepseek_v4_flash_mtp/prefill_indexer.py,prefill_indexer_test,signature,unchanged,unchanged IR,,
+census,deepseek_v4_flash_mtp/prefill_indexer_compressor.py,prefill_indexer_compressor_test,signature,unchanged,unchanged IR,,
+census,deepseek_v4_flash_mtp/qkv_proj_rope.py,qkv_proj_rope_test,signature,unchanged,unchanged IR,,
+census,deepseek_v4_flash_mtp/sample.py,sample_test,signature,unchanged,unchanged IR,,
+census,glm5_3_flash/attention.py,mla_epilog_w8a8_test,signature,unchanged,unchanged IR,,
+census,glm5_3_flash/attention.py,mla_epilog_prefill_test,launcher,changed,measured,spec_glm5_3_flash_attention_mla_epilog_prefill_test,
+census,glm5_3_flash/attention.py,mla_epilog_decode_test,launcher,changed,measured,spec_glm5_3_flash_attention_mla_epilog_decode_test,
+census,glm5_3_flash/attention.py,mla_prolog_w8a8_test,signature,unchanged,unchanged IR,,
+census,glm5_3_flash/attention.py,mla_prolog_test,same generated C++ under both specializations,changed,measured,scan_glm5_3_flash_attention_mla_prolog_test,
+census,glm5_3_flash/attention.py,mla_absorb_query_test,signature,unchanged,unchanged IR,,
+census,glm5_3_flash/attention.py,prefill_sparse_attn_test,launcher,unchanged,unchanged IR,,
+census,glm5_3_flash/attention.py,mla_cache_write_test,launcher,unchanged,unchanged IR,,
+census,glm5_3_flash/attention.py,decode_sparse_attn_test,launcher,changed,incomplete device build,spec_glm5_3_flash_attention_decode_sparse_attn_test,Device build incomplete for mla_decode_qk_pv_aiv (different source)
+census,glm5_3_flash/dense_mlp.py,dense_mlp_bf16_test,launcher,changed,isolated measurements only,scan_glm5_3_flash_dense_mlp_dense_mlp_bf16_test,"Matched iso_dense_gate, replay_dense_down. Missing device binaries for dense_bf16_swiglu (same source)."
+census,glm5_3_flash/dense_mlp.py,dense_mlp_test,signature,unchanged,unchanged IR,,
+census,glm5_3_flash/elementwise.py,elementwise_test,signature,unchanged,unchanged IR,,
+census,glm5_3_flash/expert_routed.py,expert_routed_test,signature,unchanged,unchanged IR,,
+census,glm5_3_flash/expert_shared.py,expert_shared_test,signature,unchanged,unchanged IR,,
+census,glm5_3_flash/gate.py,moe_gate_test,signature,unchanged,unchanged IR,,
+census,glm5_3_flash/indexer.py,decode_indexer_step_test,launcher,unchanged,unchanged IR,,
+census,glm5_3_flash/indexer.py,indexer_proj_test,signature,unchanged,unchanged IR,,
+census,glm5_3_flash/indexer.py,indexer_expand_test,signature,unchanged,unchanged IR,,
+census,glm5_3_flash/indexer.py,indexer_prefill_step_test,launcher,unchanged,unchanged IR,,
+census,glm5_3_flash/indexer.py,indexer_select_test,launcher,unchanged,unchanged IR,,
+census,glm5_3_flash/indexer.py,indexer_cache_write_test,launcher,unchanged,unchanged IR,,
+census,glm5_3_flash/indexer.py,indexer_pool_write_test,launcher,unchanged,unchanged IR,,
+census,glm5_3_flash/kda.py,kda_conv_prefill_test,signature,unchanged,unchanged IR,,
+census,glm5_3_flash/kda.py,kda_conv_decode_test,signature,unchanged,unchanged IR,,
+census,glm5_3_flash/kda.py,kda_projection_test,signature,error,unresolved specialization,,"ValueError: tensor.slice reads past the end of dimension 0: offset 4 + extent 1 exceeds the source extent 4. Pass clamp=True -- pl.slice(x, shape, offset, clamp=True) -- to narrow the valid region to the source edge instead [pypto-lib/models/glm5_3_flash/kda.py:422:17]"
+census,glm5_3_flash/kda.py,kda_output_test,launcher,changed,measured,spec_glm5_3_flash_kda_kda_output_test,
+census,glm5_3_flash/kda.py,decode_kda_test,signature,unchanged,unchanged IR,,
+census,glm5_3_flash/kda.py,verify_kda_test,signature,unchanged,unchanged IR,,
+census,glm5_3_flash/kda.py,prefill_kda_test,launcher,changed,both builds blocked,spec_glm5_3_flash_kda_prefill_kda_test,ValueError: Direct C2V promotion requires a complete static 2D row-partition write phase before vector reads; use explicit tile moves or separate producer/consumer tasks for tensor 'gcum_gm_inline14__ssa_v0' [pypto-lib/models/glm5_3_flash/kda.py:1026:13]
+census,glm5_3_flash/linear.py,int8_linear_test,signature,unchanged,unchanged IR,,
+census,glm5_3_flash/linear.py,linear_test,launcher,changed,measured,spec_glm5_3_flash_linear_linear_test,
+census,glm5_3_flash/mhc.py,mhc_pre_test,signature,unchanged,unchanged IR,,
+census,glm5_3_flash/mhc.py,mhc_post_test,signature,unchanged,unchanged IR,,
+census,glm5_3_flash/mhc.py,mhc_head_test,signature,unchanged,unchanged IR,,
+census,glm5_3_flash/mhc.py,mhc_mixes_test,launcher,changed,isolated measurements only,spec_glm5_3_flash_mhc_mhc_mixes_test,Matched iso_mhc. Missing device binaries for mhc_coefficients (same source).
+census,glm5_3_flash/mhc.py,mhc_pre_full_test,launcher,changed,isolated measurements only,spec_glm5_3_flash_mhc_mhc_pre_full_test,Matched iso_mhc. Missing device binaries for mhc_coefficients (same source).
+census,glm5_3_flash/mtp.py,mtp_projection_test,launcher,changed,measured,scan_glm5_3_flash_mtp_mtp_projection_test,
+census,glm5_3_flash/prefill_fwd.py,prefill_hidden_fwd,signature,error,unresolved specialization,,Failed to parse function 'moe_gate': Dynamic type variable 'GLM53_QUERY_ROWS_DYN' has conflicting bindings GLM53_T_DYN and token_rows that are not provably equal at argument 2 physical shape[0]; cross-function calls do not emit a
+census,glm5_3_flash/prefill_fwd.py,prefill_fwd,signature,error,unresolved specialization,,Failed to parse function 'moe_gate': Dynamic type variable 'GLM53_QUERY_ROWS_DYN' has conflicting bindings GLM53_T_DYN and token_rows that are not provably equal at argument 2 physical shape[0]; cross-function calls do not emit a
+census,glm5_3_flash/prefill_fwd.py,commit_target,signature,unchanged,unchanged IR,,
+census,glm5_3_flash/prefill_fwd.py,reset_request_caches,signature,unchanged,unchanged IR,,
+census,glm5_3_flash/rmsnorm.py,rmsnorm_test,signature,unchanged,unchanged IR,,
+census,glm5_3_flash/rmsnorm.py,rmsnorm_quant_test,signature,unchanged,unchanged IR,,
+census,glm5_3_flash/rmsnorm.py,add_rmsnorm_test,signature,unchanged,unchanged IR,,
+census,glm5_3_flash/vision.py,vision_attention_test,launcher,changed,isolated measurements only,scan_glm5_3_flash_vision_vision_attention_test,"Matched replay_b_out, replay_v_qkv. Missing device binaries for vision_noncausal_attention_aiv (different source)."
+census,glm5_3_flash/vision.py,vision_mlp_test,launcher,changed,isolated measurements only,spec_glm5_3_flash_vision_vision_mlp_test,"Matched replay_v_down, replay_v_up, replay_v_up2. Missing device binaries for vision_swiglu (same source)."
+census,glm5_3_flash/vision.py,vision_fusion_test,signature,unchanged,unchanged IR,,
+census,glm5_3_flash/vision.py,vision_patch_embed_test,launcher,changed,measured,spec_glm5_3_flash_vision_vision_patch_embed_test,
+census,glm5_3_flash/vision.py,vision_stem,component of one-layer vision forward,changed,measured,scan_glm5_3_flash_vision_vision_stem,
+census,glm5_3_flash/vision.py,vision_block,component of one-layer vision forward,changed,isolated measurements only,scan_glm5_3_flash_vision_vision_block,"Matched replay_b_out, replay_b_qkv, replay_b_up, replay_v_down. Missing device binaries for vision_swiglu (same source), vision_noncausal_attention_aiv (different source)."
+census,glm5_3_flash/vision.py,vision_finish,component of one-layer vision forward,changed,isolated measurements only,scan_glm5_3_flash_vision_vision_finish,"Matched replay_f_down, replay_f_patch, replay_f_proj, replay_f_up. Missing device binaries for vision_swiglu (same source)."
+census,glm5_3_flash/vision.py,vision_merger_test,launcher,changed,isolated measurements only,spec_glm5_3_flash_vision_vision_merger_test,"Matched replay_f_down, replay_f_patch, replay_f_proj, replay_f_up. Missing device binaries for vision_swiglu (same source)."
+census,qwen3_14b/decode_fwd.py,decode_fwd,smoke or one-layer input specs,unchanged,unchanged IR,,
+census,qwen3_14b/decode_fwd.py,decode_fwd_layers,smoke or one-layer input specs,unchanged,unchanged IR,,
+census,qwen3_14b/greedy_sample.py,greedy_sample_fwd,launcher,changed,identical emitted code,scan_qwen3_14b_greedy_sample_greedy_sample_fwd,
+census,qwen3_14b/prefill_fwd.py,prefill_fwd,launcher,changed,both builds blocked,scan_qwen3_14b_prefill_fwd_prefill_fwd,ValueError: Direct C2V promotion requires a complete static 2D row-partition write phase before vector reads; use explicit tile moves or separate producer/consumer tasks for tensor 'oi_tmp_phase_inline1585__ssa_v0' [pypto-lib/models/qwen3_14b/prefill_fwd.py:629:17]
+census,qwen3_14b/prefill_fwd.py,_prefill_fwd_hbg,signature,changed,both builds blocked,scan_qwen3_14b_prefill_fwd__prefill_fwd_hbg,ValueError: Direct C2V promotion requires a complete static 2D row-partition write phase before vector reads; use explicit tile moves or separate producer/consumer tasks for tensor 'oi_tmp_phase_inline1580__ssa_v0' [pypto-lib/models/qwen3_14b/prefill_fwd.py:629:17]
+census,qwen3_14b/rope_qkv_regen.py,rope_qkv_regen,signature,unchanged,unchanged IR,,
+census,qwen3_14b/test_paged_attention_pypto.py,paged_attention_pypto_dynamic,launcher,unchanged,unchanged IR,,
+census,qwen3_14b/topk_select.py,topk_select_fwd,launcher,changed,identical emitted code,scan_qwen3_14b_topk_select_topk_select_fwd,
+helpers,deepseek_v4_1_flash/dspark_init.py,bootstrap_inputs_rank,signature,unchanged,unchanged IR,,
+helpers,deepseek_v4_1_flash/dspark_init.py,publish_bootstrap_rank,signature,unchanged,unchanged IR,,
+helpers,deepseek_v4_1_flash/dspark_init.py,prepare_prefill_drafter_geometry_rank,signature,unchanged,unchanged IR,,
+helpers,deepseek_v4_flash_dspark/prefill_bootstrap.py,prepare_bootstrap_token_rank,signature,unchanged,unchanged IR,,
+helpers,deepseek_v4_flash_dspark/prefill_bootstrap.py,publish_bootstrap_rank,signature,unchanged,unchanged IR,,
+helpers,deepseek_v4_flash_dspark/prefill_bootstrap_metadata.py,prepare_bootstrap_metadata_rank,signature,unchanged,unchanged IR,,
+helpers,deepseek_v4_flash_dspark/prefill_bootstrap_one_l2.py,l2_bootstrap_one_l2,signature,error,unresolved specialization,,"@pl.jit: missing inferred tensor metadata for parameter 'exchange_window' of 'o_group_a2a_gather'. This usually means the tensor's shape/dtype could not be statically determined, or that the call site passing it was not resolved ("
+helpers,deepseek_v4_flash_dspark/prefill_state.py,extract_prefill_tail_rank,signature,unchanged,unchanged IR,,
+helpers,deepseek_v4_flash_dspark/prefill_state.py,extract_prefill_tails_rank,signature,unchanged,unchanged IR,,
+helpers,deepseek_v4_flash_dspark/prefill_state.py,capture_prefill_tail_rank,signature,unchanged,unchanged IR,,
+helpers,deepseek_v4_flash_dspark/prefill_state.py,store_prefill_tail_rank,signature,unchanged,unchanged IR,,
+helpers,deepseek_v4_flash_lowlat/native_pipeline.py,l2_full_cycles,signature,error,unresolved specialization,,"@pl.jit: missing inferred tensor metadata for parameter 'exchange_window' of 'o_group_a2a_gather'. This usually means the tensor's shape/dtype could not be statically determined, or that the call site passing it was not resolved ("
+helpers,deepseek_v4_flash_lowlat/native_pipeline.py,l2_s6_cycles_only,signature,error,unresolved specialization,,pl operation 'reshape': tensor.reshape: cannot reshape tensor of size 4194304 into shape with size 16777216
+helpers,deepseek_v4_flash_lowlat/native_rsag_pipeline.py,l2_full_cycles,signature,error,unresolved specialization,,"@pl.jit: missing inferred tensor metadata for parameter 'exchange_window' of 'o_group_a2a_gather'. This usually means the tensor's shape/dtype could not be statically determined, or that the call site passing it was not resolved ("
+helpers,deepseek_v4_flash_lowlat/native_rsag_pipeline.py,l2_s6_cycles_only,signature,error,unresolved specialization,,pl operation 'reshape': tensor.reshape: cannot reshape tensor of size 4194304 into shape with size 16777216
+helpers,deepseek_v4_flash_lowlat/native_single.py,l2_decode_fwd,signature,error,unresolved specialization,,pl operation 'reshape': tensor.reshape: cannot reshape tensor of size 4194304 into shape with size 16777216
+helpers,deepseek_v4_flash_lowlat/prefill_device.py,prefill_tp8_fwd,signature,error,unresolved specialization,,No module named 'causal_cache_ready'
+helpers,deepseek_v4_flash_lowlat/prefill_embedding_lookup.py,l2_lookup_prefill_input,signature,unchanged,unchanged IR,,
+helpers,deepseek_v4_flash_lowlat/prefill_head.py,l2_prefill_tap,signature,error,unresolved specialization,,cannot import name 'GRAMMAR_SEGMENT_WORDS' from 'lm_head' (models/deepseek_v4_flash_lowlat/lm_head.py)
+helpers,deepseek_v4_flash_lowlat/prefill_head.py,l2_prefill_head,signature,error,unresolved specialization,,cannot import name 'GRAMMAR_SEGMENT_WORDS' from 'lm_head' (models/deepseek_v4_flash_lowlat/lm_head.py)
+helpers,deepseek_v4_flash_lowlat/prefill_input_ops.py,l2_expand_compact_input,signature,unchanged,unchanged IR,,
+helpers,deepseek_v4_flash_lowlat/prefill_input_ops.py,l2_initialize_prefill_caches,signature,unchanged,unchanged IR,,
+helpers,deepseek_v4_flash_lowlat/prefill_moe.py,l2_prefill_moe_tp,signature,unchanged,unchanged IR,,
+helpers,glm5_3_flash/decode_fwd.py,decode_hidden_fwd,signature,error,unresolved specialization,,"tensor.slice reads past the end of dimension 0: offset 4 + extent 1 exceeds the source extent 4. Pass clamp=True -- pl.slice(x, shape, offset, clamp=True) -- to narrow the valid region to the source edge instead"
+helpers,glm5_3_flash/decode_fwd.py,decode_fwd,signature,error,unresolved specialization,,"tensor.slice reads past the end of dimension 0: offset 4 + extent 1 exceeds the source extent 4. Pass clamp=True -- pl.slice(x, shape, offset, clamp=True) -- to narrow the valid region to the source edge instead"
+helpers,qwen3_14b/decode_layer_a8w8.py,decode_fwd,signature,error,unresolved specialization,,"@pl.jit function 'decode_fwd': cannot specialize from the signature because parameter 'hidden_states' has a bare 'pl.Tensor' annotation with no shape. Give it a full 'pl.Tensor[[...], dtype]' annotation, or pass sample tensors to "
+helpers,qwen3_14b/paged_attention_cce.py,qwen_decode_attention_cce,signature,unchanged,unchanged IR,,
+helpers,qwen3_14b/paged_attention_cce.py,qwen_decode_attention_cache_offset_test,signature,unchanged,unchanged IR,,
+helpers,qwen3_14b/prefill_fwd_a8w8.py,prefill_hidden_a8w8,one-layer custom fixture,changed,isolated measurements only,aux_a8w8,AICPU 507018 on first dispatch. Matched gate_index.

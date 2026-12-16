@@ -1,0 +1,17 @@
+path,owner,decision,main_blob,instruction
+src/ir/transforms/auto_tile_matmul_l0_pass.cpp,F1–F2,adapt,f1d9d7499e70cd5ea6e5190f42e3646259cbcefc,Limit the adaptation to the direct-store axis proof for deferred blocking. No new schedule.
+tests/ut/ir/transforms/test_auto_tile_matmul_l0.py,F1–F2,adapt,ea82708a1d8b8e0a7d976a44dde67552e53d3ec3,"Named offer, logical rank five and restored legacy controls across the pass boundary."
+python/pypto/runtime/jit_cache.py,F3,adapt,07329ac65ab5946f0092807e1c3b7c841974f8db,Accept and encode the optional policy once in the shared identity.
+tests/ut/runtime/test_jit_cache.py,F3,adapt,5e3a63c332dbf5226ff2eb4fc7b85e7aa1f6e97c,"Shared run-config and frontend identity parity, no-policy compatibility, disk key and bypass tests."
+tests/ut/backend/test_capability_contract.py,F3,adapt,9ff2f47990a7c32694af72c424c4f74c0194dc61,Exercise the resolved and fallback backend for both opt-in strategies.
+tests/ut/ir/verifier/test_atomic_add_dtype.py,F3,adapt,92e83fd5c3702ea5f2dfd56eec28db5ebfb872a7,Keep target-specific diagnostics after simplify and verification controls for the new strategies.
+tests/ut/ir/verifier/test_call_arg_layout.py,F1,adapt,e34da76bd48e2ea4e0b98c48368f5392d5660aaa,"Extend the existing main-only suite with per-formal worker dispatch, legacy restoration and ordinary-call controls."
+src/codegen/pto/pto_function_state.h,P3,adapt,9b75c43e641ecec928c51b5ac426a5c7a227288c,"Extend main's private state, keeping codegen header declarations and per-function reset consistent."
+src/ir/transforms/auto_layout/vec_pipe_storage.h,P2,proposed split,,Extract one internal query returning all facts listed in native.md. Keep it inline until parity if the split obscures review.
+src/ir/transforms/auto_layout/vec_pipe_storage.cpp,P2,proposed split,,Extract one internal query returning all facts listed in native.md. Keep it inline until parity if the split obscures review.
+tests/ut/cpp/auto_layout_a5_test.cpp,P3–P5,proposed split,,Independent A5 checks under a new assertion-enabled CTest.
+tests/ut/codegen/test_auto_layout_nz_producer.py,P4,proposed split,,Move added direct-store tests and their fixtures together.
+docs/en/dev/passes/index.md,F2–F3,adapt,4ac90eaaf490463c1208c3e01d58616eac4d1b32,"Add optional strategy placement, conditions and permission example. Link existing numbered 17 and 22 pages and the P7 guide once present. Default numbering stays intact."
+docs/zh/dev/passes/index.md,F2–F3,adapt,232ebe29fb2876eeaabff776d683ab3aedfc7675,"Add optional strategy placement, conditions and permission example. Link existing numbered 17 and 22 pages and the P7 guide once present. Default numbering stays intact."
+docs/en/dev/passes/00-pass_manager.md,F2–F3,adapt,8f96d49ad6f50021197112d61730c6cf75df4465,"Add optional strategy placement, conditions and permission example. Link existing numbered 17 and 22 pages and the P7 guide once present. Default numbering stays intact."
+docs/zh/dev/passes/00-pass_manager.md,F2–F3,adapt,718685d45d6a23f4e03327134936b10b19e56014,"Add optional strategy placement, conditions and permission example. Link existing numbered 17 and 22 pages and the P7 guide once present. Default numbering stays intact."

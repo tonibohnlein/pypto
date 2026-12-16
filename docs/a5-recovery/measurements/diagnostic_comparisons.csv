@@ -1,0 +1,17 @@
+kernel,run,metric,baseline,base_us,auto_us,saved_pct,lo,hi,band,decision,saved_us,lo_us,hi_us,control_pct,control_lo,control_hi,blocks,card
+diagnostic_scan_glm5_3_flash_dense_mlp_dense_mlp_bf16_test,sweep,us,default,11341.736,10644.731,6.14506,5.96092,6.3292,1,win,697.00454,675.42188,718.5872,-0.01192,-0.21851,0.19467,12,5
+diagnostic_scan_glm5_3_flash_dense_mlp_dense_mlp_bf16_test,sweep,device,default,11378.97,10683.132,6.11471,5.9338,6.29563,1,win,695.83783,674.56675,717.10891,-0.01012,-0.21438,0.19415,12,5
+diagnostic_scan_glm5_3_flash_vision_vision_attention_test,sweep,us,default,9041.335,8518.327,5.78457,5.71037,5.85877,1,win,523.00821,516.0932,529.92322,-0.01304,-0.07331,0.04722,12,5
+diagnostic_scan_glm5_3_flash_vision_vision_attention_test,sweep,device,default,9081.408,8558.101,5.76234,5.68718,5.83749,1,win,523.30721,516.27548,530.33894,-0.00977,-0.06229,0.04276,12,5
+diagnostic_scan_glm5_3_flash_vision_vision_block,sweep,us,default,17925.006,16943.877,5.47351,5.44563,5.50139,1,win,981.129,975.98252,986.27548,0.01107,-0.02444,0.04658,12,5
+diagnostic_scan_glm5_3_flash_vision_vision_block,sweep,device,default,17966.518,16985.236,5.46172,5.43462,5.48882,1,win,981.28262,976.27329,986.29196,0.00863,-0.02679,0.04405,12,5
+diagnostic_scan_glm5_3_flash_vision_vision_finish,sweep,us,default,131667.76,123914.16,5.88876,5.88106,5.89646,1,win,7753.6,7742.73028,7764.46972,-0.00218,-0.01559,0.01123,12,5
+diagnostic_scan_glm5_3_flash_vision_vision_finish,sweep,device,default,131720.741,123966.336,5.887,5.87943,5.89458,1,win,7754.40546,7743.6657,7765.14522,-0.00119,-0.01495,0.01258,12,5
+diagnostic_spec_glm5_3_flash_mhc_mhc_mixes_test,sweep,us,default,166.314,164.895,0.84179,-0.1183,1.80189,1.76318,unresolved,1.41958,-0.18163,3.0208,-0.6204,-1.76318,0.52238,12,5
+diagnostic_spec_glm5_3_flash_mhc_mhc_mixes_test,sweep,device,default,204.831,203.373,0.70527,0.00034,1.41021,2.00035,unresolved,1.45758,0.01034,2.90482,-1.05669,-2.00035,-0.11303,12,5
+diagnostic_spec_glm5_3_flash_mhc_mhc_pre_full_test,sweep,us,default,182.148,179.411,1.47049,-0.59814,3.53912,1.65093,unresolved,2.73675,-1.03399,6.50749,0.44733,-0.75627,1.65093,12,5
+diagnostic_spec_glm5_3_flash_mhc_mhc_pre_full_test,sweep,device,default,221.357,218.748,1.15841,-0.52918,2.846,1.18145,unresolved,2.609,-1.13267,6.35067,0.07945,-1.02254,1.18145,12,5
+diagnostic_spec_glm5_3_flash_vision_vision_merger_test,sweep,us,default,130735.499,122947.38,5.95716,5.94949,5.96483,1,win,7788.11879,7777.76266,7798.47492,0.00647,-0.00644,0.01937,12,5
+diagnostic_spec_glm5_3_flash_vision_vision_merger_test,sweep,device,default,130786.977,122998.206,5.95531,5.94825,5.96237,1,win,7788.77054,7779.21549,7798.32559,0.00686,-0.00651,0.02023,12,5
+diagnostic_spec_glm5_3_flash_vision_vision_mlp_test,sweep,us,default,23780.529,22396.17,5.82133,5.75719,5.88548,1,win,1384.35867,1368.50163,1400.2157,-0.021,-0.09646,0.05446,12,5
+diagnostic_spec_glm5_3_flash_vision_vision_mlp_test,sweep,device,default,23819.897,22436.418,5.80802,5.74404,5.87199,1,win,1383.47858,1367.62507,1399.33209,-0.02195,-0.09758,0.05369,12,5
