@@ -694,6 +694,8 @@ def test_acc_issue_dependency_and_shadow_window(ascend_backend, mode, dependency
         ("unfenced", "external", [(2, 0)], False),
         # A view of the destination in another call defeats the lhs proof.
         ("post_load", "alias", [], False),
+        ("unfenced", "reshaped", [(2, 0), (2, 1)], True),
+        ("unfenced", "reshaped_external", [(2, 0)], False),
     ],
 )
 def test_acc_handoff_caller_storage(ascend_backend, mode, second_site, expected_pairs, has_window):
@@ -719,6 +721,12 @@ def launch(self, weight: pl.Tensor[[16, 16], pl.BF16], ext: pl.Tensor[[16, 16], 
     unused, produced = self.prepare(other, activation)
     self.dispatch(result, produced, weight)
 """
+    if second_site.startswith("reshaped"):
+        caller += """    flat = pl.reshape(weight, [1, 256])
+    restored = pl.reshape(flat, [16, 16])
+"""
+        dst = "ext" if second_site == "reshaped_external" else "result"
+        caller += f"    self.dispatch({dst}, produced, restored)\n"
     if second_site == "external":
         caller += """    with pl.manual_scope():
         task = pl.submit(self.kernel, activation, weight, ext, 1)

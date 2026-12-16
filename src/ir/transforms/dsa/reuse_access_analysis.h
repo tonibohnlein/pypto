@@ -221,6 +221,7 @@ class AccessAnalysis {
 
   const std::vector<AllocationAccessSummary>& Summaries() const { return summaries_; }
   const auto& StagedTransfers() const { return staged_transfers_; }
+  const auto& MatIssueEffects() const { return mat_issue_effects_; }
   const auto& MatRefillTransfers() const { return mat_refill_transfers_; }
   const auto& MatTransfersForExplanation() const { return mat_transfer_details_; }
   const auto& MatGmWritesForExplanation() const { return mat_gm_writes_; }
@@ -316,6 +317,8 @@ class AccessAnalysis {
   std::unordered_map<const Var*, const Var*> read_only_tensor_parameters_;
   std::unordered_map<const Var*, ScalarJoin> scalar_joins_;
   std::map<size_t, MatTransferDetails> mat_transfer_details_;
+  // Null destinations denote synchronization or unresolved GM effects.
+  std::vector<std::pair<AccessEndpoint, const Var*>> mat_issue_effects_;
   std::vector<AccessEndpoint> mat_gm_writes_;
   bool track_matrix_operands_ = false;
   FootprintAnalysis footprints_;

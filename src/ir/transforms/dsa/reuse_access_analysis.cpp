@@ -885,7 +885,15 @@ class AccessAnalysis::Builder final : public IRVisitor {
     return RecordOperand(operand, std::move(endpoint), call, result, span, op, reason, route, pipe, fact);
   }
 
-  void RecordGmWrite(const Var* storage, bool include_production = true) {
+  void RecordMatIssueEffect(const Var* destination) {
+    if (facts_.track_matrix_operands_ && !facts_.exceeds_directional_control_depth_ &&
+        facts_.mat_issue_effects_.size() <= kLoopPlacementAccessLimit && !node_stack_.empty()) {
+      facts_.mat_issue_effects_.emplace_back(MakeEndpoint(AccessKind::Write, std::nullopt), destination);
+    }
+  }
+
+  void RecordGmWrite(const Var* storage, bool include_production = true, const Var* destination = nullptr) {
+    RecordMatIssueEffect(destination);
     if ((!facts_.use_directional_policy_ && !facts_.track_matrix_operands_) ||
         facts_.exceeds_directional_control_depth_) {
       return;
@@ -1034,6 +1042,7 @@ class AccessAnalysis::Builder final : public IRVisitor {
       if (allocation.memory_space != MemorySpace::Mat) continue;
       auto& transfer = transfers[write.interval];
       if (transfer.load || pipe != PipeType::MTE2 || !IsOp(call, "tile.load")) {
+        transfer.payload.reset();
         transfer.incomplete = true;
         continue;
       }
@@ -1062,6 +1071,7 @@ class AccessAnalysis::Builder final : public IRVisitor {
       const auto space = plan_.intervals[writes.front().interval].memory_space;
       if ((space != MemorySpace::Left && space != MemorySpace::Right) ||
           (transfer.side && transfer.side != space)) {
+        transfer.payload.reset();
         transfer.incomplete = true;
         continue;
       }
@@ -1176,6 +1186,7 @@ class AccessAnalysis::Builder final : public IRVisitor {
     if (TracksAccessFacts() && !loop_stack_.empty() && call->HasAttr(kPipelineMembershipAttr)) {
       facts_.loops_.at(loop_stack_.front()).has_pipeline_membership = true;
     }
+    if (facts_.track_matrix_operands_ && IsManualSync(call)) RecordMatIssueEffect(nullptr);
     if (!buffer_ir_selected_ && IsAllPipeBarrier(call)) {
       if (track_issue_dependencies_ || facts_.track_matrix_operands_)
         facts_.all_pipe_fence_orders_.push_back(global_order_);
@@ -1204,7 +1215,7 @@ class AccessAnalysis::Builder final : public IRVisitor {
           !facts_.exceeds_directional_control_depth_ && var && AsTensorTypeLike(var->GetType()) &&
           ((IsOp(call, "tile.store") && argument_index == 2) ||
            ArgEffectWrites(GetArgumentEffect(call, argument_index)))) {
-        RecordGmWrite(GmStorageKey(var));
+        RecordGmWrite(GmStorageKey(var), true, var.get());
       }
       const auto interval = facts_.footprints_.FindInterval(var);
       if (!interval) continue;

@@ -215,7 +215,7 @@ PreparedProblem BuildProblem(const FunctionPtr& func, const AllocationPlan& allo
 
   // Only rank co-live, independently allocated streams. Reservations and
   // hard pipeline constraints remain part of the ordinary placement model.
-  if (recognition.transfer_boundary) {
+  if (recognition.transfer_boundary || !recognition.drain_refills.empty()) {
     dsa::AddressPreference preference;
     preference.boundary = recognition.transfer_boundary;
     for (const auto& [a, b, last, next] : recognition.concurrent_transfers) {
@@ -230,7 +230,7 @@ PreparedProblem BuildProblem(const FunctionPtr& func, const AllocationPlan& allo
       if (buffer_by_interval.at(a) && buffer_by_interval.at(b))
         preference.avoid_overlap.push_back({*buffer_by_interval[a], *buffer_by_interval[b]});
     }
-    if (!preference.opposite_sides.empty())
+    if (!preference.opposite_sides.empty() || !preference.avoid_overlap.empty())
       prepared.strict_problem.address_preference = std::move(preference);
   }
   return prepared;

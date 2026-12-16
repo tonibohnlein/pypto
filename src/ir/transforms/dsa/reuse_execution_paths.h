@@ -57,6 +57,11 @@ const char* ExecutionBlocker(const AccessEndpoint& terminal, const AccessEndpoin
 // the same execution and completion facts as frontier-based handoffs.
 bool CanIssueHandoff(const AccessAnalysis& analysis, const Site& terminal, const Site& initial,
                      bool carried = false);
+// The second endpoint must execute on the first inner visit of the next
+// iteration of the terminal endpoint's innermost loop.
+bool HasSampledNextVisit(const AccessAnalysis& analysis, const AccessEndpoint& terminal,
+                         const AccessEndpoint& initial, size_t& budget);
+
 // A bounded concrete interpreter supplies a positive visit only for the
 // supplemental MAT rule. The caller shares its witness and fuel across pairs.
 bool CanIssueWithSampledForwardPath(const AccessAnalysis& analysis, const Site& terminal, const Site& initial,

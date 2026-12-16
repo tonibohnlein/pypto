@@ -32,6 +32,8 @@ namespace pypto::ir::dsa_adapter::reuse_access {
 // require separate evidence.
 struct IssueDependency {
   size_t budget = 512;
+  // Opt in only when the caller checks each scalar source against GM effects.
+  bool track_tensor_indices = false;
   bool reaches_earlier_result = false;
   // Every unfenced pre-store load and every post-store load must be accounted
   // for. A null entry keeps an unrecognised base unresolved.
@@ -114,6 +116,12 @@ struct IssueDependency {
       }
       return;
     }
+    if (track_tensor_indices) {
+      if (const auto cast = As<Cast>(expression)) {
+        Visit(cast->operand_, context);
+        return;
+      }
+    }
     if (const auto binary = std::dynamic_pointer_cast<const BinaryExpr>(expression)) {
       Visit(binary->left_, context);
       Visit(binary->right_, context);
@@ -130,7 +138,8 @@ struct IssueDependency {
           As<ScalarType>(call->GetType())) {
         return;
       }
-      const bool load = IsOp(call, "tile.load");
+      const bool load = IsOp(call, "tile.load") ||
+                        (track_tensor_indices && IsOp(call, "tensor.read") && call->args_.size() == 2);
       const bool transparent = IsOp(call, "tile.move") || IsOp(call, "tile.extract") ||
                                IsOp(call, "tile.slice") || IsOp(call, "tile.reshape") ||
                                IsOp(call, "tile.reinterpret_view") || IsOp(call, "tile.transpose_view") ||

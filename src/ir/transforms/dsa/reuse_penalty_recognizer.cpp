@@ -497,9 +497,15 @@ void RecognizeStagedVec(const AllocationPlan& plan, const AccessAnalysis& analys
   }
 }
 
+struct MatBackedge {
+  const CountedLoop& loop;
+  CallerGmDisjointness& caller;
+  const FunctionPtr& function;
+};
+
 bool IndependentMatRefill(const AccessAnalysis& analysis, const AccessEndpoint& old,
-                          const AccessEndpoint& next) {
-  if (analysis.HasMatGmWriteBetween(old.global_order, next.global_order)) return false;
+                          const AccessEndpoint& next, std::optional<MatBackedge> backedge = {}) {
+  if (!backedge && analysis.HasMatGmWriteBetween(old.global_order, next.global_order)) return false;
   const auto [load, result] = GetStatementCall(next.statement);
   const auto old_result = GetStatementCall(old.statement).second;
   if (!load || !result || !old_result) return false;
@@ -534,11 +540,42 @@ bool IndependentMatRefill(const AccessAnalysis& analysis, const AccessEndpoint& 
     std::optional<bool> Stable(const VarPtr&, size_t&) const { return false; }
     const char* StabilityBlocker() const { return "unknown_mat_refill_address"; }
     bool PredecessorLoadCompleted(size_t) const { return false; }
-  } context{analysis, next, old.node, next.node, old_result.get()};
+  } context{analysis, next, backedge ? backedge->loop.node : old.node, next.node, old_result.get()};
   IssueDependency issue;
+  issue.track_tensor_indices = backedge.has_value();
   issue.Visit(load, context);
-  return !issue.blocker && !issue.reaches_earlier_result && issue.gm_load_bases.size() == 1 &&
-         issue.gm_load_bases.count(source.get());
+  if (issue.blocker || issue.reaches_earlier_result || !issue.gm_load_bases.count(source.get())) return false;
+  if (!backedge) return issue.gm_load_bases.size() == 1;
+  for (const auto* base : issue.gm_load_bases) {
+    if (!base || (base != source.get() && !analysis.IsReadOnlyTensorParameter(base))) return false;
+  }
+  // Inspect the suffix of this iteration and prefix of its successor under
+  // their respective paths. An outbound FIX notification does not consume
+  // an MTE1 credit. Inbound waits, barriers and unknown effects block.
+  for (const auto& [effect, destination] : analysis.MatIssueEffects()) {
+    if (effect.node <= backedge->loop.node || effect.node >= backedge->loop.end_node) continue;
+    const bool suffix =
+        effect.node > old.node && ControlPathsCompatible(effect.branch_path, old.branch_path, {});
+    const bool prefix =
+        effect.node < next.node && ControlPathsCompatible(effect.branch_path, next.branch_path, {});
+    if (!suffix && !prefix) continue;
+    const auto call = GetStatementCall(effect.statement).first;
+    if (!destination) {
+      // HasSampledNextVisit checks ALL fences at the exact induction
+      // value on each side of the loop boundary.
+      if (IsAllPipeBarrier(call)) continue;
+      if (IsOp(call, "system.sync_set") &&
+          (call->args_.empty() || (call->args_.size() == 1 && As<ConstInt>(call->args_.front()))) &&
+          call->GetKwarg<int>("pipe", -1) == static_cast<int>(PipeType::FIX))
+        continue;
+      return false;
+    }
+    if (!IsOp(call, "tile.store") ||
+        backedge->caller.Prove(backedge->function, destination, issue.gm_load_bases).size() !=
+            issue.gm_load_bases.size())
+      return false;
+  }
+  return true;
 }
 
 std::vector<HandoffEvent> MatRefillWindows(size_t interval, const MatRefillTransfer& old,
@@ -563,9 +600,110 @@ std::vector<HandoffEvent> MatRefillWindows(size_t interval, const MatRefillTrans
   return events;
 }
 
+// A refill can switch matrix operands. The incoming MTE2 footprint is
+// independent of the layout of its later MTE1 read (e.g. a transpose view).
+// Use the last read on each outgoing path and the first load per incoming
+// path. The path sample is one positive witness, never an exclusion proof.
+void RecognizeCarriedMatRefills(const FunctionPtr& func, CallerGmDisjointness& caller,
+                                const AllocationPlan& plan, const AccessAnalysis& analysis,
+                                ReusePenaltyPolicy& policy, ReuseRecognition& result,
+                                ReuseRecognitionWork* work) {
+  const auto& transfers = analysis.MatRefillTransfers();
+  if (analysis.HasEarlyExit() || analysis.ExceedsDirectionalControlDepth() || !analysis.HasRepeatingLoop() ||
+      transfers.size() > kLoopPlacementAccessLimit ||
+      analysis.MatIssueEffects().size() > kLoopPlacementAccessLimit)
+    return;
+
+  struct Member {
+    size_t id;
+    size_t stream;
+    MemorySpace side;
+    const AccessEndpoint* load;
+    const AccessEndpoint* read;
+  };
+  using Path = std::tuple<size_t, std::vector<size_t>, std::vector<BranchChoice>>;
+  std::map<Path, size_t> first_load, last_read;
+  std::map<std::pair<const Var*, MemorySpace>, size_t> streams;
+  std::vector<Member> members;
+  for (const auto& [id, t] : transfers) {
+    if (!t.load || !t.payload || !t.side || !t.read || analysis.TileEscapes(id)) continue;
+    const auto* load = analysis.OperationAt(*t.load);
+    const auto* read = analysis.OperationAt(*t.read);
+    if (!load || !read || load->loop_stack.empty()) continue;
+    const auto call = GetStatementCall(load->statement).first;
+    const auto source = call ? AsVarLike(call->args_.front()) : nullptr;
+    if (!source || !analysis.IsParameter(source.get())) continue;
+    const size_t stream = streams.try_emplace({source.get(), *t.side}, id).first->second;
+    members.push_back({id, stream, *t.side, load, read});
+    const Path path{stream, load->loop_stack, load->branch_path};
+    auto& first = first_load.try_emplace(path, load->node).first->second;
+    first = std::min(first, load->node);
+    auto& last = last_read[path];
+    last = std::max(last, read->node);
+  }
+
+  // At most 64 roots and 64 indexed effects. Keep one stream relation
+  // per carrying loop, independent of how many paths supply witnesses.
+  std::set<std::tuple<size_t, size_t, size_t>> carried;
+  size_t budget = 262'144;
+  for (const auto& out : members) {
+    const auto& prior = transfers.at(out.id);
+    if (prior.incomplete || !prior.read_bytes ||
+        last_read.at({out.stream, out.read->loop_stack, out.read->branch_path}) != out.read->node)
+      continue;
+    const auto owner = out.read->loop_stack.back();
+    const auto& loop = analysis.Loops().at(owner);
+    if (loop.trip_count && *loop.trip_count < 2) continue;
+    for (const auto& in : members) {
+      if (!budget || in.side == out.side || in.load->node <= loop.node ||
+          first_load.at({in.stream, in.load->loop_stack, in.load->branch_path}) != in.load->node ||
+          !HasStrictForwardGap(plan, in.id, out.id) || !policy.Eligible({out.id, in.id}))
+        continue;
+      if (work) ++work->candidate_pairs;
+      const auto& next = transfers.at(in.id);
+      if (!IndependentMatRefill(analysis, *out.read, *in.load, MatBackedge{loop, caller, func})) continue;
+      const auto allowance = std::min<size_t>(budget, 32768);
+      size_t remaining = allowance;
+      const bool possible = HasSampledNextVisit(analysis, *out.read, *in.load, remaining);
+      budget -= allowance - remaining;
+      if (work) {
+        ++work->endpoint_tests;
+        work->guard_nodes += allowance - remaining;
+        if (!remaining && !possible) ++work->bounded_analysis_fallbacks;
+      }
+      if (!possible) continue;
+      auto windows = MatRefillWindows(out.id, prior, next, plan.intervals[in.id].size);
+      for (auto& event : windows) {
+        event.relation = IterationRelation::NextIteration;
+        event.crossed_loop = out.read->loop_stack.back();
+      }
+      if (policy.Submit({out.id, in.id}, {ReusePenaltyOrigin::MatTransferRefill, std::move(windows)}))
+        carried.emplace(owner, out.stream, in.stream);
+    }
+  }
+
+  // An isolated repair can leave a shared loop credit active if another
+  // alternative still reuses storage. Use a secondary layout preference
+  // only. No execution or byte hazard is inferred for those alternatives.
+  if (carried.empty()) return;
+  for (const auto& a : members) {
+    const auto owner = a.load->loop_stack.back();
+    const auto& loop = analysis.Loops().at(owner);
+    for (const auto& b : members) {
+      if (b.load->node > loop.node && b.load->node < loop.end_node &&
+          carried.count({owner, a.stream, b.stream}) && HasStrictForwardGap(plan, b.id, a.id) &&
+          policy.Eligible({a.id, b.id}))
+        result.drain_refills.push_back(std::minmax(a.id, b.id));
+    }
+  }
+}
+
 void RecognizeMatRefills(const AllocationPlan& plan, const AccessAnalysis& analysis,
                          ReusePenaltyPolicy& policy, ReuseRecognitionWork* work) {
   if (analysis.HasEarlyExit() || analysis.ExceedsDirectionalControlDepth()) return;
+  // Keep the existing per-side streams and a combined sequence for
+  // adjacent reads and loads that switch operand. Separate sample budgets
+  // prevent an extra search from exhausting the incumbent's allowance.
   using Scope = std::tuple<std::vector<size_t>, std::vector<BranchChoice>, MemorySpace>;
   struct Event {
     size_t order;
@@ -587,18 +725,23 @@ void RecognizeMatRefills(const AllocationPlan& plan, const AccessAnalysis& analy
     };
     if (transfer.side && !transfer.incomplete) {
       record(*transfer.side);
+      record(MemorySpace::Mat);
     } else {
       // An unclassified refill may belong to either operand stream. It
       // delimits the conservative search even without a byte proof.
+      record(MemorySpace::Mat);
       record(MemorySpace::Left);
       record(MemorySpace::Right);
     }
   }
   // Sort each common scope once, then offer at most one pair per load. A
   // refill ends this search opportunity, without proving any read completed.
-  size_t function_sample_budget = 262'144;
+  size_t same_budget = 262'144;
+  size_t cross_budget = 262'144;
   constexpr size_t kScopeSampleBudget = 32'768;
   for (auto& [scope, events] : scopes) {
+    const bool cross = std::get<2>(scope) == MemorySpace::Mat;
+    auto& function_sample_budget = cross ? cross_budget : same_budget;
     const auto allowance = std::min(kScopeSampleBudget, function_sample_budget);
     size_t sample_budget = allowance;
     std::sort(events.begin(), events.end(), [](const auto& a, const auto& b) { return a.order < b.order; });
@@ -613,9 +756,9 @@ void RecognizeMatRefills(const AllocationPlan& plan, const AccessAnalysis& analy
       if (!prior) continue;
       const auto& old = transfers.at(*prior);
       const auto& next = transfers.at(event.interval);
-      if ((!old.partial && !next.partial) || !next.payload || !next.read || next.incomplete ||
-          analysis.TileEscapes(event.interval) || !HasStrictForwardGap(plan, *prior, event.interval) ||
-          !policy.Eligible({*prior, event.interval})) {
+      if ((cross ? old.side == next.side : (!old.partial && !next.partial)) || !next.payload || !next.read ||
+          next.incomplete || analysis.TileEscapes(event.interval) ||
+          !HasStrictForwardGap(plan, *prior, event.interval) || !policy.Eligible({*prior, event.interval})) {
         continue;
       }
       if (work) {
@@ -882,6 +1025,7 @@ ReuseRecognition RecognizeFromAccesses(const FunctionPtr& func, const backend::B
   if (target && target->toolchain.has_staged_tile_transfer_contract &&
       !func->GetAttr<bool>(kAttrBufferIrSelected, false)) {
     RecognizeMatRefills(allocation_plan, analysis, policy, work);
+    RecognizeCarriedMatRefills(func, caller, allocation_plan, analysis, policy, result, work);
   }
   // Newly admitted writers must not replace a witness selected by any
   // incumbent family, including those outside the indexed pair search.

@@ -1064,7 +1064,8 @@ DsaResult CanonicalGreedySolver::Solve(const DsaProblem& problem) const {
         return result;
       }
       const ObjectiveValue objective = EvaluateObjective(problem, *placement);
-      if (preference && !objective.separated_bytes) continue;
+      // A pure overlap preference has no midpoint score.
+      if (preference && !preference->opposite_sides.empty() && !objective.separated_bytes) continue;
       const bool replace = !result.solution || IsBetterObjective(objective, result.objective);
       if (replace) {
         result.status = SolveStatus::kFeasible;

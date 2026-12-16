@@ -538,25 +538,30 @@ The recognizer orders roots by first payload and sorts drain ranges within
 each root. It prices each qualifying adjacent pair once, regardless of view
 order, consumer count or reduction length.
 
-On the A2/A3 Tile path, `mat_transfer_refill` can price the terminal MTE1 read of a
-MAT root against the next MTE2 refill in the same execution scope and matrix operand
-stream. This covers refills involving a partial `tile.load` when the physical payload
-is known. The planner considers the immediate refill even if an independent transfer
-to the other matrix operand intervenes. A bounded positive witness can prove a common
-visit through dynamic sequential loops. An intervening fence, unresolved GM write or
-unclassified effect can prevent the witness.
+On the A2/A3 Tile path, `mat_transfer_refill` prices the last MTE1 read against an adjacent MTE2 write
+to either operand stream. The per-side search also covers partial loads across independent transfers to the
+other operand. Each proven pair costs one unit for overlap of its allocation-relative byte windows.
 
-For ordinary rank-two ND-to-NZ loads, the destination has one 32-byte row per C0
-group and one group per C0 of columns, with a group pitch of 32 bytes times the
-physical tile height. A partial column group contributes only its valid lanes. The
-noncompact MAT-to-L0 read uses the static transfer rectangle. An NZ-to-Right
-transpose requires 16-element column alignment, including with four-byte elements.
-The one-byte Right transpose uses the compact ISA path. The shared placement and
-explanation record pairs of proven allocation-relative byte ranges. Load padding
-is excluded from the payload. Unknown validity, unsupported layouts and compact read
-paths cannot prove a range.
-The guaranteed payload does not establish whole-allocation initialization or complete
-another access. This rule uses the same unit penalty as other ordinary handoffs.
+A bounded sample must reach both sites. On a loop backedge, advance the induction variable once and check
+the first nested visit with the same outer indices, worker and inputs. Trace load addresses through SSA and
+read-only index tensors. Require caller disjointness between intervening GM stores and both data and index
+sources. Static outbound FIX notifications are allowed. Inbound waits, barriers and unknown effects block
+the proof. An ALL fence counts unless the sampled path proves its guard false at the crossed visit.
+The backedge search caps transfer roots and effect records at 64 each and has 262,144 sampling
+units per function. Forward cross-operand sampling has its own budget of the same size.
+
+After a backedge witness, `avoid_overlap` ranks other lifetime-compatible instances of both streams in that
+loop, grouped by GM parameter and operand side. This secondary preference estimates which pairs might
+share a PTOAS wait. It can guide placement without midpoint separation and adds no execution penalty
+for mutually exclusive paths. Even an unreachable alternative can affect an unconditional wait emitted
+outside its guard. Only generated code establishes whether a shared wait exists.
+
+For ordinary rank-two ND-to-NZ loads, each C0 group of columns uses 32 bytes per row with group pitch
+equal to 32 bytes times physical tile height. Count only valid lanes of a partial column group and exclude
+padding. Noncompact MAT-to-L0 reads use the static rectangle. NZ-to-Right transposes require 16-column
+alignment even with four-byte elements. One-byte Right transposes use the compact path. Unknown validity,
+unsupported layouts and compact reads cannot prove a range. A payload proof establishes neither
+whole-allocation initialization nor completion of another access.
 
 MAT transfer placement is a separate, empirical A2/A3 preference. Index
 MTE2 loads by loop, pipeline, GM source and stage. Adjacent stages with

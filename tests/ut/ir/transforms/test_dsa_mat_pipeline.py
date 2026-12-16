@@ -744,5 +744,140 @@ class Transposed:
     assert list(offsets.values()) == [[v * 1024] * (1 + i % 2) for i, v in enumerate(expected)]
 
 
+def _guarded_boundary(mode: str, loop: str, fence: str) -> str:
+    if mode == "tensor_literal":
+        return "limit = pl.tensor.read(indices, [0])\n" + loop.replace(
+            "if (i == 2) and flag:", "if (i == 2) and flag and (limit == 4):"
+        )
+    if mode == "terminal_literal":
+        return loop.replace("if (i == 2) and flag:", "if (i == 2) and flag and (p == 129):")
+    if mode == "successor_literal":
+        return loop.replace("if (i == 4) and flag:", "if (i == 4) and flag and (p == 129):")
+    # Only the suffix at i=2 and the prefix at i=4 can retire the read.
+    side, _, predicate = mode.partition("_barrier_")
+    if side not in {"prefix", "suffix"}:
+        return loop
+    guard = {"dead": "(i == 2) and (i == 6)", "old": "i == 2", "new": "i == 4"}[predicate]
+    barrier = f"if {guard}:\n" + indent(fence, "    ")
+    return barrier + loop if side == "prefix" else loop + barrier
+
+
+def _cross_operand_kernel(mode: str) -> ir.Function:
+    incoming = "Left" if mode == "reverse" else "Right"
+    outgoing = "Right" if mode in {"reverse", "same_operand"} else "Left"
+    first = f"""a = pl.load(x, [0,0], [32,16], target_memory=pl.Mem.Mat)
+am = pl.tile.move(a, target_memory=pl.Mem.{incoming})
+"""
+    last = f"""b = pl.load(y, [16,0], [16,16], [7,16], target_memory=pl.Mem.Mat)
+bm = pl.tile.move(b, target_memory=pl.Mem.{outgoing})
+"""
+    fence = "pl.system.barrier(pipe=pl.PipeType.ALL)\n"
+    if mode.startswith("forward"):
+        body = first + (fence if mode == "forward_fence" else "") + last
+    else:
+        if mode == "nested":
+            first = "for j in pl.range(3):\n" + indent(first, "    ")
+        if mode == "fence":
+            last += fence
+        if mode == "outbound":
+            last += "pl.system.sync_set(1, pipe=pl.PipeType.FIX, ffts_mode=2, core_type=pl.KernelType.AIC)\n"
+        if mode == "inbound":
+            first = "pl.system.sync_wait(1, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIC)\n" + first
+        if mode in {"index", "writable_index"}:
+            first = "row = pl.tensor.read(indices, [0])\n" + first.replace("[0,0]", "[row,0]")
+        # The next visit advances by two. Sharing the Boolean assignment is
+        # essential even though each guard is independently satisfiable.
+        visit = {"same_tick": 2, "skipped": 6}.get(mode, 4)
+        guard = "(not flag)" if mode == "different_inputs" else "flag"
+        loop = f"if (i == {visit}) and {guard}:\n" + indent(first, "    ")
+        loop += "if (i == 2) and flag:\n" + indent(last, "    ")
+        if mode in {"alternative", "different_source"}:
+            # At the last visit this branch has no successor. It can only
+            # participate in the static stream preference, never a priced edge.
+            alt = last.replace("b =", "c =").replace("bm =", "cm =").replace("move(b,", "move(c,")
+            if mode == "different_source":
+                alt = alt.replace("load(y,", "load(x,")
+            loop += "if i == 6:\n" + indent(alt, "    ")
+        loop = _guarded_boundary(mode, loop, fence)
+        body = (fence if mode == "prior_fence" else "") + "for i in pl.range(0,8,2):\n" + indent(loop, "    ")
+    index_type = "pl.Tensor[[1], pl.UINT8]" if mode == "tensor_literal" else "pl.Tensor[[1], pl.INT32]"
+    if mode == "writable_index":
+        index_type = f"pl.InOut[{index_type}]"
+    fn = pl.parse(
+        f"""@pl.function(type=pl.FunctionType.AIC)
+def kernel(x: pl.Tensor[[32,16],pl.FP16], y: pl.Tensor[[32,16],pl.FP16],
+           flag: pl.Scalar[pl.BOOL], indices: {index_type}, p: pl.Scalar[pl.INDEX]):
+"""
+        + indent(body, "    ")
+    )
+    assert isinstance(fn, ir.Function)
+    return fn
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [
+        ("adjacent", True),
+        ("alternative", True),
+        ("different_source", True),
+        ("outbound", True),
+        ("inbound", False),
+        ("index", True),
+        ("writable_index", False),
+        ("reverse", True),
+        ("nested", True),
+        ("same_tick", False),
+        ("different_inputs", False),
+        ("skipped", False),
+        ("fence", False),
+        ("prior_fence", True),
+        ("prefix_barrier_dead", True),
+        ("suffix_barrier_dead", True),
+        ("prefix_barrier_old", True),
+        ("prefix_barrier_new", False),
+        ("suffix_barrier_old", False),
+        ("suffix_barrier_new", True),
+        ("successor_literal", True),
+        ("terminal_literal", True),
+        ("tensor_literal", True),
+        ("forward", True),
+        ("forward_fence", False),
+        ("same_operand", False),
+    ],
+)
+def test_cross_operand_mat_refill(ascend_backend, mode, expected):
+    fn = _cross_operand_kernel(mode)
+    program = ir.Program([fn], "cross_operand", fn.span)
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        manager = ir.PassManager(ir.OptimizationStrategy.Default)
+        for name, step in zip(manager.pass_names, manager.passes):
+            if name == "AllocateMemoryAddr":
+                kernel = program.get_function("kernel")
+                assert kernel is not None
+                ids = {
+                    item["name"].split("__ssa_v")[0]: idx
+                    for idx, item in enumerate(testing.get_dsa_allocation_plan(kernel)["intervals"])
+                }
+                proof = testing.explain_dsa_reuse_penalties(kernel, ids["a"], ids["b"], program=program)
+                assert (proof["edge_origin"] == "mat_transfer_refill") is expected
+                if expected:
+                    assert proof["activations"]
+                if "c" in ids:
+                    other = testing.explain_dsa_reuse_penalties(kernel, ids["a"], ids["c"], program=program)
+                    assert other["edge_origin"] != "mat_transfer_refill"
+                    placement = testing.get_dsa_allocation_decision(kernel, program=program)["placement"]
+                    preference = placement["address_preference"]
+                    if mode == "alternative":
+                        assert preference and preference["avoid_overlap"]
+                        offsets = placement["selected_offsets"]
+                        assert offsets is not None
+                        assert offsets[ids["a"]] != offsets[ids["c"]]
+                    else:
+                        assert not preference
+                return
+            program = step(program)
+    pytest.fail("missing allocator")
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

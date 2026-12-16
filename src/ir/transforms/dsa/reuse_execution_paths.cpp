@@ -71,6 +71,7 @@ struct StructuralGuardProbe {
   bool needs_sample = false;
   bool queries_launch = false;
   bool sample_dynamic_loops = false;
+  bool used_tensor_value = false;
   std::optional<int64_t> uniform_tensor_value = std::nullopt;
   std::set<int64_t>* divisors = nullptr;
 
@@ -158,6 +159,7 @@ std::optional<int64_t> EvaluateGuardImpl(const ExprPtr& expression, const Execut
       const auto param = AsVarLike(call->args_[0]);
       const auto type = As<ScalarType>(call->GetType());
       if (probe->sample_dynamic_loops) {
+        probe->used_tensor_value = true;
         if (!param || !type || !FitsInteger(probe->uniform_tensor_value.value_or(0), type->dtype_) ||
             !analysis.IsReadOnlyTensorParameter(param.get())) {
           return std::nullopt;
@@ -888,9 +890,25 @@ std::optional<int64_t> EvaluateSample(const ExprPtr& value, const ExecutionChoic
   return evaluated;
 }
 
+// Only rule out a fence when its guard is false on the actual sampled
+// visit. Unknown guards (including unbound nested loop indices) block.
+bool SampledFenceFree(const AccessAnalysis& analysis, const ExecutionChoice& choice,
+                      StructuralGuardProbe& probe, size_t& budget, size_t begin, size_t end) {
+  for (const auto& fence : analysis.AllPipeFences()) {
+    if (fence.node <= begin || fence.node >= end) continue;
+    const bool skipped =
+        std::any_of(fence.branch_path.begin(), fence.branch_path.end(), [&](const BranchChoice& branch) {
+          const auto guard = EvaluateSample(analysis.Guards().at(branch.id), choice, analysis, probe, budget);
+          return guard && (*guard != 0) == branch.alternative;
+        });
+    if (!skipped) return false;
+  }
+  return true;
+}
+
 bool ProbeDynamicVisit(const AccessEndpoint& access, const AccessAnalysis& analysis, size_t depth,
                        const ExecutionChoice& choice, GuardIndices& indices, StructuralGuardProbe& probe,
-                       size_t ancestor_visits, size_t& budget) {
+                       size_t ancestor_visits, size_t& budget, const AccessEndpoint* successor = nullptr) {
   if (!budget) return false;
   --budget;
   if (depth == access.loop_stack.size()) {
@@ -906,11 +924,28 @@ bool ProbeDynamicVisit(const AccessEndpoint& access, const AccessAnalysis& analy
   const auto step = EvaluateSample(loop->step_, choice, analysis, probe, budget);
   if (!start || !stop || !step || *step <= 0) return false;
   auto index = *start;
-  const auto visit_limit = depth + 1 == access.loop_stack.size() ? kLoopIterationLimit : ancestor_visits;
+  const auto visit_limit =
+      ancestor_visits == 0 ? 1
+                           : (depth + 1 == access.loop_stack.size() ? kLoopIterationLimit : ancestor_visits);
   for (size_t i = 0; i < visit_limit && index < *stop && budget; ++i) {
     indices.emplace_back(loop->loop_var_.get(), index);
-    const bool witnessed =
-        ProbeDynamicVisit(access, analysis, depth + 1, choice, indices, probe, ancestor_visits, budget);
+    bool witnessed = ProbeDynamicVisit(access, analysis, depth + 1, choice, indices, probe, ancestor_visits,
+                                       budget, successor);
+    if (witnessed && successor && depth + 1 == access.loop_stack.size()) {
+      // Re-evaluate the guards and nested loop bounds at i+step. Retain all
+      // outer indices, the worker and the sampled parameter assignment.
+      int64_t next;
+      witnessed = !__builtin_add_overflow(index, *step, &next) && next < *stop;
+      const auto& owner = analysis.Loops().at(access.loop_stack.back());
+      if (witnessed) {
+        witnessed = SampledFenceFree(analysis, choice, probe, budget, access.node, owner.end_node);
+      }
+      if (witnessed) {
+        indices.back().second = next;
+        witnessed = SampledFenceFree(analysis, choice, probe, budget, owner.node, successor->node) &&
+                    ProbeDynamicVisit(*successor, analysis, depth + 1, choice, indices, probe, 0, budget);
+      }
+    }
     indices.pop_back();
     if (witnessed) return true;
     if (__builtin_add_overflow(index, *step, &index)) break;
@@ -949,7 +984,8 @@ std::vector<int64_t> SampleTensorValues(const std::vector<int64_t>& nearby,
   return values;
 }
 
-bool HasSampledForwardVisit(const AccessEndpoint& access, const AccessAnalysis& analysis, size_t& budget) {
+bool HasSampledForwardVisit(const AccessEndpoint& access, const AccessAnalysis& analysis, size_t& budget,
+                            const AccessEndpoint* successor = nullptr) {
   if (analysis.BooleanParameters().size() > kBooleanParameterLimit) return false;
   const int64_t blocks = analysis.StructuralBlockCount();
   std::set<int64_t> constants{0, 1};
@@ -957,15 +993,19 @@ bool HasSampledForwardVisit(const AccessEndpoint& access, const AccessAnalysis& 
   StructuralGuardProbe discovery{std::nullopt, &constants, std::nullopt};
   discovery.sample_dynamic_loops = true;
   discovery.divisors = &divisors;
-  for (const auto id : access.loop_stack) {
-    const auto* loop = analysis.Loops().at(id).statement;
-    for (const auto& bound : {loop->start_, loop->stop_, loop->step_}) {
-      EvaluateSample(bound, {}, analysis, discovery, budget);
+  const auto discover = [&](const AccessEndpoint& endpoint, size_t first_loop) {
+    for (size_t i = first_loop; i < endpoint.loop_stack.size(); ++i) {
+      const auto* loop = analysis.Loops().at(endpoint.loop_stack[i]).statement;
+      for (const auto& bound : {loop->start_, loop->stop_, loop->step_}) {
+        EvaluateSample(bound, {}, analysis, discovery, budget);
+      }
     }
-  }
-  for (const auto& branch : access.branch_path) {
-    EvaluateSample(analysis.Guards().at(branch.id), {}, analysis, discovery, budget);
-  }
+    for (const auto& branch : endpoint.branch_path) {
+      EvaluateSample(analysis.Guards().at(branch.id), {}, analysis, discovery, budget);
+    }
+  };
+  discover(access, 0);
+  if (successor) discover(*successor, access.loop_stack.size());
   // Bound sampling separately from expression work. The initial probes use
   // simple nonnegative magnitudes, then values found in control expressions.
   std::vector<int64_t> samples{1, 0};
@@ -988,6 +1028,7 @@ bool HasSampledForwardVisit(const AccessEndpoint& access, const AccessAnalysis& 
       const auto launch = blocks > 0 ? std::optional<BlockLaunch>{{worker, blocks}} : std::nullopt;
       for (const auto scalar : samples) {
         for (const auto tensor_value : tensor_samples) {
+          bool used_tensor_value = false;
           for (auto choice : candidates) {
             if (!budget) return false;
             GuardIndices indices;
@@ -997,11 +1038,15 @@ bool HasSampledForwardVisit(const AccessEndpoint& access, const AccessAnalysis& 
             probe.uniform_tensor_value = tensor_value;
             const size_t allowance = std::min<size_t>(budget, 4096);
             size_t remaining = allowance;
-            const bool witnessed =
-                ProbeDynamicVisit(access, analysis, 0, choice, indices, probe, ancestor_visits, remaining);
+            const bool witnessed = ProbeDynamicVisit(access, analysis, 0, choice, indices, probe,
+                                                     ancestor_visits, remaining, successor);
             budget -= allowance - remaining;
             if (witnessed) return true;
+            used_tensor_value |= probe.used_tensor_value;
           }
+          // If no Boolean choice consulted a tensor, varying the tensor
+          // sample only repeats this trial and can starve later scalars.
+          if (successor && !used_tensor_value) break;
         }
       }
     }
@@ -1009,6 +1054,20 @@ bool HasSampledForwardVisit(const AccessEndpoint& access, const AccessAnalysis& 
   return false;
 }
 }  // namespace
+
+bool HasSampledNextVisit(const AccessAnalysis& analysis, const AccessEndpoint& terminal,
+                         const AccessEndpoint& initial, size_t& budget) {
+  const auto& loops = terminal.loop_stack;
+  if (analysis.AllPipeFences().size() > kDirectionalAccessLimit || loops.empty() ||
+      loops.size() > initial.loop_stack.size() ||
+      !std::equal(loops.begin(), loops.end(), initial.loop_stack.begin()))
+    return false;
+  for (auto id : initial.loop_stack) {
+    const auto* loop = analysis.Loops().at(id).statement;
+    if (!loop || loop->kind_ != ForKind::Sequential || !loop->iter_args_.empty()) return false;
+  }
+  return HasSampledForwardVisit(terminal, analysis, budget, &initial);
+}
 
 bool CanIssueWithSampledForwardPath(const AccessAnalysis& analysis, const Site& terminal, const Site& initial,
                                     std::optional<bool>& visit_witness, size_t& sample_budget) {
