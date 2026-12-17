@@ -46,6 +46,7 @@ enum class ReusePenaltyOrigin : uint8_t {
   AccumulatorFix,
   MatTransferRefill,
   MatStreamOverlap,
+  VectorReadRefill,
 };
 
 [[nodiscard]] const char* ReusePenaltyOriginName(ReusePenaltyOrigin origin);

@@ -164,6 +164,10 @@ std::optional<int64_t> EvaluateGuardImpl(const ExprPtr& expression, const Execut
       const auto type = As<ScalarType>(var->GetType());
       if (fixed->inputs && type && type->dtype_.IsInt() && analysis.IsParameter(var.get()))
         return fixed->inputs->ParameterValue(var.get());
+      // An enclosing iteration can define offsets and valid extents used
+      // by the inner loop. Follow only index SSA under the same bindings.
+      if (fixed->inputs && type && type->dtype_ == DataType::INDEX)
+        return evaluate(analysis.DefinitionOf(var));
       return std::nullopt;
     }
     if (var.get() == choice.induction) return choice.index;
@@ -329,7 +333,8 @@ std::optional<int64_t> EvaluateGuard(const ExprPtr& expression, const ExecutionC
 }
 
 std::optional<int64_t> FixedVecValues::Evaluate(const ExprPtr& expression) const {
-  return EvaluateGuardImpl(expression, {}, analysis, nullptr, nullptr, this);
+  size_t budget = 128;
+  return EvaluateGuardImpl(expression, {}, analysis, &budget, nullptr, this);
 }
 
 std::optional<bool> Executes(const AccessEndpoint& access, const ExecutionChoice& choice,

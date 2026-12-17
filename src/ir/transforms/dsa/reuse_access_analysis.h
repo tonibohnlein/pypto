@@ -249,10 +249,14 @@ class AccessAnalysis {
   // Execution and completion are properties of the hosting operation. Keep
   // its context even when a partial operand has no whole-root frontier.
   const AccessEndpoint* OperationAt(const Site& site) const {
-    const auto it = operations_.find(site.statement);
-    if (it == operations_.end() || it->second.global_order != site.expression) return nullptr;
-    return &it->second;
+    const auto* op = OperationAtNode(site.statement);
+    return op && op->global_order == site.expression ? op : nullptr;
   }
+  const AccessEndpoint* OperationAtNode(size_t node) const {
+    const auto it = operations_.find(node);
+    return it == operations_.end() ? nullptr : &it->second;
+  }
+  auto DenseVectorReads(size_t expression) const { return dense_vector_reads_.equal_range(expression); }
   const auto& IntervalsByBase() const { return footprints_.IntervalsByBase(); }
   const ExecutionMasks* ExecutionAt(size_t node) const {
     const auto it = executions_.find(node);
@@ -324,6 +328,7 @@ class AccessAnalysis {
  private:
   class Builder;
   std::map<size_t, AccessEndpoint> operations_;
+  std::multimap<size_t, Site> dense_vector_reads_;
   std::map<size_t, StagedTransfer> staged_transfers_;
   std::map<size_t, MatRefillTransfer> mat_refill_transfers_;
   std::vector<size_t> mat_gm_write_orders_;

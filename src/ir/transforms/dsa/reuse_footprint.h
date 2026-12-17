@@ -64,7 +64,7 @@ struct OperandFootprint {
 // The offset may be dynamic. Callers must still prove zero origin in
 // their own execution domain before treating the value as a whole root.
 MemRefPtr SingleVecStorage(const ExprPtr& value);
-bool HasPlainVecLayout(const TileTypePtr& tile);
+bool HasPlainVecLayout(const TileTypePtr& tile, bool allow_pad = false);
 
 enum class ReloadDependency { Unknown, UnknownAlias, VersionOnly, SameWindow };
 ReloadDependency ClassifyStoreReload(const CallPtr& store, const VarPtr& version, const CallPtr& load,

@@ -613,6 +613,42 @@ caller for all prior stores. An unresolved earlier input DMA blocks later loads.
 A fence inside the body blocks this proof. A fence outside the loop cannot
 retire the store between visits.
 
+`vector_read_refill` uses the same adjacent visits to pair a terminal
+vector read with a first MTE2 write. On A2/A3 the backend identifies
+direct floating conversions, floating row reductions, out-of-place
+padding copies and functional pointwise operands with matching full
+extents. A payload must cover its dense root or an aligned contiguous
+window within that root. For moving slices the offset comes from the
+read visit. Separate visits retain their individual windows, so the gap
+between them carries no cost. A reshape must preserve physical coverage.
+A pad value cannot add bytes when every
+source element is valid. Aliases with another operand or the result
+block the proof. A private terminal workspace read can independently
+conflict with the same loads. It uses the staged workspace analysis and
+a conservative whole-root cost because the exact scratch rows may vary.
+The backend identifies the source whose full validity implies a scratch
+read. An unknown width or a mask that may select the single-repeat path
+does not establish that read.
+The incoming root's lifetime must end strictly before the prior root is
+defined within a visit. Each eligible pair pays at most one ordinary
+handoff cost. The proof gives no permission to reorder instructions.
+
+The same pair cost also applies to a forward handoff from the final visit
+of a repeating sequential loop to an independent inbound DMA on exit.
+The proof uses the last recorded payload or private workspace read, a known
+trip count of at least two, a shared enclosing path and the common execution
+and completion checks. It requires a strict lifetime gap, whole descriptors
+and no GM writes in the loop. It checks up to 32 following issue nodes.
+An unproved DMA, control transfer or missing operation ends the search.
+This operand proof does not promote an incomplete whole-operation summary.
+
+For nested loops the evaluator binds enclosing sequential indices to their
+first visit under the same inputs used for validity and address evaluation.
+It uses at most 128 expression nodes per query and depth 16. Views of a
+fresh caller allocation preserve its storage identity. Two views of the
+same allocation still alias. Forwarded GM parameters, including outputs,
+still require a disjointness proof at every call site.
+
 In staged Vec loops, the last MTE3 drain and first MTE2 prefetch of the same stage can incur a
 whole-root cost on adjacent visits. The proof checks fences, source invariance and scalar issue
 dependencies. Distinct GM parameters allow a score even if they can alias, which cannot justify moving an

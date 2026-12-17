@@ -54,9 +54,30 @@ def kernel(self, x: {tile}, out: pl.Out[{tile}]):
         view = {store_view}
         out = pl.store(view, [0, i], out)
 """
+    predicate = ", p: pl.Scalar[pl.BOOL]" if caller == "joined_view" else ""
     launch = f"""@pl.function(type=pl.FunctionType.Orchestration)
-def launch(self, x: {tile}, out: pl.Out[{tile}]):
-    temporary = pl.create_tensor([1, {width}], dtype=pl.BF16)
+def launch(self, x: {tile}, out: pl.Out[{tile}]{predicate}):
+"""
+    if caller.endswith("_view"):
+        launch += f"""    storage = pl.create_tensor([{width // 2}, 2], dtype=pl.BF16)
+    flat = pl.reshape(storage, [{width}])
+    temporary = pl.reshape(flat, [1, {width}])
+"""
+        if caller == "shared_view":
+            launch += f"    alias = pl.reshape(storage, [1, {width}])\n    self.kernel(alias, temporary)\n"
+        elif caller == "joined_view":
+            launch += """    if p:
+        destination = pl.yield_(temporary)
+    else:
+        destination = pl.yield_(out)
+    self.kernel(x, destination)
+"""
+        else:
+            launch += "    self.kernel(x, temporary)\n"
+        if caller == "mixed_view":
+            launch += "    self.kernel(x, out)\n"
+    else:
+        launch += f"""    temporary = pl.create_tensor([1, {width}], dtype=pl.BF16)
     self.kernel(x, temporary)
 """
     if caller == "forwarded":
@@ -77,6 +98,10 @@ def launch(self, x: {tile}, out: pl.Out[{tile}]):
     "width,caller,store_cols,metadata,expected",
     [
         (64, "fresh", None, True, True),
+        (64, "fresh_view", None, True, True),
+        (64, "shared_view", None, True, False),
+        (64, "mixed_view", None, True, False),
+        (64, "joined_view", None, True, False),
         (64, "forwarded", None, True, False),
         (64, "aliased", None, True, False),
         (32, "fresh", None, True, False),
@@ -475,3 +500,26 @@ def main(rows: pl.Scalar[pl.INDEX], x: pl.Tensor[[4,96],pl.FP32,pl.MemRef("in",0
         (event,) = proof["activations"]
         assert event["iteration"] == "next_iteration" and event["crossed_loop"] is not None
     assert edges == testing.recognize_dsa_reuse_penalties(fn, reference_enumeration=True)
+
+
+@pytest.mark.parametrize(("start", "expect"), [(0, True), (1, True), (2, False), (3, False)])
+def test_nested_store_uses_enclosing_visit(ascend_backend, start, expect):
+    kernel = f"""@pl.function(type=pl.FunctionType.AIV)
+def kernel(self, x: pl.Tensor[[10,96],pl.FP16], out: pl.Out[pl.Tensor[[10,96],pl.FP16]]):
+    for group in pl.range({start},3):
+        row = group * 4
+        height = pl.min(10-row,4)
+        for col in pl.range(0,96,32):
+            src = pl.load(x,[row,col],[4,32],valid_shape=[height,32],target_memory=pl.Mem.Vec)
+            wide = pl.cast(src,target_type=pl.FP32)
+            converted = pl.cast(wide,target_type=pl.FP16,mode="rint")
+            out = pl.store(converted,[row,col],out)
+"""
+    launch = """@pl.function(type=pl.FunctionType.Orchestration)
+def launch(self, x: pl.Tensor[[10,96],pl.FP16]):
+    temporary = pl.create_tensor([10,96], dtype=pl.FP16)
+    self.kernel(x,temporary)
+"""
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        _, _, _, _, _, added = _store_edges(kernel, launch)
+        assert bool(added) is expect

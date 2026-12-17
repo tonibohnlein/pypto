@@ -251,11 +251,91 @@ bool HasDemotableStageSeparation(const AllocationPlan& plan, size_t first, size_
          it->reasons.size() == 1 && it->reasons.front() == AllocationSeparationReason::PipelineStage;
 }
 
-void RecognizeStagedVec(const AllocationPlan& plan, const AccessAnalysis& analysis,
-                        ReusePenaltyPolicy& policy, ReuseRecognition& result, ReuseRecognitionWork* work) {
+// A reduction with an opaque workspace can still have an exact payload
+// read. Use the operand index without promoting its whole-operation frontier.
+// Walk only the bounded, contiguous issue prefix immediately after the loop.
+// A missing node, control transfer or unproved DMA ends that prefix.
+void RecognizeExitRefills(const AllocationPlan& plan, const AccessAnalysis& analysis,
+                          ReusePenaltyPolicy& policy, size_t prior, const DirectionalAccess& last,
+                          bool workspace, size_t& budget, ReuseRecognitionWork* work) {
+  const auto& read = last.endpoint;
+  if (read.loop_stack.empty() || read.access_kind != AccessKind::Read ||
+      read.operand_position != OperandPosition::Argument || analysis.TileEscapes(prior))
+    return;
+  const auto& loop = analysis.Loops().at(read.loop_stack.back());
+  if (!loop.statement || loop.has_pipeline_membership || !loop.statement->attrs_.empty() ||
+      loop.trip_count.value_or(0) < 2 || !loop.gm_writes.empty())
+    return;
+  const auto [begin, end] = analysis.DenseVectorReads(read.global_order);
+  if (!workspace && std::none_of(begin, end, [&](const auto& entry) {
+        return entry.second.statement == read.node && entry.second.operand == read.operand_index;
+      }))
+    return;
+  const auto [op, result] = GetStatementCall(read.statement);
+  if (!op || !result || read.operand_index >= op->args_.size() || analysis.IntervalOf(result) == prior)
+    return;
+  const auto source = AsVarLike(op->args_[read.operand_index]);
+  if (!source || analysis.IntervalOf(source) != prior ||
+      !IsWholeDenseVecView(source, plan.intervals[prior].size, analysis.Footprints().Views()) ||
+      !analysis.HasWholeValidityAt(source, read) ||
+      std::count_if(op->args_.begin(), op->args_.end(), [&](const auto& arg) {
+        const auto v = AsVarLike(arg);
+        return v && analysis.IntervalOf(v) == prior;
+      }) != 1)
+    return;
+  std::optional<VisitStatus> sample;
+  for (size_t i = 0; i < kDirectionalAccessLimit; ++i) {
+    // VisitRegionStatement inserts a synthetic exit after a nonempty
+    // compound statement. It summarizes the body, but issues no operation.
+    const auto* next = analysis.OperationAtNode(loop.end_node + 1 + i);
+    if (!next || next->loop_stack.size() + 1 != read.loop_stack.size() ||
+        next->branch_path != read.branch_path)
+      break;
+    const auto [call, value] = GetStatementCall(next->statement);
+    if (!call || !value || call->HasAttr(kPipelineMembershipAttr)) break;
+    if (!IsOp(call, "tile.load")) {
+      if (FootprintAnalysis::ResolveAccessEvidence(call, {value}) !=
+              ExecutionMemoryAccessEvidence::Functional ||
+          !SingleVecStorage(value))
+        break;
+      continue;
+    }
+    const auto id = analysis.IntervalOf(value);
+    if (!id || call->args_.empty() || !SingleVecStorage(value) || plan.intervals[*id].variable != value ||
+        IsExternalRoot(plan, *id, analysis) ||
+        !analysis.Footprints().WholeAlignedLoad(value, plan.intervals[*id].size) ||
+        !IndependentPrefetch(analysis, &loop, call, *next, read, PrefetchGmEvidence::NoCompatibleWrite))
+      break;
+    const auto& writes = analysis.DirectionalAccesses(*id);
+    if (writes.empty() || writes.front().endpoint.node != next->node ||
+        writes.front().pipe != PipeType::MTE2 || !writes.front().pure_write)
+      break;
+    const auto load = writes.front().endpoint.GetSite();
+    if (!analysis.Footprints()
+             .QualifyAccess(call, As<TileType>(value->GetType()), load, PipeType::MTE2)
+             .ordinary_dma)
+      break;
+    if (work) ++work->endpoint_tests;
+    if (!HasVisitEvidence(FindSampledForwardVisit(analysis, read.GetSite(), load, sample, budget))) break;
+    if (!HasStrictForwardGap(plan, prior, *id) || !policy.Eligible({prior, *id})) continue;
+    if (work) ++work->candidate_pairs;
+    std::optional<dsa::PairedReuseWindow> window;
+    if (!workspace) {
+      window = dsa::PairedReuseWindow{{0, plan.intervals[prior].size}, {0, plan.intervals[*id].size}};
+    }
+    policy.Submit({prior, *id},
+                  {ReusePenaltyOrigin::VectorReadRefill,
+                   {{read.GetSite(), load, prior, IterationRelation::Forward, std::nullopt, window}}});
+  }
+}
+
+void RecognizeVecStagesAndIndexWorkspace(const AllocationPlan& plan, const AccessAnalysis& analysis,
+                                         ReusePenaltyPolicy& policy, ReuseRecognition& result,
+                                         WorkspaceReads& workspace, ReuseRecognitionWork* work) {
   if (analysis.HasUnmodelledSync()) return;
   using Group = std::pair<size_t, int32_t>;
   std::map<Group, std::map<int32_t, StageBoundary>> groups;
+  size_t exit_budget = 262'144;
   std::set<size_t> incomplete_scopes;
   for (size_t id = 0; id < plan.intervals.size(); ++id) {
     const auto& root = plan.intervals[id];
@@ -283,13 +363,29 @@ void RecognizeStagedVec(const AllocationPlan& plan, const AccessAnalysis& analys
     if (accesses.size() > kDirectionalAccessLimit || IsExternalRoot(plan, id, analysis)) continue;
     const auto ref = SingleVecStorage(root.variable);
     if (!ref || ref->size_ != root.size || ConstantValue(ref->byte_offset_) != 0) continue;
+    bool terminal_workspace = false;
     for (auto& use : TerminalWorkspaceUses(plan, id, analysis, accesses)) {
       const auto loop_id = use.site.endpoint->loop_stack.back();
+      const auto site = use.site.endpoint->GetSite();
+      if (use.dense_descriptor && site.phase == AccessKind::Read &&
+          !use.site.call->HasAttr(kPipelineMembershipAttr)) {
+        const auto& call = use.site.call;
+        const auto source =
+            analysis.Footprints()
+                .QualifyAccess(call, As<TileType>(call->args_[site.operand]->GetType()), site, PipeType::V)
+                .scratch_source;
+        const auto input = source && *source < call->args_.size() ? AsVarLike(call->args_[*source]) : nullptr;
+        if (input && analysis.HasWholeValidityAt(input, *use.site.endpoint)) {
+          workspace.emplace(site.expression, std::pair{id, site});
+          terminal_workspace |= use.site.endpoint == &accesses.back().endpoint;
+        }
+      }
       for (const auto& [group, stage] :
            ParsePipelineMembership(use.site.call->GetAttr<std::string>(kPipelineMembershipAttr, ""))) {
         groups[{loop_id, group}][stage].workspace.push_back(use);
       }
     }
+    RecognizeExitRefills(plan, analysis, policy, id, accesses.back(), terminal_workspace, exit_budget, work);
     for (bool first : {true, false}) {
       const auto& access = first ? accesses.front() : accesses.back();
       const auto& op = access.endpoint;
@@ -985,14 +1081,15 @@ ReuseRecognition RecognizeFromAccesses(const FunctionPtr& func, const backend::B
       !func->GetAttr<bool>(kAttrBufferIrSelected, false) && !analysis.HasEarlyExit() &&
       analysis.HasRepeatingLoop() && !analysis.ExceedsDirectionalControlDepth()) {
     RecognizeConcurrentTransfers(allocation_plan, analysis, result);
-    RecognizeStagedVec(allocation_plan, analysis, policy, result, work);
+    WorkspaceReads workspace;
+    RecognizeVecStagesAndIndexWorkspace(allocation_plan, analysis, policy, result, workspace, work);
     // A2/A3 calibration, not a physical bank assignment. The separation
     // score is secondary to ordinary reuse and imposes no capacity constraint.
     if (!result.concurrent_transfers.empty())
       result.transfer_boundary = backend.GetMemSize(MemorySpace::Mat) / 2;
     // Loop-local witnesses inspect every statement in the crossed body.
     // Synchronization outside it cannot retire a store between visits.
-    RecognizeDynamicStores(func, caller, allocation_plan, analysis, policy,
+    RecognizeDynamicStores(func, caller, allocation_plan, analysis, policy, workspace,
                            trace ? &trace->dynamic_stores : nullptr, work);
   }
   if (target && target->toolchain.has_staged_tile_transfer_contract &&
@@ -1034,6 +1131,8 @@ const char* ReusePenaltyOriginName(ReusePenaltyOrigin origin) {
       return "mat_transfer_refill";
     case ReusePenaltyOrigin::MatStreamOverlap:
       return "mat_stream_overlap";
+    case ReusePenaltyOrigin::VectorReadRefill:
+      return "vector_read_refill";
     case ReusePenaltyOrigin::DynamicStore:
       return "dynamic_store";
   }

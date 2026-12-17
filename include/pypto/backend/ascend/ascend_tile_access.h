@@ -48,6 +48,10 @@ struct TileAccessRule {
   TileRowSupport rows = TileRowSupport::NotApplicable;
   bool unused_scratch = false;
   bool dense_conversion = false;
+  // Full valid source rectangle consumed by V, independent of workspace effects.
+  bool dense_vector_read = false;
+  // This workspace is read when the indicated source is fully valid.
+  std::optional<size_t> scratch_source = std::nullopt;
 };
 
 [[nodiscard]] TileAccessRule QualifyTileAccess(const AscendTargetSpec* target, const ir::CallPtr& call,

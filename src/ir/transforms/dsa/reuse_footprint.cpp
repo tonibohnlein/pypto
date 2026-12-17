@@ -188,11 +188,12 @@ MemRefPtr SingleVecStorage(const ExprPtr& value) {
   return ref;
 }
 
-bool HasPlainVecLayout(const TileTypePtr& tile) {
+bool HasPlainVecLayout(const TileTypePtr& tile, bool allow_pad) {
   if (!tile || tile->memory_space_ != MemorySpace::Vec) return false;
   const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
   return view.blayout == TileLayout::row_major && view.slayout == TileLayout::none_box &&
-         view.pad == PadValue::null && view.compact == CompactMode::null && view.stride.empty();
+         (allow_pad || view.pad == PadValue::null) && view.compact == CompactMode::null &&
+         view.stride.empty();
 }
 
 namespace {

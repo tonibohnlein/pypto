@@ -1617,5 +1617,214 @@ return pl.tile.store(p1,[16,16],first)""",
         assert offsets[0] != offsets[1]
 
 
+@pytest.mark.parametrize(("op", "cols"), [("row_sum", 96), ("row_max", 32), ("row_min", 160)])
+@pytest.mark.parametrize("mode", ["repeat", "fence", "once", "partial", "alias", "later"])
+def test_vec_payload_to_next_dma(op, cols, mode):
+    """The terminal payload is independent of whether the operation uses its workspace."""
+    scratch = "payload" if mode == "alias" else "workspace"
+    valid = ",valid_shape=[4,16]" if mode == "partial" else ""
+    tail = {
+        "fence": "pl.system.barrier(pipe=pl.PipeType.ALL)",
+        "later": "other = pl.tile.add(payload, payload)",
+    }.get(mode, "")
+    proof, offsets, _ = _analyze(
+        "x: pl.Tensor[[12,32],pl.FP16]",
+        f"""for i in pl.range({1 if mode == "once" else 3}):
+    incoming = pl.load(x,[i*4,0],[4,32]{valid},target_memory=pl.Mem.Vec)
+    converted = pl.cast(incoming,target_type=pl.FP32)
+    payload = pl.tile.full([4,{cols}],dtype=pl.FP32,value=1.0)
+    workspace = pl.tile.create([4,{cols}],dtype=pl.FP32,target_memory=pl.Mem.Vec)
+    reduced = pl.tile.{op}(payload, {scratch})
+    {tail}""",
+        ("incoming", "payload"),
+    )
+    assert (proof["edge_origin"] == "vector_read_refill") is (mode == "repeat")
+    if mode == "repeat":
+        event = proof["activations"][0]
+        assert proof["accesses"][event["old_access"]]["op"] == f"tile.{op}"
+        assert event["window"] == (0, 4 * cols * 4, 0, 4 * 32 * 2)
+        assert offsets[0] + 256 <= offsets[1] or offsets[1] + 16 * cols <= offsets[0]
+
+
+@pytest.mark.parametrize(("cols", "used"), [(32, False), (64, False), (80, True), (192, True)])
+def test_vec_refill_distinguishes_workspace_from_payload(cols, used):
+    proof, _, _ = _analyze(
+        "x: pl.Tensor[[8,16],pl.FP16]",
+        f"""for row in pl.range(0,8,2):
+    incoming = pl.load(x,[row,0],[2,16],target_memory=pl.Mem.Vec)
+    wide = pl.cast(incoming,target_type=pl.FP32)
+    payload = pl.tile.full([2,{cols}],dtype=pl.FP32,value=1.0)
+    workspace = pl.tile.create([2,{cols}],dtype=pl.FP32,target_memory=pl.Mem.Vec)
+    reduced = pl.tile.row_sum(payload,workspace)""",
+        ("incoming", "workspace"),
+    )
+    assert (proof["edge_origin"] == "vector_read_refill") is used
+    if used:
+        (event,) = proof["activations"]
+        access = proof["accesses"][event["old_access"]]
+        assert (access["op"], access["index"], access["phase"]) == ("tile.row_sum", 1, "read")
+        assert event["window"] is None
+
+
+@pytest.mark.parametrize(
+    ("op", "origin"),
+    [("pl.cast(source,target_type=pl.FP16)", "legacy"), ("pl.tile.fillpad(source)", "vector_read_refill")],
+)
+def test_vec_refill_non_reduction_sources(op, origin):
+    proof, _, _ = _analyze(
+        "x: pl.Tensor[[8,16],pl.FP16]",
+        f"""for row in pl.range(0,8,2):
+    incoming = pl.load(x,[row,0],[2,16],target_memory=pl.Mem.Vec)
+    wide = pl.cast(incoming,target_type=pl.FP32)
+    source = pl.tile.full([2,48],dtype=pl.FP32,value=1.0)
+    other = {op}""",
+        ("incoming", "source"),
+    )
+    # A complete legacy frontier takes precedence. The same pair pays once.
+    assert proof["edge_origin"] == origin
+    edges = [
+        e
+        for e in proof["production_edges"]
+        if e["second_name"].startswith("source") and e["first_name"].startswith("incoming")
+    ]
+    assert [e["cost"] for e in edges] == [1]
+
+
+@pytest.mark.parametrize(("op", "index"), [("add", 0), ("sub", 1)])
+@pytest.mark.parametrize("mode", ["repeat", "fence", "dead"])
+def test_vec_refill_pointwise_reads_through_full_reshape(op, index, mode):
+    args = "view, left" if index == 0 else "left, view"
+    fence = "pl.system.barrier(pipe=pl.PipeType.ALL)" if mode == "fence" else ""
+    loop = f"""for i in pl.range(3):
+    incoming = pl.load(x,[i,0],[1,32],target_memory=pl.Mem.Vec)
+    wide = pl.cast(incoming,target_type=pl.FP32)
+    payload = pl.tile.full([16,32],dtype=pl.FP32,value=1.0)
+    space = pl.tile.create([16,32],dtype=pl.FP32,target_memory=pl.Mem.Vec)
+    result = pl.tile.row_min(payload,space)
+    view = pl.tile.reshape(result,[1,16])
+    other = pl.tile.{op}({args})
+    {fence}"""
+    if mode == "dead":
+        loop = "if (p or q) and ((not p) and (not q)):\n" + indent(loop, "    ")
+    proof, _, _ = _analyze(
+        "x: pl.Tensor[[3,32],pl.FP16], p: pl.Scalar[pl.BOOL], q: pl.Scalar[pl.BOOL]",
+        "left = pl.tile.full([1,16],dtype=pl.FP32,value=1.0)\n" + loop,
+        ("incoming", "result"),
+    )
+    assert (proof["edge_origin"] == "vector_read_refill") is (mode == "repeat")
+    if mode == "repeat":
+        (event,) = proof["activations"]
+        access = proof["accesses"][event["old_access"]]
+        assert (access["op"], access["index"]) == (f"tile.{op}", index)
+        assert event["window"] == (0, 64, 0, 64)
+
+
+@pytest.mark.parametrize("op", ["row_sum", "row_min", "row_max"])
+@pytest.mark.parametrize("mode", ["repeat", "fence", "partial", "alias", "after", "dead", "long"])
+def test_vec_exit_reload(op, mode):
+    scratch = "payload" if mode == "alias" else "workspace"
+    barrier = "pl.system.barrier(pipe=pl.PipeType.ALL)"
+    valid = ",valid_shape=[2,16]" if mode == "partial" else ""
+    body = f"""for i in pl.range({63 if mode == "long" else 3}):
+    payload = pl.tile.full([2,80],dtype=pl.FP32,value=1.0)
+    workspace = pl.tile.create([2,80],dtype=pl.FP32,target_memory=pl.Mem.Vec)
+    reduced = pl.tile.{op}(payload, {scratch})
+{barrier if mode == "fence" else ""}
+incoming = pl.load(x,[0,0],[2,32]{valid},target_memory=pl.Mem.Vec)
+converted = pl.cast(incoming,target_type=pl.FP32)
+{barrier if mode == "after" else ""}"""
+    if mode == "dead":
+        body = "for j in pl.range(3):\n    if (j == 0) and (j == 1):\n" + indent(body, "        ")
+    proof, offsets, _ = _analyze(
+        "x: pl.Tensor[[2,32],pl.FP16], p: pl.Scalar[pl.BOOL]", body, ("payload", "incoming")
+    )
+    hit = mode in ("repeat", "long", "after")
+    assert (proof["edge_origin"] == "vector_read_refill") is hit
+    if hit:
+        (event,) = proof["activations"]
+        assert event["iteration"] == "forward" and event["window"] == (0, 640, 0, 128)
+        assert offsets[0] + 640 <= offsets[1] or offsets[1] + 128 <= offsets[0]
+
+
+@pytest.mark.parametrize("mode", ["static", "moving", "pitched", "alias", "fenced"])
+def test_vec_payload_window_to_next_dma(mode):
+    rows = 2 if mode == "pitched" else 1
+    row = "(i % 2) * 2" if mode == "moving" else "1"
+    operation = "pl.tile.add(view, view)" if mode == "alias" else "pl.cast(view,target_type=pl.FP16)"
+    fence = "pl.system.barrier(pipe=pl.PipeType.ALL)" if mode == "fenced" else ""
+    proof, _, _ = _analyze(
+        "x: pl.Tensor[[3,16],pl.FP16]",
+        f"""for i in pl.range(3):
+    incoming = pl.load(x,[i,0],[1,16],target_memory=pl.Mem.Vec)
+    temp = pl.cast(incoming,target_type=pl.FP32)
+    payload = pl.tile.full([4,32],dtype=pl.FP32,value=1.0)
+    row = {row}
+    view = pl.tile.slice(payload,[{rows},16],[row,8])
+    result = {operation}
+    {fence}""",
+        ("incoming", "payload"),
+    )
+    if mode in ("static", "moving"):
+        assert proof["edge_origin"] == "vector_read_refill"
+        offsets = {160} if mode == "static" else {32, 288}
+        assert {event["window"] for event in proof["activations"]} == {
+            (offset, offset + 64, 0, 32) for offset in offsets
+        }
+    else:
+        assert proof["edge_origin"] != "vector_read_refill"
+
+
+@pytest.mark.parametrize(
+    "extra", ["", "for j in pl.range(3):\n    other = pl.tile.full([2,80], dtype=pl.FP32, value=2.0)"]
+)
+def test_vec_exit_one_trip_is_independent_of_other_loops(extra):
+    proof, _, _ = _analyze(
+        "x: pl.Tensor[[2,32],pl.FP16]",
+        f"""for i in pl.range(1):
+    payload = pl.tile.full([2,80],dtype=pl.FP32,value=1.0)
+    workspace = pl.tile.create([2,80],dtype=pl.FP32,target_memory=pl.Mem.Vec)
+    reduced = pl.tile.row_sum(payload,workspace)
+incoming = pl.load(x,[0,0],[2,32],target_memory=pl.Mem.Vec)
+converted = pl.cast(incoming,target_type=pl.FP32)
+{extra}""",
+        ("payload", "incoming"),
+    )
+    assert proof["edge_origin"] != "vector_read_refill"
+
+
+@pytest.mark.parametrize("incoming", ["before", "after"])
+def test_vec_refill_workspace_can_be_bypassed_at_runtime(incoming):
+    load = """incoming = pl.load(x,[0,0],[2,32],target_memory=pl.Mem.Vec)
+converted = pl.cast(incoming,target_type=pl.FP32)"""
+    body = """payload = pl.tile.full([2,80],dtype=pl.FP32,value=1.0)
+narrow = pl.tile.set_validshape(payload,2,32)
+workspace = pl.tile.create([2,80],dtype=pl.FP32,target_memory=pl.Mem.Vec)
+reduced = pl.tile.row_sum(narrow,workspace)"""
+    if incoming == "before":
+        body = load + "\n" + body
+    body = "for i in pl.range(3):\n" + indent(body, "    ")
+    if incoming == "after":
+        body += "\n" + load
+    proof, _, _ = _analyze("x: pl.Tensor[[2,32],pl.FP16]", body, ("workspace", "incoming"))
+    assert proof["edge_origin"] != "vector_read_refill"
+
+
+@pytest.mark.parametrize("stop", ["limit", "limit+1"])
+def test_vec_refill_outer_entry_shares_the_window_assignment(stop):
+    proof, _, _ = _analyze(
+        "x: pl.Tensor[[12,32],pl.FP16], limit: pl.Scalar[pl.INDEX]",
+        f"""for group in pl.range({stop}):
+    height = pl.max(1,4-limit)
+    for i in pl.range(3):
+        incoming = pl.load(x,[i*4,0],[4,32],valid_shape=[height,32],target_memory=pl.Mem.Vec)
+        converted = pl.cast(incoming,target_type=pl.FP32)
+        payload = pl.tile.full([4,80],dtype=pl.FP32,value=1.0)
+        workspace = pl.tile.create([4,80],dtype=pl.FP32,target_memory=pl.Mem.Vec)
+        reduced = pl.tile.row_sum(payload,workspace)""",
+        ("incoming", "payload"),
+    )
+    assert (proof["edge_origin"] == "vector_read_refill") is (stop == "limit+1")
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

@@ -651,6 +651,15 @@ class AccessAnalysis::Builder final : public IRVisitor {
     if (!fact.metadata && (pipe == PipeType::V || IsOp(call, "tile.load") || IsOp(call, "tile.store"))) {
       const auto tile = As<TileType>(operand.value->GetType());
       fact.native = facts_.footprints_.QualifyAccess(call, tile, fact.site, pipe);
+      // Index the payload site even when an independent workspace makes the
+      // whole operation opaque. Never upgrade the root completion frontier.
+      if (fact.native.dense_vector_read && facts_.use_directional_policy_ &&
+          !facts_.exceeds_directional_control_depth_) {
+        auto access = endpoint;
+        access.SetSite(fact.site);
+        if (!loop_stack_.empty()) facts_.dense_vector_reads_.emplace(fact.site.expression, fact.site);
+        facts_.operations_.try_emplace(access.node, std::move(access));
+      }
       if (!fact.exact && fact.supported) {
         fact.exact = facts_.footprints_.HasExactVectorFootprint(fact.native, operand.value, operand.interval,
                                                                 /*allow_bf16=*/true);

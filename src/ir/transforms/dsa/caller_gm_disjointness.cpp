@@ -48,7 +48,7 @@ struct Caller {
   FunctionPtr function;
   std::vector<VarPtr> roots;
   std::unordered_map<const Var*, size_t> tensor_parameters;
-  std::unordered_map<const Var*, size_t> parameter_views;
+  std::unordered_map<const Var*, size_t> storage_origins;
   std::vector<ExprPtr> actuals;
   std::optional<std::vector<std::optional<size_t>>> origins;
   std::unordered_map<const Var*, std::optional<TensorDefinition>> tensor_definitions;
@@ -131,23 +131,27 @@ class CallerGmDisjointness::Index : public IRVisitor {
   }
   void VisitStmt_(const AssignStmtPtr& op) override {
     const bool fresh = IsOp(As<Call>(op->value_), "tensor.create");
-    if (fresh) current_->roots.push_back(op->var_);
+    if (fresh) {
+      current_->storage_origins.emplace(op->var_.get(), current_->roots.size());
+      current_->roots.push_back(op->var_);
+    }
     IRVisitor::VisitStmt_(op);
     RecordTensorDefinition(op->var_, fresh);
     // Return lineage intentionally stops at shape changes. For storage
-    // disjointness only, a view of an incoming parameter still names
-    // incoming storage. Propagate its index once per SSA definition.
+    // disjointness only, a view preserves the identity of a parameter or
+    // fresh allocation. A second view of that allocation gets the same
+    // index, including when both actuals have different shapes.
     const auto call = As<Call>(op->value_);
     if ((IsOp(call, "tensor.reshape") || IsOp(call, "tensor.view") ||
          IsOp(call, "tensor.reinterpret_view")) &&
         !call->args_.empty()) {
       const auto root = AsVarLike(call->args_.front());
       const auto param = current_->tensor_parameters.find(root.get());
-      const auto view = current_->parameter_views.find(root.get());
+      const auto view = current_->storage_origins.find(root.get());
       if (param != current_->tensor_parameters.end()) {
-        current_->parameter_views.emplace(op->var_.get(), param->second);
-      } else if (view != current_->parameter_views.end()) {
-        current_->parameter_views.emplace(op->var_.get(), view->second);
+        current_->storage_origins.emplace(op->var_.get(), param->second);
+      } else if (view != current_->storage_origins.end()) {
+        current_->storage_origins.emplace(op->var_.get(), view->second);
       }
     }
   }
@@ -247,8 +251,8 @@ class CallerGmDisjointness::Index : public IRVisitor {
       const auto storage = [&](size_t i) -> std::optional<size_t> {
         if (const auto root = (*caller.origins)[site.begin + i]) return root;
         const auto var = AsVarLike(caller.actuals[site.begin + i]);
-        const auto it = caller.parameter_views.find(var.get());
-        if (it != caller.parameter_views.end()) return it->second;
+        const auto it = caller.storage_origins.find(var.get());
+        if (it != caller.storage_origins.end()) return it->second;
         return {};
       };
       const auto x = storage(a);

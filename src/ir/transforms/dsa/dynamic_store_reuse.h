@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <map>
 #include <string>
+#include <utility>
 
 #include "pypto/ir/function.h"
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
@@ -25,9 +26,11 @@
 
 namespace pypto::ir::dsa_adapter {
 using DynamicStoreDecisions = std::map<std::string, size_t>;
+// Indexed once by expression with the same workspace proof as staged Vec.
+using WorkspaceReads = std::multimap<size_t, std::pair<size_t, reuse_access::Site>>;
 void RecognizeDynamicStores(const FunctionPtr& func, CallerGmDisjointness& caller, const AllocationPlan& plan,
                             const reuse_access::AccessAnalysis& analysis,
-                            reuse_access::ReusePenaltyPolicy& policy,
+                            reuse_access::ReusePenaltyPolicy& policy, const WorkspaceReads& workspace,
                             DynamicStoreDecisions* decisions = nullptr, ReuseRecognitionWork* work = nullptr);
 ReuseRecognition RecognizeWithCaller(const FunctionPtr& func, const AllocationPlan& plan,
                                      const backend::Backend& backend, ReuseEnumeration enumeration,

@@ -95,9 +95,8 @@ bool MatchesFlattenedNdShape(const std::vector<ExprPtr>& extents, const std::vec
 
 namespace {
 // A2/A3 TRow{Max,Min,Sum}.hpp dispatch floating reductions to TRowReduceInstr
-// in TRowReduceOps.hpp. OneRepeatProc takes only dst and src. Bound valid
-// columns by the physical width so even a changed mask fits one repeat.
-bool BypassesRowScratch(const CallPtr& call) {
+// in TRowReduceOps.hpp. All paths consume the valid source rows.
+bool IsPlainRowReduction(const CallPtr& call) {
   if (call->args_.size() != 2 ||
       !(IsOp(call, "tile.row_max") || IsOp(call, "tile.row_min") || IsOp(call, "tile.row_sum"))) {
     return false;
@@ -107,10 +106,48 @@ bool BypassesRowScratch(const CallPtr& call) {
     return false;
   }
   const auto view = ir::tile_view_semantics::GetEffectiveTileView(*src);
+  return view.blayout == ir::TileLayout::row_major && view.slayout == ir::TileLayout::none_box;
+}
+
+// OneRepeatProc takes only dst and src. Bound valid columns by the
+// physical width so even a changed mask fits one repeat.
+void QualifyRowScratch(const CallPtr& call, TileAccessRule& rule) {
+  if (!IsPlainRowReduction(call)) return;
+  const auto src = As<ir::TileType>(call->args_[0]->GetType());
   const auto cols = GetConstantDimension(src->shape_.back());
   constexpr size_t kRepeatBytes = 256;  // PTO-ISA REPEAT_BYTE
-  return view.blayout == ir::TileLayout::row_major && view.slayout == ir::TileLayout::none_box && cols &&
-         *cols > 0 && static_cast<uint64_t>(*cols) <= kRepeatBytes / src->dtype_.GetByte();
+  if (!cols || *cols <= 0) return;
+  if (static_cast<uint64_t>(*cols) <= kRepeatBytes / src->dtype_.GetByte()) {
+    rule.unused_scratch = true;
+  } else {
+    // TRowReduceOps.hpp uses validCol to dispatch OneRepeatProc. The
+    // descriptor alone cannot establish that the wider path executes.
+    rule.scratch_source = 0;
+  }
+}
+
+// Pointwise validity arguments are read at corresponding result indices.
+// Exclude broadcasting, partial masks and non-functional destinations.
+bool IsDensePointwiseInput(const CallPtr& call, size_t index, const TileTypePtr& src) {
+  const auto* entry = ir::LookupOpEntry(call->op_);
+  if (!entry || !entry->GetPointwiseValidityArgs().count(index) ||
+      entry->GetExecutionMemoryAccessEvidence() != ir::ExecutionMemoryAccessEvidence::Functional)
+    return false;
+  const auto dst = As<ir::TileType>(call->GetType());
+  return dst && src->dtype_ == dst->dtype_ && AreExprVectorsEqual(src->shape_, dst->shape_) &&
+         AreExprVectorsEqual(GetValidShape(dst), dst->shape_) &&
+         AreExprVectorsEqual(GetValidShape(src), src->shape_);
+}
+
+// TFillPad.hpp copies each valid source row before padding. This is the
+// out-of-place form only. The caller must still check full validity.
+bool IsRowCopy(const CallPtr& call) {
+  if (!IsOp(call, "tile.fillpad") || call->args_.size() != 1) return false;
+  const auto src = As<ir::TileType>(call->args_[0]->GetType());
+  const auto dst = As<ir::TileType>(call->GetType());
+  return src && dst && src->shape_.size() == 2 && src->dtype_ == dst->dtype_ &&
+         AreExprVectorsEqual(src->shape_, dst->shape_) &&
+         AreExprVectorsEqual(GetValidShape(dst), dst->shape_);
 }
 
 // TCvt.hpp, TCVT_IMPL: direct floating conversions consume src and define
@@ -174,9 +211,14 @@ TileAccessRule QualifyTileAccess(const AscendTargetSpec* target, const CallPtr& 
   if (!call || !tile) return rule;
   if (pipe == PipeType::V && target && target->toolchain.pto_target_arch == "a2a3") {
     if (operand.position == OperandPosition::Argument && operand.index == 1) {
-      rule.unused_scratch = BypassesRowScratch(call);
+      QualifyRowScratch(call, rule);
     }
     if (operand.index == 0) rule.dense_conversion = IsDirectFloatConversion(call);
+    if (operand.position == OperandPosition::Argument && operand.phase == AccessKind::Read) {
+      rule.dense_vector_read =
+          (operand.index == 0 && (rule.dense_conversion || IsPlainRowReduction(call) || IsRowCopy(call))) ||
+          IsDensePointwiseInput(call, operand.index, tile);
+    }
   }
   if (operand.index != 0) return rule;
   const bool result = operand.position == OperandPosition::Result && operand.phase == AccessKind::Write;
