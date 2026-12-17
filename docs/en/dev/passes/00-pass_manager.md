@@ -505,6 +505,10 @@ lets the solver reconsider eligible private GM allocations, including logical NZ
 storage. External parameters keep their declared layout unless the loader offers
 a supported read-only input.
 
+When specializing an in-core function across call sites, AutoLayout compares
+stores by source tile layout and destination tensor layout. Writing to a tensor
+that another call already wrote does not by itself require a new kernel.
+
 ```python
 policy = ir.InputLayoutPolicy(nz_inputs=("w",), reusable_tensors=("w",), expected_uses=8)
 compiled = ir.compile(

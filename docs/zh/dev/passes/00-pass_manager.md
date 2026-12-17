@@ -499,6 +499,9 @@ with passes.PassContext([passes.VerificationInstrument(passes.VerificationMode.A
 重新选择符合条件的私有 GM 分配布局，包括逻辑 NZ 存储。外部参数遵循声明布局，
 加载器明确允许的只读输入可参与选择。
 
+对同一核内函数的不同调用点进行特化时，AutoLayout 根据源 Tile 布局和目标张量布局
+比较存储操作。仅因先前的调用已写入目标张量，无需生成新的内核。
+
 ```python
 policy = ir.InputLayoutPolicy(nz_inputs=("w",), reusable_tensors=("w",), expected_uses=8)
 compiled = ir.compile(

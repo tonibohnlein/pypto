@@ -458,6 +458,32 @@ def read_existing(self, x: pl.Tensor[[64,64], pl.FP32], ext: pl.Tensor[[64,64], 
     assert offsets == [[0, 2, 0, 0, 0]]
 
 
+@pytest.mark.parametrize(
+    "ascend_backend", [backend.BackendType.Ascend910, backend.BackendType.Ascend950], indirect=True
+)
+def test_repeated_store_shares_kernel(tmp_path: Path, ascend_backend: backend.BackendType) -> None:
+    # Different inputs create two solver sites. Both write the same layout to
+    # disjoint halves of one destination, so they should share the same kernel.
+    functions = """
+@pl.function(type=pl.FunctionType.InCore)
+def copy(self, x: pl.Tensor[[32, 64], pl.FP32], row: pl.Scalar[pl.INDEX],
+         dst: pl.InOut[pl.Tensor[[64, 64], pl.FP32]]) -> pl.Tensor[[64, 64], pl.FP32]:
+    tile = pl.load(x, [0, 0], [32, 64], target_memory=pl.Mem.Vec)
+    dst = pl.store(tile, [row, 0], dst)
+    return dst
+
+@pl.function(type=pl.FunctionType.Orchestration)
+def main(self, x: pl.Tensor[[32, 64], pl.FP32], y: pl.Tensor[[32, 64], pl.FP32],
+         dst: pl.InOut[pl.Tensor[[64, 64], pl.FP32]]) -> pl.Tensor[[64, 64], pl.FP32]:
+    dst = self.copy(x, 0, dst)
+    dst = self.copy(y, 32, dst)
+    return dst
+"""
+    dump = _compile(tmp_path, functions, target=ascend_backend)
+    assert dump.count("self.copy(") == 2
+    assert "copy_site" not in dump
+
+
 def test_aligned_specialization_keeps_function_attr_in_formal_scope(tmp_path, ascend_backend):
     offset_kernel = """
 @pl.function(type=pl.FunctionType.InCore)

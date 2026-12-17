@@ -383,6 +383,23 @@ void FindReturnStmts(const StmtPtr& stmt, std::vector<ReturnStmtPtr>& out) {
   }
 }
 
+const LayoutSpec& StoreDestinationLayout(const OperatorConfig& cfg) {
+  return cfg.input_layouts.size() >= 2 ? cfg.input_layouts[1] : cfg.output_layout;
+}
+
+std::vector<LayoutSpec> SpecializationLayouts(const OperatorConfig& cfg) {
+  // A first store produces the GM tensor. An additional store takes that
+  // tensor as an input and repeats the tile layout on a synthetic sink.
+  // Both describe the same physical [source tile, destination tensor] pair.
+  if (cfg.op_name == kOpTileStore && cfg.input_layouts.size() == 2 &&
+      StoreDestinationLayout(cfg).IsTensor() && cfg.output_layout == cfg.input_layouts.front()) {
+    return cfg.input_layouts;
+  }
+  auto layouts = cfg.input_layouts;
+  layouts.push_back(cfg.output_layout);
+  return layouts;
+}
+
 using ParamSig = std::vector<std::optional<TensorLayout>>;
 
 struct ParamSigHash {
@@ -1501,8 +1518,7 @@ class LayoutAssignmentWriter : public IRMutator {
           auto& choice = ops.emplace_back();
           if (auto cfg = op_configs_.find(id); cfg != op_configs_.end()) {
             choice.first = cfg->second.op_name;
-            choice.second = cfg->second.input_layouts;
-            choice.second.push_back(cfg->second.output_layout);
+            choice.second = SpecializationLayouts(cfg->second);
           }
         }
         auto [variant, new_variant] = variants.try_emplace(
@@ -1924,7 +1940,7 @@ class LayoutAssignmentWriter : public IRMutator {
       auto tile_arg = AsVarLike(rhs->args_[0]);
       auto dst_arg = AsVarLike(rhs->args_[2]);
       const bool tile_is_vec = tile_arg && IsVecTileType(tile_arg->GetType());
-      LayoutSpec gm_out_lay = cfg.input_layouts.size() >= 2 ? cfg.input_layouts[1] : cfg.output_layout;
+      const auto& gm_out_lay = StoreDestinationLayout(cfg);
       if (tile_is_vec && !cfg.input_layouts.empty() && cfg.input_layouts[0] != LayoutSpec::FractalNZ()) {
         RecordVecDemand(tile_arg, cfg.input_layouts[0]);
       }
@@ -2691,12 +2707,8 @@ class LayoutAssignmentWriter : public IRMutator {
   };
 
   StoreRewriteResult RewriteTileStore(const CallPtr& rhs, const OperatorConfig* cfg, const Span& span) {
-    std::optional<LayoutSpec> store_gm_lay;
-    if (cfg != nullptr) {
-      store_gm_lay = cfg->input_layouts.size() >= 2 ? cfg->input_layouts[1] : cfg->output_layout;
-    }
     if (cfg != nullptr && !cfg->input_layouts.empty() && cfg->input_layouts[0] == LayoutSpec::FractalNZ() &&
-        store_gm_lay == LayoutSpec::Tensor(TensorLayout::NZ) && rhs->args_.size() >= 3) {
+        StoreDestinationLayout(*cfg) == LayoutSpec::Tensor(TensorLayout::NZ) && rhs->args_.size() >= 3) {
       auto tile_orig = AsVarLike(rhs->args_[0]);
       auto offs_tuple = As<MakeTuple>(rhs->args_[1]);
       auto dst_orig = AsVarLike(rhs->args_[2]);
