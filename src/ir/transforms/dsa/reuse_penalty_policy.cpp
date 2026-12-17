@@ -53,7 +53,11 @@ bool ReusePenaltyPolicy::Eligible(PairKey pair) const {
 }
 
 bool ReusePenaltyPolicy::Submit(PairKey pair, PairHandoff handoff) {
-  if (!Eligible(pair) || handoff.alternatives.empty()) return false;
+  // Only inferred MAT stream pairs lack a dynamic witness. An empty
+  // activation list for these pairs prices overlap of the two whole roots.
+  if (!Eligible(pair) ||
+      handoff.alternatives.empty() != (handoff.origin == ReusePenaltyOrigin::MatStreamOverlap))
+    return false;
   pair = NormalizePair(pair.first, pair.second);
   // Distinct events can activate at identical offsets. Keep the events
   // for explanation and charge the union of their paired alternatives once.

@@ -179,8 +179,8 @@ class FootprintAnalysis {
                                         std::optional<PipeType> pipe) const;
   bool HasExactVectorFootprint(const backend::TileAccessRule& rule, const VarPtr& value, size_t interval,
                                bool allow_bf16 = false) const;
-  bool HasExactScalarElementwiseFootprint(const CallPtr& call, const Operand& operand, const VarPtr& result,
-                                          AccessKind kind, std::optional<PipeType> pipe);
+  bool HasExactVectorTransform(const CallPtr& call, const Operand& operand, const VarPtr& result,
+                               const Occurrence& fact, std::optional<PipeType> pipe);
   std::optional<VectorOverwrite> DescribeVectorOverwrite(const CallPtr& call, const Operand& operand,
                                                          const VarPtr& result, const Occurrence& fact);
   bool HasDenseAbsFootprint(const CallPtr& call, const Operand& operand, const VarPtr& result,

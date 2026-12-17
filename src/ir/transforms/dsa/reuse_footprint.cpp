@@ -961,18 +961,18 @@ bool FootprintAnalysis::HasExactVectorFootprint(const backend::TileAccessRule& r
          HasBlockAlignedRows(value);
 }
 
-bool FootprintAnalysis::HasExactScalarElementwiseFootprint(const CallPtr& call, const Operand& operand,
-                                                           const VarPtr& result, AccessKind kind,
-                                                           std::optional<PipeType> pipe) {
-  if (pipe != PipeType::V || !SupportsDenseWrites() || !DenseScalarElementwise(call) || !result ||
-      operand.index != 0) {
+bool FootprintAnalysis::HasExactVectorTransform(const CallPtr& call, const Operand& operand,
+                                                const VarPtr& result, const Occurrence& fact,
+                                                std::optional<PipeType> pipe) {
+  if (pipe != PipeType::V || !SupportsDenseWrites() || !result || operand.index != 0 ||
+      (!fact.native.dense_conversion && !DenseScalarElementwise(call))) {
     return false;
   }
   const auto source = AsVarLike(call->args_[0]);
   const auto source_interval = FindInterval(source);
   const auto dest_interval = FindInterval(result);
   if (!source_interval || !dest_interval || *source_interval == *dest_interval ||
-      operand.value != (kind == AccessKind::Read ? source : result)) {
+      operand.value != (fact.site.phase == AccessKind::Read ? source : result)) {
     return false;
   }
   for (const auto& value : {source, result}) {
@@ -996,7 +996,7 @@ std::optional<VectorOverwrite> FootprintAnalysis::DescribeVectorOverwrite(const 
   const bool declares_descriptor = result == plan_.intervals[operand.interval].variable;
   if (fact.native.literal_fill) return VectorOverwrite{false, declares_descriptor, false};
   const auto issue = DenseScalarElementwise(call);
-  if (!issue) return std::nullopt;
+  if (!issue && !fact.native.dense_conversion) return std::nullopt;
   for (size_t i = 0; i < call->args_.size(); ++i) {
     const auto& argument = call->args_[i];
     if (GetArgumentEffect(call, i) != ArgEffect::Read ||
@@ -1006,7 +1006,8 @@ std::optional<VectorOverwrite> FootprintAnalysis::DescribeVectorOverwrite(const 
   }
   // Preserve the old reservation tier at the contract boundary. It plays no
   // role in the physical overwrite or issuing predicates.
-  return VectorOverwrite{true, declares_descriptor, *issue == DenseScalarIssue::SkipsInvalidRectangle};
+  return VectorOverwrite{true, declares_descriptor,
+                         fact.native.dense_conversion || issue == DenseScalarIssue::SkipsInvalidRectangle};
 }
 
 bool FootprintAnalysis::HasDenseAbsFootprint(const CallPtr& call, const Operand& operand,

@@ -286,8 +286,13 @@ def launch(self, x: {src}, d: {denom}, out: pl.Out[{dst}]{scalar}):
         program, fn, decision, edges, bare, added = _store_edges(kernel, launch)
         assert len(added) == 2 * int(expected), (edges, bare, testing.get_dsa_allocation_plan(fn))
         if mode in ("block", "before", "all_before", "all_after", "many_before"):
-            objective = decision["placement"]["objective"]
-            assert objective is not None and objective["peak_by_pool"]["Vec"] == 17_728
+            placement = decision["placement"]
+            objective = placement["objective"]
+            offsets = placement["selected_offsets"]
+            assert objective is not None and offsets is not None
+            assert objective["reuse_cost"] == 0
+            peak = max(offsets[i] + b["size"] for i, b in placement["buffers"].items() if b["pool"] == "Vec")
+            assert objective["peak_by_pool"]["Vec"] == peak <= placement["pools"]["Vec"]["capacity"]
         if expected:
             windows = {e["windows"][0] for e in added if "windows" in e}
             assert windows == {(0, n, 0, width * 2) for n in (8192, 64)}

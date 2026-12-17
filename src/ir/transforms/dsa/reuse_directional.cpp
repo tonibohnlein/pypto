@@ -119,6 +119,52 @@ bool UsesValue(const ExprPtr& expression, const Var* source, const AccessAnalysi
 
 }  // namespace
 
+// A load's address may need a scalar lane produced by the very V operation
+// whose input it could overwrite. This rules out independent issue, without
+// establishing a general pipe completion or GM alias guarantee.
+bool LoadIndexRequiresResult(const AccessEndpoint& old, const AccessEndpoint& next,
+                             const AccessAnalysis& analysis) {
+  if (old.route.resource != AccessResource::VectorCompute || old.access_kind != AccessKind::Read ||
+      next.route.resource != AccessResource::InboundDma || old.loop_stack != next.loop_stack ||
+      old.branch_path != next.branch_path || analysis.DirectionalPolicyBlocker()) {
+    return false;
+  }
+  const auto load = GetStatementCall(next.statement).first;
+  const auto result = GetStatementCall(old.statement).second;
+  if (!result || !IsOp(load, "tile.load") || load->args_.size() < 2) return false;
+  const auto id = analysis.IntervalOf(result);
+  if (!id || analysis.TileEscapes(*id)) return false;
+  const auto& uses = analysis.DirectionalAccesses(*id);
+  if (uses.size() > kDirectionalAccessLimit) return false;
+  size_t budget = kGuardExpressionLimit;
+  const DirectionalAccess* writer = nullptr;
+  for (const auto& use : uses) {
+    const auto& site = use.endpoint;
+    if (site.global_order < old.global_order) continue;
+    if (site.global_order >= next.global_order || !budget) break;
+    if (site.access_kind == AccessKind::Write) {
+      if (site.global_order != old.global_order || site.operand_position != OperandPosition::Result ||
+          !use.bytes) {
+        return false;
+      }
+      writer = &use;
+      continue;
+    }
+    if (!writer || !use.bytes || !writer->bytes->Contains(*use.bytes) || site.loop_stack != old.loop_stack ||
+        site.branch_path != old.branch_path) {
+      continue;
+    }
+    const auto [read, scalar] = GetStatementCall(site.statement);
+    if (scalar && IsOp(read, "tile.read") && read->args_.size() == 2 &&
+        AsVarLike(read->args_.front()) == result &&
+        UsesValue(load->args_[1], scalar.get(), analysis, nullptr, budget)) {
+      return analysis.HasWholeValidityAt(result, writer->endpoint,
+                                         writer->overwrite && writer->overwrite->declares_descriptor);
+    }
+  }
+  return false;
+}
+
 const char* DirectionalValueDependency(const AccessEndpoint& old, const AccessEndpoint& next,
                                        const AccessAnalysis& analysis, const CountedLoop* carried) {
   const auto [old_call, result] = GetStatementCall(old.statement);

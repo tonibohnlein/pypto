@@ -606,7 +606,7 @@ std::vector<HandoffEvent> MatRefillWindows(size_t interval, const MatRefillTrans
 // path. The path sample is one positive witness, never an exclusion proof.
 void RecognizeCarriedMatRefills(const FunctionPtr& func, CallerGmDisjointness& caller,
                                 const AllocationPlan& plan, const AccessAnalysis& analysis,
-                                ReusePenaltyPolicy& policy, ReuseRecognition& result,
+                                ReusePenaltyPolicy& policy, std::vector<PairKey>& stream_pairs,
                                 ReuseRecognitionWork* work) {
   const auto& transfers = analysis.MatRefillTransfers();
   if (analysis.HasEarlyExit() || analysis.ExceedsDirectionalControlDepth() || !analysis.HasRepeatingLoop() ||
@@ -682,9 +682,9 @@ void RecognizeCarriedMatRefills(const FunctionPtr& func, CallerGmDisjointness& c
     }
   }
 
-  // An isolated repair can leave a shared loop credit active if another
-  // alternative still reuses storage. Use a secondary layout preference
-  // only. No execution or byte hazard is inferred for those alternatives.
+  // Alternative transfers can keep a shared loop wait live even when
+  // the witnessed byte windows are disjoint. Collect only eligible pairs
+  // in those streams. A shared wait does not imply a joint execution.
   if (carried.empty()) return;
   for (const auto& a : members) {
     const auto owner = a.load->loop_stack.back();
@@ -693,7 +693,7 @@ void RecognizeCarriedMatRefills(const FunctionPtr& func, CallerGmDisjointness& c
       if (b.load->node > loop.node && b.load->node < loop.end_node &&
           carried.count({owner, a.stream, b.stream}) && HasStrictForwardGap(plan, b.id, a.id) &&
           policy.Eligible({a.id, b.id}))
-        result.drain_refills.push_back(std::minmax(a.id, b.id));
+        stream_pairs.push_back(NormalizePair(a.id, b.id));
     }
   }
 }
@@ -1007,6 +1007,7 @@ ReuseRecognition RecognizeFromAccesses(const FunctionPtr& func, const backend::B
   RecognizeAccumulatorHandoffs(func, allocation_plan, analysis, caller, policy, work);
 
   ReuseRecognition result;
+  std::vector<PairKey> stream_pairs;
   const auto* target = backend.GetExtension<backend::AscendTargetSpec>();
   if (target && target->toolchain.has_staged_tile_transfer_contract &&
       !func->GetAttr<bool>(kAttrBufferIrSelected, false) && !analysis.HasEarlyExit() &&
@@ -1025,11 +1026,14 @@ ReuseRecognition RecognizeFromAccesses(const FunctionPtr& func, const backend::B
   if (target && target->toolchain.has_staged_tile_transfer_contract &&
       !func->GetAttr<bool>(kAttrBufferIrSelected, false)) {
     RecognizeMatRefills(allocation_plan, analysis, policy, work);
-    RecognizeCarriedMatRefills(func, caller, allocation_plan, analysis, policy, result, work);
+    RecognizeCarriedMatRefills(func, caller, allocation_plan, analysis, policy, stream_pairs, work);
   }
   // Newly admitted writers must not replace a witness selected by any
   // incumbent family, including those outside the indexed pair search.
   for (auto& [pair, witness] : deferred) policy.Submit(pair, std::move(witness));
+  // Preserve all direct evidence, including deferred windows. Submit
+  // deduplicates unordered pairs and charges each remaining root pair once.
+  for (const auto& pair : stream_pairs) policy.Submit(pair, {ReusePenaltyOrigin::MatStreamOverlap, {}});
   if (trace) trace->models = std::move(models);
   result.penalties = std::move(policy).Finish();
   return result;
@@ -1056,6 +1060,8 @@ const char* ReusePenaltyOriginName(ReusePenaltyOrigin origin) {
       return "matrix_operand_refill";
     case ReusePenaltyOrigin::MatTransferRefill:
       return "mat_transfer_refill";
+    case ReusePenaltyOrigin::MatStreamOverlap:
+      return "mat_stream_overlap";
     case ReusePenaltyOrigin::DynamicStore:
       return "dynamic_store";
   }

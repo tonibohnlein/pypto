@@ -125,6 +125,7 @@ class DsaPlacementPenalty(TypedDict):
             "directional_windows",
             "matrix_operand_refill",
             "mat_transfer_refill",
+            "mat_stream_overlap",
             "guarded_acc_store",
             "dynamic_store",
             "accumulator_fix",
@@ -366,6 +367,7 @@ class DsaPairExplanation(TypedDict):
         "directional_windows",
         "matrix_operand_refill",
         "mat_transfer_refill",
+        "mat_stream_overlap",
         "guarded_acc_store",
         "dynamic_store",
         "accumulator_fix",
@@ -415,6 +417,7 @@ def explain_dsa_reuse_penalties(
     The directional proofs describe scope, first definition and terminal ownership
     of exact byte segments, including reverse loop handoffs when feasible.
     ``edge_origin`` identifies which rule emitted the requested pair's edge.
+    ``mat_stream_overlap`` prices inferred whole-root overlap and has no dynamic activations.
     Footprints are relative to the corresponding allocation base. Indexed
     ordering and a GM value dependency do not establish async completion.
     The optional ``physical_footprint`` holds diagnostic store-read, fill-write or accumulator-write

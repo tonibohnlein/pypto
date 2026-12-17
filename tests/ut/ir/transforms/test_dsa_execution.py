@@ -50,6 +50,47 @@ def _analyze(args: str, body: str, pair: tuple[str, str], kind: str = "AIV"):
     return result
 
 
+@pytest.mark.parametrize("mode", ["direct", "reread", "index", "unrelated", "fenced", "partial"])
+def test_vector_read_before_refill(mode: str):
+    prelude = "other = pl.load(y,[0,0],[7,48],target_memory=pl.Mem.Vec)\n" if mode == "unrelated" else ""
+    source = "a"
+    if mode == "partial":
+        source = "pl.tile.set_validshape(a,6,48)"
+    between = {
+        "reread": "late = pl.tile.cast(a,target_type=pl.FP32)\n",
+        "fenced": "pl.system.barrier(pipe=pl.PipeType.ALL)\n",
+    }.get(mode, "")
+    row = "0"
+    if mode in ("index", "unrelated"):
+        payload = "b" if mode == "index" else "other"
+        between = f"v = pl.tile.read({payload},[0,0])\nidx = pl.cast(v > 0.0,pl.INDEX)\n"
+        row = "idx"
+    value = "pl.add(b,late)" if mode == "reread" else "b"
+    proof, _, _ = _analyze(
+        "x: pl.Tensor[[7,48],pl.BF16], y: pl.Tensor[[8,48],pl.BF16], out: pl.Out[pl.Tensor[[7,48],pl.FP32]]",
+        f"""{prelude}a = pl.load(x,[0,0],[7,48],target_memory=pl.Mem.Vec)
+b = pl.tile.cast({source},target_type=pl.FP32)
+{between}c = pl.load(y,[{row},0],[7,48],target_memory=pl.Mem.Vec)
+d = pl.tile.cast(c,target_type=pl.FP32)
+z = pl.add({value},d)
+return pl.store(z,[0,0],out)""",
+        ("a", "c"),
+    )
+    if mode in ("index", "fenced", "partial"):
+        assert proof["edge_origin"] == "none"
+        if mode == "index":
+            assert any(
+                w["reason"] == "load_index_requires_result"
+                for w in proof["legacy_directions"][0]["witnesses"]
+            )
+        return
+    # A full-root edge already covers this read. No duplicate conversion charge.
+    assert proof["edge_origin"] == "legacy"
+    (event,) = proof["activations"]
+    casts = [i for i, a in enumerate(proof["accesses"]) if a["op"] == "tile.cast"]
+    assert event["old_access"] == casts[1 if mode == "reread" else 0]
+
+
 @pytest.mark.parametrize(
     ("common", "between", "first_guard", "initializer", "separates"),
     [
@@ -834,12 +875,18 @@ def main(inp: pl.Tensor[[16,512],pl.FP32], flag: pl.Scalar[pl.BOOL],
     _assert_pipeline_scratch_weights(placement, then_bonus=False, else_bonus=False)
 
 
-@pytest.mark.parametrize("mode", ["independent", "scalar_then", "scalar_else", "dead_then", "live_read"])
+@pytest.mark.parametrize(
+    "mode", ["independent", "scalar_then", "scalar_else", "dead_then", "live_read", "unused_scratch"]
+)
 def test_pipeline_scratch_bonus_requires_independent_issue(mode: str):
+    # Keep tile bytes and pipeline pressure fixed. A one-repeat row uses
+    # only the source and result of TROWSUM even with a scratch argument.
+    rows, cols = (128, 64) if mode == "unused_scratch" else (16, 512)
+
     def branch(side: str) -> str:
         row = "row" if mode == f"scalar_{side}" else "k"
-        return f"""            data = pl.load(inp,[{row},0],[16,512])
-            scratch = pl.tile.create([16,512],dtype=pl.FP32)
+        return f"""            data = pl.load(inp,[{row},0],[{rows},{cols}])
+            scratch = pl.tile.create([{rows},{cols}],dtype=pl.FP32)
             sums = pl.tile.row_sum(data,scratch)
             value = pl.tile.read(sums,[0,0])
             expanded = pl.tile.row_expand(data,sums)
@@ -854,7 +901,7 @@ def test_pipeline_scratch_bonus_requires_independent_issue(mode: str):
         setup = f"    bit = pl.tensor.read(mask,[0])\n    ok = {test}\n"
         predicate = "ok"
     function = pl.parse(f"""@pl.function(type=pl.FunctionType.AIV)
-def main(inp: pl.Tensor[[32,512],pl.FP32], flag: pl.Scalar[pl.BOOL],
+def main(inp: pl.Tensor[[{rows + 16},{cols}],pl.FP32], flag: pl.Scalar[pl.BOOL],
          mask: pl.Tensor[[1],pl.INT32], out: pl.Out[pl.Tensor[[32,32],pl.FP32]]):
 {setup}    for k,(row,) in pl.pipeline(16,stage=4,init_values=(pl.const(0,pl.INDEX),)):
         if {predicate}:
@@ -870,7 +917,9 @@ def main(inp: pl.Tensor[[32,512],pl.FP32], flag: pl.Scalar[pl.BOOL],
         program, lowered = _before_allocation(function)
         placement = testing.get_dsa_allocation_decision(lowered, program)["placement"]
     _assert_pipeline_scratch_weights(
-        placement, then_bonus=mode not in ("scalar_then", "dead_then"), else_bonus=mode != "scalar_else"
+        placement,
+        then_bonus=mode not in ("scalar_then", "dead_then", "unused_scratch"),
+        else_bonus=mode not in ("scalar_else", "unused_scratch"),
     )
 
 
@@ -1130,8 +1179,11 @@ def main(out: pl.Out[pl.Tensor[[640,8],pl.FP32]], p: pl.Scalar[pl.BOOL],
     assert proof["edge_origin"] == "directional_windows"
     offsets, objective = placement["selected_offsets"], placement["objective"]
     assert offsets is not None and objective is not None
-    assert (offsets[left], offsets[right]) == (32, 0)
-    assert objective["peak_by_pool"] == {"Vec": 96}
+    # The outgoing first row must miss the incoming tile. Either address
+    # order is feasible and its peak depends on which incumbent wins.
+    assert offsets[left] + 32 <= offsets[right] or offsets[right] + 64 <= offsets[left]
+    assert objective["reuse_cost"] == 0
+    assert objective["peak_by_pool"] == {"Vec": max(offsets.values()) + 64}
 
     work = placement["recognition_work"]
     # Four masks cover the first two roots. The remaining literal fill is

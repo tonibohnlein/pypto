@@ -147,6 +147,10 @@ correctness or pipeline intent. Two endpoints of one operation are an
 in-place aliasing question for that operation's contract, not an optional
 reuse, so they are left to the same-base-or-disjoint relation above.
 
+A DMA that needs a scalar lane of a vector result cannot issue independently of that operation.
+The forward proof checks the lane against the bytes written, excludes intervening writes,
+matches execution scopes and follows a bounded scalar SSA path into the load index.
+
 An access is identified by a target-independent route — its source and
 destination memory classes — which names the engine class that must complete.
 The active backend supplies the operation's issue pipe. An unclassified access
@@ -343,12 +347,10 @@ paths that reach it. SSA flow through an index, predicate or yielded value and
 same-window GM RAW appear as separate evidence. The diagnostic derives these
 facts from Tile IR before placement.
 
-On the A2/A3 Tile path, the directional proof can add one ordinary
-whole-buffer preference from an exact terminal MTE3 store to the first V write
-of a dense tile filled with a literal or written by an exact FP32 scalar operation
-with a complete native effect contract. This includes the dense `tile.adds`
-and `tile.muls` forms. Both
-spans must cover their allocations.
+On A2/A3 Tile, the directional proof can price an exact terminal MTE3 store against a first V write
+by literal fill, dense FP32 `tile.adds` or `tile.muls`, or direct FP32 ↔ FP16/BF16 conversion.
+Conversions require distinct dense roots and matching fully valid rectangles.
+Both spans must cover their allocations at their respective element widths.
 The source root must have classified exact accesses with known issue pipes.
 Successful first-write coverage allows later partial uses of the destination.
 The writer requires full valid rectangles at its execution site. A bounded
@@ -550,11 +552,11 @@ the proof. An ALL fence counts unless the sampled path proves its guard false at
 The backedge search caps transfer roots and effect records at 64 each and has 262,144 sampling
 units per function. Forward cross-operand sampling has its own budget of the same size.
 
-After a backedge witness, `avoid_overlap` ranks other lifetime-compatible instances of both streams in that
-loop, grouped by GM parameter and operand side. This secondary preference estimates which pairs might
-share a PTOAS wait. It can guide placement without midpoint separation and adds no execution penalty
-for mutually exclusive paths. Even an unreachable alternative can affect an unconditional wait emitted
-outside its guard. Only generated code establishes whether a shared wait exists.
+After a backedge witness, `mat_stream_overlap` adds a unit reuse penalty for each other eligible pair
+in those streams in the same loop, keyed by GM parameter and operand side. Direct witnesses take priority.
+Each unordered pair pays once for whole-root overlap. This stream-level estimate can include
+mutually exclusive alternatives. It has no dynamic activations and makes no prediction about
+the number or placement of synchronization instructions.
 
 For ordinary rank-two ND-to-NZ loads, each C0 group of columns uses 32 bytes per row with group pitch
 equal to 32 bytes times physical tile height. Count only valid lanes of a partial column group and exclude
@@ -570,22 +572,19 @@ overlap and the later load can overlap the earlier MTE1 read. Single visits,
 ambiguous stages and unproved execution receive no preference. The stream
 index takes `O(A log A)` time for A recorded stage memberships.
 
-The solver first minimizes reuse cost. Among equal-cost placements it
-maximizes `separated_bytes`, minimizes `address_overlaps`, then minimizes
-the sum of pool peaks and finally the largest peak. A pair earns credit
-only when the last MTE1 destination of the earlier stage and the first
-destination of the next stage occupy disjoint ranges in their L0 pool.
-This check is local to the pair. For each qualifying pair, count corresponding
-byte positions on opposite sides of the MAT midpoint. On a 512 KiB pool
-the midpoint is 256 KiB. This calibration makes no claim about physical
-banks. It may raise the peak inside the existing capacity. One additional
-guided order considers the midpoint, leaving all ordinary candidates and
-hard constraints intact. `address_preference` reports the boundary and
-interval pairs separately from reuse penalties. The `consumer_guards`
-entry for each pair names its L0 destinations. When the first MAT load
-after the staged reads continues a stream outside the loop, `avoid_overlap`
-records which MTE1 reads can still be outstanding at that refill. Each
-overlapping pair contributes one to `address_overlaps`.
+The solver minimizes reuse cost, then maximizes `separated_bytes`, then minimizes `address_overlaps`.
+Exact ties retain the incumbent. Each pool's capacity is a hard limit. Pool peaks, their sum and
+their maximum serve only as diagnostics.
+
+A pair earns credit when the earlier stage's last MTE1 destination and the next stage's first
+destination occupy disjoint L0 ranges. For that pair, count corresponding byte positions on
+opposite sides of the MAT midpoint (256 KiB for a 512 KiB pool). This empirical preference may
+increase peak usage within capacity and makes no claim about physical banks. A guided order
+considers the midpoint alongside all ordinary candidates, preserving hard constraints.
+`address_preference` reports the boundary and interval pairs separately from reuse penalties.
+`consumer_guards` names each pair's L0 destinations. When the first MAT load after the staged
+reads continues a stream outside the loop, `avoid_overlap` records which MTE1 reads may still
+be outstanding. Each overlapping pair adds one to `address_overlaps`.
 
 The pair explanation can also report `mat_transfer_overlap` for two live
 MAT allocations. It follows the MTE2 definition, each bounded MTE1 read and
@@ -609,22 +608,18 @@ for all prior stores. An unresolved earlier input DMA blocks later loads.
 A fence inside the body blocks this proof. A fence outside the loop cannot
 retire the store between visits.
 
-For staged Vec loops a separate query uses pipeline membership to pair
-the last MTE3 drain with the first MTE2 prefetch in that stage across
-visits. This charges whole roots without prescribing segment counts,
-sizes or order. The query checks execution, fences, source invariance and
-scalar issue dependencies. Distinct GM parameters permit a potential
-overlap score even when the caller can alias them. This score cannot
-justify moving an instruction.
+In staged Vec loops the last MTE3 drain and first MTE2 prefetch in the same stage across visits
+can incur a whole-root cost regardless of segment count, sizes or order. The query checks execution,
+fences, source invariance and scalar issue dependencies. Distinct GM parameters allow a potential
+overlap score even if the caller can alias them. This score cannot justify moving an instruction.
 
-A scratch turnover uses the last compatible physical workspace access on
-the path and the first compatible prefetch on the next visit. The compiler
-checks each use of the workspace through the operand's scratch contract.
-A dense alias can share the same workspace across multiple operations.
-A payload use, an escaped handle, a later compatible workspace access or a
-possible GM write on the overlapping path prevents the scratch proof.
-Only a guard and stage pair represented by an eligible pipeline separation
-can contribute a turnover to relaxation.
+A scratch turnover pairs the last compatible workspace access on a path with the next visit's first
+compatible prefetch. Each use must satisfy its scratch contract. A2/A3 Tile FP16 and FP32 row sum,
+minimum and maximum bypass scratch if the physical source row fits in one 256-byte repeat. A short
+valid tail alone is insufficient. The unused descriptor retains storage without a physical access.
+Dense aliases may share a workspace. Payload uses, escapes, later compatible workspace accesses or
+possible GM writes on the overlapping path block the proof. Only a guard and stage pair represented
+by an eligible pipeline separation can contribute a turnover to relaxation.
 
 The loop query examines up to 128 statements per body, bounding the product
 of possible stores and writers. It checks adjacent pairs among the first
@@ -685,7 +680,8 @@ and backend. Omitting `pairs` requires coverage of every strict edge.
 The collector checks the strict graph before requesting up to `pair_limit`
 pair explanations (64 by default) in one batch
 and rejects requested pairs without an accepted production witness.
-It does not enumerate other possible handoffs.
+It lists inferred `mat_stream_overlap` pairs in the error because they have no execution events.
+Pass only witnessed pairs via `pairs` to price that subset. The collector does not enumerate other handoffs.
 
 An event key contains the terminal and initial operand sites, iteration
 relation and crossed-loop ID, when available. A `window_group` identifies

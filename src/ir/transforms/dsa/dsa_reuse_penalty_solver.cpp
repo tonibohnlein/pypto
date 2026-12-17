@@ -501,8 +501,8 @@ void EvaluateAddressPreference(const DsaProblem& problem, const DsaSolution& sol
   if (candidate.separated_bytes != incumbent.separated_bytes) {
     return candidate.separated_bytes > incumbent.separated_bytes;
   }
-  return std::tie(candidate.address_overlaps, candidate.total_peak, candidate.max_peak) <
-         std::tie(incumbent.address_overlaps, incumbent.total_peak, incumbent.max_peak);
+  // Keep the first feasible incumbent on a tie. Spare capacity has no reuse cost.
+  return candidate.address_overlaps < incumbent.address_overlaps;
 }
 
 [[nodiscard]] std::optional<DsaSolution> FirstFitIncumbent(const DsaProblem& problem,

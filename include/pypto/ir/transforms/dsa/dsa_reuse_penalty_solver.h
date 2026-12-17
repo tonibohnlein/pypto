@@ -146,6 +146,7 @@ struct DsaSolution {
 
 struct ObjectiveValue {
   uint64_t reuse_cost = 0;
+  // Diagnostic high-water marks. Capacity is enforced independently per pool.
   uint64_t total_peak = 0;
   uint64_t max_peak = 0;
   std::map<PoolId, uint64_t> peak_by_pool;
@@ -198,7 +199,8 @@ struct CanonicalGreedyOptions {
  * incremental reuse cost and lowest offset. It evaluates size-, birth-, and
  * incident-weight orders plus deterministic seeded restarts. An optional
  * address preference adds one guided size order. The objective ranks separation
- * of corresponding bytes after reuse cost and before peak usage.
+ * of corresponding bytes after reuse cost, then minimizes specified overlaps.
+ * Equal scores retain the incumbent regardless of pool usage.
  *
  * A capacity-fitting penalty-blind first-fit result is retained as an
  * incumbent. Consequently, canonical greedy never discards a placement known

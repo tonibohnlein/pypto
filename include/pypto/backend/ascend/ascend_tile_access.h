@@ -41,11 +41,13 @@ enum class TileRowSupport : uint8_t {
 };
 
 // Native capabilities for one operand. Ordinary DMA has a wider target domain
-// than exact pitched rows. All three capabilities still require view proofs.
+// than exact pitched rows. Payload coverage still requires view proofs.
 struct TileAccessRule {
   bool ordinary_dma = false;
   bool literal_fill = false;
   TileRowSupport rows = TileRowSupport::NotApplicable;
+  bool unused_scratch = false;
+  bool dense_conversion = false;
 };
 
 [[nodiscard]] TileAccessRule QualifyTileAccess(const AscendTargetSpec* target, const ir::CallPtr& call,

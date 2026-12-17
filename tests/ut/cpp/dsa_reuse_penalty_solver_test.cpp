@@ -352,7 +352,7 @@ void TestDeterministicResult() {
           "deterministic solve must evaluate the same number of candidates");
 }
 
-void TestSecondaryPeakObjective() {
+void TestPeaksAreDiagnosticOnly() {
   dsa::DsaProblem problem;
   problem.pools = {{0, 13, {}}};
   problem.buffers = {
@@ -364,10 +364,15 @@ void TestSecondaryPeakObjective() {
 
   const dsa::DsaResult result = dsa::CanonicalGreedySolver().Solve(problem);
   Require(result.status == dsa::SolveStatus::kFeasible && result.solution.has_value(),
-          "secondary-objective instance must fit");
+          "the first-fit placement must fit");
   Require(result.objective.reuse_cost == 0, "instance has no reuse penalties");
-  Require(result.objective.total_peak == 12 && result.objective.max_peak == 12,
-          "canonical greedy must retain the lowest peak found on a reuse-cost tie");
+  const dsa::DsaSolution compact{{{0, 0}, {1, 5}, {2, 10}, {3, 5}}};
+  Require(dsa::ValidateSolution(problem, compact).empty() &&
+              dsa::EvaluateObjective(problem, compact).total_peak == 12,
+          "a more compact solution exists at the same reuse cost");
+  Require(result.statistics.selected_first_fit_seed && result.objective.total_peak == 13 &&
+              result.objective.max_peak == 13 && result.objective.peak_by_pool.at(0) == 13,
+          "a smaller peak alone must not replace the incumbent");
 }
 
 void TestRejectsPenaltyOnLifetimeConflict() {
@@ -599,7 +604,7 @@ int main() {
     TestPenaltyFreeRetryPreservesGeometryOrders();
     TestAlignmentAndReservedRanges();
     TestDeterministicResult();
-    TestSecondaryPeakObjective();
+    TestPeaksAreDiagnosticOnly();
     TestRejectsPenaltyOnLifetimeConflict();
     TestPipelineOnlyRelaxation();
     TestRelaxedPairCanRemainInactive();

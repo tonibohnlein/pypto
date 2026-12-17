@@ -15,6 +15,7 @@ import pypto.language as pl
 import pytest
 from pypto import ir, passes, testing
 from pypto.backend import BackendType
+from pypto.tools.dsa_pricing import collect_pricing_events
 
 
 def _pipeline(
@@ -777,7 +778,7 @@ bm = pl.tile.move(b, target_memory=pl.Mem.{outgoing})
     else:
         if mode == "nested":
             first = "for j in pl.range(3):\n" + indent(first, "    ")
-        if mode == "fence":
+        if mode in {"fence", "no_witness"}:
             last += fence
         if mode == "outbound":
             last += "pl.system.sync_set(1, pipe=pl.PipeType.FIX, ffts_mode=2, core_type=pl.KernelType.AIC)\n"
@@ -791,9 +792,9 @@ bm = pl.tile.move(b, target_memory=pl.Mem.{outgoing})
         guard = "(not flag)" if mode == "different_inputs" else "flag"
         loop = f"if (i == {visit}) and {guard}:\n" + indent(first, "    ")
         loop += "if (i == 2) and flag:\n" + indent(last, "    ")
-        if mode in {"alternative", "different_source"}:
-            # At the last visit this branch has no successor. It can only
-            # participate in the static stream preference, never a priced edge.
+        if mode in {"alternative", "different_source", "no_witness"}:
+            # No successor exists at the last visit. Only a separate, witnessed
+            # backedge can justify a static overlap cost for this alternative.
             alt = last.replace("b =", "c =").replace("bm =", "cm =").replace("move(b,", "move(c,")
             if mode == "different_source":
                 alt = alt.replace("load(y,", "load(x,")
@@ -820,6 +821,7 @@ def kernel(x: pl.Tensor[[32,16],pl.FP16], y: pl.Tensor[[32,16],pl.FP16],
         ("adjacent", True),
         ("alternative", True),
         ("different_source", True),
+        ("no_witness", False),
         ("outbound", True),
         ("inbound", False),
         ("index", True),
@@ -864,16 +866,37 @@ def test_cross_operand_mat_refill(ascend_backend, mode, expected):
                     assert proof["activations"]
                 if "c" in ids:
                     other = testing.explain_dsa_reuse_penalties(kernel, ids["a"], ids["c"], program=program)
-                    assert other["edge_origin"] != "mat_transfer_refill"
-                    placement = testing.get_dsa_allocation_decision(kernel, program=program)["placement"]
-                    preference = placement["address_preference"]
+                    decision = testing.get_dsa_allocation_decision(kernel, program=program)
+                    assert decision["production_edges"] == testing.recognize_dsa_reuse_penalties(
+                        kernel, reference_enumeration=True, program=program
+                    )
+                    placement = decision["placement"]
+                    assert placement["address_preference"] is None
+                    inferred = [
+                        edge
+                        for edge in placement["penalties"]
+                        if edge["strict_origin"] == "mat_stream_overlap"
+                    ]
                     if mode == "alternative":
-                        assert preference and preference["avoid_overlap"]
+                        assert other["edge_origin"] == "mat_stream_overlap"
+                        assert other["activations"] == []
+                        [edge] = inferred
+                        assert {edge["first_interval"], edge["second_interval"]} == {ids["a"], ids["c"]}
+                        assert edge["weight"] == 1 and not edge["windows"]
                         offsets = placement["selected_offsets"]
                         assert offsets is not None
                         assert offsets[ids["a"]] != offsets[ids["c"]]
+                        with pytest.raises(ValueError, match="mat_stream_overlap.*pairs="):
+                            collect_pricing_events(kernel, program)
+                        with pytest.raises(ValueError, match="mat_stream_overlap.*pairs="):
+                            collect_pricing_events(kernel, program, pairs=[(ids["c"], ids["a"])])
+                        catalogue = collect_pricing_events(kernel, program, pairs=[(ids["a"], ids["b"])])
+                        (event,) = catalogue.events
+                        assert event.key.terminal.interval == ids["b"]
+                        assert event.key.initial.interval == ids["a"]
                     else:
-                        assert not preference
+                        assert not inferred
+                        assert other["edge_origin"] != "mat_stream_overlap"
                 return
             program = step(program)
     pytest.fail("missing allocator")

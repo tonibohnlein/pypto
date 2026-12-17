@@ -1260,6 +1260,34 @@ def test_dsa_rp_separates_first_write_from_later_partial_use(ascend_backend):
     assert not _overlap(placed["prior__ssa_v0"], placed["following__ssa_v0"])
 
 
+@pytest.mark.parametrize("src,dst", [("FP32", "BF16"), ("BF16", "FP32"), ("FP32", "FP16"), ("FP16", "FP32")])
+@pytest.mark.parametrize("mode", ["independent", "fenced", "late_input"])
+def test_dsa_rp_direct_conversion_overwrite(ascend_backend, src, dst, mode):
+    load = "    seed = pl.load(src, [0, 0], [7, 48], target_memory=pl.Mem.Vec)\n"
+    before, after = ("", load) if mode == "late_input" else (load, "")
+    if mode == "fenced":
+        after = "    pl.system.barrier(pipe=pl.PipeType.ALL)\n"
+    function = _parse_function(f"""\
+@pl.function(type=pl.FunctionType.AIV)
+def main(src: pl.Tensor[[7, 48], pl.{src}], first: pl.Out[pl.Tensor[[7, 48], pl.{dst}]],
+         second: pl.Out[pl.Tensor[[7, 32], pl.{dst}]]):
+{before}    prior = pl.tile.full([7, 48], dtype=pl.{dst}, value=0.0)
+    stored = pl.store(prior, [0, 0], first)
+{after}    following = pl.tile.cast(seed, target_type=pl.{dst})
+    partial = pl.tile.set_validshape(following, 7, 32)
+    return stored, pl.store(partial, [0, 0], second)
+""")
+    program = ir.Program([function], "main", function.span)
+    before_alloc = _run_default_dsa_rp_to_allocation(program, enable_buffer_ir=False, allocate=False)
+    (lowered,) = before_alloc.functions.values()
+    proof, _ = _explain_function_pair(lowered, "prior__ssa_v0", "following__ssa_v0")
+    assert proof["edge_origin"] == ("directional_whole" if mode == "independent" else "none")
+    if mode == "independent":
+        witness = _directional_witness(proof, 0, "tile.store", "tile.cast")
+        assert witness["reason"] == "candidate"
+        assert witness["new_byte_size"] == 7 * 48 * (4 if dst == "FP32" else 2)
+
+
 def _scalar_overwrite_program(
     rows: int, writer: str, *, fence: bool = False, validity: str = "", scalar: str = "2.0"
 ) -> ir.Program:
@@ -2113,7 +2141,6 @@ def main(src: pl.Tensor[[4, 8], pl.FP32], dst: pl.Out[pl.Tensor[[4, 8], pl.FP32]
         pytest.param(16, 512, False, id="specialization-16x512"),
         pytest.param(8, 1024, False, id="specialization-8x1024"),
         pytest.param(8, 256, True, id="shorter-repeat"),
-        pytest.param(8, 64, False, id="single-repeat"),
     ],
 )
 def test_dsa_rp_row_max_scratch_footprint_is_geometry_specific(ascend_backend, rows, columns, proved):
@@ -2131,8 +2158,7 @@ def main(dst: pl.Out[pl.Tensor[[{rows}, 1], pl.FP32]]):
     footprint = access["physical_footprint"]
     assert footprint is not None
     # Both generic traversals have one 256-byte scratch segment per physical
-    # row. The specialized FP32 lowering can bypass that layout, and the
-    # single-repeat lowering can avoid scratch entirely.
+    # row. The specialized FP32 lowering can bypass that layout.
     if proved:
         assert footprint["reason"] == "proved_row_max_scratch_rows"
         assert footprint["must"] == footprint["may"]
@@ -2144,6 +2170,30 @@ def main(dst: pl.Out[pl.Tensor[[{rows}, 1], pl.FP32]]):
         assert footprint["reason"] == "row_max_scratch_geometry_unproved"
         assert footprint["must"] is None and footprint["may"] is None
     assert trace["production_edges"] == []
+
+
+@pytest.mark.parametrize("op", ["row_sum", "row_max", "row_min"])
+@pytest.mark.parametrize("dtype,lanes", [("FP32", 64), ("FP16", 128)])
+@pytest.mark.parametrize("blocks", [7, 8, 9])
+def test_dsa_rp_row_reduction_scratch_tracks_repeat_width(ascend_backend, op, dtype, lanes, blocks):
+    cols = blocks * lanes // 8
+    function = _parse_function(f"""\
+@pl.function(type=pl.FunctionType.AIV)
+def main(dst: pl.Out[pl.Tensor[[11, 1], pl.{dtype}]]):
+    source = pl.tile.full([11, {cols}], dtype=pl.{dtype}, value=1.0)
+    scratch = pl.tile.create([11, {cols}], dtype=pl.{dtype}, target_memory=pl.Mem.Vec)
+    result = pl.tile.{op}(source, scratch)
+    return pl.store(result, [0, 0], dst)
+""")
+    trace, (_, scratch) = _explain_pair(ir.Program([function], "main", function.span), "source", "scratch")
+    (access,) = [a for a in trace["accesses"] if a["op"] == f"tile.{op}" and a["interval"] == scratch]
+    assert (access["effect"] == "metadata") == (cols <= lanes)
+    if cols <= lanes:
+        footprint = access["physical_footprint"]
+        assert footprint is not None and footprint["may"] is not None
+        assert footprint["reason"] == "proved_unused_row_scratch"
+        assert footprint["must"] == footprint["may"]
+        assert _reported_bytes(footprint["may"]) == set()
 
 
 def test_dsa_rp_row_max_scratch_rejects_slotted_source(ascend_backend):

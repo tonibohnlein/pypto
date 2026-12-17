@@ -24,6 +24,7 @@
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/pipe.h"
 #include "pypto/ir/scalar_expr.h"
+#include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/utils/physical_access.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
@@ -93,6 +94,41 @@ bool MatchesFlattenedNdShape(const std::vector<ExprPtr>& extents, const std::vec
 }
 
 namespace {
+// A2/A3 TRow{Max,Min,Sum}.hpp dispatch floating reductions to TRowReduceInstr
+// in TRowReduceOps.hpp. OneRepeatProc takes only dst and src. Bound valid
+// columns by the physical width so even a changed mask fits one repeat.
+bool BypassesRowScratch(const CallPtr& call) {
+  if (call->args_.size() != 2 ||
+      !(IsOp(call, "tile.row_max") || IsOp(call, "tile.row_min") || IsOp(call, "tile.row_sum"))) {
+    return false;
+  }
+  const auto src = As<ir::TileType>(call->args_[0]->GetType());
+  if (!src || src->shape_.size() != 2 || (src->dtype_ != DataType::FP32 && src->dtype_ != DataType::FP16)) {
+    return false;
+  }
+  const auto view = ir::tile_view_semantics::GetEffectiveTileView(*src);
+  const auto cols = GetConstantDimension(src->shape_.back());
+  constexpr size_t kRepeatBytes = 256;  // PTO-ISA REPEAT_BYTE
+  return view.blayout == ir::TileLayout::row_major && view.slayout == ir::TileLayout::none_box && cols &&
+         *cols > 0 && static_cast<uint64_t>(*cols) <= kRepeatBytes / src->dtype_.GetByte();
+}
+
+// TCvt.hpp, TCVT_IMPL: direct floating conversions consume src and define
+// dst over the destination valid rectangle. Exclude scratch-based variants.
+bool IsDirectFloatConversion(const CallPtr& call) {
+  if (!IsOp(call, "tile.cast") || call->args_.size() != 1) return false;
+  const auto src = As<ir::TileType>(call->args_[0]->GetType());
+  const auto dst = As<ir::TileType>(call->GetType());
+  if (!src || !dst || !AreExprVectorsEqual(src->shape_, dst->shape_) ||
+      !AreExprVectorsEqual(GetValidShape(src), src->shape_) ||
+      !AreExprVectorsEqual(GetValidShape(dst), dst->shape_)) {
+    return false;
+  }
+  const auto narrow = [](DataType t) { return t == DataType::FP16 || t == DataType::BF16; };
+  return (src->dtype_ == DataType::FP32 && narrow(dst->dtype_)) ||
+         (dst->dtype_ == DataType::FP32 && narrow(src->dtype_));
+}
+
 bool IsA2A3VecStoreDtype(DataType dtype) {
   return dtype == DataType::FP16 || dtype == DataType::BF16 || dtype == DataType::FP32 ||
          dtype == DataType::INT8 || dtype == DataType::UINT8 || dtype == DataType::INT16 ||
@@ -135,7 +171,14 @@ bool OrdinaryLoad(const CallPtr& call, const TileTypePtr& tile) {
 TileAccessRule QualifyTileAccess(const AscendTargetSpec* target, const CallPtr& call, TileOperand operand,
                                  const TileTypePtr& tile, std::optional<PipeType> pipe) {
   TileAccessRule rule;
-  if (!call || !tile || operand.index != 0) return rule;
+  if (!call || !tile) return rule;
+  if (pipe == PipeType::V && target && target->toolchain.pto_target_arch == "a2a3") {
+    if (operand.position == OperandPosition::Argument && operand.index == 1) {
+      rule.unused_scratch = BypassesRowScratch(call);
+    }
+    if (operand.index == 0) rule.dense_conversion = IsDirectFloatConversion(call);
+  }
+  if (operand.index != 0) return rule;
   const bool result = operand.position == OperandPosition::Result && operand.phase == AccessKind::Write;
   if (result && IsOp(call, "tile.load")) {
     rule.ordinary_dma = pipe == PipeType::MTE2 && OrdinaryLoad(call, tile);

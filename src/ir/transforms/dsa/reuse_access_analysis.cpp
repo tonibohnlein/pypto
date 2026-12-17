@@ -629,7 +629,7 @@ class AccessAnalysis::Builder final : public IRVisitor {
     fact.exact = operand.index == 0 && !write && fact.store.proved();
     // Whole-root evidence and directional windows have different contracts:
     // a pitched physical footprint must not become one contiguous span.
-    if (!fact.metadata && (IsOp(call, "tile.load") || IsOp(call, "tile.store") || IsOp(call, "tile.full"))) {
+    if (!fact.metadata && (pipe == PipeType::V || IsOp(call, "tile.load") || IsOp(call, "tile.store"))) {
       const auto tile = As<TileType>(operand.value->GetType());
       fact.native = facts_.footprints_.QualifyAccess(call, tile, fact.site, pipe);
       if (!fact.exact && fact.supported) {
@@ -638,8 +638,7 @@ class AccessAnalysis::Builder final : public IRVisitor {
       }
     }
     if (!fact.exact && fact.supported) {
-      fact.exact =
-          facts_.footprints_.HasExactScalarElementwiseFootprint(call, operand, result, fact.site.phase, pipe);
+      fact.exact = facts_.footprints_.HasExactVectorTransform(call, operand, result, fact, pipe);
     }
     if (fact.exact || (fact.vector_role && fact.vector_role->whole())) {
       fact.whole_bytes = ByteSpan{0, plan_.intervals[operand.interval].size};
@@ -734,7 +733,9 @@ class AccessAnalysis::Builder final : public IRVisitor {
                            plan_.intervals[fact.interval].memory_space != MemorySpace::Vec)) {
       return kNoAccessRecord;
     }
-    const bool metadata = fact.metadata;
+    // Keep the logical operand and its allocation, but do not let an unused
+    // descriptor displace the true last payload access in the directional index.
+    const bool metadata = fact.metadata || fact.native.unused_scratch;
     const bool supported = fact.supported;
     const bool write = fact.site.phase == AccessKind::Write;
     const bool proved_store = fact.site.operand == 0 && !write && fact.store.proved();
@@ -747,6 +748,10 @@ class AccessAnalysis::Builder final : public IRVisitor {
     const auto tile = As<TileType>(operand.value->GetType());
     endpoint.memory_space = plan_.intervals[fact.interval].memory_space;
     std::optional<OperandFootprint> footprint;
+    if (record_access && fact.native.unused_scratch) {
+      const ReuseByteRows empty{};
+      footprint = OperandFootprint{{empty, empty, empty}, "proved_unused_row_scratch"};
+    }
     const bool needs_rows = fact.directional_dma && !fact.directional_bytes && !write;
     if (!metadata && !descriptor && (record_access || needs_rows)) {
       footprint = facts_.footprints_.DescribePhysicalFootprint(operand, endpoint, call, tile, pipe, fact);

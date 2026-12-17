@@ -56,6 +56,8 @@ struct ReadCompletion {
 };
 
 const char* DescribeStoreReload(const RecordedOperation& old, const RecordedOperation& next);
+bool LoadIndexRequiresResult(const AccessEndpoint& old, const AccessEndpoint& next,
+                             const AccessAnalysis& analysis);
 const char* DirectionalValueDependency(const AccessEndpoint& old, const AccessEndpoint& next,
                                        const AccessAnalysis& analysis, const CountedLoop* carried);
 const char* CoversCompletion(const DirectionalAccess& old, const DirectionalAccess& next,

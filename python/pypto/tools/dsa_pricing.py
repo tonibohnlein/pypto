@@ -35,7 +35,7 @@ Iteration = Literal["forward", "later_visit", "next_iteration"]
 # Bump the schema for changes to event keys or group encoding, and the
 # semantics version for changes to what an activation and its count mean.
 _EVENT_SCHEMA_VERSION = 1
-_ANALYSIS_SEMANTICS_VERSION = 11
+_ANALYSIS_SEMANTICS_VERSION = 13
 
 
 @dataclass(frozen=True)
@@ -129,7 +129,9 @@ def collect_pricing_events(
     Set `pairs` to an explicit subset of production edges or leave it unset to
     require coverage of every edge. Check the pair limit before gathering
     operand details, then explain all requested pairs in a single batch.
-    Demoted pipeline separations are priced separately during fallback.
+    Inferred MAT stream pairs have no activation counts. Exclude them via
+    `pairs` when pricing the witnessed subset. Demoted pipeline separations
+    are priced separately during fallback.
     """
     if type(pair_limit) is not int or pair_limit < 0:
         raise ValueError("pair_limit must be a nonnegative integer")
@@ -161,6 +163,16 @@ def collect_pricing_events(
     grouped: dict[EventKey, set[Window | None]] = defaultdict(set)
     ordered = sorted(requested)
     explanations = testing.explain_dsa_reuse_penalties_batch(function, ordered, program=program)
+    inferred = [
+        pair
+        for pair, explanation in zip(ordered, explanations, strict=True)
+        if explanation["edge_origin"] == "mat_stream_overlap"
+    ]
+    if inferred:
+        raise ValueError(
+            f"Inferred mat_stream_overlap pairs {inferred} have no execution events. "
+            "Pass pairs= with only witnessed interval pairs to price that subset."
+        )
     for (a, b), explanation in zip(ordered, explanations, strict=True):
         windows: set[Window | None] = set()
         for event in explanation["activations"]:

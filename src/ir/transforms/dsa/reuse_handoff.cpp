@@ -51,7 +51,8 @@ const char* HandoffBlocker(const AccessAnalysis& analysis, const AllocationFront
     if (!ControlPathsCompatible(terminal.branch_path, initial.branch_path, std::nullopt)) {
       return "mutually_exclusive";
     }
-    return retired_on_incoming_path(std::nullopt) ? "superseded_on_path" : nullptr;
+    if (retired_on_incoming_path(std::nullopt)) return "superseded_on_path";
+    return LoadIndexRequiresResult(terminal, initial, analysis) ? "load_index_requires_result" : nullptr;
   }
   // The reversed handoff can occur only at a loop backedge.
   if (terminal.global_order <= initial.global_order) return "not_a_backedge";
