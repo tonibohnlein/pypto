@@ -7,6 +7,8 @@ refer to that working tree. The [current pass documentation](en/dev/passes/21-fo
 describes the existing behavior. The revisions and experiments below are proposed.
 
 [First experiment results](#first-experiment-results-2026-12-17) cover the DeepSeek and GLM controls.
+[Follow-up experiments](#follow-up-experiments-2026-12-17) cover both split sizes,
+FIFO reuse and exceptional FP32 values.
 
 ## Decision
 
@@ -445,3 +447,124 @@ difference is the median of 32 second-minus-first differences from alternating
 bootstrap resamples stratified by launch order. Each seed used a separate
 job. The measurements do not establish variation across repeated runs of a
 single seed on every card.
+
+## Follow-up experiments, 2026-12-17
+
+The follow-up used 91 physical TaskQueue jobs on A5 cards 4 and 6. All
+binaries and inputs were prepared before scheduling. Profiling export and
+validation ran after device release. The 88 timed jobs used the same protocol
+as above. Three instrumented jobs were used only for correctness. The VPTO target
+attribute query fell back to configured defaults during projection builds.
+The compiler policy is unchanged. The one-way handoff and activation are
+benchmark edits to generated code.
+
+### E2. A single transfer can use a dedicated buffer
+
+The [expanded IR survey](assets/a5-fixpipe-quantization/single-transfer-survey.csv)
+covers all 81 BF16 folds. All 64 split occurrences come from one DeepSeek
+source site. Both peers have a single unconditional transfer with one release,
+depth one and no reverse transfer. Of these, 30 reserve 32 KiB per lane
+and 34 reserve 20 KiB. The other 17 folds have either depth two or reverse
+traffic. Counts describe captured functions. Only one representative of each
+split size was timed.
+
+R uses the same reserved address and capacity as D. Instead of constructing
+a ring, R writes both lanes into that dedicated storage, calls the existing
+producer `record` once for the split and has each consumer `wait` before
+reading. The buffer stays live through the helper until block exit. Neither
+side creates or consumes a return credit. Linked assembly confirms two
+converting writes, two readiness signals and the matching Vector waits.
+The change requires a proof that neither storage nor flags can be reused
+while a lane is still reading. Dropping just the producer waits on a live
+FIFO would leave unmatched notifications.
+
+The [40 projection trials](assets/a5-fixpipe-quantization/projection-handoff-a5.csv)
+cover seeds 8 and 9, full tiles and tails of 113 and 65 live rows. Every
+active FP8 byte and E8M0 scale byte matched the original 128-row Vector
+reference for the same seed. Inactive rows within the tile were zero.
+The 80-row tests also preserved all 405,504 guard bytes per arm after
+the tile. A, D and Q retain their definitions from the first experiments.
+
+| Tile rows | Per-lane reservation | R vs one-slot D, paired time saved | R vs original A, profiler latency saved | R faster than A by profiler |
+| ---: | ---: | ---: | ---: | ---: |
+| 128 | 32 KiB | 3.086–3.348 µs | −0.75 to 1.45% | 7/8 |
+| 80 | 20 KiB | 1.787–2.481 µs | −0.61 to 1.62% | 6/8 |
+
+R beat D in 256/256 paired event blocks. R and two-slot Q traded wins
+64/128 on the 128-row case. The evidence supports recovering the
+synchronization cost without increasing the caller's reservation.
+
+The smaller advantage over Vector depends on launch order. The AR and RA
+pairs swap which kernel is linked as Off. Each job alternates Off-first and
+On-first. The CSV records the median On-minus-Off event difference for
+each order. As a sensitivity check, `balanced_us` averages each two
+adjacent opposite-order differences and takes the median of those 16
+averages. After orienting both AR and RA as time saved by R, this gives
+0.255–0.392 µs at 128 rows and 0.118–0.238 µs at 80 rows. Unchanged
+AA and RR controls reached 0.077 µs in magnitude. This is an exploratory
+comparison. Some profiler runs regressed, and the device assignment also
+changed across jobs.
+
+**Recommendation.** Keep the existing cast eligibility rules. Evaluate
+a dedicated handoff only when the compiler proves one matched transfer,
+exclusive ownership until exit and no conflicting flags. Preserve the FIFO
+when reuse, control flow or another reader prevents that proof. Recheck
+the runtime wrapper before rollout, especially when it can reuse UB or
+flags across consecutive invocations.
+
+### E2. Repeated transfers still require FIFO synchronization
+
+The [24 reuse trials](assets/a5-fixpipe-quantization/split-reuse-a5.csv)
+ran the compiler's ordinary ring protocol on nine distinct 64 × 64 results
+per run, two input seeds, FP16 and BF16, and both split directions.
+All 884,736 output words per arm matched the independently rounded host
+reference exactly. These trials compare the Vector cast and the two-write
+fold. The single-use protocol was never applied to a repeated transfer.
+
+| Slots | Row split, latency saved | Column split, latency saved |
+| ---: | ---: | ---: |
+| 1 | −6.14 to −3.13% | 6.03 to 6.11% |
+| 2 | −3.70 to −3.25% | 6.07 to 6.38% |
+| 3 | −0.69 to −0.30% | 7.89 to 9.39% |
+
+Column splits won 384/384 event pairs. Row splits won 0/256 at depths one
+and two and 62/128 at depth three. These small tests on card 4 justify
+investigating the cost of each direction. They do not establish a tile
+size or split direction as a legality restriction.
+
+### E3. ReLU reproduced on two cards
+
+The [24 timing jobs](assets/a5-fixpipe-quantization/indexer-repeat-a5.csv)
+include 12 unchanged controls. The 12 comparisons matched all 110,592
+scores bitwise and also agreed with the independent reference. Seeds 8
+and 9 were repeated, with 10 and 11 added in the first round.
+The activation won 384/384 paired blocks compared with 193/384 for the
+unchanged control. Auto-assignment placed nine activation trials on card
+6 and three on card 4.
+
+| GLM indexer | Paired latency saved (µs) | Profiler latency saved |
+| --- | ---: | ---: |
+| 1 block | 0.245–0.260 | 0.46–0.48% |
+| 8 blocks | 0.206–0.272 | 0.23–0.29% |
+
+The [three correctness probes](assets/a5-fixpipe-quantization/indexer-edges-a5.csv)
+captured the unmodified dots and the activation before weighting and
+reduction. The two BF16 matrix products produced infinities and NaNs but
+no negative zeros or subnormals. For the third probe a zero INT8 product
+with INT32 bias placed 1,024 distinct words in the accumulator, repeated
+over 64 rows. The unrectified FP32 transfer reproduced every injected bit.
+This diagnostic isolates the transfer from matrix arithmetic.
+
+Across 196,608 activations, FIXPIPE, Vector scalar maximum and both operand
+orders of Vector tile maximum with positive zero agreed bitwise. Both
+paths mapped negative zero to positive zero, retained positive subnormals
+and produced `0x7fffffff` for all tested NaNs. The final 6,144 scores also
+matched. In the injected case 40,512 raw words differed from the activated
+result. A second reader of the original value must keep access to it.
+
+**Recommendation.** Prototype an opt-in rewrite for an exclusive FP32
+accumulator transfer followed by maximum with positive zero. Keep the order
+relative to scaling, casting, weighting and other uses. Prove that the
+selected transfer accepts this activation and that all readers can use the
+result. Otherwise preserve the original transfer. Repeat the GLM measurements
+on compiler output before enabling the rewrite.
