@@ -230,11 +230,11 @@ On the A2/A3 Tile path, DSA-RP can add one `accumulator_fix` preference from a t
 boxed FIX read to an independent MAD that first initializes the entire incoming Acc
 allocation. The preference uses the exact paired FIX and MAD byte windows. Existing
 whole-root preferences take precedence. The witness identifies the FIX input and MAD write
-in one visit of their shared sequential loop prefix. The shared body is conditional on
-entry. Any additional MAD loops must be
-proved to reach their first visit, with an executing first MAD that initializes the entire
-incoming allocation. A common induction value remains symbolic when evaluating the
-initializer.
+in one visit of their shared sequential loop prefix. Unguarded handoffs assume loop entry.
+For guarded dynamic loops, one input assignment must satisfy the loop bounds and all
+enclosing guards together. Extra MAD loops must reach their first visit and the first
+MAD must initialize the entire incoming allocation. Shared induction variables remain
+symbolic when evaluating the initializer.
 
 The planner checks for completion between the FIX read and the first MAD. Synchronization
 outside that interval is irrelevant to this check. An intervening fence or unmodeled
@@ -857,14 +857,14 @@ Pass AllocateMemoryAddr();
   in an intervening iteration also completes the transfer, even if
   neither endpoint runs in that iteration.
   The control index caches definite and possible execution masks per statement
-  for up to four Boolean parameters and eight loop visits. It summarizes
+  for up to four referenced Boolean parameters and eight visits. It summarizes
   intervals of at most 32 all-pipe fences. The index admits at most 65,536
   scenarios and 524,288 guard nodes per function. Supplemental guard
-  witnesses in this index use the remaining budget after frontier queries.
-  The partial MAT refill search has a separate bound of 262,144 units per
+  witnesses use the remaining budget after frontier queries, at most 32,768 units per
+  dynamic scope and 24 per expression. The MAT refill search allows 262,144 units per
   function and 32,768 per scope, with up to 4,096 per trial and 384 per
-  expression. An unproved visit or more than 32 read/write run pairs
-  prevents the refill penalty. A bounded
+  expression. Searches skip further tensor samples if no Boolean assignment reads
+  a tensor in the current trial. The run search skips transitions above 64 pairs. A bounded
   integer tensor read, integer parameter or block index can provide a positive example for
   a common guard, never a proof of exclusion or completion. On exhaustion
   the pass retains hard constraints and declines unproved opportunities.

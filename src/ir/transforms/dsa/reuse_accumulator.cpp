@@ -296,8 +296,8 @@ bool HasPipelineIssue(const AccumulatorAccess& access, const AccessAnalysis& ana
 }
 // The store dominates the MAD's enclosing reduction, so a store visit and
 // the first visit of every extra loop form one dynamic path. Keep common
-// induction variables symbolic: a dynamic common loop is conditional on
-// entry, but cannot turn an IV-dependent initializer into a constant.
+// induction variables symbolic. A sample witnessing the guarded store
+// and loop entry cannot turn an IV-dependent initializer into a constant.
 std::optional<AccumulatorMode> FirstHandoffMode(const AccessEndpoint& store, const AccumulatorAccess& mad,
                                                 const AccessAnalysis& analysis, ExecutionChoice& first,
                                                 std::vector<std::pair<const Var*, int64_t>>& indices) {

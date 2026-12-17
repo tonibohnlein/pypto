@@ -71,11 +71,19 @@ std::optional<uint64_t> GetTripCount(const ForStmtPtr& loop) {
 
 using TupleResultElements = std::unordered_map<const Var*, std::map<int, VarPtr>>;
 
-class TupleResultCollector : public IRVisitor {
+// Collect these references in one walk before indexing the access sites.
+class AccessInputCollector : public IRVisitor {
  public:
+  bool UsesBoolean(const Var* var) const { return boolean_uses_.count(var); }
   const TupleResultElements& Elements() const { return elements_; }
 
  protected:
+  void VisitExpr_(const VarPtr& op) override {
+    const auto type = As<ScalarType>(op->GetType());
+    if (type && type->dtype_ == DataType::BOOL) boolean_uses_.insert(op.get());
+    IRVisitor::VisitExpr_(op);
+  }
+
   void VisitStmt_(const AssignStmtPtr& op) override {
     if (const auto get_item = As<TupleGetItemExpr>(op->value_)) {
       if (const VarPtr tuple = AsVarLike(get_item->tuple_); tuple && get_item->index_ >= 0) {
@@ -87,6 +95,7 @@ class TupleResultCollector : public IRVisitor {
 
  private:
   TupleResultElements elements_;
+  std::unordered_set<const Var*> boolean_uses_;
 };
 
 bool UsesAccumulatorPolicy(const FunctionPtr& function, const AllocationPlan& plan,
@@ -121,12 +130,12 @@ bool UsesAccumulatorPolicy(const FunctionPtr& function, const AllocationPlan& pl
 
 class AccessAnalysis::Builder final : public IRVisitor {
  public:
-  Builder(AccessAnalysis& facts, const AllocationPlan& plan, const TupleResultElements& tuple_results,
+  Builder(AccessAnalysis& facts, const AllocationPlan& plan, const AccessInputCollector& inputs,
           AccessRecorder* recorder, bool buffer_ir_selected, bool blocked_nz,
           const std::vector<VarPtr>& params, ReuseRecognitionWork* work)
       : facts_(facts),
         plan_(plan),
-        tuple_results_(tuple_results),
+        tuple_results_(inputs.Elements()),
         recorder_(recorder),
         work_(work),
         track_issue_dependencies_(facts.use_accumulator_policy_),
@@ -136,7 +145,8 @@ class AccessAnalysis::Builder final : public IRVisitor {
     for (size_t i = 0; i < params.size(); ++i) {
       const auto& param = params[i];
       const auto scalar = As<ScalarType>(param->GetType());
-      if (scalar && scalar->dtype_ == DataType::BOOL) facts_.boolean_parameters_.push_back(param.get());
+      // Count only referenced Booleans against the assignment limit.
+      if (inputs.UsesBoolean(param.get())) facts_.boolean_parameters_.push_back(param.get());
       if (TracksAccessFacts()) {
         facts_.parameters_.insert(param.get());
         if (scalar) facts_.scalar_parameters_.insert(param.get());
@@ -1547,11 +1557,11 @@ AccessAnalysis::AccessAnalysis(const FunctionPtr& function, const AllocationPlan
   } else if (use_directional_policy_) {
     structural_block_count_ = backend_.GetCoreCount(CoreType::VECTOR);
   }
-  TupleResultCollector tuples;
-  tuples.VisitStmt(function->body_);
-  Builder builder(
-      *this, plan, tuples.Elements(), recorder, function->GetAttr<bool>(kAttrBufferIrSelected, false),
-      function->GetAttr<bool>(tensor_view_semantics::kNzBlockedAttr, false), function->params_, work);
+  AccessInputCollector inputs;
+  inputs.VisitStmt(function->body_);
+  Builder builder(*this, plan, inputs, recorder, function->GetAttr<bool>(kAttrBufferIrSelected, false),
+                  function->GetAttr<bool>(tensor_view_semantics::kNzBlockedAttr, false), function->params_,
+                  work);
   builder.Collect(function->body_);
   BuildExecutionMasks(work);
 }

@@ -74,6 +74,7 @@ struct StructuralGuardProbe {
   bool used_tensor_value = false;
   std::optional<int64_t> uniform_tensor_value = std::nullopt;
   std::set<int64_t>* divisors = nullptr;
+  size_t expression_limit = kGuardExpressionLimit;
 
   void RecordLiteral(int64_t value) {
     if (!candidates || candidates->size() >= kSampleLimit) return;
@@ -462,24 +463,12 @@ std::optional<int64_t> DistributedStop(const CountedLoop& loop, const AccessAnal
 // A branch is evaluated at its own enclosing loop depth, even when the
 // operation lives in a deeper reduction. Keep at most eight concrete visits
 // across the ancestors. A missing induction value leaves its uses unresolved.
-std::vector<GuardIndices> GuardVisits(const AccessEndpoint& access, const AccessAnalysis& analysis,
-                                      std::optional<BlockLaunch> launch) {
+std::vector<GuardIndices> GuardVisits(const AccessEndpoint& access, const AccessAnalysis& analysis) {
   std::vector<GuardIndices> visits(1);
   const auto depth = access.branch_path.back().loop_depth;
   for (size_t i = 0; i < depth; ++i) {
     const auto& loop = analysis.Loops().at(access.loop_stack[i]);
     auto iterations = EnumerateIterations(&loop, false);
-    if (const auto stop = DistributedStop(loop, analysis)) {
-      if (*stop <= 0) return {};
-      if (launch) {
-        iterations.clear();
-        for (auto index = launch->index; index < *stop && iterations.size() < kLoopIterationLimit;) {
-          iterations.emplace_back(index, index);
-          if (*stop - index <= launch->count) break;
-          index += launch->count;
-        }
-      }
-    }
     std::vector<GuardIndices> next;
     for (const auto& visit : visits) {
       for (const auto& iteration : iterations) {
@@ -529,53 +518,51 @@ bool ProbeGuard(const AccessEndpoint& operation, const AccessAnalysis& analysis,
   return false;
 }
 
-struct GuardQualification {
-  bool reachable = false;
-  bool sampled = false;
-};
+bool HasSampledForwardVisit(const AccessEndpoint& access, const AccessAnalysis& analysis, size_t& budget,
+                            const AccessEndpoint* successor = nullptr, size_t expression_limit = 384);
 
-GuardQualification QualifyStructuralGuard(const AccessEndpoint& operation, const AccessAnalysis& analysis,
-                                          int64_t block_count, std::vector<ExecutionChoice>& choices,
-                                          ExecutionBudget& budget) {
+bool HasDynamicLoop(const AccessEndpoint& access, const AccessAnalysis& analysis) {
+  return std::any_of(access.loop_stack.begin(), access.loop_stack.end(),
+                     [&](size_t id) { return !analysis.Loops().at(id).trip_count; });
+}
+
+bool QualifyStructuralGuard(const AccessEndpoint& operation, const AccessAnalysis& analysis,
+                            std::vector<ExecutionChoice>& choices, ExecutionBudget& budget) {
+  // A branch can be satisfiable only when an enclosing loop is empty.
+  // Use one assignment for the complete visit, including loops inside the
+  // arm. A positive sample never populates the exclusion or fence masks.
+  if (HasDynamicLoop(operation, analysis)) {
+    const auto allowance = std::min<size_t>(32'768, ExecutionBudget::kGuardNodeLimit - budget.nodes);
+    size_t remaining = allowance;
+    // Keep the control index's per-expression bound. Dedicated transfer
+    // queries have a separate budget for deeper address expressions.
+    const bool witnessed =
+        HasSampledForwardVisit(operation, analysis, remaining, nullptr, kGuardExpressionLimit);
+    budget.nodes += allowance - remaining;
+    budget.exhausted |= budget.nodes == ExecutionBudget::kGuardNodeLimit;
+    return witnessed;
+  }
+
   bool queries_launch = false;
-  const auto try_launch = [&](std::optional<BlockLaunch> launch) -> GuardQualification {
-    const auto visits = GuardVisits(operation, analysis, launch);
+  const auto visits = GuardVisits(operation, analysis);
+  const auto try_launch = [&](std::optional<BlockLaunch> launch) {
     std::set<int64_t> samples;
     StructuralGuardProbe discovery{std::nullopt, &samples, launch};
-    if (ProbeGuard(operation, analysis, visits, choices, discovery, budget))
-      return {true, launch.has_value()};
+    if (ProbeGuard(operation, analysis, visits, choices, discovery, budget)) return true;
     queries_launch |= discovery.queries_launch;
     if (discovery.needs_sample) {
       for (const auto sample : samples) {
         if (budget.exhausted) break;
         StructuralGuardProbe probe{sample, nullptr, launch};
-        if (ProbeGuard(operation, analysis, visits, choices, probe, budget)) return {true, true};
+        if (ProbeGuard(operation, analysis, visits, choices, probe, budget)) return true;
       }
     }
-    return {};
+    return false;
   };
-
-  const auto ordinary = try_launch(std::nullopt);
-  if (ordinary.reachable || budget.exhausted || block_count <= 0) return ordinary;
-  // One possible full-width launch pairs every candidate block index
-  // with its actual launch count. A distributed loop may stop earlier
-  // than that launch, so also try its last active starting block.
-  std::set<int64_t> indices{0, block_count - 1};
-  const auto depth = operation.branch_path.back().loop_depth;
-  for (size_t i = 0; i < depth; ++i) {
-    const auto stop = DistributedStop(analysis.Loops().at(operation.loop_stack[i]), analysis);
-    if (!stop || *stop <= 0) continue;
-    queries_launch = true;
-    indices.insert(std::min(*stop, block_count) - 1);
-  }
-  if (queries_launch) {
-    for (const auto index : indices) {
-      if (budget.exhausted) break;
-      const auto result = try_launch(BlockLaunch{index, block_count});
-      if (result.reachable) return result;
-    }
-  }
-  return {};
+  if (try_launch(std::nullopt)) return true;
+  const auto blocks = analysis.StructuralBlockCount();
+  return queries_launch && blocks > 0 && !budget.exhausted &&
+         (try_launch(BlockLaunch{0, blocks}) || try_launch(BlockLaunch{blocks - 1, blocks}));
 }
 
 std::vector<ExecutionChoice> BooleanChoices(const std::vector<const Var*>& parameters) {
@@ -689,18 +676,19 @@ void AccessAnalysis::BuildExecutionMasks(ReuseRecognitionWork* work) {
     if (!complete) break;
     complete = add(operation);
   }
-  // Share one positive witness per lexical arm. The must/may masks and
+  // Share one positive witness per arm and loop scope. The masks and
   // fence ranges above never receive concrete tensor data or launch choices.
   for (auto& choice : choices) choice.induction = nullptr;
   for (const auto& [node, operation] : operations_) {
     if (!complete || (!track_matrix_operands_ && !(use_directional_policy_ && HasRepeatingLoop()))) break;
     if (operation.branch_path.empty()) continue;
     const auto* masks = ExecutionAt(node);
-    if (!masks || HasVisit(masks->must) || !HasVisit(masks->may)) continue;
-    auto [entry, inserted] = structural_guards_.try_emplace(operation.branch_path.back(), GuardWitness::None);
+    if (!masks || !HasVisit(masks->may) || (HasVisit(masks->must) && !HasDynamicLoop(operation, *this)))
+      continue;
+    auto [entry, inserted] = structural_guards_.try_emplace(
+        std::make_pair(operation.branch_path.back(), operation.loop_stack), false);
     if (!inserted) continue;
-    const auto witness = QualifyStructuralGuard(operation, *this, structural_block_count_, choices, budget);
-    if (witness.reachable) entry->second = witness.sampled ? GuardWitness::Sampled : GuardWitness::Proven;
+    entry->second = QualifyStructuralGuard(operation, *this, choices, budget);
     complete = !budget.exhausted;
   }
   if (work) {
@@ -721,10 +709,9 @@ bool AccessAnalysis::HasStructuralExecution(const AccessEndpoint& access) const 
   if (access.branch_path.empty()) return true;
   const auto* masks = ExecutionAt(access.node);
   if (!masks || !HasVisit(masks->may)) return false;
-  if (HasVisit(masks->must)) return true;
-  const auto witness = structural_guards_.find(access.branch_path.back());
-  if (witness == structural_guards_.end()) return false;
-  return witness->second == GuardWitness::Proven || (witness->second == GuardWitness::Sampled);
+  if (HasVisit(masks->must) && !HasDynamicLoop(access, *this)) return true;
+  const auto witness = structural_guards_.find({access.branch_path.back(), access.loop_stack});
+  return witness != structural_guards_.end() && witness->second;
 }
 
 // A store window and its guard must hold for the same worker, scalar
@@ -884,7 +871,7 @@ std::optional<int64_t> EvaluateSample(const ExprPtr& value, const ExecutionChoic
                                       const AccessAnalysis& analysis, StructuralGuardProbe& probe,
                                       size_t& budget) {
   // An expression gets a fixed bound as well as sharing the function budget.
-  const size_t allowance = std::min<size_t>(budget, 384);
+  const size_t allowance = std::min(budget, probe.expression_limit);
   size_t remaining = allowance;
   const auto evaluated = EvaluateGuardImpl(value, choice, analysis, remaining, &probe);
   budget -= allowance - remaining;
@@ -986,12 +973,13 @@ std::vector<int64_t> SampleTensorValues(const std::vector<int64_t>& nearby,
 }
 
 bool HasSampledForwardVisit(const AccessEndpoint& access, const AccessAnalysis& analysis, size_t& budget,
-                            const AccessEndpoint* successor = nullptr) {
+                            const AccessEndpoint* successor, size_t expression_limit) {
   if (analysis.BooleanParameters().size() > kBooleanParameterLimit) return false;
   const int64_t blocks = analysis.StructuralBlockCount();
   std::set<int64_t> constants{0, 1};
   std::set<int64_t> divisors;
   StructuralGuardProbe discovery{std::nullopt, &constants, std::nullopt};
+  discovery.expression_limit = expression_limit;
   discovery.sample_dynamic_loops = true;
   discovery.divisors = &divisors;
   const auto discover = [&](const AccessEndpoint& endpoint, size_t first_loop) {
@@ -1015,7 +1003,12 @@ bool HasSampledForwardVisit(const AccessEndpoint& access, const AccessAnalysis& 
   }
   const auto tensor_samples = SampleTensorValues(samples, divisors);
   const auto candidates = BooleanChoices(analysis.BooleanParameters());
-  const std::set<int64_t> workers{0, std::max<int64_t>(0, blocks - 1)};
+  std::set<int64_t> workers{0, std::max<int64_t>(0, blocks - 1)};
+  // A distributed loop may stop before the last worker of a full launch.
+  for (const auto id : access.loop_stack) {
+    const auto stop = DistributedStop(analysis.Loops().at(id), analysis);
+    if (blocks > 0 && stop && *stop > 0) workers.insert(std::min(blocks, *stop) - 1);
+  }
   if (blocks > 1) {
     samples.erase(std::remove(samples.begin(), samples.end(), blocks), samples.end());
     samples.insert(samples.begin(), blocks);
@@ -1035,6 +1028,7 @@ bool HasSampledForwardVisit(const AccessEndpoint& access, const AccessAnalysis& 
             GuardIndices indices;
             choice.enclosing_indices = &indices;
             StructuralGuardProbe probe{scalar, nullptr, launch};
+            probe.expression_limit = expression_limit;
             probe.sample_dynamic_loops = true;
             probe.uniform_tensor_value = tensor_value;
             const size_t allowance = std::min<size_t>(budget, 4096);
@@ -1047,7 +1041,7 @@ bool HasSampledForwardVisit(const AccessEndpoint& access, const AccessAnalysis& 
           }
           // If no Boolean choice consulted a tensor, varying the tensor
           // sample only repeats this trial and can starve later scalars.
-          if (successor && !used_tensor_value) break;
+          if (!used_tensor_value) break;
         }
       }
     }

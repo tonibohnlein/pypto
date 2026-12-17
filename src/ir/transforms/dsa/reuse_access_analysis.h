@@ -345,9 +345,9 @@ class AccessAnalysis {
   void BuildExecutionMasks(ReuseRecognitionWork* work);
   bool execution_budget_exhausted_ = false;
   std::unordered_map<size_t, ExecutionMasks> executions_;
-  // The deepest lexical branch arm identifies its entire guard path.
-  enum class GuardWitness { None, Proven, Sampled };
-  std::map<BranchChoice, GuardWitness> structural_guards_;
+  // The deepest lexical arm identifies the guard, but different loops
+  // inside it may require incompatible inputs to enter.
+  std::map<std::pair<BranchChoice, std::vector<size_t>>, bool> structural_guards_;
   int64_t structural_block_count_ = 0;
   std::map<std::vector<size_t>, FenceIntervals> fence_intervals_;
   std::vector<AccessEndpoint> all_pipe_fences_;

@@ -96,6 +96,14 @@ return pl.store(z,[0,0],out)""",
     [
         ("", "", "", "k == 3", True),
         ("for item in pl.range(limit):", "", "", "k == 3", True),
+        ("for item in pl.range(limit):\n    if limit > 0:", "", "", "k == 3", True),
+        ("for item in pl.range(limit):\n    if limit == 0:", "", "", "k == 3", False),
+        ("for item in pl.range(limit):\n    if limit < 0:", "", "", "k == 3", False),
+        ("for item in pl.range(limit):\n    if item < limit:", "", "", "k == 3", True),
+        ("for item in pl.range(limit):\n    if item >= limit:", "", "", "k == 3", False),
+        # A simple equality outside the loop folds away before allocation.
+        ("if (limit == 0) or (limit == -1):\n    for item in pl.range(limit):", "", "", "k == 3", False),
+        ("if limit == 32:\n    for item in pl.range(limit):", "", "", "k == 3", True),
         ("for item in pl.range(limit):\n    for pair in pl.range(3):", "", "", "k == 3", True),
         ("for item in pl.range(limit):", "pl.system.syncall()", "", "k == 3", False),
         ("for item in pl.range(limit):", "pl.system.barrier(pipe=pl.PipeType.ALL)", "", "k == 3", False),
@@ -147,6 +155,24 @@ result = pl.store(updated, [16, 0], drained)
         assert event["window"] == (0, 1024, 0, 1024)
         witness = proof["accumulator_handoffs"][0]
         assert (event["old_access"], event["new_access"]) == (witness["old_access"], witness["new_access"])
+
+
+@pytest.mark.parametrize("unused", [0, 1, 2, 4, 8])
+@pytest.mark.parametrize("predicate", ["", " and p and q"])
+def test_forward_mat_visit_ignores_unused_booleans(unused: int, predicate: str):
+    args = "x: pl.Tensor[[64,16],pl.FP16], limit: pl.Scalar[pl.INDEX]"
+    if predicate:
+        args += ", p: pl.Scalar[pl.BOOL], q: pl.Scalar[pl.BOOL]"
+    args += "".join(f", extra{i}: pl.Scalar[pl.BOOL]" for i in range(unused))
+    body = f"""for i in pl.range(limit):
+    if (limit == 32) and (i == 3){predicate}:
+        a = pl.load(x, [0,0], [32,16], target_memory=pl.Mem.Mat)
+        am = pl.tile.move(a, target_memory=pl.Mem.Right)
+        b = pl.load(x, [32,0], [16,16], [7,16], target_memory=pl.Mem.Mat)
+        bm = pl.tile.move(b, target_memory=pl.Mem.Left)"""
+    proof, offsets, _ = _analyze(args, body, ("a", "b"), "AIC")
+    assert proof["edge_origin"] == "mat_transfer_refill"
+    assert offsets[0] + 1024 <= offsets[1] or offsets[1] + 224 <= offsets[0]
 
 
 @pytest.mark.parametrize("reference", [False, True])
@@ -1017,7 +1043,10 @@ def _partial_store_work(n: int, guarded: bool, stores: int = 1):
     body = []
     for i in range(n):
         if i % (n // 16) == 0:
-            body.extend(["        if b and c and d:", "            pl.system.barrier(pipe=pl.PipeType.ALL)"])
+            # Keep all four parameters active even without per-root guards.
+            body.extend(
+                ["        if p and b and c and d:", "            pl.system.barrier(pipe=pl.PipeType.ALL)"]
+            )
         pad = "        "
         if guarded:
             guard = "p" if i % 2 == 0 else "not p"
@@ -1114,7 +1143,9 @@ def test_execution_budget_does_not_prove_missing_visits_impossible():
         body.append(f"        v{root} = pl.tile.full([1,8],dtype=pl.FP32,value=1.0)")
         for i in range(90):
             row = root * 90 + i
-            body.append(f"        if p:\n            s{row} = pl.store(v{root},[{row},0],out)")
+            body.append(
+                f"        if p and b and c and d:\n            s{row} = pl.store(v{root},[{row},0],out)"
+            )
     fn = pl.parse(
         """@pl.function(type=pl.FunctionType.AIV)
 def main(out: pl.Out[pl.Tensor[[630,8],pl.FP32]], p: pl.Scalar[pl.BOOL],
@@ -1146,7 +1177,7 @@ def test_supplemental_execution_budget_preserves_directional_windows(stores: int
     for root in range(3):
         body.extend(
             [
-                "        if p:",
+                "        if p:" if root < 2 else "        if b and c and d:",
                 f"            v{root} = pl.tile.full([2,8],dtype=pl.FP32,value=0.0)",
                 f"            r{root} = pl.tile.slice(v{root},[1,8],[0,0])",
             ]
@@ -1190,7 +1221,9 @@ def main(out: pl.Out[pl.Tensor[[640,8],pl.FP32]], p: pl.Scalar[pl.BOOL],
     # also a possible first writer, so it and its stores use one each.
     # Each mask has 8 visits times 16 assignments.
     masks = 4 + 1 + stores
-    assert work["execution_scenarios"] == work["guard_nodes"] == min(masks * 128, 65_536)
+    assert work["execution_scenarios"] == min(masks * 128, 65_536)
+    # The first four masks read p. The last root's guard uses five nodes.
+    assert work["guard_nodes"] == 4 * 128 + 5 * (work["execution_scenarios"] - 4 * 128)
     assert work["directional_terminal_states"] == 128
     # Root 2 always exceeds the directional access limit. The supplemental
     # index reports one more fallback only after the remaining budget is full.
