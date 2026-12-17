@@ -69,6 +69,60 @@ def test_prepared_nz_uses_artifact_block_width(dtype, torch_dtype):
     assert isinstance(rebound[0], torch.Tensor) and torch.equal(rebound[0], logical)
 
 
+@pytest.mark.parametrize("c0", [None, 8, 16])
+def test_input_layouts_describe_immutable_entry_slots(tmp_path, c0):
+    # Keep the original slot even when an earlier parameter is scalar.
+    scalar = _ParamInfo("n", ir.ParamDirection.In, None, DataType.INT32)
+    weight = _ParamInfo("w", ir.ParamDirection.In, (32, 64), DataType.FP32, "ND")
+    state = _ParamInfo("state", ir.ParamDirection.InOut, (32, 64), DataType.FP32, "ND")
+    width = c0 or 8
+    shape = (1, 64 // width, 2, 16, width)
+    blocked = _ParamInfo("w", ir.ParamDirection.In, shape, DataType.FP32, "NZ", c0=c0)
+    metadata = ArtifactMetadata(
+        (scalar, weight, state), (scalar, blocked, state), 0, "a2a3sim", BackendType.Ascend910
+    )
+    metadata.write(tmp_path)
+    layouts = CompiledProgram.from_dir(tmp_path).input_layouts
+    assert layouts == {1: ir.InputLayout(1, "w", DataType.FP32, (32, 64), shape, "NZ")}
+    assert layouts[1].c0 == width
+    assert isinstance(layouts, types.MappingProxyType)
+    with pytest.raises(FrozenInstanceError):
+        setattr(layouts[1], "layout", "ND")
+
+
+def test_input_layouts_exclude_compiler_context_suffix(tmp_path):
+    # PROGRAM artifacts can gain communication contexts after the caller slots.
+    weight = _ParamInfo("w", ir.ParamDirection.In, (32, 64), DataType.FP32, "ND")
+    ctx = _ParamInfo("window_ctx", ir.ParamDirection.In, None, DataType.UINT64)
+    metadata = ArtifactMetadata((weight,), (weight, ctx), 0, "a2a3sim", BackendType.Ascend910)
+    metadata.write(tmp_path)
+    program = CompiledProgram.from_dir(tmp_path)
+    assert list(program.input_layouts) == [0]
+    tensor = torch.ones(32, 64)
+    assert program.prepare_inputs({"w": tensor})["w"] is tensor
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_input_layouts_reject_mismatched_tensor_slots(tmp_path, missing):
+    weight = _ParamInfo("w", ir.ParamDirection.In, (32, 64), DataType.FP32, "ND")
+    extra = _ParamInfo("extra", ir.ParamDirection.In, (32, 64), DataType.FP32, "ND")
+    lowered = () if missing else (weight, extra)
+    metadata = ArtifactMetadata((weight,), lowered, 0, "a2a3sim", BackendType.Ascend910)
+    metadata.write(tmp_path)
+    program = CompiledProgram.from_dir(tmp_path)
+    with pytest.raises(ValueError, match="Incompatible lowered parameter count"):
+        _ = program.input_layouts
+
+
+def test_input_layouts_reject_inconsistent_blocked_c0(tmp_path):
+    # A legacy blocked signature must agree with the loader about the panel width.
+    weight = _ParamInfo("w", ir.ParamDirection.In, (1, 8, 2, 16, 8), DataType.FP32, "NZ", c0=16)
+    metadata = ArtifactMetadata((weight,), (weight,), 0, "a2a3sim", BackendType.Ascend910)
+    metadata.write(tmp_path)
+    with pytest.raises(ValueError, match="Incompatible lowered shape for 'w'"):
+        _ = CompiledProgram.from_dir(tmp_path).input_layouts
+
+
 @pytest.mark.parametrize("reload", [False, True])
 def test_changed_weight_requires_valid_physical_metadata(tmp_path, reload):
     entry = _ParamInfo("w", ir.ParamDirection.In, (32, 32), DataType.FP16, "ND")
@@ -78,6 +132,10 @@ def test_changed_weight_requires_valid_physical_metadata(tmp_path, reload):
     if reload:
         metadata.write(tmp_path)
         cp = CompiledProgram.from_dir(tmp_path)
+    with pytest.raises(ValueError, match="Incompatible lowered shape"):
+        _ = cp.input_layouts
+    with pytest.raises(ValueError, match="Incompatible lowered shape"):
+        cp.prepare_inputs({"w": torch.zeros(32, 32, dtype=torch.float16)})
     with pytest.raises(ValueError, match="Incompatible lowered shape"):
         cp(torch.zeros(32, 32, dtype=torch.float16))
     with pytest.raises(ValueError, match="Raw CHIP export cannot bind relaid-out inputs"):
@@ -1792,6 +1850,8 @@ def test_nz_param_layout_is_extracted_from_compiled_ir(tmp_path):
     for cp in (live, restored):
         infos, _, _ = cp._get_metadata()
         assert infos[0].layout == "NZ"
+        assert cp.input_layouts[0].c0 == 32
+        assert cp.input_layouts[0].physical_shape == (8, 16, 16, 16, 32)
         assert _validate_device_tensor(DeviceTensor(0x1000, (2, 4, 256, 512), torch.int8), infos[0]) is None
 
 

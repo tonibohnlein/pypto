@@ -870,6 +870,7 @@ def test_prepare_weight_with_inferred_output(tmp_path, ascend_backend):
     (tmp_path / "compiled_meta.json").write_text(json.dumps(meta))
     weight = torch.arange(4096, dtype=torch.float32).reshape(64, 64)
     for compiled in (artifact, ir.CompiledProgram.from_dir(tmp_path)):
+        assert set(compiled.input_layouts) == {0, 1}
         packed = compiled.prepare_inputs({"w": weight})["w"]
         unpacked = packed.reshape(8, 4, 16, 8).permute(1, 2, 0, 3).reshape(64, 64)
         assert torch.equal(unpacked, weight)
@@ -899,6 +900,17 @@ def test_program_dispatch_packs_selected_weight(tmp_path, ascend_backend, monkey
     assert [p["layout"] for p in meta["lowered_params"]] == ["ND", "NZ", "ND"]
     if reload:
         compiled = ir.CompiledProgram.from_dir(tmp_path)
+
+    layouts = compiled.input_layouts
+    assert set(layouts) == {0, 1}
+    assert layouts[0].layout == "ND" and layouts[0].c0 is None
+    weight_layout = layouts[1]
+    assert (weight_layout.name, weight_layout.logical_shape) == ("w", (64, 64))
+    assert (weight_layout.layout, weight_layout.physical_shape, weight_layout.c0) == (
+        "NZ",
+        (1, 8, 4, 16, 8),
+        8,
+    )
 
     identity = torch.eye(64)
     logical = torch.arange(4096, dtype=torch.float32).reshape(64, 64)

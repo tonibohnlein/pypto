@@ -9,8 +9,6 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
-#include "pypto/ir/transforms/auto_layout/extractor.h"
-
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -73,6 +71,7 @@
 #include "pypto/ir/transforms/utils/vf_helpers.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
+#include "src/ir/transforms/auto_layout/extraction_internal.h"
 #include "src/ir/transforms/auto_layout/input_use.h"
 #include "src/ir/transforms/auto_layout/nz_register_producer.h"
 #include "src/ir/transforms/auto_layout/vec_pipe_storage.h"
@@ -830,6 +829,41 @@ bool NzStoreWindowFits(const MakeTuplePtr& offsets, const TensorTypePtr& tensor,
   return !tensor_view_semantics::FirstUnprovenNzStoreAxis(physical, sizes, parent, facts, span);
 }
 
+// Both store engines must write one full tile per window, with unit
+// leading extents. The callers prove engine-specific alignment before
+// checking physical bounds with NzStoreWindowFits.
+MakeTuplePtr NzStoreOffsets(const CallPtr& call, size_t rank, const std::vector<int64_t>& tile_shape,
+                            const tensor_view_semantics::NzOffsetFacts& facts) {
+  if (GetIntKwarg(call->kwargs_, "atomic", 0) != 0 || call->HasKwarg("pre_quant") ||
+      call->GetKwarg<bool>("pre_relu", false)) {
+    return nullptr;
+  }
+  auto offsets_arg = As<MakeTuple>(call->args_[1]);
+  if (!offsets_arg || offsets_arg->elements_.size() != rank) {
+    return nullptr;
+  }
+  if (call->args_.size() == 4) {
+    auto win_arg = As<MakeTuple>(call->args_[3]);
+    if (!win_arg) {
+      return nullptr;
+    }
+    auto win_shape = StaticShape(win_arg->elements_);
+    std::vector<int64_t> expected_win(rank - 2, 1);
+    expected_win.push_back(tile_shape[0]);
+    expected_win.push_back(tile_shape[1]);
+    if (!win_shape.has_value() || *win_shape != expected_win) {
+      return nullptr;
+    }
+  }
+  for (size_t i = 0; i + 2 < rank; ++i) {
+    int budget = tensor_view_semantics::kNzDivideStepBudget;
+    if (!tensor_view_semantics::IsProvableNonNegative(offsets_arg->elements_[i], facts, &budget)) {
+      return nullptr;
+    }
+  }
+  return offsets_arg;
+}
+
 bool IsNzCompatibleVecTileStoreCall(const CallPtr& call, const TypePtr& tensor_type,
                                     const tensor_view_semantics::NzOffsetFacts& facts) {
   auto shape = IsNzCompatibleTensorType(tensor_type);
@@ -858,34 +892,9 @@ bool IsNzCompatibleVecTileStoreCall(const CallPtr& call, const TypePtr& tensor_t
       ((*tile_shape)[1] % c0) != 0) {
     return false;
   }
-  if (GetIntKwarg(call->kwargs_, "atomic", 0) != 0 || call->HasKwarg("pre_quant") ||
-      call->GetKwarg<bool>("pre_relu", false)) {
-    return false;
-  }
   const size_t rank = shape->size();
-  auto offsets_arg = As<MakeTuple>(call->args_[1]);
-  if (!offsets_arg || offsets_arg->elements_.size() != rank) {
-    return false;
-  }
-  if (call->args_.size() == 4) {
-    auto win_arg = As<MakeTuple>(call->args_[3]);
-    if (!win_arg) {
-      return false;
-    }
-    auto win_shape = StaticShape(win_arg->elements_);
-    std::vector<int64_t> expected_win(rank - 2, 1);
-    expected_win.push_back((*tile_shape)[0]);
-    expected_win.push_back((*tile_shape)[1]);
-    if (!win_shape.has_value() || *win_shape != expected_win) {
-      return false;
-    }
-  }
-  for (size_t i = 0; i + 2 < rank; ++i) {
-    int budget = tensor_view_semantics::kNzDivideStepBudget;
-    if (!tensor_view_semantics::IsProvableNonNegative(offsets_arg->elements_[i], facts, &budget)) {
-      return false;
-    }
-  }
+  const auto offsets_arg = NzStoreOffsets(call, rank, *tile_shape, facts);
+  if (!offsets_arg) return false;
   return CheckNzDivisibleAndNonNeg(offsets_arg->elements_[rank - 2], 16, facts) &&
          CheckNzDivisibleAndNonNeg(offsets_arg->elements_[rank - 1], c0, facts) &&
          NzStoreWindowFits(offsets_arg, tt, tile_type, facts);
@@ -924,33 +933,8 @@ bool IsNzCompatibleTileStoreCall(const CallPtr& call, const TypePtr& tensor_type
       (*tile_shape)[0] != (*shape)[rank - 2]) {
     return false;
   }
-  if (GetIntKwarg(call->kwargs_, "atomic", 0) != 0 || call->HasKwarg("pre_quant") ||
-      call->GetKwarg<bool>("pre_relu", false)) {
-    return false;
-  }
-  auto offsets_arg = As<MakeTuple>(call->args_[1]);
-  if (!offsets_arg || offsets_arg->elements_.size() != rank) {
-    return false;
-  }
-  if (call->args_.size() == 4) {
-    auto win_arg = As<MakeTuple>(call->args_[3]);
-    if (!win_arg) {
-      return false;
-    }
-    auto win_shape = StaticShape(win_arg->elements_);
-    std::vector<int64_t> expected_win(rank - 2, 1);
-    expected_win.push_back((*tile_shape)[0]);
-    expected_win.push_back((*tile_shape)[1]);
-    if (!win_shape.has_value() || *win_shape != expected_win) {
-      return false;
-    }
-  }
-  for (size_t i = 0; i + 2 < rank; ++i) {
-    int budget = tensor_view_semantics::kNzDivideStepBudget;
-    if (!tensor_view_semantics::IsProvableNonNegative(offsets_arg->elements_[i], facts, &budget)) {
-      return false;
-    }
-  }
+  const auto offsets_arg = NzStoreOffsets(call, rank, *tile_shape, facts);
+  if (!offsets_arg) return false;
   if (!IsConstValue(offsets_arg->elements_[rank - 2], 0)) {
     return false;
   }
@@ -6109,6 +6093,12 @@ bool detail::IsDenseSingletonMatrixView(const CallPtr& call) {
 
 OrchCallAnalysis AnalyzeOrchestration(const ProgramPtr& program) {
   return AnalyzeOrchestration(program, false, std::nullopt);
+}
+
+LayoutProblemInstance ExtractLayoutInstance(const ProgramPtr& program, const LayoutCostModel& cost_model,
+                                            const std::unordered_set<std::string>& reusable_tensors,
+                                            const std::unordered_set<std::string>& nz_inputs) {
+  return ExtractLayoutInstance(program, cost_model, reusable_tensors, nz_inputs, nullptr);
 }
 
 LayoutProblemInstance ExtractLayoutInstance(const ProgramPtr& program, const LayoutCostModel& cost_model,

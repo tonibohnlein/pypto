@@ -35,9 +35,10 @@ writer reads back — that cycle is gone: it lives in the ``param_info`` leaf no
 
 import ctypes
 import os
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, TypeAlias, cast
 
 import torch
@@ -80,6 +81,7 @@ from ._artifact_metadata import (  # noqa: F401 -- compatibility re-exports for 
 from .compiled_artifact import CompiledArtifact
 from .param_info import (  # noqa: F401  -- re-export
     _DATATYPE_TO_CTYPE,
+    InputLayout,
     _extract_func_param_infos,
     _extract_param_infos,
     _matches_torch_dtype,
@@ -90,6 +92,7 @@ from .param_info import (  # noqa: F401  -- re-export
     _to_torch_dtype,
     bind_complete_args,
     collect_output_values,
+    validate_entry_parameter,
 )
 from .param_info import (
     _DATATYPE_TO_TORCH as _DATATYPE_TO_TORCH,  # noqa: PLC0414
@@ -637,6 +640,43 @@ class _RuntimeFacade:
         assert self._artifact.metadata is not None
         return self._artifact.metadata.lowered_parameters
 
+    def _entry_parameters(self) -> Iterator[tuple[_ParamInfo, _ParamInfo]]:
+        """Pair public slots with their lowered storage for input inspection and packing."""
+        params, _, _ = self._get_metadata()
+        lowered = self._lowered_param_infos
+        # MaterializeDistTensorCtx can append scalar contexts to PROGRAM
+        # signatures. They have no caller slot. Never drop a tensor or match
+        # a missing public argument to a different position.
+        if len(lowered) < len(params) or any(p.shape is not None for p in lowered[len(params) :]):
+            raise ValueError("Incompatible lowered parameter count for entry inputs")
+        for param, physical in zip(params, lowered[: len(params)], strict=True):
+            validate_entry_parameter(param, physical)
+            yield param, physical
+
+    @property
+    def input_layouts(self) -> Mapping[int, InputLayout]:
+        """Read-only tensor layouts keyed by the original entry parameter index.
+
+        Includes unchanged inputs. Scalars and tensors writable in either
+        signature are excluded. A resident DeviceTensor must already contain
+        bytes in the reported order. Use prepare_inputs for logical weights.
+        """
+        layouts = {
+            index: InputLayout(
+                index,
+                param.name,
+                param.dtype,
+                tuple(param.shape),
+                tuple(lowered.shape),
+                lowered.layout or "ND",
+            )
+            for index, (param, lowered) in enumerate(self._entry_parameters())
+            if param.shape is not None
+            and lowered.shape is not None
+            and param.direction == lowered.direction == ParamDirection.In
+        }
+        return MappingProxyType(layouts)
+
     def _prepare_benchmark_args(self, args: Sequence[CallArg]) -> Sequence[CallArg]:
         """Prepare immutable weights ahead of the benchmark dispatch loop."""
         params, outputs, returns = self._get_metadata()
@@ -664,15 +704,12 @@ class _RuntimeFacade:
         specify its physical layout when preparing it again.
         Every slot relaid out by the compiler must appear in weights.
         """
-        params, _, _ = self._get_metadata()
         source_layouts = source_layouts or {}
         if source_layouts.keys() - weights.keys():
             raise ValueError("Source layouts must name supplied weights")
         prepared: dict[str, torch.Tensor] = {}
-        for param, lowered in zip(params, self._lowered_param_infos, strict=True):
+        for param, lowered in self._entry_parameters():
             name = param.name
-            if name != lowered.name or lowered.dtype != param.dtype:
-                raise ValueError(f"Incompatible lowered metadata for {name!r}")
             if name not in weights:
                 # Lowering can discover writes to a tensor or reads of an
                 # authored output. It must preserve existing write access.

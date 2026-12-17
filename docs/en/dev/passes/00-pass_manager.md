@@ -522,6 +522,34 @@ model to charge eligible packing once over `expected_uses` invocations. To score
 one invocation after reusable weights have been packed, set `steady_state=True`
 and leave `expected_uses=1`.
 
+A single-chip loader can inspect the selected storage before allocating device
+memory. The same query works after `ir.CompiledProgram.from_dir(...)`.
+
+```python
+weight = next(slot for slot in compiled.input_layouts.values() if slot.name == "w")
+print(weight.index, weight.dtype, weight.logical_shape)
+print(weight.layout, weight.physical_shape, weight.c0)
+```
+
+`CompiledProgram.input_layouts` maps original parameter indices to immutable
+`ir.InputLayout` records. It includes unchanged read-only tensors and skips
+scalars, outputs and writable inputs. Shapes count elements. A dynamic extent
+is `-1`. Legacy artifacts can already declare a blocked caller shape.
+`c0` gives the effective NZ panel width in elements and is `None` for other
+layouts. For example, a logical FP32 weight of shape `(64, 64)` selected for
+NZ with C0 of 8 has physical shape `(1, 8, 4, 16, 8)`.
+
+Use `compiled.prepare_inputs({"w": tensor})` to pack a logical weight for
+reuse. A resident `DeviceTensor` must already have the selected byte order.
+Shape and dtype alone cannot verify the order. Distributed artifacts expose
+the offered HOST slots through `DistributedCompiledProgram.input_layouts`.
+
+Prefer named offers. The low-level `passes.auto_layout(allow_external_input_relayout=True)`
+permits changes to every eligible input and requires the caller to supply the
+selected representations. C++ callers can use `pass::AutoLayout()` from
+`passes.h`. Include `pypto/ir/transforms/auto_layout/options.h` to construct
+`pass::AutoLayoutOptions` for the configurable overload.
+
 See [AutoLayout operation costs](../codegen/auto-layout-operation-costs.md) for
 the legal routes, pricing, and verification tools.
 

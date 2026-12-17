@@ -12,17 +12,13 @@
 #ifndef PYPTO_IR_TRANSFORMS_PASSES_H_
 #define PYPTO_IR_TRANSFORMS_PASSES_H_
 
-#include <cstdint>
 #include <functional>
 #include <memory>
-#include <optional>
 #include <string>
-#include <unordered_set>
 #include <vector>
 
 #include "pypto/ir/function.h"
 #include "pypto/ir/program.h"
-#include "pypto/ir/transforms/auto_layout/model.h"
 #include "pypto/ir/transforms/ir_property.h"
 #include "pypto/ir/transforms/pass_context.h"
 
@@ -837,23 +833,7 @@ Pass InsertMxScaleAddr();
  */
 Pass MaterializeTensorStrides();
 
-/**
- * @brief Options for the native C++ AutoLayout compiler pass
- */
-struct AutoLayoutOptions {
-  auto_layout::LayoutCostModel cost_model;
-  auto_layout::CustomConversionCostMap custom_conversion_costs;
-  std::unordered_set<std::string> reusable_tensors;
-  std::string solver = "auto";
-  int64_t max_treewidth = 8;
-  std::string name = "AutoLayout";
-  bool fail_on_writeback_issues = false;
-  std::optional<int64_t> host_world_size;
-  bool allow_external_input_relayout = false;
-  bool reselect_internal_layouts = false;
-  // Read-only entry inputs whose loader can supply dense ND or packed NZ bytes.
-  std::unordered_set<std::string> nz_inputs;
-};
+struct AutoLayoutOptions;
 
 /**
  * @brief Select GM tensor and on-chip tile layouts and apply them to the program
@@ -862,7 +842,10 @@ struct AutoLayoutOptions {
  * programming on components within its budgets and local search on the rest.
  * Run BlockNzTensorViews after selection to lower newly selected NZ layouts.
  */
-Pass AutoLayout(AutoLayoutOptions options = {});
+Pass AutoLayout();
+
+/// Include auto_layout/options.h to customize the cost model or layout policy.
+Pass AutoLayout(AutoLayoutOptions options);
 
 /**
  * @brief Repair backend-required layouts for constrained elementwise tile ops

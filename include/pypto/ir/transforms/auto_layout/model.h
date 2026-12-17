@@ -287,7 +287,6 @@ struct LayoutCostModel {
   std::optional<double> cube_issue_overhead_cycles;
   std::optional<int> mad_fp32_passes;
   double vec_elements_per_cycle = 128.0;
-  double vec_reshape_metadata_cycles = 1.0;
   double vec_transpose_fixed_cycles = 0.0;
   std::optional<double> vec_vbrcb_fixed_cycles;
   std::optional<double> vec_vbrcb_cycles_per_row;

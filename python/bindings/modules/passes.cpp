@@ -29,6 +29,7 @@
 #include "pypto/core/error.h"
 #include "pypto/ir/program.h"
 #include "pypto/ir/stmt.h"
+#include "pypto/ir/transforms/auto_layout/options.h"
 #include "pypto/ir/transforms/ir_property.h"
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/utils/l0_tile_chooser.h"
@@ -731,7 +732,9 @@ void BindPass(nb::module_& m) {
       nb::arg("reusable_tensors") = std::vector<std::string>{}, nb::arg("expected_uses") = 1,
       nb::arg("reselect_internal_layouts") = false, nb::arg("nz_inputs") = std::vector<std::string>{},
       nb::arg("host_world_size") = nb::none(), nb::arg("steady_state") = false,
-      "Select native layouts. External input relayout requires caller-side packing.");
+      "Select native layouts. Prefer nz_inputs for named read-only inputs. "
+      "allow_external_input_relayout=True requires the caller to supply all eligible "
+      "inputs in their selected physical layout.");
   passes.def("infer_tile_memory_space", &pass::InferTileMemorySpace,
              "Create a pass that infers memory_space for TileType variables in InCore functions");
   passes.def("insert_mx_scale_addr", &pass::InsertMxScaleAddr,

@@ -719,9 +719,9 @@ def auto_layout(
 ) -> Pass:
     """Select GM and on-chip layouts with the native solver, requiring a writable assignment.
 
-    With ``allow_external_input_relayout=True``, callers must supply the input bytes in
-    the layout selected by the pass. For example, an ND weight selected for NZ must be
-    packed as NZ by the caller before execution.
+    Prefer ``nz_inputs`` to offer named read-only inputs. The low-level
+    ``allow_external_input_relayout=True`` switch extends permission to all
+    eligible inputs. The caller must supply each in its selected physical layout.
     """
     ...
 

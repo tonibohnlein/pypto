@@ -48,6 +48,7 @@ from .directions import make_call
 from .distributed_compiled_program import DistributedCompiledProgram, DistributedConfig
 from .instruments import make_roundtrip_instrument
 from .op_conversion import ConversionContext, op_conversion, register_op_conversion
+from .param_info import InputLayout
 from .pass_manager import InputLayoutPolicy, OptimizationStrategy, PassDumpLevel, PassManager
 from .printer import python_print
 
@@ -102,6 +103,7 @@ __all__ = [
     "PreparedDistributedInput",
     "PassManager",
     "OptimizationStrategy",
+    "InputLayout",
     "InputLayoutPolicy",
     "PassDumpLevel",
     "VerificationMode",

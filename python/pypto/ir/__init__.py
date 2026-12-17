@@ -56,6 +56,7 @@ from .instruments import make_roundtrip_instrument
 
 # Import op conversion utilities
 from .op_conversion import ConversionContext, op_conversion, register_op_conversion
+from .param_info import InputLayout
 
 # Import PassManager and OptimizationStrategy
 from .pass_manager import InputLayoutPolicy, OptimizationStrategy, PassDumpLevel, PassManager
@@ -116,6 +117,7 @@ __all__ = [
     "DistributedInputLayout",
     "PreparedDistributedInput",
     "PassManager",
+    "InputLayout",
     "InputLayoutPolicy",
     "OptimizationStrategy",
     "PassDumpLevel",

@@ -42,7 +42,6 @@
 #include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/tile_view_semantics.h"
-#include "pypto/ir/transforms/auto_layout/extractor.h"
 #include "pypto/ir/transforms/auto_layout/model.h"
 #include "pypto/ir/transforms/auto_layout/solver.h"
 #include "pypto/ir/transforms/base/mutator.h"
@@ -55,6 +54,7 @@
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
+#include "src/ir/transforms/auto_layout/extraction_internal.h"
 #include "src/ir/transforms/auto_layout/nz_register_producer.h"
 
 namespace pypto {

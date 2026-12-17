@@ -21,12 +21,12 @@ from pathlib import Path
 import torch
 
 from pypto._function_attrs import AUTO_LAYOUT_HOST_INPUTS_ATTR
-from pypto.pypto_core import DataType
 from pypto.pypto_core.ir import Function, ParamDirection, Program, Role, TensorType, level_to_linqu_level
 
 from ._artifact_metadata import _DISTRIBUTED_META_FILENAME, _is_obj_list, _is_str_dict, _remove_meta
 from ._compile_contract import external_parameter_names
 from .param_info import (
+    InputLayout,
     _extract_func_param_infos,
     _is_int_list,
     _matches_torch_dtype,
@@ -42,7 +42,7 @@ _MARKER = b"# pypto_distributed_input_layouts: "
 
 
 @dataclass(frozen=True)
-class DistributedInputLayout:
+class DistributedInputLayout(InputLayout):
     """Physical layout of an offered read-only HOST parameter.
 
     A rank-2 input is a complete matrix for a single-device program. In a
@@ -51,13 +51,6 @@ class DistributedInputLayout:
     HOST transport preserves the logical shape. The physical shape describes
     the contiguous storage under the device kernel's ND or NZ indexing.
     """
-
-    index: int
-    name: str
-    dtype: DataType
-    logical_shape: tuple[int, ...]
-    physical_shape: tuple[int, ...]
-    layout: str
 
     @property
     def _is_single_matrix(self) -> bool:

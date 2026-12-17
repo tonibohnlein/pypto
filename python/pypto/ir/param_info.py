@@ -151,6 +151,49 @@ _NZ_C0_BYTES = 32
 _NZ_FRACTAL_ROWS = 16
 
 
+@dataclass(frozen=True)
+class InputLayout:
+    """Storage selected for a read-only tensor at an entry parameter index.
+
+    Shapes are in elements. A dynamic extent is -1. The logical shape comes
+    from the caller signature, which can itself be blocked on legacy artifacts.
+    The physical shape and layout describe the bytes consumed by the kernel.
+    """
+
+    index: int
+    name: str
+    dtype: DataType
+    logical_shape: tuple[int, ...]
+    physical_shape: tuple[int, ...]
+    layout: str
+
+    @property
+    def c0(self) -> int | None:
+        """Effective NZ panel width in elements, including dtype defaults."""
+        return self.physical_shape[-1] if self.layout == "NZ" else None
+
+
+def _nz_c0(dtype: torch.dtype | DataType, c0: int | None) -> int:
+    # Runtime metadata carries the IR dtype even when Torch has no equivalent
+    # (HF8, or optional dtypes on older Torch). Use its bit width exactly as
+    # NzC0Elems does; packed FP4 x2 carriers already report eight bits.
+    bits = dtype.get_bit() if isinstance(dtype, DataType) else torch.empty((), dtype=dtype).element_size() * 8
+    if bits < 8 or (_NZ_C0_BYTES * 8) % bits:
+        raise ValueError(
+            f"an NZ dtype must be whole-byte and divide a 32-byte C0 line, got {dtype} ({bits} bits)"
+        )
+    if c0 is None:
+        return (_NZ_C0_BYTES * 8) // bits
+    supported = (
+        dtype in (DataType.FP32, DataType.INT32)
+        if isinstance(dtype, DataType)
+        else dtype in (torch.float32, torch.int32)
+    )
+    if not supported or c0 not in (8, 16):
+        raise ValueError("Explicit NZ c0 must be 8 or 16 for FP32 or INT32")
+    return c0
+
+
 def block_nz_shape(shape: Sequence[int], dtype: torch.dtype | DataType, c0: int | None = None) -> list[int]:
     """The blocked rank-5 shape an NZ parameter of logical *shape* is compiled to.
 
@@ -163,24 +206,7 @@ def block_nz_shape(shape: Sequence[int], dtype: torch.dtype | DataType, c0: int 
     if len(shape) < 2:
         raise ValueError(f"an NZ shape needs a trailing [R, C] pair, got {tuple(shape)}")
     rows, cols = shape[-2], shape[-1]
-    # Runtime metadata carries the IR dtype even when Torch has no equivalent
-    # (HF8, or optional dtypes on older Torch). Use its bit width exactly as
-    # NzC0Elems does; packed FP4 x2 carriers already report eight bits.
-    bits = dtype.get_bit() if isinstance(dtype, DataType) else torch.empty((), dtype=dtype).element_size() * 8
-    if bits < 8 or (_NZ_C0_BYTES * 8) % bits:
-        raise ValueError(
-            f"an NZ dtype must be whole-byte and divide a 32-byte C0 line, got {dtype} ({bits} bits)"
-        )
-    if c0 is None:
-        c0 = (_NZ_C0_BYTES * 8) // bits
-    else:
-        supported = (
-            dtype in (DataType.FP32, DataType.INT32)
-            if isinstance(dtype, DataType)
-            else dtype in (torch.float32, torch.int32)
-        )
-        if not supported or c0 not in (8, 16):
-            raise ValueError("Explicit NZ c0 must be 8 or 16 for FP32 or INT32")
+    c0 = _nz_c0(dtype, c0)
     if rows % _NZ_FRACTAL_ROWS or cols % c0:
         raise ValueError(
             f"an NZ shape needs {_NZ_FRACTAL_ROWS}-row fractals and whole C0 lines of {c0} "
@@ -190,6 +216,33 @@ def block_nz_shape(shape: Sequence[int], dtype: torch.dtype | DataType, c0: int 
     for dim in shape[:-2]:
         batch *= dim
     return [batch, cols // c0, rows // _NZ_FRACTAL_ROWS, _NZ_FRACTAL_ROWS, c0]
+
+
+def validate_entry_parameter(param: _ParamInfo, lowered: _ParamInfo) -> None:
+    """Check slot identity and NZ geometry before inspecting or packing a weight."""
+    if (
+        param.name != lowered.name
+        or param.dtype != lowered.dtype
+        or (param.shape is None) != (lowered.shape is None)
+    ):
+        raise ValueError(f"Incompatible lowered metadata for {param.name!r}")
+    if (
+        param.direction != ParamDirection.In
+        or lowered.direction != ParamDirection.In
+        or param.shape is None
+        or lowered.shape is None
+        or lowered.layout != "NZ"
+    ):
+        return
+    logical, physical = tuple(param.shape), tuple(lowered.shape)
+    # Legacy signatures can already be blocked. In that case we can
+    # verify the fractal and C0, but cannot recover the original batch axes.
+    if param.layout == "NZ" and len(logical) == 5 and logical == physical:
+        valid = physical[-2:] == (_NZ_FRACTAL_ROWS, _nz_c0(param.dtype, lowered.c0))
+    else:
+        valid = tuple(block_nz_shape(logical, param.dtype, lowered.c0)) == physical
+    if not valid:
+        raise ValueError(f"Incompatible lowered shape for {param.name!r}: {physical}")
 
 
 def _reorder_nd_nz(tensor: torch.Tensor, source: str, target: str, c0: int | None = None) -> torch.Tensor:

@@ -40,7 +40,7 @@
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/pipe.h"
 #include "pypto/ir/scalar_expr.h"
-#include "pypto/ir/transforms/auto_layout/extractor.h"
+#include "pypto/ir/transforms/auto_layout/options.h"
 #include "pypto/ir/transforms/auto_layout/solver.h"
 #include "pypto/ir/transforms/auto_layout/writer.h"
 #include "pypto/ir/transforms/base/visitor.h"
@@ -54,6 +54,7 @@
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/reserve_buffer_utils.h"
 #include "pypto/ir/type.h"
+#include "src/ir/transforms/auto_layout/extraction_internal.h"
 #include "src/ir/transforms/auto_layout/input_use.h"
 #include "src/ir/transforms/auto_layout/nz_register_producer.h"
 #include "src/ir/transforms/auto_layout/vec_to_mat_cost.h"
@@ -796,29 +797,53 @@ void TestContextBoundLayoutBackend() {
   assert(bindings.backend == target);
 }
 
-void TestAccNzStoreWindow(int64_t columns, int64_t column_offset, bool expect_nz) {
+void TestNzStoreWindow(int64_t columns, int64_t column_offset, bool expect_nz,
+                       ir::MemorySpace space = ir::MemorySpace::Acc,
+                       std::optional<int64_t> window_columns = std::nullopt) {
   const auto span = ir::Span::unknown();
   const auto source_type = std::make_shared<ir::TileType>(std::vector<int64_t>{16, columns}, DataType::FP32,
-                                                          std::nullopt, std::nullopt, ir::MemorySpace::Acc);
+                                                          std::nullopt, std::nullopt, space);
   const auto output_type =
       std::make_shared<ir::TensorType>(std::vector<int64_t>{16, 8192}, DataType::FP32, std::nullopt);
-  const auto source = std::make_shared<ir::Var>("acc", source_type, span);
+  const auto source = std::make_shared<ir::Var>("source", source_type, span);
   const auto output = std::make_shared<ir::Var>("out", output_type, span);
   const auto offsets = std::make_shared<ir::MakeTuple>(
       std::vector<ir::ExprPtr>{ir::MakeIndexConst(0, span), ir::MakeIndexConst(column_offset, span)}, span);
-  const auto store = ir::OpRegistry::GetInstance().Create("tile.store", {source, offsets, output}, {}, span);
+  std::vector<ir::ExprPtr> args{source, offsets, output};
+  if (window_columns) {
+    args.push_back(std::make_shared<ir::MakeTuple>(
+        std::vector<ir::ExprPtr>{ir::MakeIndexConst(16, span), ir::MakeIndexConst(*window_columns, span)},
+        span));
+  }
+  const auto store = ir::OpRegistry::GetInstance().Create("tile.store", args, {}, span);
+  ir::VarPtr input = source;
+  ir::StmtPtr body = std::make_shared<ir::EvalStmt>(store, span);
+  al::LayoutExtractionPolicy policy;
+  if (space == ir::MemorySpace::Vec) {
+    // A tile parameter is pinned. Use a private load whose layout can follow the store.
+    auto gm =
+        std::make_shared<ir::TensorType>(std::vector<int64_t>{16, columns}, DataType::FP32, std::nullopt);
+    input = std::make_shared<ir::Var>("in", gm, span);
+    const auto zero = ir::MakeIndexConst(0, span);
+    const auto origin = std::make_shared<ir::MakeTuple>(std::vector<ir::ExprPtr>{zero, zero}, span);
+    const auto shape = std::make_shared<ir::MakeTuple>(gm->shape_, span);
+    const auto load = ir::OpRegistry::GetInstance().Create("tile.load", {input, origin, shape, shape},
+                                                           {{"target_memory", space}}, span);
+    body = std::make_shared<ir::SeqStmts>(
+        std::vector<ir::StmtPtr>{std::make_shared<ir::AssignStmt>(source, load, span), body}, span);
+    policy.allow_external_input_relayout = true;
+  }
   const auto kernel = std::make_shared<ir::Function>(
-      "kernel", std::vector<ir::VarPtr>{source, output},
+      "kernel", std::vector<ir::VarPtr>{input, output},
       std::vector<ir::ParamDirection>{ir::ParamDirection::In, ir::ParamDirection::Out},
-      std::vector<ir::TypePtr>{}, std::make_shared<ir::EvalStmt>(store, span), span,
-      ir::FunctionType::InCore);
+      std::vector<ir::TypePtr>{}, body, span, ir::FunctionType::InCore);
   const auto program =
-      std::make_shared<ir::Program>(std::vector<ir::FunctionPtr>{kernel}, "acc_store_window", span);
+      std::make_shared<ir::Program>(std::vector<ir::FunctionPtr>{kernel}, "store_window", span);
   al::LayoutCostModel model;
   model.allow_external_output_relayout = true;
-  const auto instance = al::ExtractLayoutInstance(program, model);
-  assert(instance.operations.size() == 1);
-  const auto& configs = instance.operations.front().configs;
+  const auto instance = al::ExtractLayoutInstance(program, model, {}, {}, policy);
+  assert(instance.operations.size() == (space == ir::MemorySpace::Vec ? 2 : 1));
+  const auto& configs = instance.operations.back().configs;
   const auto has_nz = std::any_of(configs.begin(), configs.end(),
                                   [](const auto& cfg) { return cfg.output_layout == al::LayoutSpec::NZ(); });
   assert(has_nz == expect_nz);
@@ -2379,9 +2404,16 @@ int main() {
   pypto::backend::BackendConfig::SetBackendType(pypto::backend::BackendType::Ascend910);
   // The GM parent is wider than either source tile. Only the emitted tile's
   // column count is limited by the hardware's 12-bit FIXPIPE width field.
-  TestAccNzStoreWindow(4080, 4096, true);
-  TestAccNzStoreWindow(4096, 4096, false);
-  TestAccNzStoreWindow(64, 8128, true);
+  TestNzStoreWindow(4080, 4096, true);
+  TestNzStoreWindow(4096, 4096, false);
+  TestNzStoreWindow(64, 8128, true);
+  // Both engines require a full window. FP32 Vec accepts an eight-element
+  // C0 offset, whereas the Acc store requires a 16-column boundary.
+  for (auto space : {ir::MemorySpace::Acc, ir::MemorySpace::Vec}) {
+    TestNzStoreWindow(64, 0, true, space, 64);
+    TestNzStoreWindow(64, 0, false, space, 32);
+    TestNzStoreWindow(64, 8, space == ir::MemorySpace::Vec, space, 64);
+  }
   TestTransitiveParameterAlignment(true, false);
   TestTransitiveParameterAlignment(false, false);
   TestTransitiveParameterAlignment(true, true);

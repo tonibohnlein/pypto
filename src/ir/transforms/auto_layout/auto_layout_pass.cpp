@@ -18,13 +18,13 @@
 #include "pypto/core/logging.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/program.h"
-#include "pypto/ir/transforms/auto_layout/extractor.h"
 #include "pypto/ir/transforms/auto_layout/model.h"
+#include "pypto/ir/transforms/auto_layout/options.h"
 #include "pypto/ir/transforms/auto_layout/solver.h"
-#include "pypto/ir/transforms/auto_layout/writer.h"
 #include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
+#include "src/ir/transforms/auto_layout/extraction_internal.h"
 
 namespace pypto {
 namespace ir {
@@ -77,6 +77,8 @@ std::string HostInputLayouts(const auto_layout::LayoutWritebackBindings& binding
 }
 
 }  // namespace
+
+Pass AutoLayout() { return AutoLayout(AutoLayoutOptions{}); }
 
 Pass AutoLayout(AutoLayoutOptions options) {
   options.cost_model.ValidateUseHorizon();

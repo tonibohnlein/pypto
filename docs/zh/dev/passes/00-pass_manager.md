@@ -514,6 +514,30 @@ JIT lower 和 compile 可通过 `RunConfig` 接收相同选项。`nz_inputs` 允
 只计费一次。若要评估复用权重已打包后的单次调用，设置 `steady_state=True` 并保留
 `expected_uses=1`。
 
+单芯片加载器可在分配设备内存之前查询选定的存储布局。通过
+`ir.CompiledProgram.from_dir(...)` 重新加载后也能使用相同的查询。
+
+```python
+weight = next(slot for slot in compiled.input_layouts.values() if slot.name == "w")
+print(weight.index, weight.dtype, weight.logical_shape)
+print(weight.layout, weight.physical_shape, weight.c0)
+```
+
+`CompiledProgram.input_layouts` 将原始参数索引映射到不可变的 `ir.InputLayout`
+记录。它包含布局未改变的只读张量，跳过标量、输出和可写输入。形状以元素为单位，
+动态维度记为 `-1`。旧版产物的调用方形状可能已经分块。`c0` 表示 NZ 面板的
+实际元素宽度，其他布局的值为 `None`。例如，逻辑形状为 `(64, 64)` 的 FP32
+权重选择 C0 为 8 的 NZ 布局后，物理形状为 `(1, 8, 4, 16, 8)`。
+
+使用 `compiled.prepare_inputs({"w": tensor})` 打包逻辑权重以便复用。驻留在设备上的
+`DeviceTensor` 必须已经采用选定的字节顺序。仅凭形状和数据类型无法验证字节顺序。
+分布式产物通过 `DistributedCompiledProgram.input_layouts` 提供允许选择布局的 HOST 参数槽位。
+
+建议使用具名输入。底层接口 `passes.auto_layout(allow_external_input_relayout=True)`
+允许修改所有符合条件的输入，调用方须提供选定的存储表示。C++ 调用方可直接使用
+`passes.h` 中的 `pass::AutoLayout()`。如需为可配置重载构造 `pass::AutoLayoutOptions`，
+请包含 `pypto/ir/transforms/auto_layout/options.h`。
+
 合法路径、成本估算和验证工具见 [AutoLayout 算子成本](../codegen/auto-layout-operation-costs.md)。
 
 编译在构建前端 Pass 前解析目标。验证启用时，后端能力验证在前端 `Simplify` 后立即
