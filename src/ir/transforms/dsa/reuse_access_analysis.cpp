@@ -46,6 +46,7 @@
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/stmt_dependency_analysis.h"
+#include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
@@ -121,8 +122,8 @@ bool UsesAccumulatorPolicy(const FunctionPtr& function, const AllocationPlan& pl
 class AccessAnalysis::Builder final : public IRVisitor {
  public:
   Builder(AccessAnalysis& facts, const AllocationPlan& plan, const TupleResultElements& tuple_results,
-          AccessRecorder* recorder, bool buffer_ir_selected, const std::vector<VarPtr>& params,
-          ReuseRecognitionWork* work)
+          AccessRecorder* recorder, bool buffer_ir_selected, bool blocked_nz,
+          const std::vector<VarPtr>& params, ReuseRecognitionWork* work)
       : facts_(facts),
         plan_(plan),
         tuple_results_(tuple_results),
@@ -130,7 +131,8 @@ class AccessAnalysis::Builder final : public IRVisitor {
         work_(work),
         track_issue_dependencies_(facts.use_accumulator_policy_),
         track_index_dependencies_(recorder && recorder->track_indices),
-        buffer_ir_selected_(buffer_ir_selected) {
+        buffer_ir_selected_(buffer_ir_selected),
+        blocked_nz_(blocked_nz) {
     for (size_t i = 0; i < params.size(); ++i) {
       const auto& param = params[i];
       const auto scalar = As<ScalarType>(param->GetType());
@@ -1038,6 +1040,37 @@ class AccessAnalysis::Builder final : public IRVisitor {
     return whole_move || whole_extract ? WholeMatBytes(read) : std::nullopt;
   }
 
+  // The lexical last use is terminal only if every additional loop runs.
+  // Evaluate the physical slice at its last visit without sampling any
+  // parameter, worker id, or loop-carried scalar.
+  std::optional<ReuseByteRows> TerminalMatRead(const AccessEndpoint& load, const AccessEndpoint& use,
+                                               const CallPtr& call, const Operand& read,
+                                               const Operand& write) {
+    if (load.branch_path != use.branch_path || load.loop_stack.size() > use.loop_stack.size() ||
+        !std::equal(load.loop_stack.begin(), load.loop_stack.end(), use.loop_stack.begin()))
+      return std::nullopt;
+    std::vector<std::pair<const Var*, int64_t>> indices;
+    for (size_t i = load.loop_stack.size(); i < use.loop_stack.size(); ++i) {
+      const auto& loop = facts_.Loops().at(use.loop_stack[i]);
+      if (!loop.statement || loop.statement->kind_ != ForKind::Sequential) return std::nullopt;
+      const auto visits = EnumerateIterations(&loop, false);
+      if (visits.empty() || !visits.back().first) return std::nullopt;
+      indices.emplace_back(loop.statement->loop_var_.get(), *visits.back().first);
+    }
+    std::optional<StaticRectangle> origin;
+    if (IsOp(call, "tile.extract") && call->args_.size() == 4) {
+      ExecutionChoice choice;
+      choice.enclosing_indices = &indices;
+      choice.allow_checked_addition = true;
+      choice.allow_checked_multiplication = true;
+      size_t budget = kGuardExpressionLimit;
+      const auto row = EvaluateGuard(call->args_[1], choice, facts_, budget);
+      const auto col = EvaluateGuard(call->args_[2], choice, facts_, budget);
+      if (row && col) origin = StaticRectangle{*row, *col};
+    }
+    return facts_.footprints_.MatReadFootprint(call, read, origin, write);
+  }
+
   void RecordMatRefillTransfer(const CallPtr& call, const std::vector<Operand>& reads,
                                const std::vector<Operand>& writes, std::optional<PipeType> pipe,
                                std::optional<AccessRoute> route) {
@@ -1046,6 +1079,8 @@ class AccessAnalysis::Builder final : public IRVisitor {
       const auto& allocation = plan_.intervals[write.interval];
       if (allocation.memory_space != MemorySpace::Mat) continue;
       auto& transfer = transfers[write.interval];
+      filling_mat_ = true;
+      transfer.fill_epoch = mat_epoch_;
       if (transfer.load || pipe != PipeType::MTE2 || !IsOp(call, "tile.load")) {
         transfer.payload.reset();
         transfer.incomplete = true;
@@ -1064,11 +1099,13 @@ class AccessAnalysis::Builder final : public IRVisitor {
         continue;
       }
       transfer.partial = !FootprintAnalysis::IsFullyValidTile(tile);
-      transfer.payload = facts_.footprints_.MatLoadPayload(call, write);
+      transfer.payload = facts_.footprints_.MatLoadPayload(call, write, blocked_nz_);
     }
     for (const auto& read : reads) {
       if (plan_.intervals[read.interval].memory_space != MemorySpace::Mat) continue;
       auto& transfer = transfers[read.interval];
+      if (std::exchange(filling_mat_, false)) ++mat_epoch_;
+      transfer.read_epoch = mat_epoch_;
       if (!transfer.load || !route || route->resource != AccessResource::L1ToL0 || writes.size() != 1) {
         transfer.incomplete = true;
         continue;
@@ -1084,13 +1121,13 @@ class AccessAnalysis::Builder final : public IRVisitor {
       use.operand_index = read.index;
       facts_.operations_.try_emplace(use.node, use);
       const auto* load = facts_.OperationAt(*transfer.load);
-      if (!load || load->loop_stack != use.loop_stack || load->branch_path != use.branch_path) {
+      if (!load) {
         transfer.incomplete = true;
         continue;
       }
       transfer.side = space;
       transfer.read = use.GetSite();
-      transfer.read_bytes = facts_.footprints_.MatReadFootprint(call, read, writes.front());
+      transfer.read_bytes = TerminalMatRead(*load, use, call, read, writes.front());
       transfer.incomplete |= !transfer.read_bytes.has_value();
     }
   }
@@ -1454,6 +1491,9 @@ class AccessAnalysis::Builder final : public IRVisitor {
   bool track_issue_dependencies_ = false;
   bool track_index_dependencies_ = false;
   bool buffer_ir_selected_;
+  bool blocked_nz_;
+  size_t mat_epoch_ = 0;
+  bool filling_mat_ = true;
 
   /// Node a later dependant observes in place of a statement: its own node,
   /// or its exit node when it has a body.
@@ -1509,8 +1549,9 @@ AccessAnalysis::AccessAnalysis(const FunctionPtr& function, const AllocationPlan
   }
   TupleResultCollector tuples;
   tuples.VisitStmt(function->body_);
-  Builder builder(*this, plan, tuples.Elements(), recorder,
-                  function->GetAttr<bool>(kAttrBufferIrSelected, false), function->params_, work);
+  Builder builder(
+      *this, plan, tuples.Elements(), recorder, function->GetAttr<bool>(kAttrBufferIrSelected, false),
+      function->GetAttr<bool>(tensor_view_semantics::kNzBlockedAttr, false), function->params_, work);
   builder.Collect(function->body_);
   BuildExecutionMasks(work);
 }

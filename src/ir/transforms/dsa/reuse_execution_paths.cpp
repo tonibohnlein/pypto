@@ -207,7 +207,8 @@ std::optional<int64_t> EvaluateGuardImpl(const ExprPtr& expression, const Execut
     case ObjectKind::FloorMod:
     case ObjectKind::Add:
     case ObjectKind::Mul: {
-      if (!probe && (expression->GetKind() != ObjectKind::Add || !choice.allow_checked_addition))
+      if (!probe && !(As<Add>(expression) && choice.allow_checked_addition) &&
+          !(As<Mul>(expression) && choice.allow_checked_multiplication))
         return std::nullopt;
       const auto type = As<ScalarType>(expression->GetType());
       const auto left_type = As<ScalarType>(binary->left_->GetType());
@@ -1074,21 +1075,26 @@ bool CanIssueWithSampledForwardPath(const AccessAnalysis& analysis, const Site& 
   const auto* old = analysis.OperationAt(terminal);
   const auto* next = analysis.OperationAt(initial);
   if (!old || !next || analysis.HasEarlyExit() || analysis.ExceedsDirectionalControlDepth() ||
-      terminal.expression >= initial.expression || old->loop_stack != next->loop_stack ||
+      terminal.expression >= initial.expression || old->loop_stack.size() < next->loop_stack.size() ||
+      !std::equal(next->loop_stack.begin(), next->loop_stack.end(), old->loop_stack.begin()) ||
       old->branch_path != next->branch_path ||
       analysis.HasSyncBetween(terminal.expression, initial.expression) ||
       analysis.HasAllPipeFenceBetween(terminal.expression, initial.expression) ||
       CompletionOrdered(analysis.Order(), *old, *next) || PathBlocker(*old, *next, false, analysis, false)) {
     return false;
   }
+  // Only fold a proven nonempty suffix. Guards are shared, so the
+  // incoming scope witnesses the same path for every terminal slice.
   bool dynamic = false;
-  for (const auto id : old->loop_stack) {
-    const auto& loop = analysis.Loops().at(id);
-    if (!loop.statement || loop.statement->kind_ != ForKind::Sequential || loop.trip_count == 0) return false;
+  for (size_t depth = 0; depth < old->loop_stack.size(); ++depth) {
+    const auto& loop = analysis.Loops().at(old->loop_stack[depth]);
+    if (!loop.statement || loop.statement->kind_ != ForKind::Sequential || loop.trip_count == 0 ||
+        (depth >= next->loop_stack.size() && !loop.trip_count))
+      return false;
     dynamic |= !loop.trip_count.has_value();
   }
   if (!dynamic && CanIssueHandoff(analysis, terminal, initial)) return true;
-  if (!visit_witness) visit_witness = HasSampledForwardVisit(*old, analysis, sample_budget);
+  if (!visit_witness) visit_witness = HasSampledForwardVisit(*next, analysis, sample_budget);
   return *visit_witness;
 }
 

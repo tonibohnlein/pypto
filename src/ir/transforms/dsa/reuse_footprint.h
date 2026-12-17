@@ -190,8 +190,10 @@ class FootprintAnalysis {
                                                                   std::optional<PipeType> pipe);
   // Ordinary NZ physical payload. Complete C0 groups share one row set;
   // the last partial group has 32-byte rows and only its valid lanes are known.
-  std::optional<std::array<ReuseByteRows, 2>> MatLoadPayload(const CallPtr& call, const Operand& write) const;
+  std::optional<std::array<ReuseByteRows, 2>> MatLoadPayload(const CallPtr& call, const Operand& write,
+                                                             bool blocked_nz) const;
   std::optional<ReuseByteRows> MatReadFootprint(const CallPtr& call, const Operand& read,
+                                                std::optional<StaticRectangle> origin,
                                                 const Operand& write) const;
   static bool IsFullyValidTile(const TileTypePtr& tile);
   std::optional<ByteSpan> ContiguousStoreWindow(const VarPtr& source, size_t interval) const;

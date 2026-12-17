@@ -36,6 +36,7 @@ struct ExecutionChoice {
   const Var* second_induction = nullptr;
   std::optional<int64_t> second_index;
   bool allow_checked_addition = false;
+  bool allow_checked_multiplication = false;
   // Structural guards can refer to any ancestor of their owning loop.
   const std::vector<std::pair<const Var*, int64_t>>* enclosing_indices = nullptr;
 };

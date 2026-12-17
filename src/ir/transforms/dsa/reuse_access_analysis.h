@@ -138,6 +138,9 @@ struct MatRefillTransfer {
   std::optional<Site> read;
   std::optional<ReuseByteRows> read_bytes;
   std::optional<MemorySpace> side;
+  // Adjacent read and fill runs share an epoch, even across nested scopes.
+  size_t fill_epoch = 0;
+  size_t read_epoch = 0;
   bool partial = false;
   bool incomplete = false;
 };

@@ -727,10 +727,44 @@ std::array<ReuseByteRows, 2> NzPayload(StaticRectangle shape, StaticRectangle st
   return {ReuseByteRows{offset, groups, group_pitch, rows * kNzC0SizeByte},
           ReuseByteRows{offset + groups * group_pitch, tail ? rows : 0, kNzC0SizeByte, tail}};
 }
+// PTO-ISA b226bae3f, a2a3/TLoad.hpp TLoadGm2L1Nz2nz writes one
+// validRow-line burst per C0 group, at a pitch of TileData::Rows lines.
+// Only accept canonical, static, full partitions after BlockNzTensorViews.
+bool IsBlockedNzLoad(const CallPtr& call, const TensorType& tensor, StaticRectangle shape) {
+  using tensor_view_semantics::kNzBlockedRank;
+  const auto& view = tensor.tensor_view_;
+  const auto offsets = As<MakeTuple>(call->args_[1]);
+  if (!view || tensor_view_semantics::GetTensorLayout(tensor) != TensorLayout::NZ ||
+      view->pad != PadValue::null || tensor.shape_.size() != kNzBlockedRank ||
+      view->stride.size() != kNzBlockedRank || !offsets || offsets->elements_.size() != kNzBlockedRank)
+    return false;
+  const auto c0 = kNzC0SizeByte / tensor.dtype_.GetByte();
+  const auto [rows, cols] = shape;
+  if (rows % kNzFractalRow || cols % c0 || rows > 65535 || ConstantValue(tensor.shape_[3]) != kNzFractalRow ||
+      ConstantValue(tensor.shape_[4]) != c0 || ConstantValue(view->stride[4]) != 1 ||
+      ConstantValue(view->stride[3]) != c0 || ConstantValue(view->stride[2]) != kNzFractalRow * c0 ||
+      ConstantValue(offsets->elements_[3]) != 0 || ConstantValue(offsets->elements_[4]) != 0)
+    return false;
+  const auto stride = ConstantValue(view->stride[1]);
+  if (!stride || *stride % c0 || *stride / c0 < rows) return false;
+  for (size_t i = 2; i < call->args_.size(); ++i) {
+    const auto dims = As<MakeTuple>(call->args_[i]);
+    if (!dims || dims->elements_.size() != kNzBlockedRank) return false;
+    const auto& d = dims->elements_;
+    const auto batches = ConstantValue(d[0]);
+    const auto bursts = ConstantValue(d[1]);
+    if (!batches || !bursts || *batches <= 0 || *bursts <= 0 || *bursts > 4095 || cols / c0 % *bursts ||
+        cols / c0 / *bursts != *batches || ConstantValue(d[2]) != rows / kNzFractalRow ||
+        ConstantValue(d[3]) != kNzFractalRow || ConstantValue(d[4]) != c0)
+      return false;
+  }
+  return true;
+}
 }  // namespace
 
 std::optional<std::array<ReuseByteRows, 2>> FootprintAnalysis::MatLoadPayload(const CallPtr& call,
-                                                                              const Operand& write) const {
+                                                                              const Operand& write,
+                                                                              bool blocked_nz) const {
   const auto* target = backend_->GetExtension<backend::AscendTargetSpec>();
   const auto valid = StaticOperandDescriptor(write.value, MemorySpace::Mat);
   if (buffer_ir_selected_ || !target || !target->toolchain.has_staged_tile_transfer_contract || !valid ||
@@ -742,8 +776,14 @@ std::optional<std::array<ReuseByteRows, 2>> FootprintAnalysis::MatLoadPayload(co
   const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
   const auto shape = GetStaticRectangle(tile->shape_);
   const auto offsets = As<MakeTuple>(call->args_[1]);
-  if (!tensor || tensor->shape_.size() != 2 || tensor->dtype_ != tile->dtype_ || !offsets ||
-      offsets->elements_.size() != 2 || !HasOrdinaryNzLayout(*tile, view) ||
+  if (!tensor || !shape || tensor->dtype_ != tile->dtype_ || !offsets || !HasOrdinaryNzLayout(*tile, view))
+    return std::nullopt;
+  if (blocked_nz && valid == shape && IsBlockedNzLoad(call, *tensor, *shape)) {
+    const auto payload = NzPayload(*shape, {0, 0}, *shape, tile->dtype_.GetByte(), 0);
+    if (!payload.front().FitsWithin(plan_.intervals[write.interval].size)) return std::nullopt;
+    return payload;
+  }
+  if (tensor->shape_.size() != 2 || offsets->elements_.size() != 2 ||
       shape != GetPartitionRectangle(call->args_[2]) || valid != GetPartitionRectangle(call->args_.back())) {
     return std::nullopt;
   }
@@ -775,15 +815,17 @@ std::optional<std::array<ReuseByteRows, 2>> FootprintAnalysis::MatLoadPayload(co
 }
 
 std::optional<ReuseByteRows> FootprintAnalysis::MatReadFootprint(const CallPtr& call, const Operand& read,
+                                                                 std::optional<StaticRectangle> origin,
                                                                  const Operand& write) const {
   const auto source_valid = StaticOperandDescriptor(read.value, MemorySpace::Mat);
   const auto source = As<TileType>(read.value->GetType());
   const auto result = As<TileType>(write.value->GetType());
   if (!source_valid || read.index != 0 || !result || result->dtype_ != source->dtype_ ||
-      (result->memory_space_ != MemorySpace::Left && result->memory_space_ != MemorySpace::Right) ||
-      !StaticOperandDescriptor(write.value, *result->memory_space_)) {
+      (result->memory_space_ != MemorySpace::Left && result->memory_space_ != MemorySpace::Right)) {
     return std::nullopt;
   }
+  const auto destination_valid = StaticOperandDescriptor(write.value, *result->memory_space_);
+  if (!destination_valid) return std::nullopt;
   const auto src_view = tile_view_semantics::GetEffectiveTileView(*source);
   const auto dst_view = tile_view_semantics::GetEffectiveTileView(*result);
   const bool left = result->memory_space_ == MemorySpace::Left;
@@ -795,18 +837,23 @@ std::optional<ReuseByteRows> FootprintAnalysis::MatReadFootprint(const CallPtr& 
   const auto shape = GetStaticRectangle(source->shape_);
   const auto moved = GetStaticRectangle(result->shape_);
   if (IsOp(call, "tile.extract") && call->args_.size() == 4) {
-    const auto row = ConstantValue(call->args_[1]);
-    const auto col = ConstantValue(call->args_[2]);
-    if (!row || !col || moved != GetPartitionRectangle(call->args_[3])) return std::nullopt;
-    start = {*row, *col};
+    if (!origin || moved != GetPartitionRectangle(call->args_[3])) return std::nullopt;
+    start = *origin;
   } else if (!IsOp(call, "tile.move") || call->args_.size() != 1 || shape != moved) {
     return std::nullopt;
   }
   const auto bytes = source->dtype_.GetByte();
   const auto c0 = kNzC0SizeByte / bytes;
-  // NZ to Right transposes the box. Both TMOV and TEXTRACT dispatch the
-  // one-byte transpose to TExtractToBCompact even with CompactMode::Null.
-  if (!left && bytes == 1) return std::nullopt;
+  // PTO-ISA b226bae3f textract_common.hpp TExtractToBTransposeCompact:
+  // one-byte NZ -> Right uses 32x32 transpose bricks even for CompactMode::Null.
+  // Each repeat advances by srcRows/32 bricks in NZ. Require no rounding
+  // of valid extents and a representable uint16 destination stride.
+  if (!left && bytes == 1) {
+    if (!shape || !moved || source_valid != shape || destination_valid != moved || (*shape)[0] % c0 ||
+        (*shape)[1] % c0 || start[0] % c0 || start[1] % c0 || (*moved)[0] % c0 || (*moved)[1] % c0 ||
+        (*moved)[1] > 65535 / kNzFractalRow)
+      return std::nullopt;
+  }
   // The Left nontranspose uses C0 column alignment. The Right transpose
   // requires 16 columns even when four-byte elements make C0 only eight.
   const auto column_alignment = left ? c0 : kNzFractalRow;
@@ -817,7 +864,7 @@ std::optional<ReuseByteRows> FootprintAnalysis::MatReadFootprint(const CallPtr& 
   }
   // The noncompact TExtractToA/B paths in PTO-ISA b226bae3f use static
   // destination extents. A valid-shape tail on these descriptors does not
-  // shorten the MTE1 read. Compact/indirect/window reads are left unknown.
+  // shorten the MTE1 read. Indirect/window reads remain unknown.
   const auto payload = NzPayload(*shape, start, *moved, bytes, 0);
   return payload.front().CoalesceAdjacent(plan_.intervals[read.interval].size);
 }

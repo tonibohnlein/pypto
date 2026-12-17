@@ -540,9 +540,13 @@ The recognizer orders roots by first payload and sorts drain ranges within
 each root. It prices each qualifying adjacent pair once, regardless of view
 order, consumer count or reduction length.
 
-On the A2/A3 Tile path, `mat_transfer_refill` prices the last MTE1 read against an adjacent MTE2 write
-to either operand stream. The per-side search also covers partial loads across independent transfers to the
-other operand. Each proven pair costs one unit for overlap of its allocation-relative byte windows.
+On the A2/A3 Tile path, `mat_transfer_refill` pairs terminal MTE1 reads with the following run of MTE2
+fills in the same panel scope. The first MAT read after any fills starts a new run, even across scopes.
+Check all pairs before placement, skipping the entire transition if it exceeds 64 pairs. A separate per-side
+search covers partial loads across independent transfers to the other operand. Each proven pair costs one
+unit if any of its byte windows overlap.
+A nested read uses the final visit of each extra sequential loop (one to eight statically known visits)
+under the panel's guard. Its slice origin must resolve without sampling. A backedge crosses the panel loop.
 
 A bounded sample must reach both sites. On a loop backedge, advance the induction variable once and check
 the first nested visit with the same outer indices, worker and inputs. Trace load addresses through SSA and
@@ -561,9 +565,9 @@ the number or placement of synchronization instructions.
 For ordinary rank-two ND-to-NZ loads, each C0 group of columns uses 32 bytes per row with group pitch
 equal to 32 bytes times physical tile height. Count only valid lanes of a partial column group and exclude
 padding. Noncompact MAT-to-L0 reads use the static rectangle. NZ-to-Right transposes require 16-column
-alignment even with four-byte elements. One-byte Right transposes use the compact path. Unknown validity,
-unsupported layouts and compact reads cannot prove a range. A payload proof establishes neither
-whole-allocation initialization nor completion of another access.
+alignment even with four-byte elements. Full blocked NZ loads use the same C0 pitch. One-byte Right
+transposes use the compact ISA path. Require full validity and aligned 32×32 transpose bricks. Unknown
+validity or layout blocks the proof. A payload proves neither whole-allocation initialization nor completion.
 
 MAT transfer placement is a separate, empirical A2/A3 preference. Index
 MTE2 loads by loop, pipeline, GM source and stage. Adjacent stages with
