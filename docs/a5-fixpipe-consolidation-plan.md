@@ -6,6 +6,8 @@ Proposal for `a5-fixpipe-quantization`, 2026-12-17. The baseline is PyPTO
 refer to that working tree. The [current pass documentation](en/dev/passes/21-fold_fixpipe_store_cast.md)
 describes the existing behavior. The revisions and experiments below are proposed.
 
+[First experiment results](#first-experiment-results-2026-12-17) cover the DeepSeek and GLM controls.
+
 ## Decision
 
 Start with one question shared by three compiler stages. Can a single unscaled
@@ -350,3 +352,96 @@ Vector simplification. Do not spend device time repeating unchanged failures.
   split selection or activation support a separate review with physical
   evidence. Update both language versions of the pass documentation when
   behavior changes.
+
+## First experiment results, 2026-12-17
+
+The working compiler still uses the original opt-in policy. These are
+measurements of isolated kernels with seeded inputs, not model latency.
+The 339-entry boundary replay reproduced the saved 517 transfers byte for
+byte, including all 81 BF16 folds. The proposed consolidation remains pending.
+
+### E2. The final credit handshake accounts for most of the slowdown
+
+The [DeepSeek projection measurements](assets/a5-fixpipe-quantization/projection-controls-a5.csv)
+cover 32 TaskQueue jobs. Each comparison ran with seeds 8 and 9 at 128 and
+113 live rows. Each arm matched the reference run of A for all 1,048,576
+FP8 bytes and 32,768 scale bytes per case, including zero padding. This is
+an equivalence check against the Vector kernel.
+
+A through D follow the [controls above](#e2-diagnose-the-deepseek-regression-before-changing-split-selection).
+P runs D with the buffer addresses and 65,536-byte reservation of Q, while
+keeping depth one. Q uses the compiler's own depth-two configuration.
+The device disassembly from setting `slot_num=2` before `ExpandMixedKernel`
+matched the measured depth-two control exactly. Both P and Q emit two
+FIXPIPE writes and publish readiness to both lanes. Q eliminates the final
+two producer waits and the associated Vector notifications for this one push.
+
+| Comparison | What changes | Paired latency change over four runs (µs) | Second arm faster |
+| --- | --- | ---: | ---: |
+| AA | Original against itself | −0.09 to +0.11 | 64/128 |
+| AB | Return FP32 slot after the Vector helper | +3.02 to +3.57 | 0/128 |
+| BC | Issue two FP32 writes | +0.61 to +0.71 | 0/128 |
+| CD | Convert during writes and borrow BF16 through the helper | −1.02 to −0.94 | 128/128 |
+| AD | Original against the one-slot fold | +2.31 to +3.49 | 0/128 |
+| DP | Reserve space for a second slot, keep depth one | −0.14 to +0.11 | 68/128 |
+| PQ | Select depth two at fixed addresses | −3.25 to −2.85 | 128/128 |
+| AQ | Original against the two-slot fold | −0.33 to −0.19 | 99/128 |
+
+The direct AQ profiler comparisons show the recovery. The small residual
+advantage needs more evidence. One tail event interval reaches −0.150 µs,
+inside the conservative ±0.154 µs envelope of the AA intervals. The trials
+used different physical cards across jobs, with each pair on the same card.
+Do not add deltas across separate jobs.
+
+| Live rows | Seed | Original (µs) | Two-slot fold (µs) | Latency saved |
+| ---: | ---: | ---: | ---: | ---: |
+| 128 | 8 | 43.0030 | 42.7695 | 0.54% |
+| 128 | 9 | 42.0630 | 41.7505 | 0.74% |
+| 113 | 8 | 41.3500 | 40.9990 | 0.85% |
+| 113 | 9 | 41.5940 | 41.2530 | 0.82% |
+
+Q reserves 65,536 bytes per lane versus 131,072 for A and 32,768 for D.
+The benchmark changes an explicit one-slot setting. Keep that choice with
+the caller. Next, evaluate a general protocol for a provably single transfer,
+using the existing credit rules. Verify that explicit depths remain honored,
+the UB allocation fits, and repeated transfers still wait before reuse.
+No global increase to FIFO depth is justified by this case.
+
+### E3. GLM indexer ReLU has a small measurable effect
+
+The [GLM measurements](assets/a5-fixpipe-quantization/indexer-relu-a5.csv)
+cover eight jobs including four unchanged controls. The actual
+`glm5_3_flash.layer.prefill_sparse_attention` capture supplies the
+`indexer_select_scores` function. The trial changes only the lowered PTO.
+It selects `normal_relu` with `no_convert`, removes the maximum with zero and
+keeps the received slot live through the column multiply. The gather, signed
+weights, row reduction and masking remain in both arms.
+
+| Blocks | Seed | Vector maximum (µs) | FIXPIPE ReLU (µs) | Latency saved |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 8 | 50.7350 | 50.4975 | 0.47% |
+| 1 | 9 | 51.0010 | 50.7590 | 0.47% |
+| 8 | 8 | 91.1040 | 90.8800 | 0.25% |
+| 8 | 9 | 90.9805 | 90.7425 | 0.26% |
+
+The four trials matched bitwise on 36,864 FP32 scores including 9,244
+padding positions. Both versions also matched an independent NumPy
+reference with small integer BF16 inputs and weights in eighths. The
+eight-block case uses 513 to 2,048 live scores per token. The trial won
+126/128 paired blocks. Its smallest 95% interval endpoint in magnitude
+was 0.186 µs, beyond the unchanged control envelope of 0.030 µs.
+This supports further testing on other cards. Before automatic rewriting,
+prove equivalence for the relevant exceptional values and keep original
+values available for any additional readers.
+
+### Reading the measurement files
+
+All 40 jobs used the [device protocol](#device-protocol-and-release-criteria).
+Each CSV row identifies the TaskQueue job, physical card, paired library hash
+and fixture hash. Off and On mean the first and second arms in the pair.
+Kernel columns report medians from 512 profiler launches per arm. The event
+difference is the median of 32 second-minus-first differences from alternating
+100-launch blocks. Negative values favor the second arm. Bounds use 10,000
+bootstrap resamples stratified by launch order. Each seed used a separate
+job. The measurements do not establish variation across repeated runs of a
+single seed on every card.
