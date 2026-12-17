@@ -1056,24 +1056,16 @@ class AccessAnalysis::Builder final : public IRVisitor {
   std::optional<ReuseByteRows> TerminalMatRead(const AccessEndpoint& load, const AccessEndpoint& use,
                                                const CallPtr& call, const Operand& read,
                                                const Operand& write) {
-    if (load.branch_path != use.branch_path || load.loop_stack.size() > use.loop_stack.size() ||
-        !std::equal(load.loop_stack.begin(), load.loop_stack.end(), use.loop_stack.begin()))
+    if (load.branch_path != use.branch_path) return std::nullopt;
+    LoopBindings indices;
+    ExecutionChoice choice;
+    choice.allow_checked_addition = true;
+    choice.allow_checked_multiplication = true;
+    size_t budget = kGuardExpressionLimit;
+    if (!BindLoopSuffix(facts_, load.loop_stack, use.loop_stack, LoopBoundary::Last, choice, indices, budget))
       return std::nullopt;
-    std::vector<std::pair<const Var*, int64_t>> indices;
-    for (size_t i = load.loop_stack.size(); i < use.loop_stack.size(); ++i) {
-      const auto& loop = facts_.Loops().at(use.loop_stack[i]);
-      if (!loop.statement || loop.statement->kind_ != ForKind::Sequential) return std::nullopt;
-      const auto visits = EnumerateIterations(&loop, false);
-      if (visits.empty() || !visits.back().first) return std::nullopt;
-      indices.emplace_back(loop.statement->loop_var_.get(), *visits.back().first);
-    }
     std::optional<StaticRectangle> origin;
     if (IsOp(call, "tile.extract") && call->args_.size() == 4) {
-      ExecutionChoice choice;
-      choice.enclosing_indices = &indices;
-      choice.allow_checked_addition = true;
-      choice.allow_checked_multiplication = true;
-      size_t budget = kGuardExpressionLimit;
       const auto row = EvaluateGuard(call->args_[1], choice, facts_, budget);
       const auto col = EvaluateGuard(call->args_[2], choice, facts_, budget);
       if (row && col) origin = StaticRectangle{*row, *col};

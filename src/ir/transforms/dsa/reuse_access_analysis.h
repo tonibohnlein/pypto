@@ -179,6 +179,13 @@ struct ExecutionMasks {
   size_t preceding_fences = 0;
 };
 
+// Entry evidence uses the same Boolean assignment bits as ExecutionMasks.
+// An unresolved bound can contribute only to may.
+struct LoopEntryMasks {
+  uint16_t must = 0;
+  uint16_t may = 0;
+};
+
 // ranges[i][j] covers exactly the all-pipe fences in [i, j) in this loop
 // stack. At most 32 fences per function, shared by every pair query.
 struct FenceIntervals {
@@ -251,7 +258,10 @@ class AccessAnalysis {
     return it == executions_.end() ? nullptr : &it->second;
   }
   bool HasStructuralExecution(const AccessEndpoint& access) const;
-  bool HasStoreExecution(const Site& site, const Var* unit_stride) const;
+  const LoopEntryMasks* LoopEntryAt(const std::vector<size_t>& loops) const {
+    const auto it = loop_entries_.find(loops);
+    return it == loop_entries_.end() ? nullptr : &it->second;
+  }
   const FenceIntervals* FencesIn(const std::vector<size_t>& loops) const {
     const auto it = fence_intervals_.find(loops);
     return it == fence_intervals_.end() ? nullptr : &it->second;
@@ -345,6 +355,7 @@ class AccessAnalysis {
   void BuildExecutionMasks(ReuseRecognitionWork* work);
   bool execution_budget_exhausted_ = false;
   std::unordered_map<size_t, ExecutionMasks> executions_;
+  std::map<std::vector<size_t>, LoopEntryMasks> loop_entries_;
   // The deepest lexical arm identifies the guard, but different loops
   // inside it may require incompatible inputs to enter.
   std::map<std::pair<BranchChoice, std::vector<size_t>>, bool> structural_guards_;

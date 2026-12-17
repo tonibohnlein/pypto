@@ -102,18 +102,48 @@ s = pl.tile.move(b,target_memory=pl.Mem.Right)"""
     assert (ids["a"], ids["b"]) not in edges
 
 
-def test_nested_terminal_carried_mat_slice(ascend_backend):
-    body = """for i in pl.range(0,8,2):
+@pytest.mark.parametrize(
+    ("fence", "exposed"),
+    [
+        ("none", True),
+        ("terminal_early", True),
+        ("terminal_last", False),
+        ("incoming_late", True),
+        ("incoming_first", False),
+        ("unrelated", False),
+    ],
+)
+def test_nested_terminal_carried_mat_slice(ascend_backend, fence, exposed):
+    barrier = "pl.system.barrier(pipe=pl.PipeType.ALL)"
+    incoming = """a = pl.load(x,[0,0],[32,16],target_memory=pl.Mem.Mat)
+am = pl.tile.move(a,target_memory=pl.Mem.Right)"""
+    if fence.startswith("incoming"):
+        visit = 1 if fence == "incoming_late" else 0
+        incoming = f"for h in pl.range(2):\n    if h == {visit}:\n        {barrier}\n" + indent(
+            incoming, "    "
+        )
+    if fence == "unrelated":
+        incoming = f"for h in pl.range(2):\n    if h == 1:\n        {barrier}\n" + (
+            "for h in pl.range(2):\n" + indent(incoming, "    ")
+        )
+
+    terminal = "bm = pl.tile.extract(b,j*16,0,[16,16],target_memory=pl.Mem.Left)"
+    if fence.startswith("terminal"):
+        visit = 0 if fence == "terminal_early" else 1
+        terminal += f"\nif j == {visit}:\n    {barrier}"
+
+    # The outgoing slice uses j=1 at i=2. The successor i=4 enters its
+    # incoming loop at h=0. A fence in a separate loop keeps its own IV.
+    body = f"""for i in pl.range(0,8,2):
     if i == 4:
-        a = pl.load(x,[0,0],[32,16],target_memory=pl.Mem.Mat)
-        am = pl.tile.move(a,target_memory=pl.Mem.Right)
+{indent(incoming, "        ")}
     if i == 2:
         b = pl.load(y,[0,0],[32,16],target_memory=pl.Mem.Mat)
         for j in pl.range(2):
-            bm = pl.tile.extract(b,j*16,0,[16,16],target_memory=pl.Mem.Left)
+{indent(terminal, "            ")}
 """
     ids, edges, _ = _panel_refills(body, "x: pl.Tensor[[32,16],pl.FP16], y: pl.Tensor[[32,16],pl.FP16]")
-    assert edges == {(ids["a"], ids["b"]): {(512, 1024, 0, 1024)}}
+    assert edges == ({(ids["a"], ids["b"]): {(512, 1024, 0, 1024)}} if exposed else {})
 
 
 @pytest.mark.parametrize("fresh", [True, False])
@@ -142,14 +172,20 @@ class Panels:
     assert ((ids["weights"], ids["b"]) in edges) is fresh
 
 
-@pytest.mark.parametrize("nested", [False, True])
-def test_unrolling_preserves_mat_slice_evidence(ascend_backend, nested):
-    loop = """for k in pl.range(0,64,32):
-    part = pl.tile.extract(a,k + 32,32,[32,32],target_memory=pl.Mem.Right)"""
-    unrolled = """lo = pl.tile.extract(a,32,32,[32,32],target_memory=pl.Mem.Right)
-hi = pl.tile.extract(a,64,32,[32,32],target_memory=pl.Mem.Right)"""
+@pytest.mark.parametrize("depth", [0, 1, 2])
+def test_unrolling_preserves_mat_slice_evidence(ascend_backend, depth):
+    reads = (
+        """lo = pl.tile.extract(a,32,32,[32,32],target_memory=pl.Mem.Right)
+hi = pl.tile.extract(a,64,32,[32,32],target_memory=pl.Mem.Right)""",
+        """for k in pl.range(0,64,32):
+    part = pl.tile.extract(a,k + 32,32,[32,32],target_memory=pl.Mem.Right)""",
+        """for panel in pl.range(1,3):
+    for k in pl.range(0,64,32):
+        part = pl.tile.extract(a,k + panel * 16,32,[32,32],target_memory=pl.Mem.Right)""",
+    )
+    # At depth two only the last values of both suffix IVs give row 64.
     body = f"""a = pl.load(x,[0,0],[96,64],target_memory=pl.Mem.Mat)
-{loop if nested else unrolled}
+{reads[depth]}
 b = pl.load(x,[0,64],[96,64],target_memory=pl.Mem.Mat)
 s = pl.tile.move(b,target_memory=pl.Mem.Right)"""
     ids, edges, offsets = _panel_refills(body, "x: pl.Tensor[[96,128],pl.INT8,pl.NZ]")

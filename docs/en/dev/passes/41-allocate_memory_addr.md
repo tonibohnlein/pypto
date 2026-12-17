@@ -509,9 +509,11 @@ A terminal matrix read of a Left or Right root and the first MTE1 write of
 another root in that pool can overlap. An L1 extraction may read only a
 subregion of its source while defining a whole destination. Qualify those
 operands separately. The forward proof requires a strict lifetime gap, whole
-unslotted operands, a common execution and no intervening completion. It
-does not depend on the other matrix operand or the next consumer. Generic
-FIX-to-MAD analysis still requires evidence of an initializing write.
+unslotted operands, a common execution and no intervening completion.
+For a shared dynamic scope, one Boolean assignment must admit loop entry,
+execute both endpoints and bypass intervening fences. Pairs in the scope share
+bounded entry facts. The proof is independent of the other operand and the next
+consumer. FIX-to-MAD analysis still requires an initializing write.
 
 For `guarded_acc_store`, follow an accepted refill from its terminal MAD
 to the MAD consuming the incoming operand. For an existing whole-root Acc
@@ -548,11 +550,11 @@ unit if any of its byte windows overlap.
 A nested read uses the final visit of each extra sequential loop (one to eight statically known visits)
 under the panel's guard. Its slice origin must resolve without sampling. A backedge crosses the panel loop.
 
-A bounded sample must reach both sites. On a loop backedge, advance the induction variable once and check
-the first nested visit with the same outer indices, worker and inputs. Trace load addresses through SSA and
-read-only index tensors. Require caller disjointness between intervening GM stores and both data and index
-sources. Static outbound FIX notifications are allowed. Inbound waits, barriers and unknown effects block
-the proof. An ALL fence counts unless the sampled path proves its guard false at the crossed visit.
+A bounded sample must reach both sites. Advance only the panel IV and keep outer indices, worker and inputs.
+Check outgoing fences at the exact terminal suffix and incoming fences at the first successor suffix. An ALL
+fence counts unless its guard is false with those bindings. Trace load addresses to SSA values and read-only
+index tensors. Require caller disjointness from intervening GM stores for all sources. Static outbound FIX
+notifications are allowed. Inbound waits and unknown effects block the proof.
 The backedge search caps transfer roots and effect records at 64 each and has 262,144 sampling
 units per function. Forward cross-operand sampling has its own budget of the same size.
 
@@ -605,37 +607,34 @@ independent literal fill across adjacent sequential visits. Each store has
 its own allocation-relative window. A directly addressed dynamic slice can
 use the offset evaluated for that visit if its full valid extent follows the
 original row pitch. A reshape must preserve a proved contiguous region.
-Unknown effects,
-unresolved bounds, partial incoming tiles and software-pipelined bodies
-do not qualify. A load requires disjoint GM bindings at every known caller
-for all prior stores. An unresolved earlier input DMA blocks later loads.
+Unknown effects, unresolved bounds, partial incoming tiles and software
+pipelining block the proof. A load requires disjoint GM bindings at every known
+caller for all prior stores. An unresolved earlier input DMA blocks later loads.
 A fence inside the body blocks this proof. A fence outside the loop cannot
 retire the store between visits.
 
-In staged Vec loops the last MTE3 drain and first MTE2 prefetch in the same stage across visits
-can incur a whole-root cost regardless of segment count, sizes or order. The query checks execution,
-fences, source invariance and scalar issue dependencies. Distinct GM parameters allow a potential
-overlap score even if the caller can alias them. This score cannot justify moving an instruction.
+In staged Vec loops, the last MTE3 drain and first MTE2 prefetch of the same stage can incur a
+whole-root cost on adjacent visits. The proof checks fences, source invariance and scalar issue
+dependencies. Distinct GM parameters allow a score even if they can alias, which cannot justify moving an
+instruction.
 
 A scratch turnover pairs the last compatible workspace access on a path with the next visit's first
 compatible prefetch. Each use must satisfy its scratch contract. A2/A3 Tile FP16 and FP32 row sum,
 minimum and maximum bypass scratch if the physical source row fits in one 256-byte repeat. A short
 valid tail alone is insufficient. The unused descriptor retains storage without a physical access.
-Dense aliases may share a workspace. Payload uses, escapes, later compatible workspace accesses or
-possible GM writes on the overlapping path block the proof. Only a guard and stage pair represented
-by an eligible pipeline separation can contribute a turnover to relaxation.
+Dense aliases may share a workspace. Payload uses, escapes, later possible workspace uses or GM writes
+on the overlapping path block the proof. The guard must recur through an invariant predicate or exact
+matching visit masks, and the stage pair must have an eligible pipeline separation.
 
 The loop query examines up to 128 statements per body, bounding the product
 of possible stores and writers. It checks adjacent pairs among the first
 eight visits, using block zero and a positive unit stride for a scalar step
-when needed. It samples a zero integer address origin consistently across
-both visits. The endpoints must share the enclosing branch of the
-straight-line body under the same worker, stride and origin. A
-different assignment that reaches the branch cannot justify the
-backedge. A subblock-zero sample is
-positive evidence only. A return at the very end of a terminal arm
-cannot skip another statement. A return inside a loop or before
-subsequent statements still blocks this proof.
+when needed. The address origin plays no part in evaluating loop bounds.
+The checked evaluator uses the same worker, stride and zero integer origin
+for both byte windows and the enclosing branch. A different assignment
+that reaches the branch cannot justify the backedge.
+A subblock-zero sample supplies positive evidence only. A terminal arm's final
+return cannot skip another statement. An earlier return blocks the proof.
 This conditional witness can only add a soft cost. It never establishes
 a trip count, a hard separation or a completion guarantee.
 Distinct windows from different visits remain distinct paired alternatives.

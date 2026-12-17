@@ -536,12 +536,22 @@ return pl.store(following,[1,0],a)""",
 
 
 @pytest.mark.parametrize(
-    ("guard", "repeat"), [("i == 0", False), ("i < 2", True), ("i != 1", True), ("i < n", True)]
+    ("guard", "repeat", "fenced"),
+    [
+        ("i == 0", False, False),
+        ("i < 2", True, False),
+        ("i != 1", True, False),
+        ("i < n", True, False),
+        ("i != 1", False, True),
+    ],
 )
-def test_reverse_handoff_needs_two_visits(guard: str, repeat: bool):
+def test_reverse_handoff_needs_two_visits(guard: str, repeat: bool, fenced: bool):
+    # A fence on the intervening inactive visit also drains the old store.
+    fence = "if i == 1:\n        pl.system.barrier(pipe=pl.PipeType.ALL)" if fenced else ""
     proof, _, _ = _analyze(
         "a: pl.Tensor[[8,32],pl.FP32], b: pl.Tensor[[8,32],pl.FP32], n: pl.Scalar[pl.INDEX]",
         f"""for i in pl.range(3):
+    {fence}
     if {guard}:
         first = pl.tile.full([8,32], dtype=pl.FP32, value=0.0)
         used = pl.add(first,first)
@@ -1230,7 +1240,15 @@ def main(out: pl.Out[pl.Tensor[[640,8],pl.FP32]], p: pl.Scalar[pl.BOOL],
     assert work["bounded_analysis_fallbacks"] == 1 + (masks * 128 > 65_536)
 
 
-def _refill_chain(guard: str, second: str | None, *, fence: str = "none"):
+def _refill_chain(
+    guard: str,
+    second: str | None,
+    *,
+    fence: str = "none",
+    stop: str = "2",
+    next_guard: str | None = None,
+    fence_guard: str | None = None,
+):
     args = (
         "p: pl.Scalar[pl.BOOL], q: pl.Scalar[pl.BOOL], x: pl.Tensor[[16,16],pl.BF16], "
         "w: pl.Tensor[[16,48],pl.BF16], mask: pl.Tensor[[1],pl.INT32], "
@@ -1247,7 +1265,7 @@ bit = pl.tensor.read(mask,[0])
     barrier = "pl.system.barrier(pipe=pl.PipeType.ALL)\n"
     if fence == "before":
         body += barrier
-    body += f"for k in pl.range(2):\n    if {guard}:\n"
+    body += f"for k in pl.range({stop}):\n    if {guard}:\n"
     for i in range(0 if guard == "p" else 1, 3):
         if fence in ("joint", "disjoint"):
             if i == 1:
@@ -1257,8 +1275,13 @@ bit = pl.tensor.read(mask,[0])
                 body += "    if g:\n"
         if i == 1 and second:
             body += f"    if {second}:\n"
-        if i == 2 and fence == "between":
-            body += indent(barrier, "        ")
+        if i == 2:
+            if fence_guard is not None:
+                body += f"    if {fence_guard}:\n" + indent(barrier, "        ")
+            if next_guard is not None or fence_guard is not None:
+                body += f"    if {next_guard or second or guard}:\n"
+            if fence == "between":
+                body += indent(barrier, "        ")
         body += f"""\
         r{i} = pl.tile.extract(w{int(i > 0)},0,{16 * i},[16,16],target_memory=pl.Mem.Right)
         c{i} = pl.tile.matmul(l,r{i})
@@ -1285,6 +1308,42 @@ def test_refill_requires_executable_unordered_sites(ascend_backend, guard, fence
     live = reachable and fence != "between"
     assert (proof["edge_origin"] == "matrix_operand_refill") == live
     assert (offsets, peak["Right"]) == (((0, 512), 1024) if live else ((0, 0), 512))
+
+
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend910], indirect=True)
+@pytest.mark.parametrize("fence", ["none", "between"])
+@pytest.mark.parametrize("guard", ["p", "p and (pl.cast(bit, pl.INDEX) == 2)"])
+@pytest.mark.parametrize(("bound", "compatible"), [("p", True), ("not p", False)])
+def test_refill_requires_compatible_loop_entry(ascend_backend, fence, guard, bound, compatible):
+    # If the loop requires not p and the body requires p, no refill can issue.
+    # An additional dynamic guard cannot make the empty execution path live.
+    proof, offsets, _ = _refill_chain(guard, None, fence=fence, stop=f"pl.cast({bound}, pl.INDEX) * 2")
+    live = compatible and fence == "none"
+    assert proof["edge_origin"] == ("matrix_operand_refill" if live else "none")
+    if live:
+        assert offsets[0] != offsets[1]
+
+
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend910], indirect=True)
+@pytest.mark.parametrize(
+    ("old_guard", "new_guard", "fence_guard", "bound", "live"),
+    [
+        ("p", "q", None, "not (p and q)", False),
+        ("p", "q", None, "p and q", True),
+        ("q", "q", "p", "p", False),
+        ("q", "q", "p", "not p", True),
+    ],
+)
+def test_refill_requires_one_assignment_for_entry_endpoints_and_fence(
+    ascend_backend, old_guard, new_guard, fence_guard, bound, live
+):
+    # A different assignment cannot justify loop entry or skipping a fence.
+    proof, offsets, _ = _refill_chain(
+        old_guard, None, stop=f"pl.cast({bound}, pl.INDEX) * 2", next_guard=new_guard, fence_guard=fence_guard
+    )
+    assert proof["edge_origin"] == ("matrix_operand_refill" if live else "none")
+    if live:
+        assert offsets[0] != offsets[1]
 
 
 @pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend910], indirect=True)
@@ -1318,6 +1377,17 @@ def test_guarded_acc_price_uses_execution_domain(ascend_backend, second):
     # An independent Boolean admits the three required cases on one
     # visit. The tensor-read conjunction lacks a complete mask proof.
     assert costs == ([2, 2] if second == "q" else [1, 1])
+
+
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend910], indirect=True)
+@pytest.mark.parametrize(
+    ("bound", "expected"), [("p", 1), ("q", 1), ("p and q", 1), ("p or q", 2), ("not (p and q)", 1)]
+)
+def test_guarded_acc_price_requires_loop_entry_for_each_exposure(ascend_backend, bound, expected):
+    proof, _, _ = _refill_chain("p", "q", stop=f"pl.cast({bound}, pl.INDEX) * 2")
+    # The entered assignments must cover the joint, drain-only and consumer-only cases.
+    costs = [e["cost"] for e in proof["production_edges"] if e["first_name"].startswith("c0")]
+    assert costs == [expected, expected]
 
 
 def _drain_refill_exposure(length: int, side: str, mode: str):

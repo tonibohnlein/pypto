@@ -8,8 +8,8 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#ifndef PYPTO_IR_TRANSFORMS_DSA_REUSE_WITNESS_H_
-#define PYPTO_IR_TRANSFORMS_DSA_REUSE_WITNESS_H_
+#ifndef SRC_IR_TRANSFORMS_DSA_REUSE_WITNESS_H_
+#define SRC_IR_TRANSFORMS_DSA_REUSE_WITNESS_H_
 
 #include <cstddef>
 #include <functional>
@@ -20,7 +20,7 @@
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
 #include "pypto/ir/transforms/dsa/dsa_reuse_penalty_solver.h"
 #include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
-#include "reuse_access_facts.h"
+#include "src/ir/transforms/dsa/reuse_access_facts.h"
 
 namespace pypto::ir::dsa_adapter::reuse_access {
 
@@ -47,7 +47,6 @@ PairKey LifetimeOrder(const AllocationPlan& plan, PairKey pair);
 
 // Sites retain operand identity and resolve to their execution guards.
 // Coordinates follow the terminal and initial sites until pricing.
-enum class IterationRelation { Forward, LaterVisit, NextIteration };
 struct HandoffEvent {
   Site terminal;
   Site initial;
@@ -73,4 +72,4 @@ struct PairObservation {
 };
 using PairObservations = std::unordered_map<PairKey, PairObservation, PairKeyHash>;
 }  // namespace pypto::ir::dsa_adapter::reuse_access
-#endif  // PYPTO_IR_TRANSFORMS_DSA_REUSE_WITNESS_H_
+#endif  // SRC_IR_TRANSFORMS_DSA_REUSE_WITNESS_H_

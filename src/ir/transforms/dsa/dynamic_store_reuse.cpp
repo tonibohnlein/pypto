@@ -27,7 +27,6 @@
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/op_registry.h"
-#include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
@@ -51,89 +50,27 @@ namespace pypto::ir::dsa_adapter {
 namespace {
 using reuse_access::AccessKind;
 using reuse_access::ByteSpan;
-using reuse_access::CanIssueHandoff;
+using reuse_access::FindFixedStoreVisit;
+using reuse_access::FixedVecInputs;
+using reuse_access::FixedVecValues;
 using reuse_access::FootprintAnalysis;
 using reuse_access::HandoffEvent;
 using reuse_access::HasStrictForwardGap;
+using reuse_access::HasVisitEvidence;
 using reuse_access::IsExternalRoot;
 using reuse_access::IterationRelation;
 using reuse_access::Site;
-struct Values {
-  std::map<const Var*, int64_t> locals;
-  const reuse_access::AccessAnalysis* parameters = nullptr;
-};
-using Integer = std::optional<int64_t>;
-
-// A bounded concrete witness in index arithmetic. In particular a kernel's block 0
-// is a real worker and outer induction values stay fixed across the inner successor.
-Integer Value(const ExprPtr& e, const Values& env, size_t depth = 0) {
-  if (!e || depth > 16) return {};
-  if (auto c = As<ConstInt>(e)) return c->value_;
-  if (auto v = AsVarLike(e)) {
-    if (auto it = env.locals.find(v.get()); it != env.locals.end()) {
-      return it->second;
-    }
-    if (env.parameters && env.parameters->IsParameter(v.get())) {
-      const auto type = As<ScalarType>(v->GetType());
-      if (type && type->dtype_.IsInt()) return 0;
-    }
-    return {};
-  }
-  if (auto c = As<Call>(e); c && IsOp(c, "tile.get_block_idx") && c->args_.empty()) {
-    return 0;
-  }
-  if (const auto cast = As<Cast>(e)) {
-    const auto src = As<ScalarType>(cast->operand_->GetType());
-    const auto dst = As<ScalarType>(cast->GetType());
-    if (src && dst && src->dtype_.IsInt() && dst->dtype_ == DataType::INDEX) {
-      const auto v = Value(cast->operand_, env, depth + 1);
-      if (v && *v >= 0 && *v <= (1 << 27)) return v;
-    }
-    return {};
-  }
-  auto b = As<BinaryExpr>(e);
-  if (!b || !As<ScalarType>(e->GetType()) || As<ScalarType>(e->GetType())->dtype_ != DataType::INDEX) {
-    return {};
-  }
-  auto x = Value(b->left_, env, depth + 1), y = Value(b->right_, env, depth + 1);
-  if (!x || !y) return {};
-  // Keep the witness in an intentionally small nonoverflowing domain.
-  constexpr int64_t limit = 1 << 27;
-  if (*x < 0 || *x > limit || *y < 0 || *y > limit) return {};
-  switch (e->GetKind()) {
-    case ObjectKind::Add:
-      return *x + *y;
-    case ObjectKind::Sub:
-      return *x - *y;
-    case ObjectKind::Mul:
-      return *x * *y;
-    case ObjectKind::Min:
-      return std::min(*x, *y);
-    case ObjectKind::Max:
-      return std::max(*x, *y);
-    case ObjectKind::FloorDiv:
-      if (*y) return *x / *y;
-      break;
-    case ObjectKind::FloorMod:
-      if (*y) return *x % *y;
-      break;
-    default:
-      break;
-  }
-  return {};
-}
-
 const Var* Local(const ExprPtr& e) {
   auto t = e ? As<TileType>(e->GetType()) : nullptr;
   return t && t->memory_space_ == MemorySpace::Vec && t->memref_ ? GetDefinedMemRef(t)->base_.get() : nullptr;
 }
 
 using Dims = std::vector<int64_t>;
-std::optional<Dims> Dimensions(const std::vector<ExprPtr>& exprs, const Values& env) {
+std::optional<Dims> Dimensions(const std::vector<ExprPtr>& exprs, const FixedVecValues& env) {
   Dims dims;
   if (exprs.empty() || exprs.size() > 2) return {};
   for (auto& e : exprs) {
-    auto v = Value(e, env);
+    auto v = env.Evaluate(e);
     if (!v || *v < 0 || *v > (1 << 26)) return {};
     dims.push_back(*v);
   }
@@ -144,13 +81,13 @@ struct Rect {
   Dims shape;
   uint64_t bytes;
 };
-std::optional<Rect> FullRect(const ExprPtr& e, const Values& env) {
+std::optional<Rect> FullRect(const ExprPtr& e, const FixedVecValues& env) {
   const auto ref = reuse_access::SingleVecStorage(e);
   if (!ref) return {};
   const auto t = As<TileType>(e->GetType());
   const auto v = tile_view_semantics::GetEffectiveTileView(*t);
-  if (!reuse_access::HasPlainVecLayout(t) || (v.start_offset && Value(v.start_offset, env) != 0) ||
-      Value(ref->byte_offset_, env) != 0) {
+  if (!reuse_access::HasPlainVecLayout(t) || (v.start_offset && env.Evaluate(v.start_offset) != 0) ||
+      env.Evaluate(ref->byte_offset_) != 0) {
     return {};
   }
   auto shape = Dimensions(t->shape_, env), valid = Dimensions(GetValidShape(t), env);
@@ -170,7 +107,7 @@ std::optional<Rect> FullRect(const ExprPtr& e, const Values& env) {
 
 // Evaluate a slice with the inherited row pitch of its allocation. A
 // dynamic offset changes the addressed bytes without changing that pitch.
-std::optional<ByteSpan> VisitSlice(const VarPtr& value, const VarPtr& root, const Values& env,
+std::optional<ByteSpan> VisitSlice(const VarPtr& value, const VarPtr& root, const FixedVecValues& env,
                                    const FootprintAnalysis& footprints) {
   const auto view = footprints.Views().Get(value);
   if (!view.window || view.offsets || view.root != root || !view.slice || view.slice->args_.size() != 3 ||
@@ -186,7 +123,7 @@ std::optional<ByteSpan> VisitSlice(const VarPtr& value, const VarPtr& root, cons
   const auto layout = tile_view_semantics::GetEffectiveTileView(*tile);
   const auto root_shape = reuse_access::GetStaticRectangle(As<TileType>(root->GetType())->shape_);
   if (!shape || shape->shape.size() != 2 || !base || !reuse_access::HasPlainVecLayout(tile) ||
-      (layout.start_offset && Value(layout.start_offset, env) != 0) ||
+      (layout.start_offset && env.Evaluate(layout.start_offset) != 0) ||
       tile->dtype_ != As<TileType>(root->GetType())->dtype_ || !indices || indices->size() != 2 || !dims ||
       dims->size() != 2 || Dimensions(GetValidShape(tile), env) != dims || !root_shape ||
       !footprints.Views().AllowsStaticValidity(base->base_.get(), *root_shape, /*is_window=*/true)) {
@@ -202,7 +139,7 @@ std::optional<ByteSpan> VisitSlice(const VarPtr& value, const VarPtr& root, cons
   const uint64_t pitch = root_cols * tile->dtype_.GetByte();
   const uint64_t begin = row * pitch + col * tile->dtype_.GetByte();
   const uint64_t width = cols * tile->dtype_.GetByte();
-  const auto stored = Value(base->byte_offset_, env);
+  const auto stored = env.Evaluate(base->byte_offset_);
   if (!view.row_bytes || *view.row_bytes <= 0 || static_cast<uint64_t>(*view.row_bytes) != pitch ||
       begin % 32 || width % 32 || !stored || *stored < 0 ||
       (*stored != 0 && static_cast<uint64_t>(*stored) != begin)) {
@@ -262,20 +199,22 @@ class DynamicStoreRecognizer {
         Decline("bounded_region_limit");
         continue;
       }
-      Values env;
-      auto start = Value(loop->start_, env);
-      auto step = Value(loop->step_, env);
-      const auto stop = Value(loop->stop_, env);
+      FixedVecValues env{analysis_};
+      auto start = env.Evaluate(loop->start_);
+      auto step = env.Evaluate(loop->step_);
+      const auto stop = env.Evaluate(loop->stop_);
       const auto worker = AsVarLike(loop->start_);
-      if (!start && worker) start = Value(analysis_.DefinitionOf(worker), env);
+      if (!start && worker) start = env.Evaluate(analysis_.DefinitionOf(worker));
       // A positive scalar stride can admit a second visit at step one.
       // It is a witness for an optional cost, never a launch guarantee.
       const auto stride = AsVarLike(loop->step_);
+      FixedVecInputs inputs;
       if (!step && stride && analysis_.IsParameter(stride.get())) {
-        step = 1;
-        env.locals[stride.get()] = 1;
+        inputs.unit_stride = stride.get();
+        step = inputs.ParameterValue(stride.get());
       }
-      if (!start || !step || !stop || *start < 0 || *step <= 0 || *stop > (1 << 27) || *step > (1 << 27)) {
+      if (!start || !step || !stop || *start < 0 || *step <= 0 ||
+          *stop > FixedVecValues::kIndexOperandLimit || *step > FixedVecValues::kIndexOperandLimit) {
         Decline("no_inner_successor");
         continue;
       }
@@ -289,14 +228,14 @@ class DynamicStoreRecognizer {
       // Loop bounds above never depend on an invented parameter value.
       // Resolve defaults through the function index on demand. Per-loop
       // state contains only the bounded local definitions and stride.
-      env.parameters = &analysis_;
+      env.inputs = &inputs;
       Candidates accepted;
       for (const auto& [from, to] : visits) {
-        Values first = env, next = env;
+        FixedVecValues first = env, next = env;
         first.locals[loop->loop_var_.get()] = from;
         next.locals[loop->loop_var_.get()] = to;
         Candidates wave;
-        Inspect(id, body, std::move(first), std::move(next), stride.get(), &wave);
+        Inspect(id, body, std::move(first), std::move(next), inputs, &wave);
         MergeVisit(accepted, std::move(wave));
       }
       for (auto& [pair, evidence] : accepted) {
@@ -346,11 +285,11 @@ class DynamicStoreRecognizer {
     }
   }
   [[nodiscard]] std::optional<size_t> Binding(const ExprPtr& gm, const ExprPtr& offset, const Dims& extent,
-                                              const ExprPtr& local, const Values& env) const {
+                                              const ExprPtr& local, const FixedVecValues& env) const {
     auto t = AsTensorTypeLike(gm->GetType());
     if (!t || !t->memref_) return {};
     const auto& storage = *t->memref_;
-    if (t->dtype_ != As<TileType>(local->GetType())->dtype_ || Value(storage->byte_offset_, env) != 0 ||
+    if (t->dtype_ != As<TileType>(local->GetType())->dtype_ || env.Evaluate(storage->byte_offset_) != 0 ||
         t->tensor_view_) {
       return {};
     }
@@ -368,7 +307,7 @@ class DynamicStoreRecognizer {
     if (!index) return {};
     const auto pt = AsTensorTypeLike(func_->params_[*index]->GetType());
     if (pt->tensor_view_ || pt->dtype_ != t->dtype_ || Dimensions(pt->shape_, env) != shape ||
-        Value((*pt->memref_)->byte_offset_, env) != 0)
+        env.Evaluate((*pt->memref_)->byte_offset_) != 0)
       return {};
     return index;
   }
@@ -380,8 +319,8 @@ class DynamicStoreRecognizer {
   // have concrete addresses and bounds in the witness, fills are literal.
   // Local computation is admitted by its execution effects, irrespective
   // of the producer of a stored value.
-  void Inspect(size_t loop, const std::vector<StmtPtr>& body, Values first, Values next,
-               const Var* unit_stride, Candidates* candidates) {
+  void Inspect(size_t loop, const std::vector<StmtPtr>& body, FixedVecValues first, FixedVecValues next,
+               const FixedVecInputs& inputs, Candidates* candidates) {
     struct Access {
       size_t id;
       Site site;
@@ -394,8 +333,8 @@ class DynamicStoreRecognizer {
     for (const auto& stmt : body) {
       auto a = As<AssignStmt>(stmt);
       if (!a) return Decline("guard_or_unmodelled_control");
-      if (auto v = Value(a->value_, first)) first.locals[a->var_.get()] = *v;
-      if (auto v = Value(a->value_, next)) next.locals[a->var_.get()] = *v;
+      if (auto v = first.Evaluate(a->value_)) first.locals[a->var_.get()] = *v;
+      if (auto v = next.Evaluate(a->value_)) next.locals[a->var_.get()] = *v;
       const auto c = As<Call>(a->value_);
       if (!c) {
         if (!As<ScalarType>(a->var_->GetType()) || !first.locals.count(a->var_.get()) ||
@@ -486,7 +425,9 @@ class DynamicStoreRecognizer {
       if (const auto root = Local(a->var_)) last[root] = site.expression;
     }
     if (stores.empty() || writes.empty()) return;
-    if (!analysis_.HasStoreExecution(stores.front().site, unit_stride))
+    // All admitted statements are in one straight-line body. Check its
+    // shared arm under the very same assignment that produced both windows.
+    if (!HasVisitEvidence(FindFixedStoreVisit(analysis_, stores.front().site, loop, inputs)))
       return Decline("incompatible_store_guard");
     // Consider each terminal store independently. A later payload on
     // that root invalidates this terminal. A possible GM dependence on
@@ -516,9 +457,9 @@ class DynamicStoreRecognizer {
             outgoing_site->branch_path != incoming_site->branch_path) {
           continue;
         }
-        if (last.at(Local(plan_.intervals[store.id].variable)) != store.site.expression ||
-            !HasStrictForwardGap(plan_, incoming.id, store.id) ||
-            !CanIssueHandoff(analysis_, store.site, incoming.site, true))
+        if (store.site.expression <= incoming.site.expression ||
+            last.at(Local(plan_.intervals[store.id].variable)) != store.site.expression ||
+            !HasStrictForwardGap(plan_, incoming.id, store.id))
           continue;
         if (work_) ++work_->candidate_pairs;
         const auto pair = reuse_access::NormalizePair(store.id, incoming.id);

@@ -41,7 +41,8 @@ const char* FrontierBlocker(const AllocationFrontier& prior, const AllocationFro
 const char* HandoffBlocker(const AccessAnalysis& analysis, const AllocationFrontier& prior,
                            const AccessEndpoint& terminal, const AccessEndpoint& initial, bool loop_carried,
                            std::optional<size_t>* crossed_loop) {
-  if (const char* reason = ExecutionBlocker(terminal, initial, loop_carried, analysis)) return reason;
+  const auto relation = loop_carried ? IterationRelation::LaterVisit : IterationRelation::Forward;
+  if (const char* reason = ClassifyHandoff(analysis, terminal, initial, relation).blocker) return reason;
   const auto retired = prior.retired_on.find(terminal.node);
   auto retired_on_incoming_path = [&](std::optional<size_t> crossed_depth) {
     return retired != prior.retired_on.end() && retired->second.Covers(initial.branch_path, crossed_depth);
@@ -125,7 +126,8 @@ bool CanIssueMatrixRefill(const AccessAnalysis& analysis, const AccessEndpoint& 
          terminal.route.resource == AccessResource::MatrixCompute &&
          initial.route.resource == AccessResource::L1ToL0 && terminal.access_kind == AccessKind::Read &&
          initial.access_kind == AccessKind::Write &&
-         CanIssueHandoff(analysis, terminal.GetSite(), initial.GetSite());
+         HasVisitEvidence(
+             FindVisit(analysis, terminal.GetSite(), initial.GetSite(), IterationRelation::Forward));
 }
 
 PairKey NormalizePair(size_t first, size_t second) {

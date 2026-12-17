@@ -3748,6 +3748,7 @@ def main(x: pl.Tensor[[32, 512], pl.FP32], out: pl.Out[pl.Tensor[[4, 1], pl.FP32
         "then_only",
         "else_only",
         "changing_guard",
+        "equivalent_masks",
         "single_visit",
         "all_pipe_fence",
         "manual_sync",
@@ -3775,20 +3776,23 @@ def test_dsa_rp_catalogue_requires_outstanding_recurrent_pipeline_scratch(ascend
             zero = ir.ConstInt(0, DataType.INDEX, loop.span)
             stop = loop.stop
             body = loop.body
-            if mode in {"then_only", "else_only", "changing_guard"}:
-                # At visits 0 and 4 the induction test flips. A constant guard
-                # instead permits only one side to carry the scratch handoff.
-                condition = (
-                    core_ir.Eq(loop.loop_var, zero, DataType.BOOL, loop.span)
-                    if mode == "changing_guard"
-                    else core_ir.ConstBool(mode == "then_only", loop.span)
-                )
-                stages = [
-                    ir.IfStmt(condition, stmt.then_body, stmt.else_body, stmt.return_vars, stmt.span)
-                    if isinstance(stmt, ir.IfStmt)
-                    else stmt
-                    for stmt in body.stmts.stmts
-                ]
+            if mode in {"then_only", "else_only", "changing_guard", "equivalent_masks"}:
+                # At visits 0 and 4 the induction test flips. The exact-mask
+                # case uses different predicates that select the same visits.
+                stages = list(body.stmts.stmts)
+                last_if = max(i for i, stmt in enumerate(stages) if isinstance(stmt, ir.IfStmt))
+                for i, stmt in enumerate(stages):
+                    if not isinstance(stmt, ir.IfStmt):
+                        continue
+                    if mode == "changing_guard":
+                        condition = core_ir.Eq(loop.loop_var, zero, DataType.BOOL, loop.span)
+                    elif mode == "equivalent_masks" and i == last_if:
+                        condition = core_ir.Eq(loop.loop_var, loop.loop_var, DataType.BOOL, loop.span)
+                    else:
+                        condition = core_ir.ConstBool(mode != "else_only", loop.span)
+                    stages[i] = ir.IfStmt(
+                        condition, stmt.then_body, stmt.else_body, stmt.return_vars, stmt.span
+                    )
                 assert sum(isinstance(stmt, ir.IfStmt) for stmt in stages) == 4
                 body = body.with_stmts(stages)
                 stop = ir.ConstInt(8, DataType.INDEX, loop.span)
@@ -3869,6 +3873,7 @@ def test_dsa_rp_catalogue_requires_outstanding_recurrent_pipeline_scratch(ascend
     expected = {
         "then_only": (1, 33),
         "else_only": (6, 37),
+        "equivalent_masks": (1, 33),
         "later_scratch_payload": (6, 37),
         "nested_gm_write": (6, 37),
     }.get(mode)

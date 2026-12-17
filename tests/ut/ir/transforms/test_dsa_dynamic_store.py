@@ -162,13 +162,13 @@ def test_dynamic_store_finds_later_adjacent_full_visits(ascend_backend, width):
             assert dynamic[0]["windows"] == [(0, 64, 0, 64)]
 
 
-@pytest.mark.parametrize("mode", ["alternating", "same_window", "pitched", "fenced"])
+@pytest.mark.parametrize("mode", ["alternating", "division", "same_window", "pitched", "fenced"])
 def test_dynamic_store_keeps_paired_windows_from_each_visit(ascend_backend, mode):
     # A full-width row is 32B. Moving the store from row 0 to row 2
     # contributes a separate window without pricing the gap between them.
     columns = 32 if mode == "pitched" else 16
     window_rows = 2 if mode == "pitched" else 1
-    row = "i * 0" if mode == "same_window" else "(i % 2) * 2"
+    row = {"same_window": "i * 0", "division": "((i + 1) // 2) * 2"}.get(mode, "(i % 2) * 2")
     fence = "        pl.system.barrier(pipe=pl.PipeType.ALL)\n" if mode == "fenced" else ""
     kernel = f"""\
 @pl.function(type=pl.FunctionType.AIV)
@@ -209,7 +209,7 @@ def launch(self, x: pl.Tensor[[12, {columns}], pl.FP16]):
             assert not penalties
             return
         (penalty,) = penalties
-        outgoing = [0, 64] if mode == "alternating" else [0]
+        outgoing = [0, 64] if mode in {"alternating", "division"} else [0]
         assert penalty["weight"] == 1
         assert penalty["windows"] == [(0, 32, start, start + 32) for start in outgoing]
         assert proof["edge_origin"] == "dynamic_store"
@@ -337,6 +337,10 @@ def _store_edges(kernel, launch):
         ("step == 1", True),
         ("step == 4", False),  # At most one iteration per worker.
         ("origin == 64", False),  # No store fits the output at this origin.
+        ("(step == 1) and (origin == 0)", True),
+        ("(origin == 0) and (step == 1)", True),
+        ("(step == 4) and (origin == 0)", False),
+        ("(step == 1) and (origin == 64)", False),
     ],
 )
 def test_distributed_store_with_invariant_origin_and_terminal_arms(ascend_backend, predicate, expected):
@@ -383,6 +387,10 @@ def launch(self, x: pl.Tensor[[64, 96], pl.FP16], step: pl.Scalar[pl.INT32], ori
             changed, reference_enumeration=True, program=lowered
         )
         assert sum("windows" in e for e in edges) == int(expected)
+        # A full 16-row refill overlaps a nine-row store starting at row 1.
+        assert [window for e in edges if "windows" in e for window in e["windows"]] == (
+            [(0, 3072, 192, 1920)] if expected else []
+        )
 
 
 @pytest.mark.parametrize("segments", [(8,), (2, 6), (6, 2), (2, 4, 2), (2, 2, 4)])
@@ -421,7 +429,7 @@ def launch(self, x: pl.Tensor[[64, 96], pl.FP16]):
 
 
 @pytest.mark.parametrize("widths", [(16,), (16, 32, 48), (48, 32, 16)])
-@pytest.mark.parametrize("mode", ["distinct", "fence", "alias"])
+@pytest.mark.parametrize("mode", ["distinct", "fence", "alias", "adjacent", "later"])
 def test_staged_drain_uses_last_store_regardless_of_segmentation(ascend_backend, widths, mode):
     """Use FP32 payloads and an arbitrary number of output slices."""
     target = "x" if mode == "alias" else "out"
@@ -436,23 +444,34 @@ def test_staged_drain_uses_last_store_regardless_of_segmentation(ascend_backend,
         s{j} = pl.tile.store(v{j},[i,{column}],{target})"""
         column += w
     fence = "pl.system.barrier(pipe=pl.PipeType.ALL)" if mode == "fence" else ""
+    loop_body = f"""        data: pl.Tile[[1,96],pl.FP32,pl.MemRef(src,0,384),pl.Mem.Vec,
+                      pl.TileView(valid_shape=[rows,96])] = pl._dump.call(
+            "tile.load",[x,[i,0],[1,96],[rows,96]],
+            pl.Tile[[1,96],pl.FP32,pl.Mem.Vec,pl.TileView(valid_shape=[rows,96])],
+            kwargs={{"target_memory":pl.Mem.Vec}},attrs={{"pipeline_membership":"3:0"}})
+{body}
+        {fence}"""
+    # Both tagged endpoints run twice. Only 0→1 is a staged turnover.
+    guard = {"adjacent": "i < 2", "later": "(i == 0) or (i == 2)"}.get(mode)
+    if guard:
+        loop_body = f"        if {guard}:\n" + indent(loop_body, "    ")
     fn = pl.parse(f"""\
 @pl.function(type=pl.FunctionType.AIV)
 def main(rows: pl.Scalar[pl.INDEX], x: pl.Tensor[[4,96],pl.FP32,pl.MemRef("in",0,1536)],
          out: pl.Tensor[[4,96],pl.FP32,pl.MemRef("out",0,1536)]):
     src: pl.Ptr = pl.tile.alloc(pl.Mem.Vec,384)
     for i in pl.range(4):
-        data: pl.Tile[[1,96],pl.FP32,pl.MemRef(src,0,384),pl.Mem.Vec,
-                      pl.TileView(valid_shape=[rows,96])] = pl._dump.call(
-            "tile.load",[x,[i,0],[1,96],[rows,96]],
-            pl.Tile[[1,96],pl.FP32,pl.Mem.Vec,pl.TileView(valid_shape=[rows,96])],
-            kwargs={{"target_memory":pl.Mem.Vec}},attrs={{"pipeline_membership":"3:0"}})
-{body}
-        {fence}
+{loop_body}
 """)
     assert isinstance(fn, ir.Function)
     edges = testing.recognize_dsa_reuse_penalties(fn)
     ids = {item["name"]: i for i, item in enumerate(testing.get_dsa_allocation_plan(fn)["intervals"])}
     found = {(edge["first_interval"], edge["second_interval"]) for edge in edges}
-    assert ((ids["data"], ids[f"v{len(widths) - 1}"]) in found) == (mode == "distinct")
+    pair = (ids["data"], ids[f"v{len(widths) - 1}"])
+    assert (pair in found) == (mode in ("distinct", "adjacent"))
+    if mode == "adjacent":
+        proof = testing.explain_dsa_reuse_penalties(fn, *pair)
+        assert proof["edge_origin"] == "dynamic_store"
+        (event,) = proof["activations"]
+        assert event["iteration"] == "next_iteration" and event["crossed_loop"] is not None
     assert edges == testing.recognize_dsa_reuse_penalties(fn, reference_enumeration=True)

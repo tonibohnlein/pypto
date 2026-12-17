@@ -35,7 +35,7 @@ Iteration = Literal["forward", "later_visit", "next_iteration"]
 # Bump the schema for changes to event keys or group encoding, and the
 # semantics version for changes to what an activation and its count mean.
 _EVENT_SCHEMA_VERSION = 1
-_ANALYSIS_SEMANTICS_VERSION = 15
+_ANALYSIS_SEMANTICS_VERSION = 16
 
 
 @dataclass(frozen=True)

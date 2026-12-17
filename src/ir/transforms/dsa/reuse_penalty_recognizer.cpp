@@ -157,41 +157,6 @@ bool IndependentPrefetch(const AccessAnalysis& analysis, const CountedLoop* loop
          issue.gm_load_bases.count(source.get());
 }
 
-// A conditional backedge has to stay on the same arm in the next visit.
-// Match predicates by their values, never by the identities of their Ifs.
-// A dynamic invariant bound gives evidence conditional on entering that
-// arm. Compound predicates require an actual shared execution witness.
-bool SameVisitPredicate(const AccessAnalysis& analysis, const CountedLoop& loop, const AccessEndpoint& old,
-                        const AccessEndpoint& next) {
-  if (old.branch_path.size() != next.branch_path.size() || !analysis.HasStructuralExecution(old) ||
-      !analysis.HasStructuralExecution(next))
-    return false;
-  bool conditional = false;
-  for (size_t i = 0; i < old.branch_path.size(); ++i) {
-    const auto a = old.branch_path[i], b = next.branch_path[i];
-    const auto guard = analysis.Guards().at(a.id);
-    if (a.alternative != b.alternative || !AreExprsEqual(guard, analysis.Guards().at(b.id))) return false;
-    size_t budget = kGuardExpressionLimit;
-    if (const auto constant = EvaluateGuard(guard, {}, analysis, budget)) {
-      if (*constant == a.alternative) return false;
-      continue;
-    }
-    if (conditional) return false;
-    conditional = true;
-    if (const auto var = AsVarLike(guard)) {
-      if (!analysis.IsLoopInvariantValue(var.get(), loop)) return false;
-      continue;
-    }
-    const auto cmp = As<BinaryExpr>(guard);
-    if (!cmp || !As<Eq>(guard)) return false;
-    const auto arg = ConstantValue(cmp->left_) ? cmp->right_ : cmp->left_;
-    const auto other = arg == cmp->right_ ? cmp->left_ : cmp->right_;
-    const auto v = AsVarLike(arg);
-    if (!ConstantValue(other) || !v || !analysis.IsLoopInvariantValue(v.get(), loop)) return false;
-  }
-  return true;
-}
-
 // Index first inbound DMAs, last outbound DMAs and private vector workspace
 // by stage. A live-in has no local creation and a payload has its own write.
 // Neither is a private workspace read. Ambiguous paths fail closed.
@@ -210,40 +175,6 @@ struct StageBoundary {
   std::vector<WorkspaceUse> workspace;
   std::vector<const AccessEndpoint*> workspace_sites;
 };
-
-bool MayShareVisit(const AccessEndpoint& first, const AccessEndpoint& second,
-                   const AccessAnalysis& analysis) {
-  if (!ControlPathsCompatible(first.branch_path, second.branch_path, std::nullopt)) return false;
-  const auto* lhs = analysis.ExecutionAt(first.node);
-  const auto* rhs = analysis.ExecutionAt(second.node);
-  if (!lhs || !rhs || lhs->visits != rhs->visits) return true;
-  for (size_t visit = 0; visit < lhs->visits; ++visit) {
-    if (lhs->may[visit] & rhs->may[visit]) return true;
-  }
-  return false;
-}
-
-// An equivalent expression can produce the same recurring guard. Require
-// exact identical masks, including across successive visits, before using
-// this evidence in the existing one-guard turnover record.
-bool SameRecurrentGuard(const AccessEndpoint& first, const AccessEndpoint& second,
-                        const AccessAnalysis& analysis) {
-  if (first.loop_stack != second.loop_stack || first.branch_path.size() != second.branch_path.size() ||
-      first.branch_path.empty() ||
-      first.branch_path.back().alternative != second.branch_path.back().alternative) {
-    return false;
-  }
-  const auto* lhs = analysis.ExecutionAt(first.node);
-  const auto* rhs = analysis.ExecutionAt(second.node);
-  if (!lhs || !rhs || lhs->visits < 2 || lhs->visits != rhs->visits || lhs->must[0] == 0) return false;
-  for (size_t visit = 0; visit < lhs->visits; ++visit) {
-    if (lhs->must[visit] != lhs->must[0] || lhs->must[visit] != lhs->may[visit] ||
-        rhs->must[visit] != lhs->must[visit] || rhs->must[visit] != rhs->may[visit]) {
-      return false;
-    }
-  }
-  return true;
-}
 
 bool IsScratchOperand(const DirectionalAccess& access, const CallPtr& call) {
   const auto& endpoint = access.endpoint;
@@ -298,7 +229,7 @@ std::vector<WorkspaceUse> TerminalWorkspaceUses(const AllocationPlan& plan, size
   std::vector<WorkspaceUse> terminal;
   for (auto it = uses.begin(); it != uses.end(); ++it) {
     if (std::none_of(std::next(it), uses.end(), [&](const auto& later) {
-          return MayShareVisit(*it->site.endpoint, *later.site.endpoint, analysis);
+          return MayExecuteOnSameVisit(analysis, *it->site.endpoint, *later.site.endpoint);
         })) {
       terminal.push_back(*it);
     }
@@ -398,7 +329,8 @@ void RecognizeStagedVec(const AllocationPlan& plan, const AccessAnalysis& analys
         const auto& out = *std::max_element(sites.stores.begin(), sites.stores.end(), earlier);
         const auto read = out.endpoint->GetSite(), write = in.endpoint->GetSite();
         if (work) ++work->endpoint_tests;
-        if (HasStrictForwardGap(plan, in.id, out.id) && CanIssueHandoff(analysis, read, write, true) &&
+        if (HasStrictForwardGap(plan, in.id, out.id) &&
+            HasVisitEvidence(FindVisit(analysis, read, write, IterationRelation::NextIteration, key.first)) &&
             IndependentPrefetch(analysis, &loop, in.call, *in.endpoint, *out.endpoint,
                                 PrefetchGmEvidence::DistinctFormals)) {
           const HandoffEvent event{read,      write,       out.id, IterationRelation::NextIteration,
@@ -413,11 +345,13 @@ void RecognizeStagedVec(const AllocationPlan& plan, const AccessAnalysis& analys
       const auto& next = *in.endpoint;
       if (work) ++work->endpoint_tests;
       return old.global_order > next.global_order && old.loop_stack == next.loop_stack &&
-             !ExecutionBlocker(old, next, true, analysis) &&
+             !ClassifyHandoff(analysis, old, next, IterationRelation::NextIteration).blocker &&
              IndependentPrefetch(analysis, &loop, in.call, next, old,
                                  PrefetchGmEvidence::NoCompatibleWrite) &&
-             (SameVisitPredicate(analysis, loop, old, next) ||
-              (extension && SameRecurrentGuard(old, next, analysis)));
+             ClassifyRecurringGuard(
+                 analysis, loop, old, next,
+                 extension ? RecurringGuardMode::AllowExactMasks : RecurringGuardMode::InvariantOnly) !=
+                 RecurringGuard::Unproved;
     };
     const auto emit = [&](const StageAccess& out, int32_t out_stage, const StageAccess& in,
                           int32_t in_stage) {
@@ -473,7 +407,7 @@ void RecognizeStagedVec(const AllocationPlan& plan, const AccessAnalysis& analys
           return std::any_of(item.second.workspace_sites.begin(), item.second.workspace_sites.end(),
                              [&](const auto* later) {
                                return terminal.global_order < later->global_order &&
-                                      MayShareVisit(terminal, *later, analysis);
+                                      MayExecuteOnSameVisit(analysis, terminal, *later);
                              });
         });
         if (has_later_use) continue;
@@ -569,7 +503,7 @@ bool IndependentMatRefill(const AccessAnalysis& analysis, const AccessEndpoint& 
     }
     const auto call = GetStatementCall(effect.statement).first;
     if (!destination) {
-      // HasSampledNextVisit checks ALL fences at the exact induction
+      // FindSampledNextVisit checks ALL fences at the exact induction
       // value on each side of the loop boundary.
       if (IsAllPipeBarrier(call)) continue;
       if (IsOp(call, "system.sync_set") &&
@@ -659,11 +593,9 @@ void RecognizeCarriedMatRefills(const FunctionPtr& func, CallerGmDisjointness& c
     if (prior.incomplete || !prior.read_bytes ||
         last_read.at({out.stream, out.load->loop_stack, out.load->branch_path}) != out.read->node)
       continue;
-    // TerminalMatRead established the last visit of each inner reduction.
-    // The carrying iteration belongs to the panel, not to that reduction.
-    auto terminal = *out.read;
-    terminal.loop_stack = out.load->loop_stack;
-    const auto owner = terminal.loop_stack.back();
+    // Carry across panel visits while retaining the terminal reduction's
+    // own loop scope and operand identity.
+    const auto owner = out.load->loop_stack.back();
     const auto& loop = analysis.Loops().at(owner);
     if (loop.trip_count && *loop.trip_count < 2) continue;
     for (const auto& in : members) {
@@ -676,14 +608,14 @@ void RecognizeCarriedMatRefills(const FunctionPtr& func, CallerGmDisjointness& c
       if (!IndependentMatRefill(analysis, *out.read, *in.load, {caller, func, &loop})) continue;
       const auto allowance = std::min<size_t>(budget, 32768);
       size_t remaining = allowance;
-      const bool possible = HasSampledNextVisit(analysis, terminal, *in.load, remaining);
+      const auto visit = FindSampledNextVisit(analysis, *out.read, *in.load, owner, remaining);
       budget -= allowance - remaining;
       if (work) {
         ++work->endpoint_tests;
         work->guard_nodes += allowance - remaining;
-        if (!remaining && !possible) ++work->bounded_analysis_fallbacks;
+        if (!remaining && visit != VisitStatus::Witnessed) ++work->bounded_analysis_fallbacks;
       }
-      if (!possible) continue;
+      if (visit != VisitStatus::Witnessed) continue;
       auto windows = MatRefillWindows(out.id, prior, next, plan.intervals[in.id].size);
       for (auto& event : windows) {
         event.relation = IterationRelation::NextIteration;
@@ -759,7 +691,7 @@ void RecognizeMatRefills(const MatIssueContext& context, const AllocationPlan& p
     size_t sample_budget = allowance;
     std::sort(events.begin(), events.end(), [](const auto& a, const auto& b) { return a.order < b.order; });
     std::optional<size_t> terminal;
-    std::optional<bool> visit_witness;
+    std::optional<VisitStatus> visit_sample;
     const auto offer = [&](size_t prior, size_t incoming) {
       const auto& old = transfers.at(prior);
       const auto& next = transfers.at(incoming);
@@ -773,7 +705,8 @@ void RecognizeMatRefills(const MatIssueContext& context, const AllocationPlan& p
       const auto* read = analysis.OperationAt(*old.read);
       const auto* load = analysis.OperationAt(*next.load);
       if (!read || !load ||
-          !CanIssueWithSampledForwardPath(analysis, *old.read, *next.load, visit_witness, sample_budget) ||
+          !HasVisitEvidence(
+              FindSampledForwardVisit(analysis, *old.read, *next.load, visit_sample, sample_budget)) ||
           !IndependentMatRefill(analysis, *read, *load, context))
         return;
       auto windows = MatRefillWindows(prior, old, next, plan.intervals[incoming].size);
@@ -817,7 +750,7 @@ void RecognizeMatRefills(const MatIssueContext& context, const AllocationPlan& p
     function_sample_budget -= allowance - sample_budget;
     if (work) {
       work->guard_nodes += allowance - sample_budget;
-      if (!sample_budget && visit_witness == false) ++work->bounded_analysis_fallbacks;
+      if (!sample_budget && visit_sample == VisitStatus::Unknown) ++work->bounded_analysis_fallbacks;
     }
   }
 }
@@ -829,7 +762,7 @@ bool HasMatIssueOpportunity(const AllocationPlan& plan, const AccessAnalysis& an
   const auto& next = transfers.at(b);
   return a != b && first.load.expression < next.load.expression &&
          plan.effective_lifetimes[a].Overlaps(plan.effective_lifetimes[b]) &&
-         CanIssueHandoff(analysis, next.load, older_read);
+         HasVisitEvidence(FindVisit(analysis, next.load, older_read, IterationRelation::Forward));
 }
 
 // An MTE2 prefetch for a later stage can overlap an MTE1 read of
@@ -914,7 +847,8 @@ void RecognizeConcurrentTransfers(const AllocationPlan& plan, const AccessAnalys
     if (!std::any_of(members.begin(), members.end(), continues)) continue;
     for (auto id : members) {
       if (HasStrictForwardGap(plan, id, to) &&
-          CanIssueHandoff(analysis, *transfers.at(id).last_read, refill.load))
+          HasVisitEvidence(
+              FindVisit(analysis, *transfers.at(id).last_read, refill.load, IterationRelation::Forward)))
         result.drain_refills.emplace_back(id, to);
     }
   }

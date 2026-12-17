@@ -25,6 +25,8 @@ using physical::AccessKind;
 using physical::ByteSpan;
 using physical::OperandPosition;
 
+enum class IterationRelation { Forward, LaterVisit, NextIteration };
+
 // The explicit ND store proof applies to a whole allocation. Unknown or failed
 // proofs carry no byte range; the diagnostic label is rendered only at output.
 enum class ExplicitStoreStatus : uint8_t {

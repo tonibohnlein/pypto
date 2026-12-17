@@ -100,17 +100,72 @@ bool IsLosslessIntegerCast(DataType input, DataType result) {
   return result.IsSignedInt() && input.GetBit() < result.GetBit();
 }
 
+std::optional<int64_t> EvaluateCheckedArithmetic(const BinaryExpr& expression, int64_t lhs, int64_t rhs,
+                                                 const ExecutionChoice& choice,
+                                                 const StructuralGuardProbe* probe, bool fixed) {
+  const auto kind = expression.GetKind();
+  const auto type = As<ScalarType>(expression.GetType());
+  if (!type) return std::nullopt;
+  if (fixed) {
+    // The address witness has a smaller domain than guard arithmetic.
+    constexpr auto limit = FixedVecValues::kIndexOperandLimit;
+    if (type->dtype_ != DataType::INDEX || lhs < 0 || rhs < 0 || lhs > limit || rhs > limit)
+      return std::nullopt;
+  } else {
+    if (!probe && !choice.evaluate_loop_bounds &&
+        !(kind == ObjectKind::Add && choice.allow_checked_addition) &&
+        !(kind == ObjectKind::Mul && choice.allow_checked_multiplication))
+      return std::nullopt;
+    const auto left = As<ScalarType>(expression.left_->GetType());
+    const auto right = As<ScalarType>(expression.right_->GetType());
+    if (!left || !right || (type->dtype_ != DataType::INDEX && type->dtype_ != DataType::INT64) ||
+        left->dtype_ != type->dtype_ || right->dtype_ != type->dtype_)
+      return std::nullopt;
+  }
+  if (kind == ObjectKind::Min) return std::min(lhs, rhs);
+  if (kind == ObjectKind::Max) return std::max(lhs, rhs);
+  if (kind == ObjectKind::FloorDiv || kind == ObjectKind::FloorMod) {
+    const bool remainder = kind == ObjectKind::FloorMod;
+    if (lhs < 0 || rhs <= 0 ||
+        (remainder && !fixed && !choice.evaluate_loop_bounds && !(probe && probe->sample_dynamic_loops)))
+      return std::nullopt;
+    return remainder ? lhs % rhs : lhs / rhs;
+  }
+  int64_t result;
+  const auto overflow = kind == ObjectKind::Sub   ? __builtin_sub_overflow(lhs, rhs, &result)
+                        : kind == ObjectKind::Mul ? __builtin_mul_overflow(lhs, rhs, &result)
+                                                  : __builtin_add_overflow(lhs, rhs, &result);
+  if (overflow) return std::nullopt;
+  return result;
+}
+
 std::optional<int64_t> EvaluateGuardImpl(const ExprPtr& expression, const ExecutionChoice& choice,
-                                         const AccessAnalysis& analysis, size_t& budget,
-                                         StructuralGuardProbe* probe) {
-  if (!expression || budget == 0) return std::nullopt;
-  --budget;
+                                         const AccessAnalysis& analysis, size_t* budget,
+                                         StructuralGuardProbe* probe, const FixedVecValues* fixed = nullptr,
+                                         size_t depth = 0) {
+  if (!expression || (fixed && depth > 16) || (budget && !*budget)) return std::nullopt;
+  if (budget) --*budget;
+  const auto evaluate = [&](const ExprPtr& operand) {
+    return EvaluateGuardImpl(operand, choice, analysis, budget, probe, fixed, depth + 1);
+  };
   if (const auto constant = As<ConstInt>(expression)) {
     if (probe) probe->RecordLiteral(constant->value_);
     return constant->value_;
   }
-  if (const auto constant = As<ConstBool>(expression)) return constant->value_;
+  if (const auto constant = As<ConstBool>(expression)) {
+    if (!fixed) return constant->value_;
+    return std::nullopt;
+  }
   if (const auto var = AsVarLike(expression)) {
+    if (fixed) {
+      if (const auto local = fixed->locals.find(var.get()); local != fixed->locals.end())
+        return local->second;
+      if (fixed->inputs && fixed->inputs->unit_stride == var.get()) return FixedVecInputs::kUnitStride;
+      const auto type = As<ScalarType>(var->GetType());
+      if (fixed->inputs && type && type->dtype_.IsInt() && analysis.IsParameter(var.get()))
+        return fixed->inputs->ParameterValue(var.get());
+      return std::nullopt;
+    }
     if (var.get() == choice.induction) return choice.index;
     if (var.get() == choice.second_induction) return choice.second_index;
     if (choice.enclosing_indices) {
@@ -129,24 +184,36 @@ std::optional<int64_t> EvaluateGuardImpl(const ExprPtr& expression, const Execut
         if (probe->sample && FitsInteger(*probe->sample, type->dtype_)) return probe->sample;
       }
     }
-    if (probe && probe->sample_dynamic_loops) {
+    if (choice.evaluate_loop_bounds || (probe && probe->sample_dynamic_loops)) {
       if (const auto* join = analysis.ScalarJoinOf(var.get())) {
-        const auto condition = EvaluateGuardImpl(join->condition, choice, analysis, budget, probe);
+        const auto condition = evaluate(join->condition);
         if (!condition) return std::nullopt;
-        return EvaluateGuardImpl(*condition ? join->yes : join->no, choice, analysis, budget, probe);
+        return evaluate(*condition ? join->yes : join->no);
       }
     }
-    return EvaluateGuardImpl(analysis.DefinitionOf(var), choice, analysis, budget, probe);
+    return evaluate(analysis.DefinitionOf(var));
   }
-  if (probe) {
+  if (fixed || probe || choice.evaluate_loop_bounds) {
     if (const auto cast = As<Cast>(expression)) {
       const auto type = As<ScalarType>(cast->GetType());
       const auto input = As<ScalarType>(cast->operand_->GetType());
+      if (fixed) {
+        if (!type || type->dtype_ != DataType::INDEX || !input || !input->dtype_.IsInt()) return std::nullopt;
+        const auto value = evaluate(cast->operand_);
+        if (value && *value >= 0 && *value <= FixedVecValues::kIndexOperandLimit) return value;
+        return std::nullopt;
+      }
+      const bool accepts_bool = choice.evaluate_loop_bounds || (probe && probe->sample_dynamic_loops);
       if (type && input &&
           (IsLosslessIntegerCast(input->dtype_, type->dtype_) ||
-           (probe->sample_dynamic_loops && input->dtype_ == DataType::BOOL && type->dtype_.IsInt())))
-        return EvaluateGuardImpl(cast->operand_, choice, analysis, budget, probe);
+           (accepts_bool && input->dtype_ == DataType::BOOL && type->dtype_.IsInt())))
+        return evaluate(cast->operand_);
     }
+  }
+  if (fixed) {
+    const auto call = As<Call>(expression);
+    if (IsOp(call, "tile.get_block_idx") && call->args_.empty()) return FixedVecInputs::kWorker;
+  } else if (probe) {
     const auto call = As<Call>(expression);
     // Subblock zero is a possible participant. Never use a sample
     // to prove exclusion or completion for other participants.
@@ -169,7 +236,7 @@ std::optional<int64_t> EvaluateGuardImpl(const ExprPtr& expression, const Execut
         const auto index = As<MakeTuple>(call->args_[1]);
         if (!index || !tensor || index->elements_.size() != tensor->shape_.size()) return std::nullopt;
         for (size_t i = 0; i < index->elements_.size(); ++i) {
-          const auto axis = EvaluateGuardImpl(index->elements_[i], choice, analysis, budget, probe);
+          const auto axis = evaluate(index->elements_[i]);
           const auto length = ConstantValue(tensor->shape_[i]);
           if (!axis || !length || *axis < 0 || *axis >= *length) return std::nullopt;
         }
@@ -187,14 +254,15 @@ std::optional<int64_t> EvaluateGuardImpl(const ExprPtr& expression, const Execut
     }
   }
   if (const auto logical_not = As<Not>(expression)) {
-    const auto value = EvaluateGuardImpl(logical_not->operand_, choice, analysis, budget, probe);
+    if (fixed) return std::nullopt;
+    const auto value = evaluate(logical_not->operand_);
     if (value) return !*value;
     return std::nullopt;
   }
   const auto binary = std::dynamic_pointer_cast<const BinaryExpr>(expression);
   if (!binary) return std::nullopt;
-  const auto lhs = EvaluateGuardImpl(binary->left_, choice, analysis, budget, probe);
-  const auto rhs = EvaluateGuardImpl(binary->right_, choice, analysis, budget, probe);
+  const auto lhs = evaluate(binary->left_);
+  const auto rhs = evaluate(binary->right_);
   if (probe && probe->divisors && rhs && *rhs > 1 && As<FloorDiv>(expression) &&
       probe->divisors->size() < 4) {
     probe->divisors->insert(*rhs);
@@ -207,36 +275,13 @@ std::optional<int64_t> EvaluateGuardImpl(const ExprPtr& expression, const Execut
     case ObjectKind::FloorDiv:
     case ObjectKind::FloorMod:
     case ObjectKind::Add:
-    case ObjectKind::Mul: {
-      if (!probe && !(As<Add>(expression) && choice.allow_checked_addition) &&
-          !(As<Mul>(expression) && choice.allow_checked_multiplication))
-        return std::nullopt;
-      const auto type = As<ScalarType>(expression->GetType());
-      const auto left_type = As<ScalarType>(binary->left_->GetType());
-      const auto right_type = As<ScalarType>(binary->right_->GetType());
-      if (!type || !left_type || !right_type ||
-          (type->dtype_ != DataType::INDEX && type->dtype_ != DataType::INT64) ||
-          left_type->dtype_ != type->dtype_ || right_type->dtype_ != type->dtype_) {
-        return std::nullopt;
-      }
-      if (As<Min>(expression)) return std::min(*lhs, *rhs);
-      if (As<Max>(expression)) return std::max(*lhs, *rhs);
-      if (As<FloorDiv>(expression) || As<FloorMod>(expression)) {
-        if (*lhs < 0 || *rhs <= 0 || (As<FloorMod>(expression) && !probe->sample_dynamic_loops)) {
-          return std::nullopt;
-        }
-        return As<FloorDiv>(expression) ? *lhs / *rhs : *lhs % *rhs;
-      }
-      int64_t result;
-      if (As<Sub>(expression)) {
-        if (__builtin_sub_overflow(*lhs, *rhs, &result)) return std::nullopt;
-        return result;
-      }
-      const bool overflow = As<Mul>(expression) ? __builtin_mul_overflow(*lhs, *rhs, &result)
-                                                : __builtin_add_overflow(*lhs, *rhs, &result);
-      if (overflow) return std::nullopt;
-      return result;
-    }
+    case ObjectKind::Mul:
+      return EvaluateCheckedArithmetic(*binary, *lhs, *rhs, choice, probe, fixed != nullptr);
+    default:
+      break;
+  }
+  if (fixed) return std::nullopt;
+  switch (expression->GetKind()) {
     case ObjectKind::Eq:
       return *lhs == *rhs;
     case ObjectKind::Ne:
@@ -264,7 +309,7 @@ std::optional<bool> CheckGuards(const AccessEndpoint& access, const ExecutionCho
   bool unknown = false;
   for (const auto& branch : access.branch_path) {
     size_t budget = kGuardExpressionLimit;
-    const auto value = EvaluateGuardImpl(analysis.Guards().at(branch.id), choice, analysis, budget, probe);
+    const auto value = EvaluateGuardImpl(analysis.Guards().at(branch.id), choice, analysis, &budget, probe);
     if (nodes) *nodes += kGuardExpressionLimit - budget;
     if (!value) {
       unknown = true;
@@ -280,7 +325,11 @@ std::optional<bool> CheckGuards(const AccessEndpoint& access, const ExecutionCho
 
 std::optional<int64_t> EvaluateGuard(const ExprPtr& expression, const ExecutionChoice& choice,
                                      const AccessAnalysis& analysis, size_t& budget) {
-  return EvaluateGuardImpl(expression, choice, analysis, budget, nullptr);
+  return EvaluateGuardImpl(expression, choice, analysis, &budget, nullptr);
+}
+
+std::optional<int64_t> FixedVecValues::Evaluate(const ExprPtr& expression) const {
+  return EvaluateGuardImpl(expression, {}, analysis, nullptr, nullptr, this);
 }
 
 std::optional<bool> Executes(const AccessEndpoint& access, const ExecutionChoice& choice,
@@ -331,6 +380,37 @@ std::vector<IterationPair> EnumerateIterations(const CountedLoop* loop, bool car
     iterations.emplace_back(std::nullopt, std::nullopt);
   }
   return iterations;
+}
+
+bool IsLoopPrefix(const std::vector<size_t>& prefix, const std::vector<size_t>& scope) {
+  return prefix.size() <= scope.size() && std::equal(prefix.begin(), prefix.end(), scope.begin());
+}
+
+bool BindLoopSuffix(const AccessAnalysis& analysis, const std::vector<size_t>& prefix,
+                    const std::vector<size_t>& scope, LoopBoundary boundary, ExecutionChoice& choice,
+                    LoopBindings& indices, size_t& budget) {
+  if (!IsLoopPrefix(prefix, scope)) return false;
+  choice.enclosing_indices = &indices;
+  for (size_t depth = prefix.size(); depth < scope.size(); ++depth) {
+    const auto& loop = analysis.Loops().at(scope[depth]);
+    if (!loop.statement || loop.statement->kind_ != ForKind::Sequential || loop.trip_count == 0) return false;
+    if (boundary == LoopBoundary::Last) {
+      const auto visits = EnumerateIterations(&loop, false);
+      if (visits.empty() || !visits.back().first) return false;
+      indices.emplace_back(loop.statement->loop_var_.get(), *visits.back().first);
+      continue;
+    }
+    const auto start = EvaluateGuard(loop.statement->start_, choice, analysis, budget);
+    if (!loop.trip_count) {
+      const auto stop = EvaluateGuard(loop.statement->stop_, choice, analysis, budget);
+      const auto step = EvaluateGuard(loop.statement->step_, choice, analysis, budget);
+      if (!start || !stop || !step || *step <= 0 || *start >= *stop) return false;
+    }
+    // A known nonempty loop can still establish a first visit when the
+    // initializer and guards do not require its unresolved IV value.
+    if (start) indices.emplace_back(loop.statement->loop_var_.get(), *start);
+  }
+  return true;
 }
 
 bool HasCompletingFence(const AccessEndpoint& old, const AccessEndpoint& next, const AccessAnalysis& analysis,
@@ -446,8 +526,6 @@ bool HasVisit(const VisitMasks& masks) {
   return std::any_of(masks.begin(), masks.end(), [](auto mask) { return mask != 0; });
 }
 
-using GuardIndices = std::vector<std::pair<const Var*, int64_t>>;
-
 std::optional<int64_t> DistributedStop(const CountedLoop& loop, const AccessAnalysis& analysis) {
   if (!loop.statement || loop.statement->kind_ != ForKind::Sequential || loop.trip_count) return {};
   const auto query = [&](const ExprPtr& value) {
@@ -463,13 +541,13 @@ std::optional<int64_t> DistributedStop(const CountedLoop& loop, const AccessAnal
 // A branch is evaluated at its own enclosing loop depth, even when the
 // operation lives in a deeper reduction. Keep at most eight concrete visits
 // across the ancestors. A missing induction value leaves its uses unresolved.
-std::vector<GuardIndices> GuardVisits(const AccessEndpoint& access, const AccessAnalysis& analysis) {
-  std::vector<GuardIndices> visits(1);
+std::vector<LoopBindings> GuardVisits(const AccessEndpoint& access, const AccessAnalysis& analysis) {
+  std::vector<LoopBindings> visits(1);
   const auto depth = access.branch_path.back().loop_depth;
   for (size_t i = 0; i < depth; ++i) {
     const auto& loop = analysis.Loops().at(access.loop_stack[i]);
     auto iterations = EnumerateIterations(&loop, false);
-    std::vector<GuardIndices> next;
+    std::vector<LoopBindings> next;
     for (const auto& visit : visits) {
       for (const auto& iteration : iterations) {
         if (next.size() == kLoopIterationLimit) break;
@@ -503,7 +581,7 @@ struct ExecutionBudget {
 };
 
 bool ProbeGuard(const AccessEndpoint& operation, const AccessAnalysis& analysis,
-                const std::vector<GuardIndices>& visits, std::vector<ExecutionChoice>& choices,
+                const std::vector<LoopBindings>& visits, std::vector<ExecutionChoice>& choices,
                 StructuralGuardProbe& probe, ExecutionBudget& budget) {
   for (const auto& visit : visits) {
     for (auto& choice : choices) {
@@ -518,12 +596,65 @@ bool ProbeGuard(const AccessEndpoint& operation, const AccessAnalysis& analysis,
   return false;
 }
 
-bool HasSampledForwardVisit(const AccessEndpoint& access, const AccessAnalysis& analysis, size_t& budget,
-                            const AccessEndpoint* successor = nullptr, size_t expression_limit = 384);
+struct SampledSuccessor {
+  const AccessEndpoint& initial;
+  size_t owner_depth;
+  LoopBindings terminal_suffix;
+};
+
+bool HasSampledVisit(const AccessEndpoint& access, const AccessAnalysis& analysis, size_t& budget,
+                     const SampledSuccessor* successor = nullptr, size_t expression_limit = 384);
 
 bool HasDynamicLoop(const AccessEndpoint& access, const AccessAnalysis& analysis) {
   return std::any_of(access.loop_stack.begin(), access.loop_stack.end(),
                      [&](size_t id) { return !analysis.Loops().at(id).trip_count; });
+}
+
+std::optional<LoopEntryMasks> BuildLoopEntryMasks(const std::vector<size_t>& loop_stack,
+                                                  const AccessAnalysis& analysis,
+                                                  const std::vector<ExecutionChoice>& choices,
+                                                  ExecutionBudget& budget) {
+  // Leave ancestor IVs unbound. If an inner bound depends on one, no
+  // sampled ancestor value can prove that the entire scope is empty.
+  if (!budget.Reserve(choices.size(), 3 * loop_stack.size())) return std::nullopt;
+  LoopEntryMasks masks;
+  for (size_t bit = 0; bit < choices.size(); ++bit) {
+    auto choice = choices[bit];
+    choice.evaluate_loop_bounds = true;
+    const auto evaluate = [&](const ExprPtr& expr) {
+      size_t remaining = kGuardExpressionLimit;
+      const auto value = EvaluateGuard(expr, choice, analysis, remaining);
+      budget.nodes += kGuardExpressionLimit - remaining;
+      return value;
+    };
+    bool known = true, empty = false;
+    for (const auto id : loop_stack) {
+      const auto& loop = analysis.Loops().at(id);
+      if (loop.trip_count == 0) {
+        empty = true;
+        break;
+      }
+      if (loop.trip_count) continue;
+      if (!loop.statement || loop.statement->kind_ != ForKind::Sequential) {
+        known = false;
+        continue;
+      }
+      const auto start = evaluate(loop.statement->start_);
+      const auto stop = evaluate(loop.statement->stop_);
+      const auto step = evaluate(loop.statement->step_);
+      if (!start || !stop || !step || *step <= 0) {
+        known = false;
+      } else if (*start >= *stop) {
+        empty = true;
+        break;
+      }
+    }
+    if (empty) continue;
+    const auto mask = static_cast<uint16_t>(1U << bit);
+    masks.may |= mask;
+    if (known) masks.must |= mask;
+  }
+  return masks;
 }
 
 bool QualifyStructuralGuard(const AccessEndpoint& operation, const AccessAnalysis& analysis,
@@ -536,8 +667,7 @@ bool QualifyStructuralGuard(const AccessEndpoint& operation, const AccessAnalysi
     size_t remaining = allowance;
     // Keep the control index's per-expression bound. Dedicated transfer
     // queries have a separate budget for deeper address expressions.
-    const bool witnessed =
-        HasSampledForwardVisit(operation, analysis, remaining, nullptr, kGuardExpressionLimit);
+    const bool witnessed = HasSampledVisit(operation, analysis, remaining, nullptr, kGuardExpressionLimit);
     budget.nodes += allowance - remaining;
     budget.exhausted |= budget.nodes == ExecutionBudget::kGuardNodeLimit;
     return witnessed;
@@ -678,7 +808,22 @@ void AccessAnalysis::BuildExecutionMasks(ReuseRecognitionWork* work) {
   }
   // Share one positive witness per arm and loop scope. The masks and
   // fence ranges above never receive concrete tensor data or launch choices.
-  for (auto& choice : choices) choice.induction = nullptr;
+  for (auto& choice : choices) {
+    choice.induction = nullptr;
+    choice.index = std::nullopt;
+  }
+  if (track_matrix_operands_) {
+    for (const auto& [node, operation] : operations_) {
+      if (!complete) break;
+      if (!HasDynamicLoop(operation, *this) || loop_entries_.count(operation.loop_stack)) continue;
+      const auto entry = BuildLoopEntryMasks(operation.loop_stack, *this, choices, budget);
+      if (entry) {
+        loop_entries_.emplace(operation.loop_stack, *entry);
+      } else {
+        complete = false;
+      }
+    }
+  }
   for (const auto& [node, operation] : operations_) {
     if (!complete || (!track_matrix_operands_ && !(use_directional_policy_ && HasRepeatingLoop()))) break;
     if (operation.branch_path.empty()) continue;
@@ -714,44 +859,131 @@ bool AccessAnalysis::HasStructuralExecution(const AccessEndpoint& access) const 
   return witness != structural_guards_.end() && witness->second;
 }
 
+// Mask rows are comparable only within one lexical loop scope.
+static std::optional<std::pair<const ExecutionMasks*, const ExecutionMasks*>> MatchedVisitMasks(
+    const AccessAnalysis& analysis, const AccessEndpoint& first, const AccessEndpoint& second) {
+  if (first.loop_stack != second.loop_stack) return std::nullopt;
+  const auto* lhs = analysis.ExecutionAt(first.node);
+  const auto* rhs = analysis.ExecutionAt(second.node);
+  if (!lhs || !rhs || lhs->visits != rhs->visits) return std::nullopt;
+  return std::pair{lhs, rhs};
+}
+
+bool MayExecuteOnSameVisit(const AccessAnalysis& analysis, const AccessEndpoint& first,
+                           const AccessEndpoint& second) {
+  if (!ControlPathsCompatible(first.branch_path, second.branch_path, std::nullopt)) return false;
+  const auto masks = MatchedVisitMasks(analysis, first, second);
+  if (!masks) return true;
+  const auto [lhs, rhs] = *masks;
+  for (size_t visit = 0; visit < lhs->visits; ++visit) {
+    if (lhs->may[visit] & rhs->may[visit]) return true;
+  }
+  return false;
+}
+
+// A conditional backedge has to stay on the same arm in the next visit.
+// Match predicates by their values, never by the identities of their Ifs.
+// A dynamic invariant bound gives evidence conditional on entering that
+// arm. Compound predicates require an actual shared execution witness.
+static bool HasInvariantVisitPredicate(const AccessAnalysis& analysis, const CountedLoop& loop,
+                                       const AccessEndpoint& old, const AccessEndpoint& next) {
+  if (!analysis.HasStructuralExecution(old) || !analysis.HasStructuralExecution(next)) return false;
+  bool conditional = false;
+  for (size_t i = 0; i < old.branch_path.size(); ++i) {
+    const auto a = old.branch_path[i], b = next.branch_path[i];
+    const auto guard = analysis.Guards().at(a.id);
+    if (a.alternative != b.alternative || !AreExprsEqual(guard, analysis.Guards().at(b.id))) return false;
+    size_t budget = kGuardExpressionLimit;
+    if (const auto constant = EvaluateGuard(guard, {}, analysis, budget)) {
+      if (*constant == a.alternative) return false;
+      continue;
+    }
+    if (conditional) return false;
+    conditional = true;
+    if (const auto var = AsVarLike(guard)) {
+      if (!analysis.IsLoopInvariantValue(var.get(), loop)) return false;
+      continue;
+    }
+    const auto cmp = As<BinaryExpr>(guard);
+    if (!cmp || !As<Eq>(guard)) return false;
+    const auto arg = ConstantValue(cmp->left_) ? cmp->right_ : cmp->left_;
+    const auto other = arg == cmp->right_ ? cmp->left_ : cmp->right_;
+    const auto v = AsVarLike(arg);
+    if (!ConstantValue(other) || !v || !analysis.IsLoopInvariantValue(v.get(), loop)) return false;
+  }
+  return true;
+}
+
+RecurringGuard ClassifyRecurringGuard(const AccessAnalysis& analysis, const CountedLoop& loop,
+                                      const AccessEndpoint& terminal, const AccessEndpoint& initial,
+                                      RecurringGuardMode mode) {
+  if (terminal.loop_stack != initial.loop_stack || terminal.branch_path.size() != initial.branch_path.size())
+    return RecurringGuard::Unproved;
+  if (HasInvariantVisitPredicate(analysis, loop, terminal, initial))
+    return RecurringGuard::InvariantPredicate;
+  // Exact masks can qualify equivalent expressions. The same nonempty
+  // assignments must execute both endpoints on every represented visit.
+  if (mode == RecurringGuardMode::InvariantOnly || terminal.branch_path.empty() ||
+      terminal.branch_path.back().alternative != initial.branch_path.back().alternative)
+    return RecurringGuard::Unproved;
+  const auto masks = MatchedVisitMasks(analysis, terminal, initial);
+  if (!masks) return RecurringGuard::Unproved;
+  const auto [lhs, rhs] = *masks;
+  if (lhs->visits < 2 || lhs->must[0] == 0) return RecurringGuard::Unproved;
+  for (size_t visit = 0; visit < lhs->visits; ++visit) {
+    if (lhs->must[visit] != lhs->must[0] || lhs->must[visit] != lhs->may[visit] ||
+        rhs->must[visit] != lhs->must[visit] || rhs->must[visit] != rhs->may[visit])
+      return RecurringGuard::Unproved;
+  }
+  return RecurringGuard::ExactMasks;
+}
+
 // A store window and its guard must hold for the same worker, scalar
 // stride and address origin. An independent positive sample is insufficient.
 // The straight-line body has one enclosing path, so check it once per loop.
-bool AccessAnalysis::HasStoreExecution(const Site& site, const Var* unit_stride) const {
-  const auto* op = OperationAt(site);
-  if (!op) return false;
-  if (op->branch_path.empty()) return true;
-  if (op->branch_path.back().loop_depth != 0 || boolean_parameters_.size() > kBooleanParameterLimit ||
-      ExceedsDirectionalControlDepth())
-    return false;
-  auto choices = BooleanChoices(boolean_parameters_);
-  GuardIndices inputs;
-  if (unit_stride) inputs.emplace_back(unit_stride, 1);
-  StructuralGuardProbe probe{0, nullptr, std::nullopt};
-  if (structural_block_count_ > 0) probe.launch = BlockLaunch{0, structural_block_count_};
+VisitStatus FindFixedStoreVisit(const AccessAnalysis& analysis, const Site& anchor, size_t carrying_loop,
+                                const FixedVecInputs& inputs) {
+  const auto* op = analysis.OperationAt(anchor);
+  if (!op || analysis.HasEarlyExit() || analysis.ExceedsDirectionalControlDepth() || op->loop_stack.empty() ||
+      op->loop_stack.back() != carrying_loop)
+    return VisitStatus::Unknown;
+  const auto& loop = analysis.Loops().at(carrying_loop);
+  for (auto id : op->loop_stack) {
+    if (analysis.Loops().at(id).trip_count == 0) return VisitStatus::Impossible;
+  }
+  if (loop.has_all_pipe_fence) return VisitStatus::Unknown;
+  if (op->branch_path.empty()) {
+    // The carrying loop has two concrete visits. An enclosing loop may
+    // still require an additional entry condition.
+    for (auto id : op->loop_stack) {
+      if (id != carrying_loop && !analysis.Loops().at(id).trip_count) return VisitStatus::ConditionalOnEntry;
+    }
+    return VisitStatus::Witnessed;
+  }
+  if (op->loop_stack.size() != 1 || op->branch_path.back().loop_depth != 0 ||
+      analysis.BooleanParameters().size() > kBooleanParameterLimit)
+    return VisitStatus::Unknown;
+  auto choices = BooleanChoices(analysis.BooleanParameters());
+  LoopBindings bindings;
+  if (inputs.unit_stride)
+    bindings.emplace_back(inputs.unit_stride, inputs.ParameterValue(inputs.unit_stride));
+  StructuralGuardProbe probe{FixedVecInputs::kDefaultInteger, nullptr, std::nullopt};
+  if (analysis.StructuralBlockCount() > 0)
+    probe.launch = BlockLaunch{FixedVecInputs::kWorker, analysis.StructuralBlockCount()};
   ExecutionBudget budget;
-  return ProbeGuard(*op, *this, {inputs}, choices, probe, budget);
+  return ProbeGuard(*op, analysis, {bindings}, choices, probe, budget) ? VisitStatus::Witnessed
+                                                                       : VisitStatus::Unknown;
 }
 
-static HandoffStatus EvaluateHandoff(const AccessEndpoint& old, const AccessEndpoint& next, bool carried,
-                                     const AccessAnalysis& analysis, bool require_witness) {
-  if (old.branch_path.empty() && next.branch_path.empty()) {
-    if (analysis.AllPipeFences().empty()) return HandoffStatus::Possible;
-    // The structural backedge is conditional on a next visit. A fence
-    // outside the crossed loop cannot intervene, even for a dynamic trip count.
-    if (require_witness && carried && !old.loop_stack.empty() && old.loop_stack == next.loop_stack &&
-        !analysis.Loops().at(old.loop_stack.back()).has_all_pipe_fence)
-      return HandoffStatus::Possible;
-  }
-  // An enclosing arm is chosen once for the entire loop. A witness
-  // for entering that arm suffices given two visits proved by the caller.
-  if (require_witness && carried && old.loop_stack.size() == 1 && old.loop_stack == next.loop_stack &&
-      !old.branch_path.empty() && old.branch_path == next.branch_path &&
-      old.branch_path.back().loop_depth == 0 &&
-      !analysis.Loops().at(old.loop_stack.front()).has_all_pipe_fence &&
-      analysis.HasStructuralExecution(old) && analysis.HasStructuralExecution(next))
+enum class HandoffEvidence { Conservative, Positive };
+
+static HandoffStatus EvaluateHandoff(const AccessEndpoint& old, const AccessEndpoint& next,
+                                     IterationRelation relation, const AccessAnalysis& analysis,
+                                     HandoffEvidence evidence) {
+  const bool carried = relation != IterationRelation::Forward;
+  if (old.branch_path.empty() && next.branch_path.empty() && analysis.AllPipeFences().empty())
     return HandoffStatus::Possible;
-  if (require_witness && analysis.AllPipeFences().size() > kDirectionalAccessLimit)
+  if (evidence == HandoffEvidence::Positive && analysis.AllPipeFences().size() > kDirectionalAccessLimit)
     return HandoffStatus::Unknown;
   if (old.loop_stack != next.loop_stack || (carried && old.loop_stack.size() != 1)) {
     return HandoffStatus::Unknown;
@@ -773,7 +1005,9 @@ static HandoffStatus EvaluateHandoff(const AccessEndpoint& old, const AccessEndp
     // With more than eight visits the single abstract visit represents
     // any iteration. Only IV-independent guards can establish a proof.
     const size_t first = carried && a->visits > 1 ? i + 1 : i;
-    const size_t end = carried ? b->visits : i + 1;
+    const size_t end = !carried                                    ? i + 1
+                       : relation == IterationRelation::LaterVisit ? b->visits
+                                                                   : std::min(first + 1, b->visits);
     uint16_t completed = 0, possibly_completed = 0;
     if (fences) {
       if (carried) {
@@ -798,7 +1032,8 @@ static HandoffStatus EvaluateHandoff(const AccessEndpoint& old, const AccessEndp
         possibly_completed |= fences->possible_ranges.front().back()[j];
       }
       if (must & ~covered) {
-        if (!require_witness || (must & ~possibly_covered)) return HandoffStatus::Possible;
+        if (evidence == HandoffEvidence::Conservative || (must & ~possibly_covered))
+          return HandoffStatus::Possible;
         unknown = true;
       }
     }
@@ -821,49 +1056,117 @@ static bool HasForwardFence(const AccessEndpoint& old, const AccessEndpoint& nex
   });
 }
 
-static const char* PathBlocker(const AccessEndpoint& terminal, const AccessEndpoint& initial,
-                               bool loop_carried, const AccessAnalysis& analysis, bool require_witness) {
+// Join only facts from the same Boolean assignment. For a dynamic scope the
+// guard index leaves IVs unresolved, so must guards hold on any entered visit
+// and may fences block unless they are false on that assignment.
+static VisitStatus FindDynamicForwardVisit(const AccessAnalysis& analysis, const AccessEndpoint& old,
+                                           const AccessEndpoint& next) {
+  if (analysis.AllPipeFences().size() > kDirectionalAccessLimit) return VisitStatus::Unknown;
+  if (const auto* entry = analysis.LoopEntryAt(old.loop_stack)) {
+    if (!entry->may) return VisitStatus::Impossible;
+    const auto* a = analysis.ExecutionAt(old.node);
+    const auto* b = analysis.ExecutionAt(next.node);
+    if (a && b) {
+      const auto joint = entry->may & a->may[0] & b->may[0];
+      if (!joint) return VisitStatus::Impossible;
+      const auto* fences = analysis.FencesIn(old.loop_stack);
+      const size_t left = a->preceding_fences, right = b->preceding_fences;
+      const auto completed = fences && left < right ? fences->ranges[left][right][0] : 0;
+      const auto possibly_completed = fences && left < right ? fences->possible_ranges[left][right][0] : 0;
+      if (!(joint & ~completed)) return VisitStatus::Completed;
+      if (entry->must & a->must[0] & b->must[0] & ~possibly_completed) return VisitStatus::Witnessed;
+    }
+  }
+  // The supplemental sample is keyed by the complete scope and shared arm.
+  // Two independently satisfiable sibling guards do not prove a joint visit.
+  if (old.branch_path != next.branch_path || HasForwardFence(old, next, analysis, /*exclude_indexed=*/false))
+    return VisitStatus::Unknown;
+  if (old.branch_path.empty()) return VisitStatus::ConditionalOnEntry;
+  return analysis.HasStructuralExecution(old) ? VisitStatus::Witnessed : VisitStatus::Unknown;
+}
+
+static const char* UnreachableHandoff(const AccessEndpoint& terminal, const AccessEndpoint& initial,
+                                      const AccessAnalysis& analysis) {
   // Two endpoints of one operation are governed by its alias contract.
   if (terminal.statement == initial.statement) return "same_statement";
   const auto unreachable = [&](size_t id) { return analysis.Loops().at(id).trip_count == 0; };
   if (std::any_of(terminal.loop_stack.begin(), terminal.loop_stack.end(), unreachable) ||
-      std::any_of(initial.loop_stack.begin(), initial.loop_stack.end(), unreachable)) {
+      std::any_of(initial.loop_stack.begin(), initial.loop_stack.end(), unreachable))
     return "zero_trip";
-  }
-  const auto status = EvaluateHandoff(terminal, initial, loop_carried, analysis, require_witness);
-  if (require_witness && status == HandoffStatus::Unknown &&
-      (loop_carried || analysis.AllPipeFences().size() > kDirectionalAccessLimit ||
-       terminal.branch_path != initial.branch_path || !analysis.HasStructuralExecution(terminal) ||
-       !analysis.HasStructuralExecution(initial) ||
-       HasForwardFence(terminal, initial, analysis, /*exclude_indexed=*/false)))
-    return "unproven_execution";
-  if (status == HandoffStatus::Completed) return "ordered_completion";
-  if (status == HandoffStatus::Impossible) return "incompatible_predicates";
   return nullptr;
 }
 
-const char* ExecutionBlocker(const AccessEndpoint& terminal, const AccessEndpoint& initial, bool loop_carried,
-                             const AccessAnalysis& analysis) {
-  if (terminal.route.resource == initial.route.resource) return "same_resource";
-  return PathBlocker(terminal, initial, loop_carried, analysis, false);
+static HandoffClassification ClassifyPath(const AccessAnalysis& analysis, const AccessEndpoint& terminal,
+                                          const AccessEndpoint& initial, IterationRelation relation) {
+  if (const auto* reason = UnreachableHandoff(terminal, initial, analysis))
+    return {HandoffStatus::Impossible, reason};
+  const auto status = EvaluateHandoff(terminal, initial, relation, analysis, HandoffEvidence::Conservative);
+  if (status == HandoffStatus::Completed) return {status, "ordered_completion"};
+  if (status == HandoffStatus::Impossible) return {status, "incompatible_predicates"};
+  return {status};
 }
 
-bool CanIssueHandoff(const AccessAnalysis& analysis, const Site& terminal, const Site& initial,
-                     bool carried) {
+HandoffClassification ClassifyHandoff(const AccessAnalysis& analysis, const AccessEndpoint& terminal,
+                                      const AccessEndpoint& initial, IterationRelation relation) {
+  if (terminal.route.resource == initial.route.resource) return {HandoffStatus::Completed, "same_resource"};
+  return ClassifyPath(analysis, terminal, initial, relation);
+}
+
+static std::optional<VisitStatus> ForwardIssueBlocker(const AccessAnalysis& analysis,
+                                                      const AccessEndpoint& terminal,
+                                                      const AccessEndpoint& initial) {
+  if (terminal.global_order >= initial.global_order) return VisitStatus::Impossible;
+  if (analysis.HasSyncBetween(terminal.global_order, initial.global_order) ||
+      CompletionOrdered(analysis.Order(), terminal, initial))
+    return VisitStatus::Completed;
+  return std::nullopt;
+}
+
+VisitStatus FindVisit(const AccessAnalysis& analysis, const Site& terminal, const Site& initial,
+                      IterationRelation relation, std::optional<size_t> carrying_loop) {
   const auto* old = analysis.OperationAt(terminal);
   const auto* next = analysis.OperationAt(initial);
-  if (!old || !next || analysis.HasEarlyExit() || analysis.ExceedsDirectionalControlDepth()) return false;
+  if (!old || !next || analysis.HasEarlyExit() || analysis.ExceedsDirectionalControlDepth())
+    return VisitStatus::Unknown;
+  const bool carried = relation != IterationRelation::Forward;
   if (carried) {
-    if (old->loop_stack.empty() || old->loop_stack != next->loop_stack ||
-        terminal.expression <= initial.expression)
-      return false;
-  } else if (terminal.expression >= initial.expression ||
-             analysis.HasSyncBetween(terminal.expression, initial.expression) ||
-             CompletionOrdered(analysis.Order(), *old, *next) ||
-             HasForwardFence(*old, *next, analysis, /*exclude_indexed=*/true)) {
-    return false;
+    if (!carrying_loop || old->loop_stack.empty() || old->loop_stack.back() != *carrying_loop ||
+        old->loop_stack != next->loop_stack || terminal.expression <= initial.expression)
+      return VisitStatus::Impossible;
+  } else {
+    if (const auto blocker = ForwardIssueBlocker(analysis, *old, *next)) return *blocker;
+    if (HasForwardFence(*old, *next, analysis, /*exclude_indexed=*/true)) return VisitStatus::Completed;
   }
-  return !PathBlocker(*old, *next, carried, analysis, true);
+  if (UnreachableHandoff(*old, *next, analysis)) return VisitStatus::Impossible;
+  if (!carried && old->loop_stack == next->loop_stack && HasDynamicLoop(*old, analysis))
+    return FindDynamicForwardVisit(analysis, *old, *next);
+  if (carried && !analysis.Loops().at(*carrying_loop).has_all_pipe_fence) {
+    // A fence outside the crossed loop cannot intervene. With a shared
+    // enclosing arm the caller must still establish two actual loop visits.
+    if (old->branch_path.empty() && next->branch_path.empty()) return VisitStatus::ConditionalOnEntry;
+    if (old->loop_stack.size() == 1 && old->branch_path == next->branch_path && !old->branch_path.empty() &&
+        old->branch_path.back().loop_depth == 0 && analysis.HasStructuralExecution(*old) &&
+        analysis.HasStructuralExecution(*next))
+      return VisitStatus::ConditionalOnEntry;
+  }
+  switch (EvaluateHandoff(*old, *next, relation, analysis, HandoffEvidence::Positive)) {
+    case HandoffStatus::Possible:
+      return HasDynamicLoop(*old, analysis) || HasDynamicLoop(*next, analysis)
+                 ? VisitStatus::ConditionalOnEntry
+                 : VisitStatus::Witnessed;
+    case HandoffStatus::Completed:
+      return VisitStatus::Completed;
+    case HandoffStatus::Impossible:
+      return VisitStatus::Impossible;
+    case HandoffStatus::Unknown:
+      if (!carried && analysis.AllPipeFences().size() <= kDirectionalAccessLimit &&
+          old->branch_path == next->branch_path && analysis.HasStructuralExecution(*old) &&
+          analysis.HasStructuralExecution(*next) &&
+          !HasForwardFence(*old, *next, analysis, /*exclude_indexed=*/false))
+        return VisitStatus::ConditionalOnEntry;
+      return VisitStatus::Unknown;
+  }
+  return VisitStatus::Unknown;
 }
 
 namespace {
@@ -873,20 +1176,37 @@ std::optional<int64_t> EvaluateSample(const ExprPtr& value, const ExecutionChoic
   // An expression gets a fixed bound as well as sharing the function budget.
   const size_t allowance = std::min(budget, probe.expression_limit);
   size_t remaining = allowance;
-  const auto evaluated = EvaluateGuardImpl(value, choice, analysis, remaining, &probe);
+  const auto evaluated = EvaluateGuardImpl(value, choice, analysis, &remaining, &probe);
   budget -= allowance - remaining;
   return evaluated;
 }
 
-// Only rule out a fence when its guard is false on the actual sampled
-// visit. Unknown guards (including unbound nested loop indices) block.
-bool SampledFenceFree(const AccessAnalysis& analysis, const ExecutionChoice& choice,
-                      StructuralGuardProbe& probe, size_t& budget, size_t begin, size_t end) {
+// A fence shares sampled indices only along the same lexical loop prefix.
+// An unknown guard in a sibling loop must still block the handoff.
+bool SampledFenceFree(const AccessAnalysis& analysis, const AccessEndpoint& access,
+                      const ExecutionChoice& choice, const LoopBindings& indices, StructuralGuardProbe& probe,
+                      size_t& budget, size_t begin, size_t end) {
   for (const auto& fence : analysis.AllPipeFences()) {
     if (fence.node <= begin || fence.node >= end) continue;
+    const auto [common, unmatched] = std::mismatch(access.loop_stack.begin(), access.loop_stack.end(),
+                                                   fence.loop_stack.begin(), fence.loop_stack.end());
+    LoopBindings fence_indices(indices.begin(), indices.begin() + (common - access.loop_stack.begin()));
+    for (auto loop_id = unmatched; loop_id != fence.loop_stack.end(); ++loop_id) {
+      // A different loop can reuse an IV identity. Never interpret its
+      // guard with a binding inherited from the sampled endpoint.
+      const auto* loop = analysis.Loops().at(*loop_id).statement;
+      if (!loop) continue;
+      const auto* iv = loop->loop_var_.get();
+      fence_indices.erase(std::remove_if(fence_indices.begin(), fence_indices.end(),
+                                         [&](const auto& binding) { return binding.first == iv; }),
+                          fence_indices.end());
+    }
+    auto fence_choice = choice;
+    fence_choice.enclosing_indices = &fence_indices;
     const bool skipped =
         std::any_of(fence.branch_path.begin(), fence.branch_path.end(), [&](const BranchChoice& branch) {
-          const auto guard = EvaluateSample(analysis.Guards().at(branch.id), choice, analysis, probe, budget);
+          const auto guard =
+              EvaluateSample(analysis.Guards().at(branch.id), fence_choice, analysis, probe, budget);
           return guard && (*guard != 0) == branch.alternative;
         });
     if (!skipped) return false;
@@ -894,45 +1214,60 @@ bool SampledFenceFree(const AccessAnalysis& analysis, const ExecutionChoice& cho
   return true;
 }
 
+bool SampledEndpointActive(const AccessEndpoint& access, const ExecutionChoice& choice,
+                           const AccessAnalysis& analysis, StructuralGuardProbe& probe, size_t& budget) {
+  for (const auto& branch : access.branch_path) {
+    const auto guard = EvaluateSample(analysis.Guards().at(branch.id), choice, analysis, probe, budget);
+    if (!guard || (*guard != 0) == branch.alternative) return false;
+  }
+  return true;
+}
+
 bool ProbeDynamicVisit(const AccessEndpoint& access, const AccessAnalysis& analysis, size_t depth,
-                       const ExecutionChoice& choice, GuardIndices& indices, StructuralGuardProbe& probe,
-                       size_t ancestor_visits, size_t& budget, const AccessEndpoint* successor = nullptr) {
+                       const ExecutionChoice& choice, LoopBindings& indices, StructuralGuardProbe& probe,
+                       size_t ancestor_visits, size_t& budget, const SampledSuccessor* successor = nullptr,
+                       const CountedLoop* incoming_owner = nullptr) {
   if (!budget) return false;
   --budget;
   if (depth == access.loop_stack.size()) {
-    for (const auto& branch : access.branch_path) {
-      const auto guard = EvaluateSample(analysis.Guards().at(branch.id), choice, analysis, probe, budget);
-      if (!guard || (*guard != 0) == branch.alternative) return false;
-    }
-    return true;
+    if (!SampledEndpointActive(access, choice, analysis, probe, budget)) return false;
+    return !incoming_owner || SampledFenceFree(analysis, access, choice, indices, probe, budget,
+                                               incoming_owner->node, access.node);
   }
-  const auto* loop = analysis.Loops().at(access.loop_stack[depth]).statement;
-  const auto start = EvaluateSample(loop->start_, choice, analysis, probe, budget);
-  const auto stop = EvaluateSample(loop->stop_, choice, analysis, probe, budget);
-  const auto step = EvaluateSample(loop->step_, choice, analysis, probe, budget);
+  const auto& loop = analysis.Loops().at(access.loop_stack[depth]);
+  const auto start = EvaluateSample(loop.statement->start_, choice, analysis, probe, budget);
+  const auto stop = EvaluateSample(loop.statement->stop_, choice, analysis, probe, budget);
+  const auto step = EvaluateSample(loop.statement->step_, choice, analysis, probe, budget);
   if (!start || !stop || !step || *step <= 0) return false;
   auto index = *start;
+  const bool carries = successor && depth == successor->owner_depth;
+  const bool innermost = depth + 1 == access.loop_stack.size();
   const auto visit_limit =
-      ancestor_visits == 0 ? 1
-                           : (depth + 1 == access.loop_stack.size() ? kLoopIterationLimit : ancestor_visits);
+      ancestor_visits == 0 ? 1 : (carries || innermost ? kLoopIterationLimit : ancestor_visits);
   for (size_t i = 0; i < visit_limit && index < *stop && budget; ++i) {
-    indices.emplace_back(loop->loop_var_.get(), index);
-    bool witnessed = ProbeDynamicVisit(access, analysis, depth + 1, choice, indices, probe, ancestor_visits,
-                                       budget, successor);
-    if (witnessed && successor && depth + 1 == access.loop_stack.size()) {
-      // Re-evaluate the guards and nested loop bounds at i+step. Retain all
-      // outer indices, the worker and the sampled parameter assignment.
+    indices.emplace_back(loop.statement->loop_var_.get(), index);
+    bool witnessed = false;
+    if (carries) {
       int64_t next;
-      witnessed = !__builtin_add_overflow(index, *step, &next) && next < *stop;
-      const auto& owner = analysis.Loops().at(access.loop_stack.back());
-      if (witnessed) {
-        witnessed = SampledFenceFree(analysis, choice, probe, budget, access.node, owner.end_node);
-      }
-      if (witnessed) {
+      // The terminal suffix is exact. Discard these bindings before
+      // advancing the owner and evaluating the incoming first suffix.
+      const size_t common = indices.size();
+      indices.insert(indices.end(), successor->terminal_suffix.begin(), successor->terminal_suffix.end());
+      --budget;
+      const bool active = SampledEndpointActive(access, choice, analysis, probe, budget);
+      const bool adjacent = !__builtin_add_overflow(index, *step, &next) && next < *stop;
+      const bool clear =
+          active && adjacent &&
+          SampledFenceFree(analysis, access, choice, indices, probe, budget, access.node, loop.end_node);
+      indices.resize(common);
+      if (clear) {
         indices.back().second = next;
-        witnessed = SampledFenceFree(analysis, choice, probe, budget, owner.node, successor->node) &&
-                    ProbeDynamicVisit(*successor, analysis, depth + 1, choice, indices, probe, 0, budget);
+        witnessed = ProbeDynamicVisit(successor->initial, analysis, depth + 1, choice, indices, probe, 0,
+                                      budget, nullptr, &loop);
       }
+    } else {
+      witnessed = ProbeDynamicVisit(access, analysis, depth + 1, choice, indices, probe, ancestor_visits,
+                                    budget, successor, incoming_owner);
     }
     indices.pop_back();
     if (witnessed) return true;
@@ -972,8 +1307,8 @@ std::vector<int64_t> SampleTensorValues(const std::vector<int64_t>& nearby,
   return values;
 }
 
-bool HasSampledForwardVisit(const AccessEndpoint& access, const AccessAnalysis& analysis, size_t& budget,
-                            const AccessEndpoint* successor, size_t expression_limit) {
+bool HasSampledVisit(const AccessEndpoint& access, const AccessAnalysis& analysis, size_t& budget,
+                     const SampledSuccessor* successor, size_t expression_limit) {
   if (analysis.BooleanParameters().size() > kBooleanParameterLimit) return false;
   const int64_t blocks = analysis.StructuralBlockCount();
   std::set<int64_t> constants{0, 1};
@@ -982,8 +1317,8 @@ bool HasSampledForwardVisit(const AccessEndpoint& access, const AccessAnalysis& 
   discovery.expression_limit = expression_limit;
   discovery.sample_dynamic_loops = true;
   discovery.divisors = &divisors;
-  const auto discover = [&](const AccessEndpoint& endpoint, size_t first_loop) {
-    for (size_t i = first_loop; i < endpoint.loop_stack.size(); ++i) {
+  const auto discover = [&](const AccessEndpoint& endpoint, size_t first_loop, size_t depth) {
+    for (size_t i = first_loop; i < depth; ++i) {
       const auto* loop = analysis.Loops().at(endpoint.loop_stack[i]).statement;
       for (const auto& bound : {loop->start_, loop->stop_, loop->step_}) {
         EvaluateSample(bound, {}, analysis, discovery, budget);
@@ -993,8 +1328,9 @@ bool HasSampledForwardVisit(const AccessEndpoint& access, const AccessAnalysis& 
       EvaluateSample(analysis.Guards().at(branch.id), {}, analysis, discovery, budget);
     }
   };
-  discover(access, 0);
-  if (successor) discover(*successor, access.loop_stack.size());
+  const auto sampled_depth = successor ? successor->owner_depth + 1 : access.loop_stack.size();
+  discover(access, 0, sampled_depth);
+  if (successor) discover(successor->initial, sampled_depth, successor->initial.loop_stack.size());
   // Bound sampling separately from expression work. The initial probes use
   // simple nonnegative magnitudes, then values found in control expressions.
   std::vector<int64_t> samples{1, 0};
@@ -1005,8 +1341,8 @@ bool HasSampledForwardVisit(const AccessEndpoint& access, const AccessAnalysis& 
   const auto candidates = BooleanChoices(analysis.BooleanParameters());
   std::set<int64_t> workers{0, std::max<int64_t>(0, blocks - 1)};
   // A distributed loop may stop before the last worker of a full launch.
-  for (const auto id : access.loop_stack) {
-    const auto stop = DistributedStop(analysis.Loops().at(id), analysis);
+  for (size_t depth = 0; depth < sampled_depth; ++depth) {
+    const auto stop = DistributedStop(analysis.Loops().at(access.loop_stack[depth]), analysis);
     if (blocks > 0 && stop && *stop > 0) workers.insert(std::min(blocks, *stop) - 1);
   }
   if (blocks > 1) {
@@ -1017,7 +1353,7 @@ bool HasSampledForwardVisit(const AccessEndpoint& access, const AccessAnalysis& 
   // later ancestor visits. Give each trial its own cap so a deep nest does
   // not monopolize the shared scope budget.
   for (const size_t ancestor_visits : {size_t{1}, kLoopIterationLimit}) {
-    if (ancestor_visits > 1 && access.loop_stack.size() < 2) break;
+    if (ancestor_visits > 1 && sampled_depth < 2) break;
     for (const auto worker : workers) {
       const auto launch = blocks > 0 ? std::optional<BlockLaunch>{{worker, blocks}} : std::nullopt;
       for (const auto scalar : samples) {
@@ -1025,7 +1361,7 @@ bool HasSampledForwardVisit(const AccessEndpoint& access, const AccessAnalysis& 
           bool used_tensor_value = false;
           for (auto choice : candidates) {
             if (!budget) return false;
-            GuardIndices indices;
+            LoopBindings indices;
             choice.enclosing_indices = &indices;
             StructuralGuardProbe probe{scalar, nullptr, launch};
             probe.expression_limit = expression_limit;
@@ -1050,33 +1386,49 @@ bool HasSampledForwardVisit(const AccessEndpoint& access, const AccessAnalysis& 
 }
 }  // namespace
 
-bool HasSampledNextVisit(const AccessAnalysis& analysis, const AccessEndpoint& terminal,
-                         const AccessEndpoint& initial, size_t& budget) {
+VisitStatus FindSampledNextVisit(const AccessAnalysis& analysis, const AccessEndpoint& terminal,
+                                 const AccessEndpoint& initial, size_t carrying_loop, size_t& budget) {
   const auto& loops = terminal.loop_stack;
-  if (analysis.AllPipeFences().size() > kDirectionalAccessLimit || loops.empty() ||
-      loops.size() > initial.loop_stack.size() ||
-      !std::equal(loops.begin(), loops.end(), initial.loop_stack.begin()))
-    return false;
+  const auto owner = std::find(loops.begin(), loops.end(), carrying_loop);
+  if (analysis.AllPipeFences().size() > kDirectionalAccessLimit || owner == loops.end())
+    return VisitStatus::Unknown;
+  const std::vector<size_t> prefix(loops.begin(), owner + 1);
+  if (!IsLoopPrefix(prefix, initial.loop_stack)) return VisitStatus::Unknown;
+  std::set<const Var*> bound;
   for (auto id : initial.loop_stack) {
     const auto* loop = analysis.Loops().at(id).statement;
-    if (!loop || loop->kind_ != ForKind::Sequential || !loop->iter_args_.empty()) return false;
+    if (!loop || loop->kind_ != ForKind::Sequential || !loop->iter_args_.empty() ||
+        !bound.insert(loop->loop_var_.get()).second)
+      return VisitStatus::Unknown;
   }
-  return HasSampledForwardVisit(terminal, analysis, budget, &initial);
+  SampledSuccessor successor{initial, prefix.size() - 1, {}};
+  ExecutionChoice terminal_choice;
+  if (!BindLoopSuffix(analysis, prefix, loops, LoopBoundary::Last, terminal_choice, successor.terminal_suffix,
+                      budget))
+    return VisitStatus::Unknown;
+  bound.clear();
+  for (auto id : prefix) bound.insert(analysis.Loops().at(id).statement->loop_var_.get());
+  for (const auto& binding : successor.terminal_suffix) {
+    if (!bound.insert(binding.first).second) return VisitStatus::Unknown;
+  }
+  return HasSampledVisit(terminal, analysis, budget, &successor) ? VisitStatus::Witnessed
+                                                                 : VisitStatus::Unknown;
 }
 
-bool CanIssueWithSampledForwardPath(const AccessAnalysis& analysis, const Site& terminal, const Site& initial,
-                                    std::optional<bool>& visit_witness, size_t& sample_budget) {
+VisitStatus FindSampledForwardVisit(const AccessAnalysis& analysis, const Site& terminal, const Site& initial,
+                                    std::optional<VisitStatus>& sample, size_t& budget) {
   const auto* old = analysis.OperationAt(terminal);
   const auto* next = analysis.OperationAt(initial);
   if (!old || !next || analysis.HasEarlyExit() || analysis.ExceedsDirectionalControlDepth() ||
-      terminal.expression >= initial.expression || old->loop_stack.size() < next->loop_stack.size() ||
-      !std::equal(next->loop_stack.begin(), next->loop_stack.end(), old->loop_stack.begin()) ||
-      old->branch_path != next->branch_path ||
-      analysis.HasSyncBetween(terminal.expression, initial.expression) ||
-      analysis.HasAllPipeFenceBetween(terminal.expression, initial.expression) ||
-      CompletionOrdered(analysis.Order(), *old, *next) || PathBlocker(*old, *next, false, analysis, false)) {
-    return false;
-  }
+      !IsLoopPrefix(next->loop_stack, old->loop_stack) || old->branch_path != next->branch_path)
+    return VisitStatus::Unknown;
+  if (const auto blocker = ForwardIssueBlocker(analysis, *old, *next)) return *blocker;
+  // This guard is pair-specific. A cached scope sample cannot bypass a
+  // fence between the particular terminal slice and its incoming load.
+  if (analysis.HasAllPipeFenceBetween(terminal.expression, initial.expression)) return VisitStatus::Unknown;
+  const auto classification = ClassifyPath(analysis, *old, *next, IterationRelation::Forward);
+  if (classification.status == HandoffStatus::Completed) return VisitStatus::Completed;
+  if (classification.status == HandoffStatus::Impossible) return VisitStatus::Impossible;
   // Only fold a proven nonempty suffix. Guards are shared, so the
   // incoming scope witnesses the same path for every terminal slice.
   bool dynamic = false;
@@ -1084,12 +1436,16 @@ bool CanIssueWithSampledForwardPath(const AccessAnalysis& analysis, const Site& 
     const auto& loop = analysis.Loops().at(old->loop_stack[depth]);
     if (!loop.statement || loop.statement->kind_ != ForKind::Sequential || loop.trip_count == 0 ||
         (depth >= next->loop_stack.size() && !loop.trip_count))
-      return false;
+      return VisitStatus::Unknown;
     dynamic |= !loop.trip_count.has_value();
   }
-  if (!dynamic && CanIssueHandoff(analysis, terminal, initial)) return true;
-  if (!visit_witness) visit_witness = HasSampledForwardVisit(*next, analysis, sample_budget);
-  return *visit_witness;
+  if (!dynamic) {
+    const auto visit = FindVisit(analysis, terminal, initial, IterationRelation::Forward);
+    if (HasVisitEvidence(visit)) return visit;
+  }
+  if (!sample)
+    sample = HasSampledVisit(*next, analysis, budget) ? VisitStatus::Witnessed : VisitStatus::Unknown;
+  return *sample;
 }
 
 std::vector<DrainOverlapVisit> DrainOverlapVisits(const AccessAnalysis& analysis, const AccessEndpoint& drain,
@@ -1097,12 +1453,13 @@ std::vector<DrainOverlapVisit> DrainOverlapVisits(const AccessAnalysis& analysis
                                                   const AccessEndpoint* refill) {
   if (drain.loop_stack != first.loop_stack || drain.loop_stack != second.loop_stack) return {};
   if (first.global_order >= second.global_order ||
-      !CanIssueHandoff(analysis, drain.GetSite(), first.GetSite()) ||
-      !CanIssueHandoff(analysis, drain.GetSite(), second.GetSite()))
+      !HasVisitEvidence(FindVisit(analysis, drain.GetSite(), first.GetSite(), IterationRelation::Forward)) ||
+      !HasVisitEvidence(FindVisit(analysis, drain.GetSite(), second.GetSite(), IterationRelation::Forward)))
     return {};
   if (refill && (refill->loop_stack != drain.loop_stack || refill->global_order <= first.global_order ||
                  refill->global_order >= second.global_order ||
-                 !CanIssueHandoff(analysis, drain.GetSite(), refill->GetSite()))) {
+                 !HasVisitEvidence(
+                     FindVisit(analysis, drain.GetSite(), refill->GetSite(), IterationRelation::Forward)))) {
     return {};
   }
   const auto* old = analysis.ExecutionAt(drain.node);
@@ -1121,17 +1478,26 @@ std::vector<DrainOverlapVisit> DrainOverlapVisits(const AccessAnalysis& analysis
   if (old->visits != a->visits || old->visits != b->visits || (incoming && old->visits != incoming->visits)) {
     return {};
   }
-  // Separate pair witnesses may use different assignments. Check that
-  // a single assignment can reach both consumers before any completion.
+  // Separate pair witnesses may use different assignments. The joint case
+  // and each independent exposure require an assignment with proven entry.
+  // A positive structural sample does not establish a must bit.
+  const auto* entry = analysis.LoopEntryAt(drain.loop_stack);
+  if (!entry && HasDynamicLoop(drain, analysis)) return {};
+  constexpr auto all = std::numeric_limits<uint16_t>::max();
+  const auto must_enter = entry ? entry->must : all;
+  const auto may_enter = entry ? entry->may : all;
   const auto* fences = analysis.FencesIn(drain.loop_stack);
   const size_t left = old->preceding_fences, right = b->preceding_fences;
   std::vector<DrainOverlapVisit> visits;
   for (size_t i = 0; i < old->visits; ++i) {
     const auto completed = fences && left < right ? fences->possible_ranges[left][right][i] : 0;
-    const auto both = static_cast<uint16_t>(a->must[i] & b->must[i]);
-    auto joint = static_cast<uint16_t>(old->must[i] & both & ~completed);
+    const auto drain_must = static_cast<uint16_t>(old->must[i] & must_enter);
+    const auto drain_may = static_cast<uint16_t>(old->may[i] & may_enter);
+    const auto both = static_cast<uint16_t>(a->must[i] & b->must[i] & must_enter);
+    const auto either = static_cast<uint16_t>((a->may[i] | b->may[i]) & may_enter);
+    auto joint = static_cast<uint16_t>(drain_must & both & ~completed);
     if (incoming) joint &= incoming->must[i];
-    visits.push_back({joint, old->must[i], old->may[i], both, static_cast<uint16_t>(a->may[i] | b->may[i])});
+    visits.push_back({joint, drain_must, drain_may, both, either});
   }
   return visits;
 }

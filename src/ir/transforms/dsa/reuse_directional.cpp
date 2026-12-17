@@ -717,7 +717,11 @@ void CollectDirectionalEvents(const AllocationPlan& plan, const AccessAnalysis& 
       }
       const ByteSpan new_span = *write->bytes;
       if (OverwriteIssueBlocker(old_interval, store, *write, analysis)) continue;
-      if (ExecutionBlocker(store.endpoint, write->endpoint, carried, analysis)) continue;
+      const auto relation = carried ? IterationRelation::NextIteration : IterationRelation::Forward;
+      // The conservative prefilter admits all later visits. OutstandingVisits
+      // below checks the adjacency and matching guards of the concrete event.
+      const auto prefilter = carried ? IterationRelation::LaterVisit : relation;
+      if (ClassifyHandoff(analysis, store.endpoint, write->endpoint, prefilter).blocker) continue;
       auto active = OutstandingVisits(store, *write, old, analysis, carried, work);
       if (!AnyVisit(active)) continue;
       if (carried) {
@@ -752,7 +756,7 @@ void CollectDirectionalEvents(const AllocationPlan& plan, const AccessAnalysis& 
               site,
               write->endpoint.GetSite(),
               old_interval,
-              carried ? IterationRelation::NextIteration : IterationRelation::Forward,
+              relation,
               carried ? std::optional<size_t>(store.endpoint.loop_stack.front()) : std::nullopt,
               std::nullopt,
               group};

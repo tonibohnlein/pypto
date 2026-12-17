@@ -300,31 +300,18 @@ bool HasPipelineIssue(const AccumulatorAccess& access, const AccessAnalysis& ana
 // and loop entry cannot turn an IV-dependent initializer into a constant.
 std::optional<AccumulatorMode> FirstHandoffMode(const AccessEndpoint& store, const AccumulatorAccess& mad,
                                                 const AccessAnalysis& analysis, ExecutionChoice& first,
-                                                std::vector<std::pair<const Var*, int64_t>>& indices) {
+                                                LoopBindings& indices) {
   const auto& write = mad.endpoint;
-  if (store.loop_stack.size() > write.loop_stack.size() ||
-      !std::equal(store.loop_stack.begin(), store.loop_stack.end(), write.loop_stack.begin()) ||
-      !std::includes(write.branch_path.begin(), write.branch_path.end(), store.branch_path.begin(),
+  if (!std::includes(write.branch_path.begin(), write.branch_path.end(), store.branch_path.begin(),
                      store.branch_path.end()) ||
       !analysis.HasStructuralExecution(store)) {
     return std::nullopt;
   }
-  first.enclosing_indices = &indices;
   first.allow_checked_addition = true;
   size_t budget = kGuardExpressionLimit;
-  for (size_t i = store.loop_stack.size(); i < write.loop_stack.size(); ++i) {
-    const auto& loop = analysis.Loops().at(write.loop_stack[i]);
-    if (!loop.statement || loop.statement->kind_ != ForKind::Sequential || loop.trip_count == 0) {
-      return std::nullopt;
-    }
-    const auto start = EvaluateGuard(loop.statement->start_, first, analysis, budget);
-    if (!loop.trip_count) {
-      const auto stop = EvaluateGuard(loop.statement->stop_, first, analysis, budget);
-      const auto step = EvaluateGuard(loop.statement->step_, first, analysis, budget);
-      if (!start || !stop || !step || *step <= 0 || *start >= *stop) return std::nullopt;
-    }
-    if (start) indices.emplace_back(loop.statement->loop_var_.get(), *start);
-  }
+  if (!BindLoopSuffix(analysis, store.loop_stack, write.loop_stack, LoopBoundary::First, first, indices,
+                      budget))
+    return std::nullopt;
   for (const auto& branch : write.branch_path) {
     if (std::binary_search(store.branch_path.begin(), store.branch_path.end(), branch)) continue;
     const auto taken = EvaluateGuard(analysis.Guards().at(branch.id), first, analysis, budget);
@@ -433,7 +420,7 @@ bool CoversRoot(const AccumulatorAccesses& root, uint64_t size, const AccessAnal
   for (const auto& [site, span] : root.drains) {
     const auto* op = analysis.OperationAt(site);
     if (!op || op->branch_path != last->branch_path || op->loop_stack != last->loop_stack) return false;
-    if (!CanIssueHandoff(analysis, site, write)) return false;
+    if (!HasVisitEvidence(FindVisit(analysis, site, write, IterationRelation::Forward))) return false;
     spans.push_back(span);
   }
   std::sort(spans.begin(), spans.end(), [](ByteSpan a, ByteSpan b) { return a.begin < b.begin; });
@@ -520,7 +507,7 @@ std::optional<AccumulatorHandoff> AnalyzeAccumulatorHandoff(
   // Pipeline tags on other operations in the loop do not change this
   // already-lowered forward path. Tagged endpoints use the staged proof.
   ExecutionChoice first;
-  std::vector<std::pair<const Var*, int64_t>> indices;
+  LoopBindings indices;
   const auto mode = FirstHandoffMode(store.endpoint, mad, analysis, first, indices);
   if (mode != AccumulatorMode::Initialize && mode != AccumulatorMode::Accumulate) return std::nullopt;
 
