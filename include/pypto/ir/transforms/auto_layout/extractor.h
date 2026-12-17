@@ -182,6 +182,7 @@ struct LayoutWritebackBindings {
   struct RhsTranspose {
     VarPtr source;
     std::vector<VarPtr> intermediates;
+    VarPtr mat;  // Original private Mat move result when the chain has a staging site.
   };
   std::unordered_map<std::string, RhsTranspose> rhs_transposes;
   struct Site {

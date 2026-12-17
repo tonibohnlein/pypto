@@ -958,11 +958,15 @@ TypePtr DeduceTileMoveType(const std::vector<ExprPtr>& args,
   // from ScaleRight even though both lower to loc=scaling.
   const TileLayout requested_blayout = GetKwarg<TileLayout>(kwargs, "blayout", tile_view.blayout);
   const TileLayout requested_slayout = GetKwarg<TileLayout>(kwargs, "slayout", tile_view.slayout);
-  if (space == MemorySpace::LeftScale || space == MemorySpace::RightScale) {
-    CHECK(requested_blayout == tile_view.blayout && requested_slayout == tile_view.slayout)
+  const bool to_mx_scale = space == MemorySpace::LeftScale || space == MemorySpace::RightScale;
+  if (to_mx_scale) {
+    CHECK_SPAN(requested_blayout == tile_view.blayout && requested_slayout == tile_view.slayout,
+               args[0]->span_)
         << "The operator " << op_name
         << " does not allow blayout/slayout to override the hardware-fixed layout for "
-        << MemorySpaceToString(space);
+        << MemorySpaceToString(space) << ". Omit the overrides on this move and supply a Mat source with "
+        << TileLayoutToString(tile_view.blayout) << "/" << TileLayoutToString(tile_view.slayout) << "/"
+        << tile_view.fractal << " storage";
   }
   tile_view.blayout = requested_blayout;
   tile_view.slayout = requested_slayout;
@@ -1016,7 +1020,7 @@ TypePtr DeduceTileMoveType(const std::vector<ExprPtr>& args,
   // MX LeftScale/RightScale must be !pto.f8E8M0 so EmitC maps loc=scaling → ScaleLeft
   // (ui8+scaling wrongly becomes Fixpipe TileType::Scaling). Host-prequant may load UINT8.
   DataType out_dtype = tile_type->dtype_;
-  if (space == MemorySpace::LeftScale || space == MemorySpace::RightScale) {
+  if (to_mx_scale) {
     CHECK(input_shape.size() == 2) << "The operator " << op_name
                                    << " into LeftScale/RightScale requires a 2D tile, got rank "
                                    << input_shape.size();
@@ -1026,13 +1030,20 @@ TypePtr DeduceTileMoveType(const std::vector<ExprPtr>& args,
     CHECK(out_dtype == DataType::UINT8 || out_dtype == DataType::FP8E8M0)
         << "The operator " << op_name
         << " into LeftScale/RightScale requires UINT8 or FP8E8M0 dtype, but got " << out_dtype.ToString();
-    const TileLayout required_layout =
-        space == MemorySpace::LeftScale ? TileLayout::row_major : TileLayout::col_major;
-    CHECK(source_view.blayout == required_layout && source_view.slayout == required_layout &&
-          source_view.fractal == tile_view_semantics::kMXScaleFractal)
+    const bool left_scale = space == MemorySpace::LeftScale;
+    const auto required_layout = left_scale ? TileLayout::row_major : TileLayout::col_major;
+    CHECK_SPAN(source_view.blayout == required_layout && source_view.slayout == required_layout &&
+                   source_view.fractal == tile_view_semantics::kMXScaleFractal,
+               args[0]->span_)
         << "The operator " << op_name << " into " << MemorySpaceToString(space)
-        << " requires the source Mat tile to use the matching "
-        << (space == MemorySpace::LeftScale ? "row/row/32" : "col/col/32") << " layout";
+        << " requires the source Mat tile to use the matching " << (left_scale ? "row/row/32" : "col/col/32")
+        << " layout, but got " << TileLayoutToString(source_view.blayout) << "/"
+        << TileLayoutToString(source_view.slayout) << "/" << source_view.fractal << ". Load packed "
+        << (left_scale ? "MX_A_ZZ" : "MX_B_NN")
+        << " scales directly into Mat, or stage an FP8E8M0 Vec tile already packed in the required layout. "
+           "For that Vec-to-Mat copy, set blayout=pl.TileLayout."
+        << TileLayoutToString(required_layout) << " and slayout=pl.TileLayout."
+        << TileLayoutToString(required_layout) << " to describe the existing packing";
     if (out_dtype == DataType::UINT8) {
       out_dtype = DataType::FP8E8M0;
     }

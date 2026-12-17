@@ -94,8 +94,9 @@ struct ProducerCapabilities {
   CallPtr defining_write;
   std::shared_ptr<const NzRegisterProducerPlan> plan;
   std::vector<ProducerImplementation> implementations;
-  // True when direct lowering requires a single-use, whole-tile backing in the same execution domain.
-  bool requires_single_use_whole_tile = false;
+  // Direct lowering requires a whole-tile backing in one execution domain and
+  // complete coverage of its reads by the handoff or a shared native plan.
+  bool requires_whole_tile_read_coverage = false;
   // A native tile write with a graph node replaces that node's production price.
   [[nodiscard]] bool HasModeledProducer(const ValueNode& source) const;
 

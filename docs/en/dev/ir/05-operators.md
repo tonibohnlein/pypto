@@ -386,6 +386,10 @@ Tile and Tensor `matmul_mx` support all four FP8E4M3FN/FP8E5M2 pairs. Both APIs 
 | `tile.extract_into` | Writes a Mat window into a bound MX scale or dense, full-valid L0 data destination and returns its SSA alias. |
 | `tile.tget_scale_addr` | Internal DPS binding that updates `dst_scale` in place (`LeftScale↔Left`, `RightScale↔Right`). `InsertMxScaleAddr` inserts it after `InferTileMemorySpace`. |
 
+- A Mat-to-scale move requires the packed source descriptor for its side.
+  An explicit Vec-to-Mat copy of already packed scales must carry the matching
+  boxing. See [Result view of `tile.move`](05-tensor-tile-ops.md#result-view-of-tilemove).
+
 - MX-layout sources reject `tensor.slice`, `tensor.reshape`, `tensor.transpose`, `tensor.reinterpret_view`, ordinary `tensor.view`, `pld.tile.remote_load`, and tensor/tile `gather_row`. The subview path cannot represent a base offset. GM staging supports product-preserving FP8E8M0 shaped aliases between ND backing and `MX_A_ZZ` / `MX_B_NN`.
 - FP4 Tensor/Tile shapes, `valid_shape`, strides, and offsets count byte carriers. Torch E2M1 x2 and explicitly annotated UINT8 retain these units in JIT and compiled calls. Native tile matmul expands the contiguous axis for logical M/K/N inference, and both native paths retain packed operands.
 - `pl.quant_mx` accepts FP16/BF16/FP32 for MXFP8 and FP16/BF16 for E2M1 MXFP4. `dtype=pl.FP8E5M2` uses OCP scaling on A5 for both A- and B-oriented inputs. Fully valid packed scale returns from tensor `pl.quant_mx` preserve the `MX_A_ZZ` or `MX_B_NN` GM layout. Whole-buffer packed scale stores are legalized to a single-row ND backing view without changing bytes. Partial packed scale stores are not supported; an explicit single-row backing view can also be used for a whole scale tile. FP4 results need supported Mat and Left/Right placement for tile matmul. See [FP4](../fp4.md) for alignment, memory planners, and the native FP4 geometry introduced in PTOAS #1700.

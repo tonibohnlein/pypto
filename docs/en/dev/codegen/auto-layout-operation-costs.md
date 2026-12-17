@@ -111,15 +111,21 @@ memory planner must still accept the complete baseline allocation.
 The Ascend950 view route covers an unsplit, full, dense row-major
 `FP8E4M3FN` Vec tile of shape N×K with the authored `INT8` bit-view chain.
 Extraction follows the carrier view, scratch allocation, physical transpose,
-reverse view, and Right move into `tile.matmul_mx`. The intermediate values
-and Right result must be single-use. A write to the source or an alias,
-a change to validity, or an opaque effect that the compiler cannot move
-across preserves the physical route.
+reverse view, and Right move into `tile.matmul_mx`. The private intermediates
+must each have one use. The surviving Right value may feed multiple products
+when every use is a compatible MX right operand. An explicit target-only Mat
+move is eligible when it immediately precedes the Right move in the same block
+and its result is private. The view route packs at that Mat site and loads at
+the original Right site. A layout pin on either Mat axis, a write to the source
+or an alias, a change to validity, or an opaque effect that prevents moving
+the pack preserves the physical route.
 
 The target checks complete 16×32 FP8 NZ boxes and a compatible transposed ZN
 view. N must be divisible by 32 and K by 64. The Right load's step fields
-must be able to encode N/16 and K/32. The paired `FP8E8M0` RightScale tile
-must have a full (K/32)×N valid region and the expected MX scale layout.
+must be able to encode N/16 and K/32. Each product's paired `FP8E8M0`
+RightScale tile must have a full (K/32)×N valid region and the expected MX scale
+layout. The products retain their scale operands and share the cost of one pack,
+transfer, and Right load.
 
 | Route | Execution | Additional modeled peak UB for a 128×128 payload |
 | ----- | --------- | -----------------------------------------------: |

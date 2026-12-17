@@ -2226,7 +2226,7 @@ bool IsIsolatedCubeFlagLoop(const ForStmtPtr& loop) {
 class VecToMatPlacementConstraints : public IRVisitor {
  public:
   std::unordered_map<const Var*, size_t> tile_reads;
-  std::unordered_map<const Var*, CallPtr> mx_right_inputs;
+  std::unordered_map<const Var*, std::vector<CallPtr>> mx_right_inputs;
   bool uses_manual_flags = false;
   bool uses_unscoped_control = false;
   bool uses_explicit_split_or_pipe = false;
@@ -2252,7 +2252,7 @@ class VecToMatPlacementConstraints : public IRVisitor {
 
   void VisitExpr_(const CallPtr& call) override {
     if (IsOp(call, "tile.matmul_mx") && call->args_.size() == 4) {
-      if (const auto rhs = AsVarLike(call->args_[2])) mx_right_inputs.emplace(rhs.get(), call);
+      if (const auto rhs = AsVarLike(call->args_[2])) mx_right_inputs[rhs.get()].push_back(call);
     }
     if (IsOp(call, "system.set_flag") || IsOp(call, "system.wait_flag")) {
       uses_manual_flags = true;
@@ -3726,7 +3726,7 @@ class PostInferInstanceExtractor {
         boundary->CanRepackPartialWindow(*source, *insert_facts_) &&
         (!pending_pipeline_lowering_ ||
          IsConstValue(tile_view_semantics::GetEffectiveTileView(*source).valid_shape[0], value.shape[0]));
-    if (!split && cap && cap->requires_single_use_whole_tile &&
+    if (!split && cap && cap->requires_whole_tile_read_coverage &&
         ((!handoff.offsets && value.shape != output.shape) ||
          tile_reads_.at(handoff.source_var.get()) != std::max(size_t{1}, cap->plan->shared_readers) ||
          !same_domain || (cap->plan->shared_readers && pending_pipeline_lowering_) ||
@@ -3863,7 +3863,11 @@ class PostInferInstanceExtractor {
     const auto* spec = backend_->GetExtension<backend::AscendLayoutSpec>();
     const auto boundary = backend::ResolveVecToMatBoundary(*spec, source, destination, offsets);
     if (!boundary) {
-      SetHandoffReason(call, VecToMatRejection::UnsupportedPayloadOrLayout);
+      // A failed ordinary boundary lookup cannot explain why the MX Right
+      // transpose view was rejected. Keep the diagnostic from its matcher.
+      if (auto* diag = HandoffDiagnostic(call); diag && !diag->mx_right) {
+        diag->reason = VecToMatRejection::UnsupportedPayloadOrLayout;
+      }
       return false;
     }
     auto& value = instance_.values.at(op.inputs[source_slot]);
@@ -4867,12 +4871,16 @@ class PostInferInstanceExtractor {
     vec_execution_domain_ = previous;
   }
 
+  enum RhsTransposePrivateRole { Carrier, Scratch, Transpose, RestoredPayload };
+
   struct RhsTransposeChain {
     VarPtr source;
     VarPtr right;
     CallPtr handoff;
     std::vector<VarPtr> intermediates;
     std::array<size_t, 4> definitions;
+    VarPtr mat;
+    size_t pack_index;
     size_t begin = 0;
     size_t scratch_begin = 0;
     size_t transpose = 0;
@@ -4887,80 +4895,123 @@ class PostInferInstanceExtractor {
   };
 
   // Walk the bounded def-use chain within one block, starting at the Right
-  // operand. Full-function use counts exclude escaping or shared temporaries.
+  // operand. Private definitions must each have one read. The surviving Right
+  // result can be shared when every read is a compatible MX RHS occurrence.
   std::optional<RhsTransposeChain> MatchRhsTranspose(
       const SeqStmtsPtr& seq, size_t move, const std::unordered_map<const Var*, size_t>& definitions) {
-    constexpr std::array<size_t, 5> arities = {1, 1, 4, 1, 1};
-    std::array<VarPtr, 5> vars;
-    std::array<CallPtr, 5> calls;
+    constexpr std::array<size_t, 4> arities = {1, 1, 4, 1};
+    std::array<VarPtr, 4> vars;
+    std::array<CallPtr, 4> calls;
     std::array<size_t, 4> indices;
-    const auto candidate = [&](size_t slot, size_t index, const char* name) {
-      const auto stmt = As<AssignStmt>(seq->stmts_[index]);
-      if (!stmt) return false;
-      vars[slot] = stmt->var_;
-      calls[slot] = As<Call>(stmt->value_);
-      return IsOp(calls[slot], name) && calls[slot]->args_.size() == arities[slot] &&
-             calls[slot]->attrs_.empty() && tile_reads_[vars[slot].get()] == 1;
-    };
-    const auto match_def = [&](size_t slot, const ExprPtr& operand, size_t user, const char* name) {
+    const auto match_def = [&](RhsTransposePrivateRole role, const ExprPtr& operand, size_t user,
+                               const char* name) {
       const auto var = AsVarLike(operand);
       const auto it = definitions.find(var.get());
       if (it == definitions.end() || it->second >= user) return false;
-      indices[slot] = it->second;
-      return candidate(slot, it->second, name);
+      const auto stmt = As<AssignStmt>(seq->stmts_[it->second]);
+      if (!stmt) return false;
+      const auto call = As<Call>(stmt->value_);
+      const auto reads = tile_reads_.find(var.get());
+      if (!IsOp(call, name) || call->args_.size() != arities[role] || !call->attrs_.empty() ||
+          reads == tile_reads_.end() || reads->second != 1) {
+        return false;
+      }
+      vars[role] = var;
+      calls[role] = call;
+      indices[role] = it->second;
+      return true;
     };
-    if (!candidate(4, move, "tile.move")) return std::nullopt;
-    RecordHandoffSite(calls[4], vars[4]);
-    const auto consumer = mx_right_inputs_.find(vars[4].get());
-    if (consumer == mx_right_inputs_.end() || calls[4]->kwargs_.size() != 1 ||
-        !calls[4]->HasKwarg("target_memory") ||
-        !match_def(3, calls[4]->args_[0], move, "tile.reinterpret_view") ||
-        !match_def(2, calls[3]->args_[0], indices[3], "tile.transpose")) {
+    const auto is_plain_move = [](const CallPtr& call, MemorySpace target) {
+      return IsOp(call, "tile.move") && call->args_.size() == 1 && call->attrs_.empty() &&
+             call->kwargs_.size() == 1 &&
+             call->GetKwarg<MemorySpace>("target_memory", MemorySpace::Vec) == target;
+    };
+    const auto right = As<AssignStmt>(seq->stmts_[move]);
+    const auto right_move = right ? As<Call>(right->value_) : nullptr;
+    if (!is_plain_move(right_move, MemorySpace::Right)) return std::nullopt;
+    auto handoff = right_move;
+    auto pack_index = move;
+    auto physical_source = right_move->args_[0];
+    VarPtr mat;
+    if (const auto type = As<TileType>(physical_source->GetType());
+        type && type->GetMemorySpace() == MemorySpace::Mat) {
+      mat = AsVarLike(physical_source);
+      const auto def = definitions.find(mat.get());
+      const auto mat_reads = tile_reads_.find(mat.get());
+      // Adjacent moves keep the private transfer and the L0 load in the same
+      // block and execution domain, with no intervening effects or Vec work.
+      if (def == definitions.end() || def->second + 1 != move || mat_reads == tile_reads_.end() ||
+          mat_reads->second != 1) {
+        return std::nullopt;
+      }
+      pack_index = def->second;
+      handoff = As<Call>(As<AssignStmt>(seq->stmts_[pack_index])->value_);
+      if (!is_plain_move(handoff, MemorySpace::Mat)) return std::nullopt;
+      physical_source = handoff->args_[0];
+    }
+    RecordHandoffSite(handoff, right->var_);
+    const auto readers = mx_right_inputs_.find(right->var_.get());
+    const auto reads = tile_reads_.find(right->var_.get());
+    // The general visitor also counts other argument positions, escapes,
+    // and Submit operands. None of those uses prove compatibility.
+    if (readers == mx_right_inputs_.end() || readers->second.empty() || reads == tile_reads_.end() ||
+        reads->second != readers->second.size() ||
+        !match_def(RestoredPayload, physical_source, pack_index, "tile.reinterpret_view") ||
+        !match_def(Transpose, calls[RestoredPayload]->args_[0], indices[RestoredPayload], "tile.transpose")) {
       return std::nullopt;
     }
-    const auto& axes = calls[2]->args_;
-    if (!IsConstValue(axes[1], 0) || !IsConstValue(axes[2], 1) || !calls[2]->kwargs_.empty() ||
-        !match_def(0, axes[0], indices[2], "tile.reinterpret_view") ||
-        !match_def(1, axes[3], indices[2], "tile.create")) {
+    const auto& axes = calls[Transpose]->args_;
+    if (!IsConstValue(axes[1], 0) || !IsConstValue(axes[2], 1) || !calls[Transpose]->kwargs_.empty() ||
+        !match_def(Carrier, axes[0], indices[Transpose], "tile.reinterpret_view") ||
+        !match_def(Scratch, axes[3], indices[Transpose], "tile.create")) {
       return std::nullopt;
     }
-    const auto source = AsVarLike(calls[0]->args_[0]);
+    const auto source = AsVarLike(calls[Carrier]->args_[0]);
     if (!source) return std::nullopt;
     const auto nk = As<TileType>(source->GetType());
-    const auto kn = As<TileType>(vars[4]->GetType());
-    const auto carrier = As<TileType>(vars[0]->GetType());
+    const auto kn = As<TileType>(right->var_->GetType());
+    const auto carrier = As<TileType>(vars[Carrier]->GetType());
     if (!nk || !kn || !carrier) return std::nullopt;
-    const auto support =
-        backend::CheckMxRightTransposeView(*rhs_view_, *nk, carrier->dtype_, *kn, *consumer->second);
-    if (support != backend::RhsTransposeSupport::Supported) {
-      using Support = backend::RhsTransposeSupport;
+    using Support = backend::RhsTransposeSupport;
+    for (const auto& reader : readers->second) {
+      const auto support = backend::CheckMxRightTransposeView(*rhs_view_, *nk, carrier->dtype_, *kn, *reader);
+      if (support == Support::Supported) continue;
       SetHandoffReason(
-          calls[4], support == Support::UnsupportedGeometry      ? VecToMatRejection::UnsupportedGeometry
-                    : support == Support::IncompatibleMxConsumer ? VecToMatRejection::IncompatibleMxConsumer
-                    : support == Support::UnsupportedTarget      ? VecToMatRejection::UnsupportedTarget
-                                                            : VecToMatRejection::UnsupportedPayloadOrLayout);
+          handoff, support == Support::UnsupportedGeometry      ? VecToMatRejection::UnsupportedGeometry
+                   : support == Support::IncompatibleMxConsumer ? VecToMatRejection::IncompatibleMxConsumer
+                   : support == Support::UnsupportedTarget      ? VecToMatRejection::UnsupportedTarget
+                                                           : VecToMatRejection::UnsupportedPayloadOrLayout);
       return std::nullopt;
     }
     const auto rows = As<ConstInt>(nk->shape_[0])->value_;
     const auto cols = As<ConstInt>(nk->shape_[1])->value_;
     const auto payload = nk->dtype_;
-    const auto matches = [](const VarPtr& var, MemorySpace space, DataType dtype, int64_t m, int64_t n) {
+    const auto matches = [](const VarPtr& var, MemorySpace space, DataType dtype, int64_t m, int64_t n,
+                            const LayoutSpec& layout) {
       const auto type = As<TileType>(var->GetType());
       if (!type || type->GetMemorySpace() != space || type->dtype_ != dtype || type->memref_ ||
           GetDeclaredAlloc(type) || StaticShape(type->shape_) != std::vector<int64_t>{m, n})
         return false;
-      return detail::VecTransposeGeometry(type).has_dense_vec_span &&
-             EffectiveTileLayout(type) ==
-                 (space == MemorySpace::Vec ? LayoutSpec::RowMajorFlat() : LayoutSpec::FractalZN());
+      return detail::VecTransposeGeometry(type).has_dense_vec_span && EffectiveTileLayout(type) == layout;
     };
-    if (!matches(source, MemorySpace::Vec, payload, rows, cols) ||
-        !matches(vars[0], MemorySpace::Vec, carrier->dtype_, rows, cols) ||
-        !matches(vars[1], MemorySpace::Vec, carrier->dtype_, rows, cols) ||
-        !matches(vars[2], MemorySpace::Vec, carrier->dtype_, cols, rows) ||
-        !matches(vars[3], MemorySpace::Vec, payload, cols, rows) ||
-        !matches(vars[4], MemorySpace::Right, payload, cols, rows))
+    const auto flat = LayoutSpec::RowMajorFlat();
+    if (!matches(source, MemorySpace::Vec, payload, rows, cols, flat) ||
+        !matches(vars[Carrier], MemorySpace::Vec, carrier->dtype_, rows, cols, flat) ||
+        !matches(vars[Scratch], MemorySpace::Vec, carrier->dtype_, rows, cols, flat) ||
+        !matches(vars[Transpose], MemorySpace::Vec, carrier->dtype_, cols, rows, flat) ||
+        !matches(vars[RestoredPayload], MemorySpace::Vec, payload, cols, rows, flat) ||
+        !matches(right->var_, MemorySpace::Right, payload, cols, rows, LayoutSpec::FractalZN())) {
       return std::nullopt;
-    return RhsTransposeChain{source, vars[4], calls[4], {vars[0], vars[1], vars[2], vars[3]}, indices};
+    }
+    if (mat && (!matches(mat, MemorySpace::Mat, payload, cols, rows, LayoutSpec::FractalNZ()) ||
+                backend::ResolveVecToMatBoundary(*rhs_view_, As<TileType>(physical_source->GetType()),
+                                                 As<TileType>(mat->GetType()), nullptr))) {
+      // Mat→Right requires the current NZ Mat descriptor. Preserve ordinary
+      // FIFO alternatives if the backend ever admits them for this payload.
+      return std::nullopt;
+    }
+    return RhsTransposeChain{source,  right->var_, handoff,   {vars.begin(), vars.end()},
+                             indices, mat,         pack_index};
   }
 
   void ExtractRhsTranspose(const RhsTransposeChain& chain) {
@@ -4985,7 +5036,7 @@ class PostInferInstanceExtractor {
     vec_storage_inputs_[id].insert(0);
     if (bindings_) {
       bindings_->rhs_transposes.emplace(
-          id, LayoutWritebackBindings::RhsTranspose{chain.source, chain.intermediates});
+          id, LayoutWritebackBindings::RhsTranspose{chain.source, chain.intermediates, chain.mat});
     }
     const size_t index = instance_.operations.size();
     BindHandoffOperation(chain.handoff, id);
@@ -5007,18 +5058,18 @@ class PostInferInstanceExtractor {
     // single cost and allocation owner. Positions are assigned while walking.
     std::unordered_map<const Var*, size_t> definitions;
     std::vector<RhsTransposeChain> chains;
-    std::unordered_map<size_t, std::pair<size_t, size_t>> members;
+    std::unordered_map<size_t, size_t> members;
     for (size_t i = 0; i < seq->stmts_.size(); ++i) {
       const auto assign = As<AssignStmt>(seq->stmts_[i]);
       if (!assign) continue;
       if (mx_right_inputs_.count(assign->var_.get())) {
         if (auto chain = MatchRhsTranspose(seq, i, definitions);
-            chain && std::none_of(chain->definitions.begin(), chain->definitions.end(),
-                                  [&](size_t index) { return members.count(index) != 0; })) {
-          for (size_t stage = 0; stage < chain->definitions.size(); ++stage) {
-            members.emplace(chain->definitions[stage], std::make_pair(chains.size(), stage));
-          }
-          members.emplace(i, std::make_pair(chains.size(), chain->definitions.size()));
+            chain && !members.count(chain->pack_index) &&
+            std::none_of(chain->definitions.begin(), chain->definitions.end(),
+                         [&](size_t index) { return members.count(index) != 0; })) {
+          for (const auto index : chain->definitions) members.emplace(index, chains.size());
+          members.emplace(chain->pack_index, chains.size());
+          members.emplace(i, chains.size());
           chains.push_back(std::move(*chain));
         }
       }
@@ -5034,18 +5085,19 @@ class PostInferInstanceExtractor {
         WalkStmt(stmt);
         continue;
       }
-      const auto [id, stage] = member->second;
-      auto& chain = chains[id];
-      if (stage == chain.definitions.size()) {
+      auto& chain = chains[member->second];
+      if (i == chain.pack_index) {
+        // Price and check Vec pressure at the original pack, even when the
+        // operation also owns the adjacent load from Mat into Right.
         ExtractRhsTranspose(chain);
         continue;
       }
-      // The four original statements are charged to the Right operation.
-      // Their events remain on the timeline for the physical route.
+      if (chain.mat && i == chain.pack_index + 1) continue;
+      // Retain the private Vec events for the physical route.
       const size_t position = ++vec_position_;
       if (chain.begin == 0) chain.begin = position;
-      if (stage == 1) chain.scratch_begin = position;
-      if (stage == 2) chain.transpose = position;
+      if (i == chain.definitions[Scratch]) chain.scratch_begin = position;
+      if (i == chain.definitions[Transpose]) chain.transpose = position;
     }
   }
 
@@ -5322,7 +5374,7 @@ class PostInferInstanceExtractor {
   bool can_plan_aiv_insert_ = false;
   bool can_plan_mixed_fifo_ = false;
   const backend::AscendLayoutSpec* rhs_view_ = nullptr;
-  std::unordered_map<const Var*, CallPtr> mx_right_inputs_;
+  std::unordered_map<const Var*, std::vector<CallPtr>> mx_right_inputs_;
   std::vector<RhsHandoff> rhs_handoffs_;
   std::vector<RhsWriteEvent> rhs_writes_;
   std::vector<RhsWriteEvent> rhs_fresh_allocations_;

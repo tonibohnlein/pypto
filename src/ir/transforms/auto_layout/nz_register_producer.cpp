@@ -1445,8 +1445,8 @@ ProducerCapabilities QueryProducerCapabilities(const std::shared_ptr<const NzReg
   INTERNAL_CHECK(plan) << "QueryProducerCapabilities requires a valid plan";
   ProducerCapabilities caps;
   caps.plan = plan;
-  caps.requires_single_use_whole_tile = std::holds_alternative<NativeTileRecipe>(plan->recipe) ||
-                                        std::holds_alternative<FlatCastVfRecipe>(plan->recipe);
+  caps.requires_whole_tile_read_coverage = std::holds_alternative<NativeTileRecipe>(plan->recipe) ||
+                                           std::holds_alternative<FlatCastVfRecipe>(plan->recipe);
   auto add = [&](const LayoutSpec& layout, const TileTypePtr& type) {
     if (type) caps.implementations.push_back({layout, type});
   };

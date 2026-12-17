@@ -15,6 +15,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -1356,7 +1357,7 @@ void TestSplitGatherWithSharedCast(bool manual_sync = false, bool narrow_lane = 
   }
 }
 
-enum class SharedNativeCase { Shared, FlatReader, AliasValidity, SeparateBlock, Split };
+enum class SharedNativeCase { Shared, FlatReader, AliasValidity, SeparateBlock, EffectBoundary, Split };
 
 void TestFixedHandoffGraphUnderRepricing(const ir::ProgramPtr& program, const backend::Backend& target) {
   constexpr double fast_rate = 192;
@@ -1484,6 +1485,10 @@ void TestSharedNativeProducer(SharedNativeCase testcase) {
     const auto alias = std::make_shared<ir::Var>("alias", producer->var_->GetType(), span);
     body.push_back(std::make_shared<ir::AssignStmt>(alias, producer->var_, span));
     body.push_back(assign("narrowed", ops.Create("tile.set_validshape", {alias, k(64), k(128)}, span)));
+  } else if (testcase == SharedNativeCase::EffectBoundary) {
+    // Both moves still consume the same whole tile, but they straddle an
+    // authored effect outside the direct writer's shared execution region.
+    body.push_back(std::make_shared<ir::EvalStmt>(ops.Create("system.syncall", {}, span), span));
   }
   const auto second = assign(
       "second", ops.Create("tile.move", {producer->var_}, {{"target_memory", ir::MemorySpace::Mat}}, span));
@@ -1530,6 +1535,21 @@ void TestSharedNativeProducer(SharedNativeCase testcase) {
   }
   if (testcase != SharedNativeCase::Shared) {
     assert(bindings.nz_register_producers.empty());
+    if (testcase == SharedNativeCase::EffectBoundary) {
+      size_t transfers = 0;
+      for (const auto& op : instance.operations) {
+        if (op.op_name != ops.GetOp("tile.move")->name_) continue;
+        ++transfers;
+        assert(std::none_of(op.configs.begin(), op.configs.end(),
+                            [](const auto& cfg) { return cfg.direct_nz_write.has_value(); }));
+        for (const auto& pitch : {al::LayoutSpec::FractalNZ(), al::LayoutSpec::FractalNZRowPlusOne()}) {
+          assert(std::any_of(op.configs.begin(), op.configs.end(), [&](const auto& cfg) {
+            return cfg.vec_to_mat_source && cfg.PhysicalHandoffLayout() == pitch;
+          }));
+        }
+      }
+      assert(transfers == 2);
+    }
     return;
   }
   TestFixedHandoffGraphUnderRepricing(program, *target);
@@ -1861,7 +1881,7 @@ void TestNativeTileRecipeRoutes(NativeTileCase testcase,
   assert(plans.size() == 1U);
   const auto caps = plans.CapabilitiesFor(handoff_call);
   assert(caps.has_value());
-  assert(caps->requires_single_use_whole_tile);
+  assert(caps->requires_whole_tile_read_coverage);
   const auto& recipe = std::get<al::NativeTileRecipe>(caps->plan->recipe);
   assert(recipe.tile_producer->op_->name_ == (cast  ? "tile.cast"
                                               : add ? "tile.col_expand_add"
@@ -2224,7 +2244,7 @@ void TestSplitFifoDiscoveryAcrossStatements(SplitFifoIntervening kind,
   if (expect_found) {
     const auto caps = plans.CapabilitiesFor(push_call);
     assert(caps.has_value());
-    assert(!caps->requires_single_use_whole_tile);
+    assert(!caps->requires_whole_tile_read_coverage);
     assert(caps->implementations.size() == 2U);
     assert(caps->FindImplementation(al::LayoutSpec::FractalNZ()) != nullptr);
     assert(caps->FindImplementation(al::LayoutSpec::FractalNZRowPlusOne()) != nullptr);
@@ -3079,6 +3099,14 @@ void TestVecFifoUseFacts() {
 
 enum class MxRightTransposeCase {
   Supported,
+  TwoReaders,
+  ThreeReaders,
+  IncompatibleFirstReader,
+  IncompatibleLastReader,
+  RepeatedWrongArgument,
+  EscapingRight,
+  NestedRightEscape,
+  SubmitRightEscape,
   SharedData,
   Split,
   OtherFp8,
@@ -3098,7 +3126,69 @@ enum class MxRightTransposeCase {
   Barrier,
 };
 
-void TestMxRightTranspose(int64_t n, int64_t k, MxRightTransposeCase testcase) {
+enum class MxRightMatStage { None, Plain, Pinned, PartiallyPinned, Shared, Interrupted };
+
+// Distinct GM inputs create two sites with identical layout signatures. Force
+// the RHS routes independently to test both specialization and deduplication.
+void TestMxRightSpecialization(const ir::FunctionPtr& kernel, const al::LayoutCostModel& model) {
+  using Route = al::RhsTransposeRoute;
+  const auto span = ir::Span::unknown();
+  const auto bank =
+      std::make_shared<ir::TensorType>(std::vector<int64_t>{32, 128}, DataType::BF16, std::nullopt);
+  auto callee = ir::MutableCopy(kernel);
+  callee->params_.push_back(std::make_shared<ir::Var>("bank", bank, span));
+  callee->param_directions_.push_back(ir::ParamDirection::In);
+  std::vector<ir::VarPtr> params;
+  for (const auto& param : kernel->params_) {
+    params.push_back(std::make_shared<ir::Var>(param->name_hint_, param->GetType(), span));
+  }
+  std::vector<ir::StmtPtr> calls;
+  for (const auto* name : {"first", "second"}) {
+    std::vector<ir::ExprPtr> args(params.begin(), params.begin() + kernel->params_.size());
+    args.push_back(params.emplace_back(std::make_shared<ir::Var>(name, bank, span)));
+    auto call = std::make_shared<ir::Call>(std::make_shared<ir::GlobalVar>(kernel->name_), args, span);
+    calls.push_back(std::make_shared<ir::EvalStmt>(call, span));
+  }
+  const auto entry = std::make_shared<ir::Function>(
+      "entry", params, std::vector<ir::ParamDirection>(params.size(), ir::ParamDirection::In),
+      std::vector<ir::TypePtr>{}, std::make_shared<ir::SeqStmts>(calls, span), span,
+      ir::FunctionType::Orchestration);
+  const auto program = std::make_shared<ir::Program>(std::vector<ir::FunctionPtr>{entry, callee}, "mx", span);
+  al::LayoutWritebackBindings bindings;
+  const auto instance = al::ExtractLayoutInstance(program, model, {}, {}, &bindings);
+  assert(bindings.rhs_transposes.size() == 2);
+  for (auto first : {Route::VecTranspose, Route::MatView}) {
+    for (auto second : {Route::VecTranspose, Route::MatView}) {
+      auto forced = instance;
+      const std::array routes{first, second};
+      size_t site = 0;
+      for (auto& op : forced.operations) {
+        if (!bindings.rhs_transposes.count(op.op_id)) continue;
+        const auto route = routes.at(site++);
+        const auto match = std::find_if(op.configs.begin(), op.configs.end(),
+                                        [&](const auto& cfg) { return cfg.rhs_transpose == route; });
+        assert(match != op.configs.end());
+        op.configs = {*match};
+      }
+      assert(site == 2);
+      const auto assignment = al::SolveAutoLayout(forced).WritebackAssignment();
+      const auto written = al::detail::ApplySolvedLayout(forced, bindings, assignment);
+      assert(written->functions_.size() == (first == second ? 2U : 3U));
+      const auto body = ir::As<ir::SeqStmts>(written->GetFunction("entry")->body_);
+      for (size_t i = 0; i < routes.size(); ++i) {
+        const auto invoke = ir::As<ir::Call>(ir::As<ir::EvalStmt>(body->stmts_.at(i))->expr_);
+        const auto fn = written->GetFunction(invoke->op_->name_);
+        const auto seq = ir::As<ir::SeqStmts>(fn->body_);
+        const auto pack = ir::As<ir::Call>(ir::As<ir::AssignStmt>(seq->stmts_.front())->value_);
+        assert(pack->args_.front() == fn->params_.front());
+        assert(ir::IsOp(pack, routes[i] == Route::MatView ? "tile.move" : "tile.reinterpret_view"));
+      }
+    }
+  }
+}
+
+void TestMxRightTranspose(int64_t n, int64_t k, MxRightTransposeCase testcase,
+                          MxRightMatStage staging = MxRightMatStage::None) {
   using Memory = ir::MemorySpace;
   using Route = al::RhsTransposeRoute;
   const auto span = ir::Span::unknown();
@@ -3174,17 +3264,20 @@ void TestMxRightTranspose(int64_t n, int64_t k, MxRightTransposeCase testcase) {
   if (testcase == Case::ScratchEscape) {
     bind("scratch_user", registry.Create("tile.add", {tmp, tmp}, span));
   }
+  const auto add_nested = [&](const ir::StmtPtr& stmt) {
+    const auto nested = std::make_shared<ir::ControlFlowBody>(std::vector<ir::StmtPtr>{stmt},
+                                                              std::vector<ir::ExprPtr>{}, span);
+    const auto empty =
+        std::make_shared<ir::ControlFlowBody>(std::vector<ir::StmtPtr>{}, std::vector<ir::ExprPtr>{}, span);
+    const auto condition = std::make_shared<ir::ConstBool>(true, span);
+    body.push_back(std::make_shared<ir::IfStmt>(condition, nested, empty, std::vector<ir::VarPtr>{}, span));
+  };
   if (testcase == Case::OpaqueCall || testcase == Case::NestedOpaqueCall) {
     const auto call = std::make_shared<ir::Call>(std::make_shared<ir::GlobalVar>("opaque"),
                                                  std::vector<ir::ExprPtr>{}, span);
     const auto eval = std::make_shared<ir::EvalStmt>(call, span);
     if (testcase == Case::NestedOpaqueCall) {
-      const auto nested = std::make_shared<ir::ControlFlowBody>(std::vector<ir::StmtPtr>{eval},
-                                                                std::vector<ir::ExprPtr>{}, span);
-      const auto empty =
-          std::make_shared<ir::ControlFlowBody>(std::vector<ir::StmtPtr>{}, std::vector<ir::ExprPtr>{}, span);
-      const auto condition = std::make_shared<ir::ConstBool>(true, span);
-      body.push_back(std::make_shared<ir::IfStmt>(condition, nested, empty, std::vector<ir::VarPtr>{}, span));
+      add_nested(eval);
     } else {
       body.push_back(eval);
     }
@@ -3192,8 +3285,19 @@ void TestMxRightTranspose(int64_t n, int64_t k, MxRightTransposeCase testcase) {
   if (testcase == Case::Barrier) {
     body.push_back(std::make_shared<ir::EvalStmt>(registry.Create("system.syncall", {}, span), span));
   }
-  const auto right =
-      bind("right", registry.Create("tile.move", {data}, {{"target_memory", Memory::Right}}, span));
+  using Stage = MxRightMatStage;
+  ir::VarPtr mat;
+  if (staging != Stage::None) {
+    std::vector<std::pair<std::string, std::any>> kwargs{{"target_memory", Memory::Mat}};
+    if (staging == Stage::Pinned || staging == Stage::PartiallyPinned) {
+      kwargs.emplace_back("blayout", ir::TileLayout::col_major);
+    }
+    if (staging == Stage::Pinned) kwargs.emplace_back("slayout", ir::TileLayout::row_major);
+    mat = bind("explicit_mat", registry.Create("tile.move", {data}, kwargs, span));
+    if (staging == Stage::Interrupted) add_independent_work();
+  }
+  const auto right = bind(
+      "right", registry.Create("tile.move", {mat ? mat : data}, {{"target_memory", Memory::Right}}, span));
   if (testcase == Case::InvalidK) {
     try {
       (void)registry.Create("tile.matmul_mx", {left, sa, right, sb}, span);
@@ -3219,7 +3323,44 @@ void TestMxRightTranspose(int64_t n, int64_t k, MxRightTransposeCase testcase) {
     return;
   }
   const auto mx = registry.Create("tile.matmul_mx", {left, sa, right, sb}, span);
-  bind("acc", mx);
+  const auto incompatible_reader = [&]() {
+    // Bypass deduction to exercise target rejection of one otherwise indexed RHS use.
+    auto other = ir::MutableCopy(mx);
+    other->args_[3] = tile("short_scale", k / 32, n - 16, DataType::FP8E8M0, Memory::RightScale);
+    return ir::CallPtr(other);
+  };
+  const bool two_readers = testcase == Case::TwoReaders;
+  const bool three_readers = testcase == Case::ThreeReaders;
+  const auto other_scale =
+      three_readers ? tile("other_scale", k / 32, n, DataType::FP8E8M0, Memory::RightScale) : sb;
+  std::vector<ir::CallPtr> readers{mx};
+  if (two_readers || three_readers)
+    readers.push_back(registry.Create("tile.matmul_mx", {left, sa, right, sb}, span));
+  if (three_readers)
+    readers.push_back(registry.Create("tile.matmul_mx", {left, sa, right, other_scale}, span));
+  if (testcase == Case::IncompatibleFirstReader) bind("bad_first", incompatible_reader());
+  for (size_t i = 0; i < readers.size(); ++i) {
+    const auto name = "acc" + std::to_string(i);
+    bind(name.c_str(), readers[i]);
+  }
+  if (testcase == Case::IncompatibleLastReader) bind("bad_last", incompatible_reader());
+  if (testcase == Case::RepeatedWrongArgument) {
+    // The RHS slot is valid, but the same value occurs again in a scale slot.
+    auto repeated = ir::MutableCopy(mx);
+    repeated->args_[3] = right;
+    bind("wrong_argument", repeated);
+  }
+  if (testcase == Case::EscapingRight) body.push_back(std::make_shared<ir::EvalStmt>(right, span));
+  if (testcase == Case::NestedRightEscape) add_nested(std::make_shared<ir::EvalStmt>(right, span));
+  if (testcase == Case::SubmitRightEscape) {
+    // The placement visitor must count a launch argument without treating it as an MX reader.
+    const auto result_type = std::make_shared<ir::TupleType>(
+        std::vector<ir::TypePtr>{std::make_shared<ir::ScalarType>(DataType::TASK_ID)});
+    const auto submit = std::make_shared<ir::Submit>(std::make_shared<ir::GlobalVar>("escape"),
+                                                     std::vector<ir::ExprPtr>{right},
+                                                     std::vector<ir::ExprPtr>{}, result_type, span);
+    body.push_back(std::make_shared<ir::EvalStmt>(submit, span));
+  }
   const auto query = backend::CheckMxRightTransposeView(
       backend::GetAscend950LayoutSpec(), *ir::As<ir::TileType>(payload->GetType()), DataType::INT8,
       *ir::As<ir::TileType>(right->GetType()), *mx);
@@ -3244,37 +3385,48 @@ void TestMxRightTranspose(int64_t n, int64_t k, MxRightTransposeCase testcase) {
                                               *ir::As<ir::TileType>(right->GetType()), *mispaired) ==
            backend::RhsTransposeSupport::IncompatibleMxConsumer);
   }
-  if (testcase == Case::SharedData) {
-    bind("other", registry.Create("tile.move", {data}, {{"target_memory", Memory::Right}}, span));
+  if (testcase == Case::SharedData || staging == Stage::Shared) {
+    bind("other", registry.Create("tile.move", {staging == Stage::Shared ? mat : data},
+                                  {{"target_memory", Memory::Right}}, span));
   }
   std::vector<std::pair<std::string, std::any>> attrs;
   if (testcase == Case::Split) attrs.emplace_back(ir::kAttrSplitAiv, true);
+  std::vector<ir::VarPtr> params{payload, left, sa, sb};
+  if (three_readers) params.push_back(other_scale);
   const auto kernel = std::make_shared<ir::Function>(
-      "kernel", std::vector<ir::VarPtr>{payload, left, sa, sb},
-      std::vector<ir::ParamDirection>(4, ir::ParamDirection::In), std::vector<ir::TypePtr>{},
-      std::make_shared<ir::SeqStmts>(body, span), span, ir::FunctionType::InCore, std::nullopt, std::nullopt,
-      std::move(attrs));
+      "kernel", params, std::vector<ir::ParamDirection>(params.size(), ir::ParamDirection::In),
+      std::vector<ir::TypePtr>{}, std::make_shared<ir::SeqStmts>(body, span), span, ir::FunctionType::InCore,
+      std::nullopt, std::nullopt, std::move(attrs));
   const auto program = std::make_shared<ir::Program>(std::vector<ir::FunctionPtr>{kernel}, "mx", span);
   al::LayoutCostModel model;
   const auto target =
       testcase == Case::OtherTarget ? backend::BackendType::Ascend910 : backend::BackendType::Ascend950;
   model.SetBackend(*backend::GetBackendInstance(target));
   al::LayoutWritebackBindings bindings;
+  bindings.collect_vec_to_mat_diagnostics = true;
+  std::unordered_map<std::string, al::VecToMatWrittenSite> written_sites;
+  bindings.written_vec_to_mat_sites = &written_sites;
   auto instance = al::ExtractLayoutInstance(program, model, {}, {}, &bindings);
   const auto rhs_op =
       std::find_if(instance.operations.begin(), instance.operations.end(), [](const auto& op) {
         return std::any_of(op.configs.begin(), op.configs.end(),
                            [](const auto& cfg) { return cfg.rhs_transpose == Route::VecTranspose; });
       });
-  const bool eligible = testcase == Case::Supported || testcase == Case::IndependentWorkBeforeTranspose ||
-                        testcase == Case::IndependentWorkAfterTranspose;
+  const bool eligible =
+      (staging == Stage::None || staging == Stage::Plain) &&
+      (testcase == Case::Supported || two_readers || three_readers ||
+       testcase == Case::IndependentWorkBeforeTranspose || testcase == Case::IndependentWorkAfterTranspose);
   if (!eligible) {
     for (const auto& op : instance.operations)
       for (const auto& cfg : op.configs) assert(cfg.rhs_transpose != Route::MatView);
     if (rhs_op != instance.operations.end()) {
       assert(rhs_op->configs.size() == 1 && rhs_op->configs.front().rhs_transpose == Route::VecTranspose);
     }
-    if (testcase == Case::OtherFp8 || testcase == Case::ViewGeometryOnly) {
+    if (testcase == Case::IncompatibleFirstReader || testcase == Case::IncompatibleLastReader) {
+      assert(bindings.vec_to_mat_diagnostics.size() == 1);
+      assert(bindings.vec_to_mat_diagnostics.front().reason == al::VecToMatRejection::IncompatibleMxConsumer);
+    }
+    if (testcase == Case::OtherFp8 || testcase == Case::ViewGeometryOnly || testcase == Case::EscapingRight) {
       const auto assignment = al::SolveAutoLayout(instance).WritebackAssignment();
       const auto fallback = al::detail::ApplySolvedLayout(instance, std::move(bindings), assignment);
       const auto seq = ir::As<ir::SeqStmts>(fallback->GetFunction("kernel")->body_);
@@ -3285,8 +3437,10 @@ void TestMxRightTranspose(int64_t n, int64_t k, MxRightTransposeCase testcase) {
     }
     return;
   }
+  if (two_readers) TestMxRightSpecialization(kernel, model);
   assert(rhs_op != instance.operations.end() && bindings.rhs_transposes.size() == 1);
   auto& op = *rhs_op;
+  assert(bindings.rhs_transposes.at(op.op_id).mat == mat);
   assert(op.configs.size() == 2);
   const auto payload_bytes = static_cast<uint64_t>(n * k);
   assert(op.configs[0].rhs_transpose == Route::VecTranspose &&
@@ -3307,7 +3461,7 @@ void TestMxRightTranspose(int64_t n, int64_t k, MxRightTransposeCase testcase) {
   assert(assignment.op_configs.at(op.op_id).rhs_transpose == Route::MatView);
   const auto written = al::detail::ApplySolvedLayout(instance, bindings, assignment);
   const auto seq = ir::As<ir::SeqStmts>(written->GetFunction("kernel")->body_);
-  assert(seq && seq->stmts_.size() == 4 + preserved_work.size());
+  assert(seq && seq->stmts_.size() == 3 + readers.size() + preserved_work.size());
   for (size_t i = 0; i < preserved_work.size(); ++i) {
     const auto old = ir::As<ir::AssignStmt>(preserved_work[i]);
     const auto keep = ir::As<ir::AssignStmt>(seq->stmts_[i]);
@@ -3316,6 +3470,12 @@ void TestMxRightTranspose(int64_t n, int64_t k, MxRightTransposeCase testcase) {
   const auto call = [&](size_t i) {
     return ir::As<ir::Call>(ir::As<ir::AssignStmt>(seq->stmts_[i + preserved_work.size()])->value_);
   };
+  if (mat) {
+    const auto mat_assign = ir::As<ir::AssignStmt>(seq->stmts_[preserved_work.size()]);
+    assert(mat_assign->var_->name_hint_ == mat->name_hint_);
+  }
+  const auto& site = written_sites.at(op.op_id);
+  assert(site.mat_move == call(0) && site.transpose_view == call(1) && site.handoff == call(2));
   assert(ir::IsOp(call(0), "tile.move") && call(0)->args_[0] == payload);
   assert(ir::As<ir::TileType>(call(0)->GetType())->GetMemorySpace() == Memory::Mat);
   assert(ir::IsOp(call(1), "tile.transpose_view"));
@@ -3324,16 +3484,47 @@ void TestMxRightTranspose(int64_t n, int64_t k, MxRightTransposeCase testcase) {
   assert(al::EffectiveTileLayout(view_type) == al::LayoutSpec::FractalZN());
   assert(ir::IsOp(call(2), "tile.move") &&
          ir::As<ir::TileType>(call(2)->GetType())->GetMemorySpace() == Memory::Right);
-  assert(call(3)->args_ == mx->args_);
-  assert(call(3)->args_[1] == sa && call(3)->args_[2] == right && call(3)->args_[3] == sb);
+  size_t product_count = 0;
+  for (const auto& operation : instance.operations) {
+    if (operation.op_name != registry.GetOp("tile.matmul_mx")->name_) continue;
+    assert(operation.inputs.at(2) == op.output && operation.configs.size() == 1);
+    const auto& lhs = instance.values.at(operation.inputs.at(0));
+    const auto& output = instance.values.at(operation.output);
+    assert(operation.configs.front().op_cost_cycles == model.EstimateMatmulCost(lhs, rhs_output, output));
+    ++product_count;
+  }
+  assert(product_count == readers.size());
+  const auto loaded_right = ir::As<ir::AssignStmt>(seq->stmts_[2 + preserved_work.size()])->var_;
+  for (size_t i = 0; i < readers.size(); ++i) {
+    assert(ir::IsOp(call(3 + i), "tile.matmul_mx"));
+    assert(call(3 + i)->args_ == readers[i]->args_ && call(3 + i)->args_.at(2) == loaded_right);
+  }
 
   // Changing only the price must restore the original instructions.
   op.configs[0].op_cost_cycles = 0;
   const auto original = al::SolveAutoLayout(instance).WritebackAssignment();
   assert(original.op_configs.at(op.op_id).rhs_transpose == Route::VecTranspose);
+  for (const auto& operation : instance.operations) {
+    if (operation.op_name != registry.GetOp("tile.matmul_mx")->name_) continue;
+    assert(original.op_configs.at(operation.op_id).op_cost_cycles ==
+           assignment.op_configs.at(operation.op_id).op_cost_cycles);
+  }
   const auto fallback = al::detail::ApplySolvedLayout(instance, std::move(bindings), original);
   const auto preserved = ir::As<ir::SeqStmts>(fallback->GetFunction("kernel")->body_);
   assert(preserved && preserved->stmts_.size() == body.size());
+  if (mat) {
+    const auto mat_site =
+        std::find_if(preserved->stmts_.begin(), preserved->stmts_.end(), [&](const auto& stmt) {
+          const auto assign = ir::As<ir::AssignStmt>(stmt);
+          return assign && assign->var_ == mat;
+        });
+    assert(mat_site != preserved->stmts_.end() && std::next(mat_site) != preserved->stmts_.end());
+    const auto mat_assign = ir::As<ir::AssignStmt>(*mat_site);
+    const auto right_assign = ir::As<ir::AssignStmt>(*std::next(mat_site));
+    assert(ir::As<ir::Call>(mat_assign->value_)->args_ == std::vector<ir::ExprPtr>{data});
+    assert(right_assign->var_ == right &&
+           ir::As<ir::Call>(right_assign->value_)->args_ == std::vector<ir::ExprPtr>{mat});
+  }
   assert(std::any_of(preserved->stmts_.begin(), preserved->stmts_.end(), [](const auto& stmt) {
     const auto assign = ir::As<ir::AssignStmt>(stmt);
     return assign && ir::IsOp(ir::As<ir::Call>(assign->value_), "tile.transpose");
@@ -3358,7 +3549,11 @@ void TestMxRightTranspose(int64_t n, int64_t k, MxRightTransposeCase testcase) {
     region.capacity = *std::max_element(region.original_bytes.begin(), region.original_bytes.end());
     assert(al::CheckVecConversionCapacity(instance, original).empty());
     assert(al::CheckVecConversionCapacity(instance, assignment).empty());
-  } else if (testcase == Case::Supported) {
+  } else if (testcase == Case::Supported || two_readers || three_readers) {
+    // Additional Cube readers extend the Right lifetime without adding Vec copies.
+    const auto original_peak = al::EstimateVecPeaks(instance, original).front();
+    const auto view_peak = al::EstimateVecPeaks(instance, assignment).front();
+    assert(original_peak == 3 * payload_bytes && view_peak == 2 * payload_bytes);
     region.capacity = region.original_bytes.at(pack) + payload_bytes;
     assert(!al::CheckVecConversionCapacity(instance, original).empty());
     assert(al::CheckVecConversionCapacity(instance, assignment).empty());
@@ -3481,6 +3676,14 @@ int main() {
   TestMxRightTranspose(64, 96, MxRightTransposeCase::InvalidK);
   TestMxRightTranspose(4064, 64, MxRightTransposeCase::RightLoadFieldBoundary);
   TestMxRightTranspose(4096, 64, MxRightTransposeCase::RightLoadFieldOverflow);
+  TestMxRightTranspose(64, 64, MxRightTransposeCase::TwoReaders);
+  TestMxRightTranspose(256, 128, MxRightTransposeCase::ThreeReaders);
+  TestMxRightTranspose(128, 128, MxRightTransposeCase::IncompatibleFirstReader);
+  TestMxRightTranspose(128, 128, MxRightTransposeCase::IncompatibleLastReader);
+  TestMxRightTranspose(128, 128, MxRightTransposeCase::RepeatedWrongArgument);
+  TestMxRightTranspose(128, 128, MxRightTransposeCase::EscapingRight);
+  TestMxRightTranspose(128, 128, MxRightTransposeCase::NestedRightEscape);
+  TestMxRightTranspose(128, 128, MxRightTransposeCase::SubmitRightEscape);
   TestMxRightTranspose(128, 128, MxRightTransposeCase::SharedData);
   TestMxRightTranspose(128, 128, MxRightTransposeCase::Split);
   TestMxRightTranspose(128, 128, MxRightTransposeCase::OtherFp8);
@@ -3494,6 +3697,18 @@ int main() {
   TestMxRightTranspose(128, 128, MxRightTransposeCase::OpaqueCall);
   TestMxRightTranspose(128, 128, MxRightTransposeCase::NestedOpaqueCall);
   TestMxRightTranspose(128, 128, MxRightTransposeCase::Barrier);
+  using MxCase = MxRightTransposeCase;
+  using MatStage = MxRightMatStage;
+  TestMxRightTranspose(256, 128, MxCase::ThreeReaders, MatStage::Plain);
+  TestMxRightTranspose(128, 128, MxCase::IndependentWorkAfterTranspose, MatStage::Plain);
+  TestMxRightTranspose(128, 128, MxCase::OtherTarget, MatStage::Plain);
+  TestMxRightTranspose(128, 128, MxCase::PartialSource, MatStage::Plain);
+  TestMxRightTranspose(128, 128, MxCase::SourceAliasWrite, MatStage::Plain);
+  TestMxRightTranspose(128, 128, MxCase::Barrier, MatStage::Plain);
+  for (const auto stage :
+       {MatStage::Pinned, MatStage::PartiallyPinned, MatStage::Shared, MatStage::Interrupted}) {
+    TestMxRightTranspose(128, 128, MxCase::TwoReaders, stage);
+  }
   TestGmMxScaleViewRetainsFlatBacking();
   TestVecFifoUseFacts();
   TestMultiFormalProducerDiscovery();
@@ -3529,7 +3744,7 @@ int main() {
   for (const auto& pricing : cast_prices) TestNativeTileRecipeRoutes(NativeTileCase::Cast, pricing);
   for (const auto testcase :
        {SharedNativeCase::Shared, SharedNativeCase::FlatReader, SharedNativeCase::AliasValidity,
-        SharedNativeCase::SeparateBlock, SharedNativeCase::Split}) {
+        SharedNativeCase::SeparateBlock, SharedNativeCase::EffectBoundary, SharedNativeCase::Split}) {
     TestSharedNativeProducer(testcase);
   }
   TestSplitFifoDiscoveryAcrossStatements(SplitFifoIntervening::IndependentScalarAndTile);
@@ -3591,6 +3806,8 @@ int main() {
     TestMixedVecToMatRoute(32, false, ir::MemorySpace::Left, true, FifoSourceUse::SingleReader, flags);
   }
   TestMixedVecToMatRoute(32, false, ir::MemorySpace::Left, false, FifoSourceUse::SingleReader,
+                         FifoFlags::IsolatedCube);
+  TestMixedVecToMatRoute(32, false, ir::MemorySpace::Left, true, FifoSourceUse::SharedFlat,
                          FifoFlags::IsolatedCube);
   // A second flat reader preserves the backing; both FIFO spellings can read it directly.
   for (const bool forced : {false, true}) {

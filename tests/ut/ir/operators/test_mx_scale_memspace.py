@@ -298,6 +298,75 @@ class TestMxScaleMemSpaces:
             tile.move(src, target_memory=space)
 
     @pytest.mark.parametrize(
+        ("target", "shape", "layout", "orientation", "packed_layout"),
+        [
+            (ir.MemorySpace.LeftScale, (16, 8), ir.TileLayout.row_major, "row_major", "MX_A_ZZ"),
+            (ir.MemorySpace.RightScale, (8, 16), ir.TileLayout.col_major, "col_major", "MX_B_NN"),
+        ],
+    )
+    def test_vec_to_mat_scale_staging_requires_matching_packing(
+        self, target, shape, layout, orientation, packed_layout
+    ):
+        valid = _const_shape(shape[0] - 1, shape[1] - 1)
+        src = _tile_var(
+            _const_shape(*shape),
+            DataType.FP8E8M0,
+            memory=ir.MemorySpace.Vec,
+            view=ir.TileView(valid_shape=valid, blayout=layout, slayout=layout, fractal=32),
+        )
+        row, col = ir.TileLayout.row_major, ir.TileLayout.col_major
+        if target == ir.MemorySpace.LeftScale:
+            changed_axis, matching_axis = {"blayout": row}, {"slayout": row}
+            opposite_layout, required_packing = col, "row/row/32"
+        else:
+            changed_axis, matching_axis = {"slayout": col}, {"blayout": col}
+            opposite_layout, required_packing = row, "col/col/32"
+
+        for kwargs in ({}, matching_axis):
+            staged = tile.move(src, target_memory=ir.MemorySpace.Mat, **kwargs)
+            view = staged.type.get_effective_tile_view()
+            # Omitting a keyword still selects the corresponding Mat default.
+            assert (view.blayout, view.slayout, view.fractal) == (col, row, 512)
+            assert [dim.value for dim in view.valid_shape] == [dim.value for dim in valid]
+            with pytest.raises(
+                ValueError, match=rf"matching {required_packing} layout, but got col_major/row_major/512"
+            ) as error:
+                tile.move(staged, target_memory=target)
+            message = str(error.value)
+            assert f"Load packed {packed_layout} scales directly into Mat" in message
+            assert "already packed in the required layout" in message
+            assert f"blayout=pl.TileLayout.{orientation} and slayout=pl.TileLayout.{orientation}" in message
+
+        for kwargs in (changed_axis, {"blayout": layout, "slayout": layout}):
+            staged = tile.move(src, target_memory=ir.MemorySpace.Mat, **kwargs)
+            scale = tile.move(staged, target_memory=target)
+            for result in (staged, scale):
+                view = result.type.get_effective_tile_view()
+                assert (view.blayout, view.slayout, view.fractal) == (layout, layout, 32)
+                assert [dim.value for dim in view.valid_shape] == [dim.value for dim in valid]
+
+        conflict = tile.move(
+            src, target_memory=ir.MemorySpace.Mat, blayout=opposite_layout, slayout=opposite_layout
+        )
+        with pytest.raises(ValueError, match=rf"matching {required_packing} layout"):
+            tile.move(conflict, target_memory=target)
+        with pytest.raises(ValueError, match=rf"hardware-fixed layout.*{orientation}/{orientation}/32"):
+            tile.move(staged, target_memory=target, blayout=opposite_layout)
+
+    @pytest.mark.parametrize("dtype", [DataType.FP8E8M0, DataType.UINT8, DataType.FP8E4M3FN])
+    def test_non_scale_vec_to_mat_payload_uses_existing_defaults(self, dtype):
+        shape = _const_shape(16, 16)
+        src = _tile_var(shape, dtype, memory=ir.MemorySpace.Vec)
+        staged = tile.move(src, target_memory=ir.MemorySpace.Mat)
+        view = staged.type.get_effective_tile_view()
+        assert (view.blayout, view.slayout, view.fractal) == (
+            ir.TileLayout.col_major,
+            ir.TileLayout.row_major,
+            512,
+        )
+        assert staged.type.dtype == dtype
+
+    @pytest.mark.parametrize(
         ("space", "blayout", "slayout"),
         [
             (ir.MemorySpace.LeftScale, ir.TileLayout.col_major, ir.TileLayout.row_major),

@@ -362,6 +362,9 @@ scale 和 FP32 `[128,64]` 输出保留逻辑维度。两侧数据可分别选择
 无需转换为 FP8。Tensor 路径要求 M↑32、K↑64、N↑64。若组合 FP4 与 FP8 操作数，
 则需先将 FP4 操作数显式转换为 FP8。
 
+Mat→Scale move 要求源描述符与对应侧的打包布局一致。显式 Vec→Mat 拷贝已经打包的 scale 时，
+须指定与源匹配的分块。参见 [tile.move 的结果 view](05-tensor-tile-ops.md#tilemove-的结果-view)。
+
 MX tensor subview 是当前遗留限制。由于硬件路径无法表达 subview base
 offset，`tensor.slice`、`tensor.reshape`、`tensor.transpose`、
 `tensor.reinterpret_view` 以及普通的 MX `tensor.view` 均拒绝 MX-layout source。

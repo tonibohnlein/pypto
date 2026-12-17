@@ -1116,25 +1116,37 @@ class LayoutAssignmentWriter : public IRMutator {
     return std::make_shared<SeqStmts>(std::move(prefix), op->span_);
   }
 
-  StmtPtr RewriteRhsTranspose(const AssignStmtPtr& op, const VarPtr& source) {
+  AssignStmtPtr RewriteRhsMatPack(const AssignStmtPtr& site, const VarPtr& source, bool explicit_stage) {
+    // Let ordinary mixed lowering implement the FP8 NZ FIFO. The load site
+    // will transpose the popped Mat descriptor and preserve the Right type.
+    const auto pack = CreateOpCallWithAttrs(kOpTileMove, {VisitExpr(source)},
+                                            {{"target_memory", MemorySpace::Mat},
+                                             {"blayout", TileLayout::col_major},
+                                             {"slayout", TileLayout::row_major}},
+                                            {}, site->span_);
+    auto name = explicit_stage ? site->var_->name_hint_ : site->var_->name_hint_ + "_mat";
+    auto mat = std::make_shared<Var>(std::move(name), pack->GetType(), site->var_->span_);
+    return std::make_shared<AssignStmt>(
+        std::move(mat), pack, site->span_,
+        explicit_stage ? site->leading_comments_ : std::vector<std::string>{});
+  }
+
+  StmtPtr RewriteRhsTranspose(const AssignStmtPtr& op, const LayoutWritebackBindings::RhsTranspose& chain) {
     const auto& span = op->span_;
     const auto rhs = As<Call>(op->value_);
     std::vector<StmtPtr> stmts;
-    auto bind = [&](const CallPtr& call, const char* suffix) {
-      auto var = std::make_shared<Var>(op->var_->name_hint_ + suffix, call->GetType(), span);
-      stmts.push_back(std::make_shared<AssignStmt>(var, call, span));
-      return var;
-    };
-    // Let ordinary mixed lowering implement the FP8 NZ FIFO. Transpose only
-    // the popped Mat descriptor, preserving the inferred Right result verbatim.
-    const auto mat_move = CreateOpCallWithAttrs(kOpTileMove, {VisitExpr(source)},
-                                                {{"target_memory", MemorySpace::Mat},
-                                                 {"blayout", TileLayout::col_major},
-                                                 {"slayout", TileLayout::row_major}},
-                                                {}, span);
-    const auto mat = bind(mat_move, "_mat");
+    AssignStmtPtr pack;
+    if (chain.mat) {
+      pack = rhs_mat_packs_.at(chain.mat.get()).written;
+      INTERNAL_CHECK_SPAN(pack, span) << "MX Right load must follow its rewritten Mat pack";
+    } else {
+      pack = RewriteRhsMatPack(op, chain.source, /*explicit_stage=*/false);
+      stmts.push_back(pack);
+    }
+    const auto& mat = pack->var_;
     const auto transpose_view = CreateOpCallWithAttrs(kOpTileTransposeView, {mat}, {}, {}, span);
-    const auto view = bind(transpose_view, "_view");
+    const auto view = std::make_shared<Var>(op->var_->name_hint_ + "_view", transpose_view->GetType(), span);
+    stmts.push_back(std::make_shared<AssignStmt>(view, transpose_view, span));
     const auto view_type = As<TileType>(view->GetType());
     const auto right_type = As<TileType>(op->var_->GetType());
     INTERNAL_CHECK_SPAN(
@@ -1145,11 +1157,11 @@ class LayoutAssignmentWriter : public IRMutator {
         << "MX Mat transpose view must match the original Right payload";
     const auto move = CreateOpCallWithAttrs(kOpTileMove, {view}, rhs->kwargs_, rhs->attrs_, span);
     const auto written = WithCallType(move, op->var_->GetType());
-    stmts.push_back(std::make_shared<AssignStmt>(op->var_, written, span));
+    stmts.push_back(std::make_shared<AssignStmt>(op->var_, written, span, op->leading_comments_));
     if (bindings_.written_vec_to_mat_sites) {
       const auto& id = assign_op_cfg_.at(op->var_.get()).op_id;
       bindings_.written_vec_to_mat_sites->insert_or_assign(
-          id, VecToMatWrittenSite{written, 0, mat_move, transpose_view});
+          id, VecToMatWrittenSite{written, 0, As<Call>(pack->value_), transpose_view});
     }
     return std::make_shared<SeqStmts>(std::move(stmts), span);
   }
@@ -1158,8 +1170,12 @@ class LayoutAssignmentWriter : public IRMutator {
     if (elided_rhs_vars_.count(op->var_.get())) {
       return std::make_shared<SeqStmts>(std::vector<StmtPtr>{}, op->span_);
     }
-    if (const auto source = rhs_sources_.find(op->var_.get()); source != rhs_sources_.end()) {
-      return RewriteRhsTranspose(op, source->second);
+    if (const auto pack = rhs_mat_packs_.find(op->var_.get()); pack != rhs_mat_packs_.end()) {
+      pack->second.written = RewriteRhsMatPack(op, pack->second.source, /*explicit_stage=*/true);
+      return pack->second.written;
+    }
+    if (const auto view = rhs_transpose_views_.find(op->var_.get()); view != rhs_transpose_views_.end()) {
+      return RewriteRhsTranspose(op, *view->second);
     }
     std::optional<LayoutSpec> target_tile_desc = LookupTileDesc(op->var_);
     const auto target_tensor_layout = LookupTensorLayout(op->var_);
@@ -1451,6 +1467,25 @@ class LayoutAssignmentWriter : public IRMutator {
     return sig;
   }
 
+  // RHS chains hold SSA identities as well as layout names. Only the cloned
+  // site's operation IDs refer to this copy of the callee.
+  void RemapClonedRhsTransposes(const LayoutWritebackBindings::Site& site,
+                                const std::unordered_map<const Var*, VarPtr>& copies) {
+    auto remap = [&](VarPtr& var) {
+      auto copy = copies.find(var.get());
+      INTERNAL_CHECK(copy != copies.end()) << "Missing clone for MX transpose variable " << var->name_hint_;
+      var = copy->second;
+    };
+    for (size_t i = site.begin; i < site.end; ++i) {
+      auto it = bindings_.rhs_transposes.find(instance_.operations[i].op_id);
+      if (it == bindings_.rhs_transposes.end()) continue;
+      auto& chain = it->second;
+      remap(chain.source);
+      for (auto& var : chain.intermediates) remap(var);
+      if (chain.mat) remap(chain.mat);
+    }
+  }
+
   std::vector<FunctionPtr> RegisterCalleeSpecializations(
       const ProgramPtr& program, const std::unordered_map<std::string, FunctionPtr>& func_by_name,
       const OrchCallAnalysis& orch) {
@@ -1488,7 +1523,8 @@ class LayoutAssignmentWriter : public IRMutator {
       // Distinct sites can choose different tile layouts even with identical GM interfaces.
       // Compare choices in callee-local coordinates, independent of solver names and modeled cost.
       using TileChoices = std::vector<std::pair<size_t, LayoutSpec>>;
-      using OpChoices = std::vector<std::pair<std::string, std::vector<LayoutSpec>>>;
+      // Physical transpose and Mat view have identical input and output layouts.
+      using OpChoices = std::vector<std::tuple<std::string, std::vector<LayoutSpec>, RhsTransposeRoute>>;
       std::unordered_map<const Var*, size_t> tile_indices;
       std::map<std::tuple<ParamSig, ParamSig, TileChoices, OpChoices>, std::string> variants;
       for (size_t site_idx = 0; site_idx < sites.size(); ++site_idx) {
@@ -1515,10 +1551,11 @@ class LayoutAssignmentWriter : public IRMutator {
         OpChoices ops;
         for (size_t i = tile_site.begin; i < tile_site.end; ++i) {
           const auto& id = instance_.operations[i].op_id;
-          auto& choice = ops.emplace_back();
           if (auto cfg = op_configs_.find(id); cfg != op_configs_.end()) {
-            choice.first = cfg->second.op_name;
-            choice.second = SpecializationLayouts(cfg->second);
+            ops.emplace_back(cfg->second.op_name, SpecializationLayouts(cfg->second),
+                             cfg->second.rhs_transpose);
+          } else {
+            ops.emplace_back();
           }
         }
         auto [variant, new_variant] = variants.try_emplace(
@@ -1571,19 +1608,21 @@ class LayoutAssignmentWriter : public IRMutator {
             }
           }
           DeepCloneResult cloned = DeepClone(callee->body_, formal_map, /*clone_def_vars=*/true);
+          // DeepClone omits seeded parameters from its definition map. A
+          // transpose source can be either a formal or a local definition.
+          for (size_t i = 0; i < callee->params_.size(); ++i) {
+            cloned.var_map.emplace(callee->params_[i].get(), cloned_params[i]);
+          }
+          RemapClonedRhsTransposes(tile_site, cloned.var_map);
           const auto& names = sites[site_idx].gm_names;
-          auto copy_name = [&](const Var* original, const Var* copy) {
+          for (const auto& [original, copy] : cloned.var_map) {
             if (auto it = names.find(original); it != names.end()) {
-              gm_names_.emplace(copy, it->second);
+              gm_names_.emplace(copy.get(), it->second);
             }
             if (auto it = tile_site.value_names.find(original); it != tile_site.value_names.end()) {
-              tile_site.value_names.emplace(copy, it->second);
+              tile_site.value_names.emplace(copy.get(), it->second);
             }
-          };
-          for (size_t i = 0; i < callee->params_.size(); ++i) {
-            copy_name(callee->params_[i].get(), cloned_params[i].get());
           }
-          for (const auto& [original, copy] : cloned.var_map) copy_name(original, copy.get());
           extra_incore.push_back(std::make_shared<Function>(
               spec_name, std::move(cloned_params), callee->param_directions_, std::move(cloned_return_types),
               std::move(cloned.cloned_body), callee->span_, callee->func_type_, callee->level_, callee->role_,
@@ -1620,7 +1659,8 @@ class LayoutAssignmentWriter : public IRMutator {
 
   void ClearPrescanState() {
     elided_rhs_vars_.clear();
-    rhs_sources_.clear();
+    rhs_mat_packs_.clear();
+    rhs_transpose_views_.clear();
     assign_op_cfg_.clear();
     if_join_cfgs_.clear();
     standalone_op_cfgs_.clear();
@@ -2135,7 +2175,10 @@ class LayoutAssignmentWriter : public IRMutator {
       if (cfg->rhs_transpose == RhsTransposeRoute::MatView) {
         const auto& chain = bindings_.rhs_transposes.at(cfg->op_id);
         for (const auto& var : chain.intermediates) elided_rhs_vars_.insert(var.get());
-        rhs_sources_.emplace(lhs_var.get(), chain.source);
+        // Only the Right result consumes the modeled operation in prescan.
+        // The optional Mat assignment owns the pack during writeback.
+        if (chain.mat) rhs_mat_packs_.emplace(chain.mat.get(), RhsMatPack{chain.source, nullptr});
+        rhs_transpose_views_.emplace(lhs_var.get(), &chain);
         RecordVecDemand(chain.source, cfg->input_layouts.front());
         return;
       }
@@ -3179,7 +3222,12 @@ class LayoutAssignmentWriter : public IRMutator {
   std::unordered_map<std::string, std::vector<TypePtr>> func_return_types_;
   std::unordered_map<const Function*, std::vector<std::optional<size_t>>> wrapper_returns_;
   std::unordered_set<const Var*> elided_rhs_vars_;
-  std::unordered_map<const Var*, VarPtr> rhs_sources_;
+  struct RhsMatPack {
+    VarPtr source;
+    AssignStmtPtr written;
+  };
+  std::unordered_map<const Var*, RhsMatPack> rhs_mat_packs_;
+  std::unordered_map<const Var*, const LayoutWritebackBindings::RhsTranspose*> rhs_transpose_views_;
   std::unordered_map<const Call*, LayoutSpec> nz_tile_producers_;
   std::unordered_map<const Var*, TileTypePtr> nz_register_allocations_;
   std::unordered_map<std::string, FunctionPtr> nz_register_helpers_;

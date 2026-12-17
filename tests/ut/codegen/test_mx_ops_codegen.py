@@ -14,6 +14,7 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
+from textwrap import indent
 
 import numpy as np
 import pypto.language as pl
@@ -158,6 +159,148 @@ def test_mx_right_transpose_view_and_physical_fallback(tmp_path, dtype, strategy
         ]
         assert "transpose_view" in right_move and "blayout=row_major, slayout=col_major" in right_move
     assert "#pto.layout<mx_a_zz>" in pto and "#pto.layout<mx_b_nn>" in pto
+
+
+def _shared_mx_program(staging: str, distinct_scales: bool, *, repeated: bool = False) -> ir.Program:
+    # Both scale tiles must use the address dictated by the shared Right
+    # payload. The second scale may overwrite it only after the first product.
+    scale_operand = "rhs_scale_next" if distinct_scales else "rhs_scale"
+    mat_layout = {
+        "mat": "",
+        "pinned-mat": ", blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major",
+        "partially-pinned-mat": ", slayout=pl.TileLayout.row_major",
+    }
+    stage_move = (
+        f"keys_mat = pl.move(keys_kn, pl.Mem.Mat{mat_layout[staging]})" if staging != "direct" else ""
+    )
+    right_source = "keys_kn" if staging == "direct" else "keys_mat"
+    second_scale = (
+        "rhs_scale_next = pl.tile.extract(sb, 0, 64, [4, 64], target_memory=pl.Mem.RightScale)"
+        if distinct_scales
+        else ""
+    )
+    signature = """
+        a: pl.Tensor[[32, 128], pl.FP8E4M3FN],
+        a_scale: pl.Tensor[[32, 4], pl.FP8E8M0, pl.MX_A_ZZ],
+        b: pl.Tensor[[64, 128], pl.FP8E4M3FN],
+        b_scale: pl.Tensor[[4, 128], pl.FP8E8M0, pl.MX_B_NN],
+        c: pl.Out[pl.Tensor[[32, 128], pl.FP32]],
+    ) -> pl.Tensor[[32, 128], pl.FP32]:"""
+    body = f"""
+a_tile = pl.load(a, [0, 0], [32, 128], target_memory=pl.Mem.Mat)
+sa = pl.load(a_scale, [0, 0], [32, 4], target_memory=pl.Mem.Mat)
+sb = pl.load(b_scale, [0, 0], [4, 128], target_memory=pl.Mem.Mat)
+lhs = pl.move(a_tile, pl.Mem.Left)
+lhs_scale = pl.move(sa, pl.Mem.LeftScale)
+keys = pl.load(b, [0, 0], [64, 128], target_memory=pl.Mem.Vec)
+carrier = pl.tile.reinterpret_view(keys, dtype=pl.INT8)
+transposed = pl.tile.transpose(carrier, 0, 1)
+keys_kn = pl.tile.reinterpret_view(transposed, dtype=pl.FP8E4M3FN)
+{stage_move}
+rhs = pl.move({right_source}, pl.Mem.Right)
+rhs_scale = pl.tile.extract(sb, 0, 0, [4, 64], target_memory=pl.Mem.RightScale)
+first = pl.tile.matmul_mx(lhs, lhs_scale, rhs, rhs_scale)
+c = pl.tile.store(first, [0, 0], c)
+{second_scale}
+second = pl.tile.matmul_mx(lhs, lhs_scale, rhs, {scale_operand})
+c = pl.tile.store(second, [0, 64], c)"""
+    if repeated:
+        return pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def dot(self,{signature}
+{indent(body, "        ")}
+        return c
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, a2: pl.Tensor[[32, 128], pl.FP8E4M3FN],{signature}
+        c = self.dot(a, a_scale, b, b_scale, c)
+        return self.dot(a2, a_scale, b, b_scale, c)
+""")
+    return pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self,{signature}
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="mx_right"):
+{indent(body, "            ")}
+        return c
+""")
+
+
+def _assert_shared_mx_right(pto: str, use_view: bool, distinct_scales: bool) -> None:
+    assert pto.count("pto.ttrans ") == (0 if use_view else 1)
+    _assert_fixed_mx_scale_addresses(pto)
+    lines = pto.splitlines()
+    product_indices = [index for index, line in enumerate(lines) if "pto.tmatmul.mx ins(" in line]
+    first, second = product_indices
+    operands = [lines[index].split("ins(", 1)[1].split(" : ", 1)[0].split(", ") for index in product_indices]
+    assert operands[0][:3] == operands[1][:3]
+    _, _, right, first_scale = operands[0]
+    second_scale = operands[1][3]
+    assert (first_scale != second_scale) == distinct_scales
+    (right_load,) = [
+        index for index, line in enumerate(lines) if "pto.tmov ins(" in line and f"outs({right} :" in line
+    ]
+    assert ("transpose_view" in lines[right_load]) == use_view
+    (first_scale_write,) = [
+        index
+        for index, line in enumerate(lines)
+        if "pto.textract " in line and f"outs({first_scale} :" in line
+    ]
+    assert right_load < first_scale_write < first
+    if distinct_scales:
+        (second_scale_write,) = [
+            index
+            for index, line in enumerate(lines)
+            if "pto.textract " in line and f"outs({second_scale} :" in line
+        ]
+        assert first < second_scale_write < second
+
+
+@pytest.mark.parametrize("staging", ["direct", "mat", "pinned-mat", "partially-pinned-mat"])
+@pytest.mark.parametrize("distinct_scales", [False, True], ids=["shared-scale", "distinct-scales"])
+@pytest.mark.parametrize("strategy", [OptimizationStrategy.Default, OptimizationStrategy.AutoLayout])
+def test_mx_right_transpose_shared_readers(tmp_path, distinct_scales, strategy, staging):
+    program = _shared_mx_program(staging, distinct_scales)
+    ir.compile(
+        program,
+        strategy=strategy,
+        backend_type=BackendType.Ascend950,
+        output_dir=str(tmp_path),
+        skip_ptoas=True,
+    )
+    pto = "\n".join(path.read_text() for path in tmp_path.rglob("*.pto"))
+    use_view = strategy is OptimizationStrategy.AutoLayout and staging in {"direct", "mat"}
+    _assert_shared_mx_right(pto, use_view, distinct_scales)
+    if find_ptoas_binary() is not None:
+        cube_pto = next(
+            path.read_text()
+            for path in tmp_path.rglob("*.pto")
+            if path.read_text().count("pto.tmatmul.mx ins(") == 2
+        )
+        assert _assemble_mx(cube_pto, tmp_path).count("TMATMUL_MX(") == 2
+
+
+@pytest.mark.parametrize("staging", ["direct", "mat", "pinned-mat"])
+@pytest.mark.parametrize("specialize", [False, True])
+def test_shared_mx_right_callee_specialization(tmp_path, staging, specialize):
+    # Only a2 can be NZ. The two calls otherwise have identical layout choices.
+    program = _shared_mx_program(staging, distinct_scales=False, repeated=True)
+    policy = ir.InputLayoutPolicy(("a2",), ("a2",), expected_uses=100) if specialize else None
+    ir.compile(
+        program,
+        strategy=OptimizationStrategy.AutoLayout,
+        input_layout_policy=policy,
+        backend_type=BackendType.Ascend950,
+        output_dir=str(tmp_path),
+        skip_ptoas=True,
+    )
+    kernels = list(tmp_path.rglob("*.pto"))
+    assert len(kernels) == (2 if specialize else 1)
+    for kernel in kernels:
+        _assert_shared_mx_right(kernel.read_text(), use_view=staging != "pinned-mat", distinct_scales=False)
 
 
 def test_mx_right_rejects_unsigned_byte_carrier():
