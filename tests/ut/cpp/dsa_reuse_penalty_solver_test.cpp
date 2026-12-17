@@ -285,6 +285,27 @@ void TestPenaltyFreeRetryPreservesGeometryOrders() {
   }
 }
 
+void TestPenaltyFreeRetryRanksAllRecoveredPlacements() {
+  // The first feasible retry puts buffers 0 and 4 together, and 1 and 3
+  // together (cost 4). A later retry overlaps only the penalized pair 0,3.
+  dsa::DsaProblem problem;
+  problem.pools = {{0, 7, {}}};
+  problem.buffers = {{0, 2, 1, 0, {4, 8}},
+                     {1, 2, 1, 0, {3, 6}},
+                     {2, 3, 1, 0, {5, 9}},
+                     {3, 2, 1, 0, {0, 3}},
+                     {4, 2, 1, 0, {0, 4}}};
+  problem.reuse_penalties = {{0, 3, 1}, {0, 4, 2}, {1, 3, 2}};
+  const auto result = dsa::CanonicalGreedySolver({0, 0, 0}).Solve(problem);
+  const auto& solution = RequireSolution(result, "expected a constructive retry");
+  Require(dsa::ValidateSolution(problem, solution).empty() && !result.statistics.exact_fallback_used,
+          "the selected retry must be feasible without exact search");
+  Require(result.objective.reuse_cost == 1 && result.objective.max_peak == 7 &&
+              dsa::EvaluateReusePenaltyContributions(problem, solution) == std::vector<uint64_t>{1, 0, 0},
+          "all feasible retries must compete under the original weights");
+  Require(result.diagnostics.size() == 1, "report the retry once even when a later order improves it");
+}
+
 void TestCapacityNoFit() {
   dsa::DsaProblem problem;
   problem.pools = {{0, 128, {}}};
@@ -602,6 +623,7 @@ int main() {
     TestReusePenaltyContributions();
     TestCapacityNoFit();
     TestPenaltyFreeRetryPreservesGeometryOrders();
+    TestPenaltyFreeRetryRanksAllRecoveredPlacements();
     TestAlignmentAndReservedRanges();
     TestDeterministicResult();
     TestPeaksAreDiagnosticOnly();

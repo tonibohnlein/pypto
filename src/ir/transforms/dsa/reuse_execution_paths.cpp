@@ -627,14 +627,17 @@ std::optional<LoopEntryMasks> BuildLoopEntryMasks(const std::vector<size_t>& loo
       budget.nodes += kGuardExpressionLimit - remaining;
       return value;
     };
-    bool known = true, empty = false;
+    bool known = true, empty = false, may_repeat = true;
     for (const auto id : loop_stack) {
       const auto& loop = analysis.Loops().at(id);
       if (loop.trip_count == 0) {
         empty = true;
         break;
       }
-      if (loop.trip_count) continue;
+      if (loop.trip_count) {
+        if (id == loop_stack.back()) may_repeat = *loop.trip_count > 1;
+        continue;
+      }
       if (!loop.statement || loop.statement->kind_ != ForKind::Sequential) {
         known = false;
         continue;
@@ -647,11 +650,14 @@ std::optional<LoopEntryMasks> BuildLoopEntryMasks(const std::vector<size_t>& loo
       } else if (*start >= *stop) {
         empty = true;
         break;
+      } else if (id == loop_stack.back()) {
+        may_repeat = transform_utils::ComputeUnsignedTripCount(*start, *stop, *step) > 1;
       }
     }
     if (empty) continue;
     const auto mask = static_cast<uint16_t>(1U << bit);
     masks.may |= mask;
+    if (may_repeat) masks.may_repeat |= mask;
     if (known) masks.must |= mask;
   }
   return masks;
@@ -713,9 +719,12 @@ std::vector<ExecutionChoice> BooleanChoices(const std::vector<const Var*>& param
 // truth table once, in a deterministic order independent of pair enumeration.
 // An omitted statement has unknown execution, never an empty execution set.
 void AccessAnalysis::BuildExecutionMasks(ReuseRecognitionWork* work) {
-  if (summaries_.size() < 2 || (guards_.empty() && all_pipe_fences_.empty()) || HasEarlyExit() ||
-      ExceedsDirectionalControlDepth()) {
-    return;
+  if (summaries_.size() < 2 || HasEarlyExit() || ExceedsDirectionalControlDepth()) return;
+  if (guards_.empty() && all_pipe_fences_.empty()) {
+    // A Boolean bound alone can rule out a second visit.
+    if (boolean_parameters_.empty() ||
+        std::none_of(loops_.begin(), loops_.end(), [](const auto& item) { return !item.second.trip_count; }))
+      return;
   }
   if (boolean_parameters_.size() > kBooleanParameterLimit) {
     if (work) ++work->bounded_analysis_fallbacks;
@@ -724,10 +733,13 @@ void AccessAnalysis::BuildExecutionMasks(ReuseRecognitionWork* work) {
   auto choices = BooleanChoices(boolean_parameters_);
   const size_t assignments = choices.size();
   ExecutionBudget budget;
+  std::set<std::vector<size_t>> dynamic_scopes;
   const auto add = [&](const AccessEndpoint& access) {
     if (executions_.count(access.node)) return true;
+    bool dynamic = false;
     for (const size_t id : access.loop_stack) {
       const auto& loop = loops_.at(id);
+      dynamic |= !loop.trip_count.has_value();
       if (!loop.statement || loop.statement->kind_ != ForKind::Sequential || loop.trip_count == 0) {
         return true;
       }
@@ -736,6 +748,7 @@ void AccessAnalysis::BuildExecutionMasks(ReuseRecognitionWork* work) {
     const auto visits = EnumerateIterations(loop, false);
     if (visits.empty()) return true;
     if (!budget.Reserve(assignments * visits.size(), access.branch_path.size())) return false;
+    if (dynamic) dynamic_scopes.insert(access.loop_stack);
     auto& entry = executions_[access.node];
     entry.visits = visits.size();
     if (const auto* fences = FencesIn(access.loop_stack)) {
@@ -812,16 +825,13 @@ void AccessAnalysis::BuildExecutionMasks(ReuseRecognitionWork* work) {
     choice.induction = nullptr;
     choice.index = std::nullopt;
   }
-  if (track_matrix_operands_) {
-    for (const auto& [node, operation] : operations_) {
-      if (!complete) break;
-      if (!HasDynamicLoop(operation, *this) || loop_entries_.count(operation.loop_stack)) continue;
-      const auto entry = BuildLoopEntryMasks(operation.loop_stack, *this, choices, budget);
-      if (entry) {
-        loop_entries_.emplace(operation.loop_stack, *entry);
-      } else {
-        complete = false;
-      }
+  for (const auto& scope : dynamic_scopes) {
+    if (!complete) break;
+    const auto entry = BuildLoopEntryMasks(scope, *this, choices, budget);
+    if (entry) {
+      loop_entries_.emplace(scope, *entry);
+    } else {
+      complete = false;
     }
   }
   for (const auto& [node, operation] : operations_) {
@@ -981,7 +991,8 @@ static HandoffStatus EvaluateHandoff(const AccessEndpoint& old, const AccessEndp
                                      IterationRelation relation, const AccessAnalysis& analysis,
                                      HandoffEvidence evidence) {
   const bool carried = relation != IterationRelation::Forward;
-  if (old.branch_path.empty() && next.branch_path.empty() && analysis.AllPipeFences().empty())
+  const auto* entry = analysis.LoopEntryAt(old.loop_stack);
+  if (!entry && old.branch_path.empty() && next.branch_path.empty() && analysis.AllPipeFences().empty())
     return HandoffStatus::Possible;
   if (evidence == HandoffEvidence::Positive && analysis.AllPipeFences().size() > kDirectionalAccessLimit)
     return HandoffStatus::Unknown;
@@ -993,11 +1004,17 @@ static HandoffStatus EvaluateHandoff(const AccessEndpoint& old, const AccessEndp
   if (!a || !b) return HandoffStatus::Unknown;
   if (carried) {
     const auto count = analysis.Loops().at(old.loop_stack.front()).trip_count;
-    if (!count || *count < 2) return HandoffStatus::Unknown;
+    if (count && *count < 2) return HandoffStatus::Unknown;
+    if (!count && (!entry || evidence == HandoffEvidence::Positive)) return HandoffStatus::Unknown;
   } else if (!ControlPathsCompatible(old.branch_path, next.branch_path, std::nullopt)) {
     return HandoffStatus::Unknown;
   }
 
+  // Dynamic scopes have one abstract visit. Exclude assignments that cannot
+  // enter (or repeat) before comparing the guards and intervening fences.
+  // A possible repeat never suffices for a positive carried witness above.
+  const auto feasible =
+      entry ? (carried ? entry->may_repeat : entry->may) : std::numeric_limits<uint16_t>::max();
   const auto* fences = analysis.FencesIn(old.loop_stack);
   const size_t left = a->preceding_fences, right = b->preceding_fences;
   bool possible = false, unknown = false;
@@ -1019,8 +1036,8 @@ static HandoffStatus EvaluateHandoff(const AccessEndpoint& old, const AccessEndp
       }
     }
     for (size_t j = first; j < end; ++j) {
-      const auto must = a->must[i] & b->must[j];
-      const auto may = a->may[i] & b->may[j];
+      const auto must = feasible & a->must[i] & b->must[j];
+      const auto may = feasible & a->may[i] & b->may[j];
       possible |= must != 0;
       unknown |= may != must;
       uint16_t covered = completed, possibly_covered = possibly_completed;

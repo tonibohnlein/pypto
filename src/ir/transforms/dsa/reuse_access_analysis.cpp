@@ -548,10 +548,17 @@ class AccessAnalysis::Builder final : public IRVisitor {
     }
   }
 
-  void Poison(const std::vector<Operand>& reads, const std::vector<Operand>& writes) {
+  void Poison(const std::vector<Operand>& reads, const std::vector<Operand>& writes,
+              std::optional<size_t> unused_argument = std::nullopt) {
     std::unordered_set<size_t> touched;
-    for (const auto& read : reads) touched.insert(read.interval);
-    for (const auto& write : writes) touched.insert(write.interval);
+    for (const auto* operands : {&reads, &writes}) {
+      for (const auto& operand : *operands) {
+        // Exclude only the descriptor. A payload alias of the same root
+        // still invalidates its whole-allocation summary.
+        if (unused_argument == operand.index && std::string_view(operand.position) == "argument") continue;
+        touched.insert(operand.interval);
+      }
+    }
     for (size_t interval : touched) ++facts_.summaries_[interval].unsupported_accesses;
   }
 
@@ -1338,6 +1345,7 @@ class AccessAnalysis::Builder final : public IRVisitor {
       if (evidence == ExecutionMemoryAccessEvidence::Unknown && !extract_with_known_result) note(reads);
     }
     std::optional<Occurrence> store_fact;
+    std::optional<size_t> unused_argument;
     const auto record = [&](const char* reason, std::optional<AccessRoute> route = std::nullopt,
                             std::optional<PipeType> pipe = std::nullopt,
                             ExplicitStoreAccess store_access = {}) {
@@ -1350,8 +1358,10 @@ class AccessAnalysis::Builder final : public IRVisitor {
             RecordOperand(operand, std::move(endpoint), call, result, call->span_, call->op_->name_.c_str(),
                           reason, route, pipe, *store_fact);
           } else {
+            const auto fact = MakeOccurrence(operand, endpoint, call, result, reason, pipe, store_access);
+            if (fact.native.unused_scratch) unused_argument = operand.index;
             RecordOperand(operand, std::move(endpoint), call, result, call->span_, call->op_->name_.c_str(),
-                          reason, route, pipe, store_access);
+                          reason, route, pipe, fact);
           }
         }
       }
@@ -1432,7 +1442,7 @@ class AccessAnalysis::Builder final : public IRVisitor {
         record("unclassified_access", route, pipe, proof);
         if (store_fact && store_fact->store.proved()) return;
       }
-      Poison(reads, writes);
+      Poison(reads, writes, unused_argument);
       return;
     }
 

@@ -568,6 +568,105 @@ def test_reverse_handoff_needs_two_visits(guard: str, repeat: bool, fenced: bool
         assert proof["accesses"][event["new_access"]]["op"] == "tile.full"
 
 
+@pytest.mark.parametrize(
+    ("stop", "guard", "possible"),
+    [
+        ("pl.cast(not (p and q), pl.INDEX) * 2", "q", False),
+        ("pl.cast(p or q, pl.INDEX) * 2", "q", True),
+        ("pl.cast(p or q, pl.INDEX) * 2", "q and not p", False),
+        ("n", "q", True),
+        ("n", "q and not p", False),
+    ],
+)
+def test_dynamic_handoff_requires_joint_entry(stop: str, guard: str, possible: bool):
+    proof, offsets, peaks = _analyze(
+        "out: pl.InOut[pl.Tensor[[16,32],pl.FP32]], p: pl.Scalar[pl.BOOL], q: pl.Scalar[pl.BOOL], "
+        "n: pl.Scalar[pl.INDEX]",
+        f"""for i in pl.range({stop}):
+    if p:
+        x = pl.tile.full([8,32],dtype=pl.FP32,value=1.0)
+        a = pl.store(x,[0,0],out)
+    if {guard}:
+        y = pl.tile.full([8,32],dtype=pl.FP32,value=2.0)
+        b = pl.store(y,[8,0],out)""",
+        ("x", "y"),
+    )
+    assert proof["edge_origin"] == ("legacy" if possible else "none")
+    assert (offsets[0] != offsets[1]) == possible
+    assert peaks["Vec"] == (2048 if possible else 1024)
+
+
+@pytest.mark.parametrize("guard", ["p", "not p"])
+def test_dynamic_handoff_fences_use_the_entry_assignment(guard: str):
+    # The first fence covers the forward handoff and the second covers the backedge.
+    proof, offsets, _ = _analyze(
+        "out: pl.InOut[pl.Tensor[[16,32],pl.FP32]], p: pl.Scalar[pl.BOOL]",
+        f"""for i in pl.range(pl.cast(p, pl.INDEX) * 2):
+    x = pl.tile.full([8,32],dtype=pl.FP32,value=1.0)
+    a = pl.store(x,[0,0],out)
+    if {guard}:
+        pl.system.barrier(pipe=pl.PipeType.ALL)
+    y = pl.tile.full([8,32],dtype=pl.FP32,value=2.0)
+    b = pl.store(y,[8,0],out)
+    if {guard}:
+        pl.system.barrier(pipe=pl.PipeType.ALL)""",
+        ("x", "y"),
+    )
+    assert proof["edge_origin"] == ("none" if guard == "p" else "legacy")
+    assert (offsets[0] == offsets[1]) == (guard == "p")
+
+
+@pytest.mark.parametrize(
+    ("stop", "repeat"),
+    [("pl.cast(p, pl.INDEX)", False), ("pl.cast(p, pl.INDEX) * 2", True), ("n", True)],
+)
+def test_dynamic_reverse_handoff_needs_two_visits(stop: str, repeat: bool):
+    proof, _, _ = _analyze(
+        "a: pl.Tensor[[8,32],pl.FP32], b: pl.Tensor[[8,32],pl.FP32], p: pl.Scalar[pl.BOOL], "
+        "n: pl.Scalar[pl.INDEX]",
+        f"""for i in pl.range({stop}):
+    first = pl.tile.full([8,32], dtype=pl.FP32, value=0.0)
+    used = pl.add(first,first)
+    ax = pl.store(used,[0,0],a)
+    second = pl.tile.full([8,32],dtype=pl.FP32,value=1.0)
+    bx = pl.store(second,[0,0],b)""",
+        ("first", "second"),
+    )
+    assert proof["edge_origin"] == ("legacy" if repeat else "none")
+    if repeat:
+        assert proof["activations"][0]["iteration"] == "later_visit"
+
+
+@pytest.mark.parametrize(
+    ("cols", "payload", "scratch", "eligible"),
+    [
+        (64, "source", "x", True),
+        (64, "source", "spare", True),
+        (128, "source", "x", False),
+        (64, "x", "spare", False),
+        (64, "x", "x", False),
+    ],
+)
+def test_whole_handoff_ignores_only_bypassed_scratch(cols: int, payload: str, scratch: str, eligible: bool):
+    proof, _, _ = _analyze(
+        f"src: pl.Tensor[[16,{cols}],pl.FP32], dst: pl.Out[pl.Tensor[[8,1],pl.FP32]], "
+        f"out: pl.Out[pl.Tensor[[16,{cols}],pl.FP32]]",
+        f"""x = pl.load(src,[0,0],[8,{cols}],target_memory=pl.Mem.Vec)
+written = pl.store(x,[0,0],out)
+spare = pl.tile.create([8,{cols}],dtype=pl.FP32, target_memory=pl.Mem.Vec)
+source = pl.tile.full([8,{cols}],dtype=pl.FP32,value=1.0)
+result = pl.tile.row_sum({payload},{scratch})
+y = pl.load(src,[8,0],[8,{cols}],target_memory=pl.Mem.Vec)
+a = pl.store(result,[0,0],dst)
+return a, pl.store(y,[8,0],written)""",
+        ("x", "y"),
+    )
+    assert proof["edge_origin"] == ("legacy" if eligible else "none")
+    if eligible:
+        event = proof["activations"][0]
+        assert proof["accesses"][event["old_access"]]["op"] == "tile.store"
+
+
 def _store_work(count: int, roots: int, partner: bool, guarded: bool = True):
     body: list[str] = []
     for root in range(roots):
@@ -1381,13 +1480,16 @@ def test_guarded_acc_price_uses_execution_domain(ascend_backend, second):
 
 @pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend910], indirect=True)
 @pytest.mark.parametrize(
-    ("bound", "expected"), [("p", 1), ("q", 1), ("p and q", 1), ("p or q", 2), ("not (p and q)", 1)]
+    ("bound", "expected"),
+    [("p", [1, 1]), ("q", [1, 1]), ("p and q", [1, 1]), ("p or q", [2, 2]), ("not (p and q)", [])],
 )
 def test_guarded_acc_price_requires_loop_entry_for_each_exposure(ascend_backend, bound, expected):
     proof, _, _ = _refill_chain("p", "q", stop=f"pl.cast({bound}, pl.INDEX) * 2")
-    # The entered assignments must cover the joint, drain-only and consumer-only cases.
-    costs = [e["cost"] for e in proof["production_edges"] if e["first_name"].startswith("c0")]
-    assert costs == [expected, expected]
+    # A base edge needs a joint visit. The bonus also needs drain-only and consumer-only visits.
+    # When p and q exclude entry together, c1 and c2 still execute together under q alone.
+    edges = proof["production_edges"]
+    assert [e["cost"] for e in edges if e["first_name"].startswith("c0")] == expected
+    assert [e["cost"] for e in edges if e["first_name"].startswith("c1")] == [1]
 
 
 def _drain_refill_exposure(length: int, side: str, mode: str):

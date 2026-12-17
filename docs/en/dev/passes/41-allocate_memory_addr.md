@@ -463,8 +463,8 @@ half-open intersection rule. For each buffer the solver chooses the candidate
 with the lowest incremental penalty, then the lowest address. It evaluates
 several deterministic orders and retains a feasible penalty-blind first-fit
 placement as an incumbent. If weighted placement fails, it retries without soft costs using
-both the previous orders and the orders generated from geometry alone. It scores any
-recovered placement with the original penalties. Every selected placement is checked by an
+both the previous orders and the orders generated from geometry alone. All feasible retries
+compete under the original objective. Every selected placement is checked by an
 independent validator before writeback. If no constructive order finds a
 placement, the exact fallback either returns a feasible witness, proves that no
 placement exists, or reports that its fixed search budget was exhausted. Budget
@@ -621,10 +621,11 @@ instruction.
 A scratch turnover pairs the last compatible workspace access on a path with the next visit's first
 compatible prefetch. Each use must satisfy its scratch contract. A2/A3 Tile FP16 and FP32 row sum,
 minimum and maximum bypass scratch if the physical source row fits in one 256-byte repeat. A short
-valid tail alone is insufficient. The unused descriptor retains storage without a physical access.
-Dense aliases may share a workspace. Payload uses, escapes, later possible workspace uses or GM writes
-on the overlapping path block the proof. The guard must recur through an invariant predicate or exact
-matching visit masks, and the stage pair must have an eligible pipeline separation.
+valid tail alone is insufficient. An unused descriptor retains storage and leaves the last payload
+access intact, even for whole-root handoffs. Dense aliases may share a workspace. Payload uses,
+escapes, later possible workspace uses or GM writes on the overlapping path block the proof.
+The guard must recur through an invariant predicate or exact matching visit masks, and the stage
+pair must have an eligible pipeline separation.
 
 The loop query examines up to 128 statements per body, bounding the product
 of possible stores and writers. It checks adjacent pairs among the first
@@ -851,10 +852,10 @@ Pass AllocateMemoryAddr();
   Whole-root and directional retirement share the same ordering query.
   Directional witnesses additionally require positive byte and path evidence. Whole-root handoffs
   survive unknown guards. They are excluded if bounded execution proves
-  no common path or an all-pipe fence on every such path. A backedge can
-  connect nonadjacent visits of a guarded loop body. An all-pipe fence
-  in an intervening iteration also completes the transfer, even if
-  neither endpoint runs in that iteration.
+  no common path or an all-pipe fence on every such path. Loop entry, both
+  guards and fences use the same Boolean assignment. A backedge needs two
+  possible visits, which may be nonadjacent. A fence in an intervening
+  iteration also completes the transfer, even if neither endpoint runs then.
   The control index caches definite and possible execution masks per statement
   for up to four referenced Boolean parameters and eight visits. It summarizes
   intervals of at most 32 all-pipe fences. The index admits at most 65,536

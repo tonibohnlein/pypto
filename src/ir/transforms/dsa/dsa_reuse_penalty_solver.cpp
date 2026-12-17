@@ -1073,12 +1073,13 @@ DsaResult CanonicalGreedySolver::Solve(const DsaProblem& problem) const {
         result.objective = objective;
         result.statistics.selected_order = order_index;
         result.statistics.selected_first_fit_seed = false;
-        if (geometry_pass) {
-          result.diagnostics.emplace_back(
-              "canonical greedy fell back to a penalty-free order to stay within capacity");
-        }
       }
-      if (geometry_pass && result.solution) break;
+    }
+    // Retry offsets ignore penalties, but every feasible order competes
+    // under the original objective. Report the fallback only once.
+    if (geometry_pass && result.solution) {
+      result.diagnostics.emplace_back(
+          "canonical greedy fell back to a penalty-free order to stay within capacity");
     }
   }
 

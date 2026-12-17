@@ -184,6 +184,7 @@ struct ExecutionMasks {
 struct LoopEntryMasks {
   uint16_t must = 0;
   uint16_t may = 0;
+  uint16_t may_repeat = 0;  // The innermost loop may execute at least twice.
 };
 
 // ranges[i][j] covers exactly the all-pipe fences in [i, j) in this loop
