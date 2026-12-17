@@ -1,0 +1,352 @@
+# Consolidating FIXPIPE cast folding and testing the next A5 opportunities
+
+Proposal for `a5-fixpipe-quantization`, 2026-12-17. The baseline is PyPTO
+`8c4c21184` plus the local changes described in the
+[quantization handoff](a5-fixpipe-quantization-handoff.md). Line numbers
+refer to that working tree. The [current pass documentation](en/dev/passes/21-fold_fixpipe_store_cast.md)
+describes the existing behavior. The revisions and experiments below are proposed.
+
+## Decision
+
+Start with one question shared by three compiler stages. Can a single unscaled
+conversion reproduce the rounding requested by this cast? Check that once in
+shared C++ code. Each caller still proves where it is safe to move the conversion,
+asks the backend whether that instruction is supported, and decides whether to
+apply a complete rewrite. Record those decisions separately.
+
+The first revision should produce identical code on all existing cases. Preserve
+the independent Mat optimization, the separate opt-in `FoldFixpipeStoreCast`
+pass, the current opt-in Vector experiments, and all disabled behavior. Keep the
+existing PR separate. No new pass, serialized IR attribute, environment variable,
+Python API or public flag is needed for this consolidation.
+
+### Why keep three callers?
+
+| Information needed | Earliest useful point on opt-in A5 | Local responsibility |
+| --- | --- | --- |
+| Which narrow result can feed the next matmul? | `AutoTileMatmulL0` | Choose scratch dtype before grid selection. Preserve all matmul users and capacity checks. |
+| Did the author specify a byte cast directly? | `FoldFixpipeStoreCast` after slice canonicalization | Prove accumulator origin, views, partial validity, destination, order and exclusive use before cast legalization. |
+| Which transfers share storage and synchronization? | `ExpandMixedKernel` after memory inference and lane splitting | Check the complete FIFO, including reverse traffic, per-lane layout, aliases, final readers and release points. |
+
+A single early rewrite would have to predict the final FIFO. A late rewrite
+would miss the Mat scratch decision and could erase authored rounding.
+For example, FP32 `2.5001` rounds directly to integer 3. Converting it to
+FP16 first produces 2.5, which rounds to even integer 2. After
+`src/ir/transforms/legalize_tile_cast_pass.cpp:382–404`, an inserted FP16
+step and an authored one can look alike. A late fold may implement the FP16
+step during transfer only if it preserves the subsequent byte conversion.
+Keep the ordering in `src/backend/ascend/ascend_lowering_passes.cpp:38–56`.
+
+## Proposed revisions in dependency order
+
+### 0. Pin decisions before moving logic
+
+Save the working diff **including untracked sources** and hash it alongside
+the compiler, PyPTO-Lib `77d40edb`, PTOAS, PTO-ISA, CANN and test inputs.
+The current local baseline patch `build_output/fixpipe-survey/split-changes.patch`
+has SHA-256 `c4c6c588337e2b86b03ce1e4f400714469966918b9bb9862ee387932d3c7dad8`.
+Use the same checkout to rebuild each revision. Retain normalized pass dumps,
+emitted PTO, helper sources, output hashes and the exact eligibility inventory.
+Compare old and new with the option both off and on. Record a separate A2/A3
+baseline for the existing Mat path.
+
+Add these characterization tests before replacing the predicates.
+
+| Existing test file and starting point | Cases and expected behavior |
+| --- | --- |
+| `tests/ut/ir/transforms/test_auto_tile_matmul_l0.py:3766–4010,4813–4963` | Cover both fitting and tiled outputs, K splitting, two matmul consumers, a non-matmul reader, explicit storage, partial rows, and the flag off. Preserve the existing Mat results. |
+| `tests/ut/ir/transforms/test_fold_fixpipe_store_cast.py:93–294,363–421,935–990` | Use the same BF16 and FP16 cast matrix on GM and Vector. Check RINT, default ROUND, TRUNC, explicit saturation on/off, identity, shared values and mixed FIFO payloads. Preserve direct byte, INT32 via FP32 and explicit FP16 cases separately. |
+| `tests/ut/codegen/test_direct_fixpipe_writeback.py:75–215` and `tests/ut/codegen/test_c2v_fixpipe.py` | Check emitted conversion, remaining casts, slot sizes, matching peers and last-use release. Verify compiler-generated IR round-trips and both memory planners. |
+
+Test optional scratch, layout and compact attributes on paths that accept them
+in the frontend. Keep rejection at the same stage for unsupported combinations.
+Include a reduction carried through a loop, an intervening effect, mutable
+aliases, an outlined read-only Vector helper and a writable helper argument.
+
+### 1. Extract one numerical predicate
+
+Introduce a private inline utility in
+`src/ir/transforms/utils/fixpipe_cast.h` in `pypto::ir`. Use the existing
+operator identity and cast helpers. This proposed signature takes the
+**immediate** input and output types from the caller.
+
+```cpp
+inline bool MatchesUnscaledFixpipeNarrowing(const CallPtr& cast, DataType src,
+                                             DataType dst) {
+  return cast && IsOp(cast, "tile.cast") &&
+         cast->GetKwarg<DataType>("target_type") == dst &&
+         src != dst && CubeWritebackSupportsDataType(src, dst) &&
+         IsImplicitSaturationRintCast(cast);
+}
+```
+
+Use this on verified, typed IR. The current shared dtype predicate at
+`src/ir/op/type_inference.cpp:616` also accepts identity. Exclude identity
+explicitly. If the dtype table grows, require a test proving that the new
+pair shares this rounding contract before admitting it. Reuse
+`include/pypto/ir/cast_saturation.h:68–96` for IR intent. Emitted saturation
+defaults answer a different question. Keep argument count, metadata, allocation
+and use checks at the caller. The registered schema in
+`src/ir/op/tile_ops/unary.cpp:390–407` allows optional scratch and layout
+metadata. Mat currently has different structural guards from GM and Vector.
+
+| Migration order and file | Before | Proposed change |
+| --- | --- | --- |
+| 1a. `src/ir/transforms/auto_tile_matmul_l0_pass.cpp:2109,2163,2462` | Mat spells out the dtype pairs locally. | Call the shared predicate at both grid selection and fitting-output remap. Keep source-type null checks, the L0 budget and the all-matmul-users proof. |
+| 1b. `src/backend/ascend/fold_fixpipe_store_cast_pass.cpp:552–616,637–696` | `MatchesRounding` also validates a widening step on the byte path. | Retain the structural walk. At `PlanStore`, use the shared predicate for the terminal floating narrowing. Separate validation of the INT32 → FP32 intermediate and the saturating byte result. Preserve `ByteScale` and the final candidate support check. |
+| 1c. `src/ir/transforms/expand_mixed_kernel/fixpipe_cast.cpp:142–150,178–207` | The visitor checks rounding and later code checks dtype. | Keep the candidate cast call with the use record, then call the same predicate with the receive and cast-result types. Independently verify that the receive is the unchanged accumulator payload. |
+
+For example, these are the expected transformations in schematic IR. The
+refactor must keep the existing emitted forms.
+
+```text
+Before                                      After
+store(cast_rint(acc, bf16), y_bf16)         store(acc, y_bf16)
+matmul(cast_rint(acc, fp16), b)             matmul(assemble_fp16(acc), b)
+widen(cast_rint(receive(acc), bf16))        widen(receive_bf16(acc))
+store(cast_trunc(acc, bf16), y_bf16)        unchanged
+store(cast_i8(cast_fp16(acc)), y_i8)        keep the authored FP16 rounding
+```
+
+The third example keeps the widening because BF16 rounding is observable.
+Use existing definition and use indexes, including loop-carried variables,
+calls and task submissions. Never rescan a function for each candidate.
+Aim for linear traversal and at most O(N log N) total work.
+
+### 2. Consolidate decisions while keeping typed hardware checks
+
+Keep three independent questions for each candidate.
+
+1. **Numerical equivalence.** The shared predicate covers unscaled narrowing.
+   Saturating byte conversion uses its own proof of source type, scale,
+   intermediate precision and tie behavior. Keep that proof with GM until
+   a second use needs it. A representable scale such as a rounded encoding
+   of 0.3 can still change the answer.
+2. **Instruction and dataflow legality.** Use the existing typed backend
+   checks below. A target may allow an explicit instruction that an automatic
+   rewrite cannot prove equivalent. Keep explicit controls intact.
+3. **Selection.** A complete legal plan may be held back for performance.
+   Preserve current behavior through the parity run. Evaluate any policy
+   change in a separate revision.
+
+| Existing authority | Responsibility after consolidation |
+| --- | --- |
+| `src/backend/ascend/ascend_fixpipe_spec.cpp:23–56` and `src/backend/ascend/pto_ops_memory.cpp:1245–1283` | GM stride and shape, supported scale encodings and operation checks. Preserve `target.CheckOpSupport` on the actual replacement. |
+| `src/backend/ascend/pto_ops_datamove.cpp:2123–2138` | Mat instruction legality. Check parity with `SupportsUnscaledMatWriteback` for the selected instruction before changing any earlier dispatch. |
+| `include/pypto/ir/acc_push_epilogue.h:35–70` and `src/ir/transforms/utils/cross_core_pipe.cpp:493–523` | Resolve the unique unscaled push encoding by control, source and result. Replace the two local dtype-to-string branches. Preserve the existing layout-only path. Test that each supported narrowing maps to exactly one mode. |
+| `src/backend/ascend/ascend_cross_core_plan.cpp:59–88` | Check split geometry, full validity and lane pitch. Keep automatic pipe ownership and memory-planner limitations distinct from instruction restrictions. |
+
+Avoid a new destination-by-dtype table. In particular, the GM pre-quantization
+table does not describe the Vector push instruction. Do not add kernel names
+or empirical shape thresholds to legality.
+
+### 3. Separate eligibility from application on the shared FIFO
+
+Today `FoldFixpipeBoundaryCasts` validates and then mutates the transfer map.
+Split it at `src/ir/transforms/expand_mixed_kernel/fixpipe_cast.cpp:214`.
+Declare the internal plan and functions beside the current declaration in
+`src/ir/transforms/expand_mixed_kernel/fixpipe_cast.h:28`. A plan owns the
+target dtype, split mode, receive substitutions and any reverse-pipe IDs
+for one function. It lives only until that function is rewritten.
+
+The proposed call sequence in `src/ir/transforms/expand_mixed_kernel_pass.cpp:2706–2725`
+keeps the existing target, option and planner guards. The following is pseudocode.
+
+```cpp
+auto plan = PlanFixpipeBoundaryCasts(program, split_region, stmts, boundary_moves);
+if (plan && ShouldApply(*plan)) {
+  ApplyFixpipeBoundaryCasts(*plan, boundary_moves, superseded);
+  c2v_dtype = plan->dtype;
+}
+```
+
+If a single receive still needs FP32, a reader escapes, or one payload
+disagrees, leave every transfer and pipe ID intact. Keep the release after
+the last actual read, including synchronous outlined functions. Keep
+cross-core handshakes in the transport lowering. Leave ordinary intra-core
+synchronization to PTOAS.
+
+During the parity revision, apply every currently accepted plan. Evaluate
+an unsplit-only release candidate separately by changing only selection in a
+second pinned build. Keep the paired path available in the investigation
+branch. Do not silently change what the existing opt-in flag does during
+the refactor. No upstream policy change until the results below are reviewed.
+
+### 4. Measure coverage by capability
+
+Extend `tests/benchmarks/a5_fixpipe_boundary_scan.py:117–161` and reuse the
+SSA index in `tests/benchmarks/a5_fixpipe_row_scan.py:41–114`. Snapshot the
+same sources at the stage that still exposes each operation. Report
+narrowing, saturating integer conversion, scaling and ReLU as primary
+categories. Record the destination, split mode and memory planner as columns.
+
+The current scanner infers a kernel outcome by counting printed casts and
+pipe attributes. Correlate each candidate with the actual producer and
+consumer in before/after IR. Use the compiler's plan or a test-only observer
+for the reason. Do not duplicate the legality algorithm in Python. When
+there is no proof of attribution, label the candidate unresolved.
+
+```text
+entry | source site | instance | capability | ordered steps | destination
+      | planner | split | arithmetic proof | transport | policy | emitted | reason
+```
+
+Track distinct sites, specializations, skipped entry points and physical
+kernels separately. For example, the DeepSeek O projection contributes one
+site, 64 replayed instances and two measured shapes. It can remain eligible
+when policy withholds paired writes. Keep the two GM surveys separate.
+
+## Experiments and decision criteria
+
+### E0. Check refactor parity after each revision
+
+From the dedicated checkout, use the [testing workflow](../.claude/skills/testing/SKILL.md).
+The focused host checks start with the following commands.
+
+```bash
+source .claude/skills/testing/load-env.sh
+export PYTHONPATH="$PWD/python:$PWD:${PYTHONPATH:-}"
+cmake --build build --parallel "$PYPTO_BUILD_JOBS"
+python -m pytest -n "$PYPTO_TEST_JOBS" -q --require-ptoas \
+  tests/ut/ir/transforms/test_{fold_fixpipe_store_cast,auto_tile_matmul_l0,legalize_tile_cast}.py \
+  tests/ut/ir/transforms/test_{expand_mixed_kernel_a5,expand_mixed_kernel_a2a3,expand_mixed_kernel_split_aiv}.py \
+  tests/ut/codegen/test_{direct_fixpipe_writeback,c2v_fixpipe,pto_codegen_cross_core}.py \
+  tests/ut/ir/verifier/test_fixpipe_epilogue.py
+```
+
+Also repeat the previous 1,217-test selection, round-trip, cache separation,
+lint and type checks. Run the [boundary replay](a5-fixpipe-quantization-handoff.md#repeating-the-boundary-survey)
+on identical captures. Stop the migration for any unexplained change in
+eligibility, IR, generated instructions or enabled/disabled behavior.
+
+| Baseline | Acceptance criterion |
+| --- | --- |
+| [Fresh GM survey](assets/a5-fixpipe-quantization/fresh-summary.csv) | Across 363 reached model entries, reproduce 19 BF16 occurrences at six sites, zero FP16 and zero byte folds. Include the earlier vision and isolated fixtures independently where available. |
+| [Vector survey](assets/a5-fixpipe-quantization/boundary-sites.csv) | Reconcile 517 transfers at 78 sites from 339 entries. Reproduce 17 unsplit and 64 split BF16 folds, 145 INT32 → FP32 kept, 291 without a direct cast. |
+| Mat | Replay both A5 and A2/A3 tests, plus Qwen `solve_tril.py` as an existing FP16 control. Preserve scratch dtypes, assembly and final stores with either flag setting. |
+
+### E1. Reconfirm the established gains on physical A5
+
+Use `tests/benchmarks/a5_fixpipe_device.py:32–225` for all six
+[KDA W/U cases](a5-fixpipe-quantization-handoff.md#repeating-the-kda-benchmark),
+then the DeepSeek LM head and five GLM projections. Add representative GM
+controls from Qwen, GLM indexer, attention and DeepSeek vision. Check the
+original, refactored and disabled builds using the same input fixtures.
+The refactor should retain the [measured KDA savings](assets/a5-fixpipe-quantization/boundary-a5.csv)
+of 9.48–14.82% within run-to-run variation. Compare paired results against
+a repeated unchanged build. Count an isolated kernel separately from its
+wrapper, especially where full entry verification still fails.
+
+### E2. Diagnose the DeepSeek regression before changing split selection
+
+The [measured O projection](assets/a5-fixpipe-quantization/split-a5.csv)
+took 40.047 → 43.7115 µs at 128 rows and 40.6005 → 43.4545 µs at 113 live
+rows. There is one FIFO transfer per block. The producer has no second push
+that could wait for the first slot. The consumer's return of the slot can
+still affect the final producer wait at kernel exit. This is a hypothesis.
+
+First make the previous projection adapter reproducible beside
+`tests/benchmarks/a5_fixpipe_split.py:47–123`. Reuse
+`tests/benchmarks/a5_fixpipe_device.py:125,213` for build and reporting.
+Use the [recorded caller and helper procedure](a5-fixpipe-quantization-handoff.md#repeating-the-split-probes).
+Keep diagnostic instruction edits inside the benchmark. Compare the same
+32 Cube blocks, 64 Vector lanes, weights, mapping and FP8 helper work.
+
+**First control.** In the paired BF16 path reserve the same 65,536 bytes
+per lane with identical buffer addresses in both variants. Change the native
+FIFO depth from one to two, keeping a single transfer and using only slot
+zero. Check that both variants fit UB and that the helper and useful data
+moves match in machine code. With the pinned PTO-ISA, one push at depth
+one has one pending credit and at depth two has zero. Verify both lanes
+against `include/pto/common/fifo.hpp:209–242`,
+`include/pto/npu/a5/TFree.hpp:40–51` and `include/pto/npu/a5/TPush.hpp:864–877`.
+This tests the free notification and final wait together. Never remove a
+required wait or free a borrowed slot early. Keep the FP32 baseline at depth one.
+
+**Follow-up controls.** Run A through D on both row counts, with depth one.
+Inspect the emitted machine instructions, addresses and synchronization before
+interpreting a difference.
+
+| Arm | Producer | Consumer sequence | Comparison |
+| --- | --- | --- | --- |
+| A | Original split FP32 push | Cast to private BF16, release FP32 slot, run Vector helper | Reference |
+| B | Same as A | Cast to private BF16, run the same helper, release FP32 slot | B − A tests release timing with unchanged arithmetic |
+| C | Two single-lane FP32 writes | Same as B, same padded FP32 slot and same helper | C − B tests the paired write path without changing dtype |
+| D | Two single-lane BF16 writes | Read borrowed BF16 in helper, then release | D − C combines conversion, traffic, buffer placement and helper interface |
+
+If C cannot reproduce the FP32 layout, record it as unavailable. If D − C
+dominates, test matched buffer placement and a private BF16 copy control.
+Account for the copy's own cost. Deriving the second helper pointer from the
+first already lost all 32 paired comparisons. A pointer-only explanation has
+weak support. Use device stall counters if supported and separate profiled
+diagnostic runs from timing. Repeat multi-transfer row and column cases
+at depths 1, 2 and 3 to cover actual slot reuse separately.
+
+**Decision.** Require bit equality for the 1,048,576 FP8 and 32,768 scale
+bytes per projection, agreement on 113 live rows and zero padding. Repeat
+both axes and dtypes against the independent host reference. Keep paired
+writes experimental if the full or tail projection still regresses or the
+evidence is inconclusive. If a control reveals a remedy, implement it
+generally and rerun compiler-generated A/B tests before rollout. A synthetic
+128 × 256 transfer alone cannot justify the change.
+
+### E3. Test the next operation, ReLU
+
+Run independently of E2 once the baseline is pinned. Scan maximum with zero
+across all three destinations and check its exact order relative to casts,
+scaling and other readers. The confirmed site at PyPTO-Lib
+`glm5_3_flash/indexer.py:395–400` provides a realistic test.
+
+```text
+Before   dots = matmul(keys, query) → maximum(dots, +0) → weights → row sum
+Trial    dots = matmul(keys, query) → FIXPIPE ReLU     → weights → row sum
+```
+
+Use the existing unsplit `normal_relu` / `no_convert` epilogue as a
+benchmark control. Keep the weighted reduction and valid-tail masking.
+Check signed zeros, both NaN operand orders, infinities, subnormals, negative
+weights, ties and a second reader of the unrectified value. The earlier
+probe matched 1,024 words but won only 16 of 32 event pairs. Require
+semantic equivalence and a reproducible gain in the real kernel before adding
+an automatic matcher. If justified, represent the ordered activation in the
+shared proof and reuse the transport checks. Do not commute it across a scale.
+
+### E4. Revisit scaling only with a new proof or a real candidate
+
+Keep the direct byte path and test it with
+`tests/benchmarks/a5_fixpipe_byte_store.py:41–137`. Include signed powers
+of two, factor 0.3, INT32 precision boundaries, byte ties, overflow and
+explicit FP16 intermediates. Compare direct byte semantics to a one-round
+saturating reference and explicitly staged semantics to the staged reference.
+Compare refactored versus prior compiler outputs separately.
+
+Retain Vector execution for row-derived scales and unsupported INT32 → FP32
+conversions. A new scale candidate must be available at the transfer,
+representable on the correct axis and equivalent under the declared arithmetic.
+Use the [physical row evidence](assets/a5-fixpipe-quantization/exact-a5.json)
+as a negative control. On the shared-scale stress set FIXPIPE missed 2,806
+exact results versus 1,020 on Vector. Treat `tile.quant` as a separate
+Vector simplification. Do not spend device time repeating unchanged failures.
+
+### Device protocol and release criteria
+
+- All NPU work goes through TaskQueue with one automatically assigned device.
+  Prepare fixtures, compile, link and inspect code on the host before dispatch.
+  Only launch the built job and collect device events under the lease. Export
+  traces, check outputs and compute statistics after release. Use the
+  [existing queue commands](a5-fixpipe-quantization-handoff.md#repeating-the-split-probes).
+- Use identical inputs within each pair, two seeds and independent repeat
+  runs. Keep 12 warmups per arm, 32 alternating pairs of 100 launches and
+  512 profiled launches per arm. Compare kernel medians and paired event
+  differences. Report TaskQueue IDs, toolchain, hashes, spread and the
+  95% interval obtained by resampling paired blocks. Treat launches inside
+  one block as correlated.
+- Estimate noise with an unchanged A/A control. Require consistent direction
+  across repeats and a paired interval beyond the control band to claim a
+  win. Report inconclusive measurements separately. Require numerical parity
+  before considering timings and report memory savings independently.
+- Review the numerical refactor first, then the FIFO plan separation. Advance
+  unsplit folding independently if parity and KDA hold. Make any change to
+  split selection or activation support a separate review with physical
+  evidence. Update both language versions of the pass documentation when
+  behavior changes.

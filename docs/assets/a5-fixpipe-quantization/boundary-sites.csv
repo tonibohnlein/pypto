@@ -1,0 +1,79 @@
+source_site,transfer,accumulator,direct_users,bidirectional,kernel_result,instances
+deepseek_v4_1_flash/gate.py:74,tile.move,fp32,tile.move,False,no direct cast,8
+deepseek_v4_1_flash/lm_head.py:122,tile.move,fp32,tile.cast->bfloat16,True,fold,6
+deepseek_v4_1_flash/o_proj.py:750,tile.aiv_shard,fp32,tile.cast->bfloat16,False,fold,64
+deepseek_v4_flash_dspark/decode_indexer.py:993,tile.aiv_shard,fp32,tile.slice|tile.slice,False,no direct cast,1
+deepseek_v4_flash_dspark/expert_shared.py:234,tile.aiv_shard,int32,tile.cast->fp32,False,keep,12
+deepseek_v4_flash_dspark/lm_head.py:242,tile.aiv_shard,fp32,,False,no direct cast,8
+deepseek_v4_flash_dspark/prefill_indexer.py:382,tile.aiv_shard,int32,tile.slice,False,no direct cast,5
+deepseek_v4_flash_dspark/prefill_indexer.py:502,tile.move,int32,tile.cast->fp32,False,keep,4
+deepseek_v4_flash_dspark/prefill_indexer.py:547,tile.move,int32,tile.cast->fp32,False,keep,4
+deepseek_v4_flash_dspark/prefill_indexer.py:605,tile.aiv_shard,fp32,tile.extract|tile.extract,False,no direct cast,4
+deepseek_v4_flash_dspark/prefill_indexer.py:653,tile.move,fp32,tile.muls,False,no direct cast,4
+deepseek_v4_flash_dspark/prefill_indexer.py:684,tile.move,fp32,tile.muls,False,no direct cast,4
+deepseek_v4_flash_lowlat/decode_indexer.py:524,tile.aiv_shard,int32,tile.cast->fp32,False,keep,7
+deepseek_v4_flash_lowlat/decode_sparse_attn_csa.py:626,tile.aiv_shard,fp32,tile.muls,False,no direct cast,6
+deepseek_v4_flash_lowlat/decode_sparse_attn_hca.py:333,tile.move,fp32,tile.muls,True,no direct cast,6
+deepseek_v4_flash_lowlat/decode_sparse_attn_swa.py:247,tile.move,fp32,tile.muls,True,no direct cast,6
+deepseek_v4_flash_lowlat/expert_routed_persistent_balanced.py:158,tile.aiv_shard,int32,tile.cast->fp32,False,keep,28
+deepseek_v4_flash_lowlat/expert_routed_persistent_balanced.py:159,tile.aiv_shard,int32,tile.cast->fp32,False,keep,28
+deepseek_v4_flash_lowlat/expert_routed_persistent_balanced.py:247,tile.aiv_shard,int32,tile.cast->fp32,False,keep,7
+deepseek_v4_flash_lowlat/lm_head.py:254,tile.aiv_shard,fp32,tile.store,False,no direct cast,5
+deepseek_v4_flash_lowlat/prefill_moe_expert.py:119,tile.aiv_shard,int32,tile.cast->fp32,False,keep,2
+deepseek_v4_flash_lowlat/prefill_moe_expert.py:120,tile.aiv_shard,int32,tile.cast->fp32,False,keep,2
+deepseek_v4_flash_lowlat/prefill_moe_expert.py:201,tile.aiv_shard,int32,tile.cast->fp32,False,keep,2
+deepseek_v4_flash_lowlat/prefill_ops/lm_head.py:244,tile.aiv_shard,fp32,,False,no direct cast,6
+deepseek_v4_flash_lowlat/prefill_ops/prefill_indexer.py:1073,tile.move,int32,tile.cast->fp32,False,keep,8
+deepseek_v4_flash_lowlat/prefill_ops/prefill_indexer.py:404,tile.move,int32,tile.cast->fp32,False,keep,4
+deepseek_v4_flash_lowlat/prefill_ops/prefill_indexer.py:449,tile.move,int32,tile.cast->fp32,False,keep,4
+deepseek_v4_flash_lowlat/prefill_ops/prefill_indexer.py:571,tile.move,fp32,tile.muls,False,no direct cast,4
+deepseek_v4_flash_lowlat/prefill_ops/prefill_indexer.py:602,tile.move,fp32,tile.muls,False,no direct cast,4
+deepseek_v4_flash_lowlat/prefill_ops/prefill_indexer.py:957,tile.move,int32,tile.cast->fp32,False,keep,2
+deepseek_v4_flash_mtp/decode_sparse_attn_csa.py:277,tile.move,fp32,tile.muls,True,no direct cast,8
+deepseek_v4_flash_mtp/decode_sparse_attn_hca.py:236,tile.move,fp32,tile.muls,True,no direct cast,8
+deepseek_v4_flash_mtp/decode_sparse_attn_swa.py:172,tile.move,fp32,tile.muls,True,no direct cast,10
+deepseek_v4_flash_mtp/gate.py:212,tile.move,fp32,tile.row_expand_mul,False,no direct cast,25
+deepseek_v4_flash_mtp/lm_head.py:228,tile.aiv_shard,fp32,tile.store,False,no direct cast,12
+deepseek_v4_flash_mtp/prefill_indexer.py:165,tile.move,int32,tile.cast->fp32,False,keep,1
+deepseek_v4_flash_mtp/prefill_indexer.py:262,tile.move,fp32,tile.muls,False,no direct cast,1
+deepseek_v4_flash_mtp/prefill_indexer.py:307,tile.move,int32,tile.cast->fp32,False,keep,1
+deepseek_v4_flash_mtp/prefill_indexer.py:500,tile.move,int32,tile.cast->fp32,False,keep,4
+deepseek_v4_flash_mtp/prefill_indexer.py:603,tile.move,fp32,tile.muls,False,no direct cast,4
+deepseek_v4_flash_mtp/prefill_indexer.py:648,tile.move,int32,tile.cast->fp32,False,keep,4
+deepseek_v4_flash_mtp/prefill_sparse_attn.py:1408,tile.move,fp32,tile.muls,True,no direct cast,4
+deepseek_v4_flash_mtp/prefill_sparse_attn.py:1457,tile.move,fp32,tile.muls,True,no direct cast,4
+deepseek_v4_flash_mtp/prefill_sparse_attn.py:1484,tile.move,fp32,tile.row_expand_mul,True,no direct cast,8
+deepseek_v4_flash_mtp/prefill_sparse_attn.py:317,tile.move,fp32,tile.muls,True,no direct cast,5
+deepseek_v4_flash_mtp/prefill_sparse_attn.py:341,tile.move,fp32,tile.muls,True,no direct cast,10
+deepseek_v4_flash_mtp/prefill_sparse_attn.py:574,tile.move,fp32,tile.muls,True,no direct cast,28
+glm5_3_flash/attention.py:451,tile.aiv_shard,fp32,tile.muls,False,no direct cast,1
+glm5_3_flash/attention.py:465,tile.aiv_shard,fp32,tile.row_expand_mul,False,no direct cast,1
+glm5_3_flash/indexer.py:334,tile.move,fp32,tile.cast->bfloat16,False,fold,2
+glm5_3_flash/indexer.py:353,tile.move,fp32,tile.cast->bfloat16,False,fold,2
+glm5_3_flash/indexer.py:361,tile.move,fp32,tile.cast->bfloat16,False,fold,2
+glm5_3_flash/indexer.py:396,tile.move,fp32,tile.maximums,False,no direct cast,1
+glm5_3_flash/kda.py:1052,tile.move,fp32,tile.row_expand_mul,True,no direct cast,1
+glm5_3_flash/kda.py:1054,tile.move,fp32,tile.mul,True,no direct cast,1
+glm5_3_flash/kda.py:1131,tile.move,fp32,tile.add,True,no direct cast,1
+glm5_3_flash/kda.py:1150,tile.move,fp32,tile.add,True,no direct cast,1
+glm5_3_flash/kda.py:1169,tile.move,fp32,tile.add,True,no direct cast,1
+glm5_3_flash/kda.py:1188,tile.move,fp32,tile.add,True,no direct cast,1
+glm5_3_flash/kda.py:1217,tile.move,fp32,tile.cast->bfloat16,True,fold,1
+glm5_3_flash/kda.py:1270,tile.move,fp32,tile.sub,True,no direct cast,1
+glm5_3_flash/kda.py:1276,tile.move,fp32,tile.add,True,no direct cast,2
+glm5_3_flash/kda.py:1288,tile.move,fp32,tile.add,True,no direct cast,1
+glm5_3_flash/linear.py:129,tile.move,fp32,tile.add,True,no direct cast,4
+glm5_3_flash/linear.py:188,tile.move,int32,tile.cast->fp32,True,keep,9
+glm5_3_flash/linear.py:62,tile.move,fp32,tile.add|tile.sub,True,no direct cast,46
+glm5_3_flash/lm_head.py:160,tile.move,fp32,tile.cast->bfloat16,False,fold,3
+glm5_3_flash/lm_head.py:91,tile.move,fp32,tile.cast->bfloat16,False,fold,1
+qwen3_14b/prefill_fwd.py:323,tile.move,fp32,tile.muls,True,no direct cast,4
+qwen3_14b/prefill_fwd.py:600,tile.move,fp32,tile.muls,True,no direct cast,8
+qwen3_8_27b/a8w8_linear.py:117,tile.move,int32,tile.cast->fp32,False,keep,6
+qwen3_8_27b/a8w8_linear.py:122,tile.move,int32,tile.cast->fp32,False,keep,6
+qwen3_8_27b/chunk_h.py:109,tile.aiv_shard,fp32,tile.sub,False,no direct cast,3
+qwen3_8_27b/chunk_h.py:122,tile.aiv_shard,fp32,tile.add,False,no direct cast,3
+qwen3_8_27b/chunk_o.py:102,tile.aiv_shard,fp32,tile.row_expand_mul,False,no direct cast,3
+qwen3_8_27b/chunk_o.py:109,tile.aiv_shard,fp32,tile.mul,False,no direct cast,3
+qwen3_8_27b/chunk_o.py:117,tile.aiv_shard,fp32,tile.add,False,no direct cast,3
+qwen3_8_27b/scaled_dot_kkt.py:85,tile.aiv_shard,fp32,tile.mul,False,no direct cast,3

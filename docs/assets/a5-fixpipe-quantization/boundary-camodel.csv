@@ -1,0 +1,9 @@
+case,source,acc_tile,chunks,elements_written,vector_casts_off,vector_casts_on,c2v_slot_off,c2v_slot_on,ticks_off,ticks_on,tick_reduction_pct,bitwise_differences
+lm,glm5_3_flash/lm_head.py:91,16x128,1,2048,2,1,8192,4096,43619,43501,0.271,0
+logits,glm5_3_flash/lm_head.py:160,16x64,1,1024,2,1,4096,2048,24790,24803,-0.052,0
+key,glm5_3_flash/indexer.py:334,16x128,1,2048,4,3,8192,4096,43530,43426,0.239,0
+weights,glm5_3_flash/indexer.py:353,16x32,1,512,2,1,2048,1024,16082,15996,0.535,0
+gate,glm5_3_flash/indexer.py:361,16x128,1,2048,2,1,8192,4096,42514,42409,0.247,0
+ds,deepseek_v4_1_flash/lm_head.py:122,80x256,1,8192,2,1,81920,40960,105538,104324,1.15,0
+kda,glm5_3_flash/kda.py:1217,16x128,1,4096,6,5,8192,4096,8946,8245,7.836,0
+kda2,glm5_3_flash/kda.py:1217,16x128,2,8192,6,5,8192,4096,13647,11943,12.486,0

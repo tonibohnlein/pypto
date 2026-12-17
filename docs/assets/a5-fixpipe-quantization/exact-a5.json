@@ -1,0 +1,112 @@
+{
+  "mixed": {
+    "chain": {
+      "n": 12288,
+      "vs_fp32": 0,
+      "vs_exact": 52,
+      "vs_supplied": 142,
+      "vs_fix_model": 611,
+      "max_error": 1
+    },
+    "quant": {
+      "n": 12288,
+      "vs_fp32": 0,
+      "vs_exact": 52,
+      "vs_supplied": 142,
+      "vs_fix_model": 611,
+      "max_error": 1
+    },
+    "direct": {
+      "n": 12288,
+      "vs_fp32": 267,
+      "vs_exact": 215,
+      "vs_supplied": 409,
+      "vs_fix_model": 710,
+      "max_error": 1
+    },
+    "FP32": {
+      "n": 12288,
+      "vs_fp32": 0,
+      "vs_exact": 52,
+      "vs_supplied": 142,
+      "vs_fix_model": 611,
+      "max_error": 1
+    },
+    "modeled FIXPIPE": {
+      "n": 12288,
+      "vs_fp32": 611,
+      "vs_exact": 663,
+      "vs_supplied": 469,
+      "vs_fix_model": 0,
+      "max_error": 1
+    },
+    "exact": {
+      "n": 12288,
+      "vs_fp32": 52,
+      "vs_exact": 0,
+      "vs_supplied": 194,
+      "vs_fix_model": 663,
+      "max_error": 0
+    },
+    "guard_count": 384
+  },
+  "uniform": {
+    "chain": {
+      "n": 20480,
+      "vs_fp32": 0,
+      "vs_exact": 1020,
+      "vs_supplied": 844,
+      "vs_fix_model": 1906,
+      "max_error": 1
+    },
+    "quant": {
+      "n": 20480,
+      "vs_fp32": 0,
+      "vs_exact": 1020,
+      "vs_supplied": 844,
+      "vs_fix_model": 1906,
+      "max_error": 1
+    },
+    "direct": {
+      "n": 20480,
+      "vs_fp32": 2476,
+      "vs_exact": 3104,
+      "vs_supplied": 3320,
+      "vs_fix_model": 3422,
+      "max_error": 1
+    },
+    "fix": {
+      "n": 20480,
+      "vs_fp32": 1906,
+      "vs_exact": 2806,
+      "vs_supplied": 1846,
+      "vs_fix_model": 0,
+      "max_error": 1
+    },
+    "FP32": {
+      "n": 20480,
+      "vs_fp32": 0,
+      "vs_exact": 1020,
+      "vs_supplied": 844,
+      "vs_fix_model": 1906,
+      "max_error": 1
+    },
+    "modeled FIXPIPE": {
+      "n": 20480,
+      "vs_fp32": 1906,
+      "vs_exact": 2806,
+      "vs_supplied": 1846,
+      "vs_fix_model": 0,
+      "max_error": 1
+    },
+    "exact": {
+      "n": 20480,
+      "vs_fp32": 1020,
+      "vs_exact": 0,
+      "vs_supplied": 960,
+      "vs_fix_model": 2806,
+      "max_error": 0
+    },
+    "guard_count": 6418
+  }
+}
