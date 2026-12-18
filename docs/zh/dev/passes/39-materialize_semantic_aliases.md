@@ -33,6 +33,15 @@ carried 的 `iter_arg`/`initValue` MemRef 沿 yield/producer 链向下传播来�
 循环涉及的存储及 Buffer IR 保持原有路径。所有 planner 均复用既有 multi-buffer 表达。
 编译器创建的池保留完整分配容量与各 slot 身份，并以整个 allocation 为单位参与生命周期复用。
 
+### 条件分支的私有 Mat 结果
+
+在 DSA-RP 的 Tile 路径上，两个互斥分支的生产者可以直接写入同一个 Mat 窗口。
+因此，当循环在两个分支内部的加载结果之间进行选择时，无需生成硬件不支持的
+Mat 到 Mat 复制。条件结果必须已指向第一个生产者的窗口。两个生产者都必须
+使用偏移为零、大小相等的私有单槽。若存储已绑定、存在别名、重复返回同一值，
+或操作继承或更新输入存储，则跳过此改写。Buffer IR 和其他规划器沿用原有的
+Mat 结果处理方式。
+
 ### 条件重置存储
 
 当 Vec 选择仅有一个 Tile 结果和两个兼容 producer，较早的 producer 支配 If，

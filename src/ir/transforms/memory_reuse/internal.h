@@ -39,7 +39,7 @@ bool LoopMayExecute(const StmtPtr& statement, bool after_first);
 // Each call owns its analysis/mutator state; no state survives a function pass.
 FunctionPtr TransformMaterializeSemanticAliases(const FunctionPtr& func);
 StmtPtr RefreshStorageTypes(const StmtPtr& body);
-StmtPtr CoalesceAccumulatorIfPhis(const StmtPtr& body, bool* has_vec_join = nullptr);
+StmtPtr CoalesceIfPhis(const StmtPtr& body, bool* has_vec_join = nullptr, bool merge_mat = false);
 
 // Function-local plan for descriptor selection. Keys are original Tile Vars;
 // indices also maps replacement Tile Vars to the same scalar slot expression.

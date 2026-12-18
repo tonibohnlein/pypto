@@ -1882,7 +1882,7 @@ class StripPipelineMembershipMutator : public IRMutator {
 /// Reconcile required storage aliases after producer/control-flow retyping.
 ///
 /// An AssignStmt whose value is a bare Var (`x = y`, not a Call) is a pure SSA
-/// rename — `x` must alias `y`'s buffer.  CoalesceAccumulatorIfPhis retargets an
+/// rename — `x` must alias `y`'s buffer.  CoalesceIfPhis retargets an
 /// if-phi's producers + return_var onto the accumulator buffer, which can leave a
 /// downstream copy of the (now-moved) return_var still typed on the old buffer:
 ///   c: Tile[..., mem_acc_17] = c_phi_2   // c_phi_2 was retargeted to mem_acc_5

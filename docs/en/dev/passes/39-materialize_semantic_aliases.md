@@ -41,6 +41,16 @@ All planners use the existing multi-buffer representation for the two slots.
 Compiler-created pools retain their full allocation capacity and slot identities,
 and participate in lifetime reuse as whole allocations.
 
+### Private Mat results of a conditional
+
+On the DSA-RP Tile path, two mutually exclusive producers can write directly
+to the same Mat window. This avoids an unsupported Mat-to-Mat copy when a
+loop selects between two branch-local loads. The result must already name
+the first producer's window. Both producers must have private, equal-sized
+single slots at offset zero. Pinned storage, aliases, repeated yields and
+operations that inherit or update an input block this rewrite. Buffer IR
+and the other planners retain their existing handling of Mat results.
+
 ### Conditional reset storage
 
 A Vec selection with one Tile result and two compatible producers can use one
