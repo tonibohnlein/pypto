@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -459,6 +460,64 @@ bool SupportsFlatVecTransposeDtype(DataType dtype) {
          dtype == DataType::UINT16 || dtype == DataType::INT32 || dtype == DataType::UINT32;
 }
 
+bool HasDenseTileSpan(const ir::TileType& tile) {
+  const auto view = ir::tile_view_semantics::GetEffectiveTileView(tile);
+  const auto offset = ir::As<ir::ConstInt>(view.start_offset);
+  return view.stride.empty() && (!view.start_offset || (offset && offset->value_ == 0)) &&
+         view.pad == ir::PadValue::null && view.compact == ir::CompactMode::null &&
+         ir::tile_view_semantics::ShapeExprListsEquivalent(view.valid_shape, tile.shape_);
+}
+
+std::optional<VecLoopOp> ClassifyVecLoop(const ir::CallPtr& call) {
+  const bool binary = ir::IsOp(call, "tile.add") || ir::IsOp(call, "tile.sub") || ir::IsOp(call, "tile.mul");
+  const bool cast = ir::IsOp(call, "tile.cast");
+  if ((!binary && !cast) || call->args_.size() != (binary ? 2 : 1)) return std::nullopt;
+  const auto src = ir::As<ir::TileType>(call->args_[0]->GetType());
+  const auto dst = ir::As<ir::TileType>(call->GetType());
+  if (!src || !dst) return std::nullopt;
+  if (binary) {
+    const auto rhs = ir::As<ir::TileType>(call->args_[1]->GetType());
+    if (rhs && src->dtype_ == dst->dtype_ && rhs->dtype_ == dst->dtype_ &&
+        (dst->dtype_ == DataType::FP16 || dst->dtype_ == DataType::FP32)) {
+      return VecLoopOp{VecLoopKind::kBinary, src->dtype_, dst->dtype_};
+    }
+  } else {
+    constexpr int kRoundToNearestEven = 1;  // tile.cast's RINT mode
+    if (src->dtype_ == DataType::FP32 && dst->dtype_ == DataType::BF16 &&
+        call->GetKwarg<int>("mode", -1) == kRoundToNearestEven) {
+      return VecLoopOp{VecLoopKind::kNarrowCast, src->dtype_, dst->dtype_};
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<VecLoopPlan> VecLoopCosts::Plan(const VecLoopOp& op, int64_t rows, int64_t cols,
+                                              bool allow_static_views) const {
+  if (rows <= 0 || cols <= 0) return std::nullopt;
+  constexpr int64_t kRegisterBytes = 256;
+  const int64_t lanes = kRegisterBytes * 8 / op.output_dtype.GetBit();
+  const int64_t chunks = 1 + (cols - 1) / lanes;
+  if (op.kind == VecLoopKind::kNarrowCast) {
+    // Only the multirow native TCVT loop has a separate calibration.
+    if (rows == 1) return std::nullopt;
+    return VecLoopPlan{setup + rows * std::max(row_overhead + chunks, narrow_cast_chunk_cycles * chunks),
+                       false};
+  }
+
+  // TBinOps_1D_PostUpdate reads whole registers even for a masked tail
+  // and uses a uint16_t repeat counter. Bound the product before multiplying.
+  if (cols > lanes * std::numeric_limits<uint16_t>::max() / rows) return std::nullopt;
+  const int64_t repeats = (rows * cols + lanes - 1) / lanes;
+  const double flat = std::max(flat_setup + repeats, setup + binary_chunk_cycles * repeats);
+  if (rows == 1) return VecLoopPlan{flat, false};
+  const double loop = setup + rows * std::max(row_overhead + chunks, binary_chunk_cycles * chunks);
+  // Keep the native row loop within a cycle of a tie. A full-register
+  // payload avoids extending the last read past the allocation.
+  const bool specialize =
+      allow_static_views && cols % (lanes / 8) == 0 && (rows * cols) % lanes == 0 && flat + 1.0 < loop;
+  return VecLoopPlan{specialize ? flat : loop, specialize};
+}
+
 bool CanFlattenVecNzPointwise(const ir::CallPtr& call) {
   // These operations visit corresponding elements in the physically flattened
   // NZ allocation. TSELS reads a packed predicate with its own row geometry.
@@ -541,6 +600,14 @@ const AscendLayoutSpec& GetAscend950LayoutSpec() {
           /*models_acc_to_nd_drain_overhead=*/true,
           /*vec_to_mat_analytical=*/{},
           /*column_arithmetic=*/VecBroadcastCosts{19, 6.3, 1.05},
+          // Ascend950PR unsplit L0C -> UB. Normalize the measured 0.019 ns/element
+          // and ND/DN/NZ intercepts (20/22/18 ns) at a nominal 1.65 cycles/ns.
+          /*acc_to_vec=*/AccToVecCosts{128, 33, 36, 30, 64, 32},
+          /*vec_transpose=*/VecTransposeCosts{32, 2.5, 60, 1.1, 5, 128},
+          /*matrix_load=*/MatrixLoadCosts{3, 256},
+          /*vec_pack=*/VecPackCosts{37, 16, 0.47, 27, 1.45, 44, 128},
+          /*half_mad_min_long_side=*/3,
+          /*vec_loop=*/VecLoopCosts{18, 5, 2.1, 2.75, 37},
       },
   };
   return spec;

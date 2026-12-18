@@ -498,7 +498,7 @@ class LayoutAssignmentWriter : public IRMutator {
       : op_configs_(assignment.op_configs), instance_(instance), bindings_(bindings), inferred_(inferred) {
     std::unordered_map<const NzRegisterProducerPlan*, size_t> selected_shared_producers;
     for (const auto& [id, config] : op_configs_) {
-      config.ValidateDirectNzWrite();
+      config.ValidateVecToMatHandoff();
       if (!config.direct_nz_write) continue;
       const auto it = bindings.nz_register_producers.find(id);
       INTERNAL_CHECK(it != bindings.nz_register_producers.end() && it->second)
@@ -1957,6 +1957,15 @@ class LayoutAssignmentWriter : public IRMutator {
     }
   }
 
+  // A FIXPIPE NZ payload remains boxed. Unlike the flattened aliases
+  // used for pointwise Vec chains it can use the native NZ DMA store.
+  bool UsesBoxedAccPayload(const VarPtr& tile) const {
+    const auto it = assign_op_cfg_.find(tile.get());
+    return it != assign_op_cfg_.end() && it->second.op_name == kOpTileMove &&
+           it->second.output_layout == LayoutSpec::FractalNZ() && !it->second.input_layouts.empty() &&
+           it->second.input_layouts[0] == LayoutSpec::FractalAccNZ();
+  }
+
   void RecordPrescanCallDemands(const CallPtr& rhs, const VarPtr& lhs_var, const OperatorConfig& cfg) {
     if (cfg.vec_to_mat_source) {
       if (cfg.direct_nz_write) return;  // The VF writes the final representation.
@@ -1984,8 +1993,9 @@ class LayoutAssignmentWriter : public IRMutator {
       if (tile_is_vec && !cfg.input_layouts.empty() && cfg.input_layouts[0] != LayoutSpec::FractalNZ()) {
         RecordVecDemand(tile_arg, cfg.input_layouts[0]);
       }
-      if (tile_is_vec && dst_arg && !UsesBlockedNzCoordinates(dst_arg->GetType()) &&
-          !cfg.input_layouts.empty() && !As<TileType>(tile_arg->GetType())->dtype_.IsPackedFp4() &&
+      if (tile_is_vec && dst_arg && !UsesBoxedAccPayload(tile_arg) &&
+          !UsesBlockedNzCoordinates(dst_arg->GetType()) && !cfg.input_layouts.empty() &&
+          !As<TileType>(tile_arg->GetType())->dtype_.IsPackedFp4() &&
           cfg.input_layouts[0] == LayoutSpec::FractalNZ() &&
           gm_out_lay == LayoutSpec::Tensor(TensorLayout::NZ)) {
         nz_nd_needed_vars_.insert(dst_arg.get());
@@ -2557,6 +2567,33 @@ class LayoutAssignmentWriter : public IRMutator {
     const auto operands = detail::TileOperands(call);
     const auto& [argument, original] = operands.at(slot);
     auto source = GetVecOperand(original, config.input_layouts.at(slot), config, slot, call->span_, setup);
+    const auto bind = [&](const CallPtr& value, const std::string& suffix) {
+      auto var = std::make_shared<Var>(detail::CleanName(original->name_hint_) + suffix, value->GetType(),
+                                       call->span_);
+      setup.push_back(std::make_shared<AssignStmt>(var, value, call->span_));
+      return var;
+    };
+    if (config.mat_view_pack) {
+      const auto input = As<TileType>(source->GetType());
+      const auto output = As<TileType>(call->GetType());
+      const auto shape = input ? detail::StaticShape(input->shape_) : std::nullopt;
+      INTERNAL_CHECK_SPAN(IsOp(call, "tile.move") && input && output && shape && shape->size() == 2 &&
+                              input->GetMemorySpace() == MemorySpace::Vec &&
+                              EffectiveTileLayout(input) == LayoutSpec::ColMajorFlat() &&
+                              output->GetMemorySpace() == MemorySpace::Mat,
+                          call->span_)
+          << "Mat-view pack requires a DN Vec-to-Mat move";
+      // Charge the transposed physical buffer, whose row count controls the
+      // larger footprint of a padded NZ pitch.
+      ValueNode packed;
+      packed.shape = {shape->at(1), shape->at(0)};
+      packed.dtype = input->dtype_;
+      const auto packed_bytes = static_cast<uint64_t>(packed.PhysicalVecByteSize(physical));
+      INTERNAL_CHECK_SPAN(config.private_vec_bytes >= packed_bytes, call->span_)
+          << "Mat-view pack private Vec charge is smaller than the selected NZ buffer";
+      auto row = bind(CreateOpCallWithAttrs(kOpTileTransposeView, {source}, {}, {}, call->span_), "_row");
+      source = bind(backend::BuildVecToMatRepack(row, physical.compact, call->span_), "_packed");
+    }
     const auto type = As<TileType>(source->GetType());
     INTERNAL_CHECK_SPAN(type && EffectiveTileLayout(type) == physical, call->span_)
         << "Vec-to-Mat handoff did not receive its selected source layout";
@@ -2568,13 +2605,22 @@ class LayoutAssignmentWriter : public IRMutator {
     if (IsOp(call, "tile.move")) {
       attrs = ReplaceOrInsertKwarg(attrs, backend::kVecToMatFifoHandoffAttr, true);
     }
-    // The Mat result keeps its original descriptor and backing. Only the
-    // source operand changes, and mixed expansion inspects its real Vec type.
+    // A transpose view swaps the shape of both physical FIFO peers. Other
+    // routes retain the original destination descriptor and backing.
     auto rebuilt = CreateOpCallWithAttrs(call->op_->name_, args, call->kwargs_, attrs, call->span_);
-    auto written = WithCallType(rebuilt, RemapTypeViaVisitor(call->GetType()));
+    auto written =
+        config.mat_view_pack ? rebuilt : WithCallType(rebuilt, RemapTypeViaVisitor(call->GetType()));
     if (bindings_.written_vec_to_mat_sites) {
       bindings_.written_vec_to_mat_sites->insert_or_assign(config.op_id,
                                                            VecToMatWrittenSite{written, argument, {}, {}});
+    }
+    if (config.mat_view_pack) {
+      auto mat = bind(written, "_mat");
+      auto view = CreateOpCallWithAttrs(kOpTileTransposeView, {mat}, {}, {}, call->span_);
+      const auto result = As<TileType>(view->GetType());
+      INTERNAL_CHECK_SPAN(result && EffectiveTileLayout(result) == config.output_layout, call->span_)
+          << "Mat-view pack did not produce the selected ZN result";
+      return view;
     }
     return written;
   }
@@ -2755,7 +2801,7 @@ class LayoutAssignmentWriter : public IRMutator {
       auto tile_orig = AsVarLike(rhs->args_[0]);
       auto offs_tuple = As<MakeTuple>(rhs->args_[1]);
       auto dst_orig = AsVarLike(rhs->args_[2]);
-      if (tile_orig && IsVecTileType(tile_orig->GetType()) &&
+      if (tile_orig && IsVecTileType(tile_orig->GetType()) && !UsesBoxedAccPayload(tile_orig) &&
           !As<TileType>(tile_orig->GetType())->dtype_.IsPackedFp4() && offs_tuple && dst_orig &&
           !UsesBlockedNzCoordinates(dst_orig->GetType())) {
         auto tile_t = As<TileType>(tile_orig->GetType());
@@ -3034,8 +3080,15 @@ class LayoutAssignmentWriter : public IRMutator {
     if (!chosen_desc.has_value() || (EffectiveTileLayout(lhs_tt) == *chosen_desc && !args_changed)) {
       return nullptr;
     }
-    auto new_kwargs = ReplaceOrInsertKwarg(rhs->kwargs_, "blayout", chosen_desc->blayout);
-    new_kwargs = ReplaceOrInsertKwarg(std::move(new_kwargs), "slayout", chosen_desc->slayout);
+    const auto source_type = in_arg ? As<TileType>(in_arg->GetType()) : nullptr;
+    const bool acc_to_vec = dst_is_vec && source_type && source_type->GetMemorySpace() == MemorySpace::Acc;
+    const bool changed_layout = EffectiveTileLayout(lhs_tt) != *chosen_desc;
+    // Remapping only the accumulator must not pin an implicit pipe layout.
+    auto new_kwargs = rhs->kwargs_;
+    if (!acc_to_vec || changed_layout) {
+      new_kwargs = ReplaceOrInsertKwarg(std::move(new_kwargs), "blayout", chosen_desc->blayout);
+      new_kwargs = ReplaceOrInsertKwarg(std::move(new_kwargs), "slayout", chosen_desc->slayout);
+    }
     CallPtr new_call = CreateOpCallWithAttrs(rhs->op_->name_, new_args, new_kwargs, rhs->attrs_, rhs->span_);
     if (dst_is_vec) {
       new_call = WithCallType(new_call, WithCarriedMemRef(WithVecMemorySpace(new_call->GetType()), lhs_tt,
@@ -3147,6 +3200,14 @@ class LayoutAssignmentWriter : public IRMutator {
   }
 
   StmtPtr RewriteVecGenericAssign(const AssignStmtPtr& op, const CallPtr& rhs, const OperatorConfig& cfg) {
+    if (IsOp(rhs, kOpTileTranspose) && !cfg.input_layouts.empty() &&
+        IsFlatVecTransposePair(cfg.input_layouts.front(), cfg.output_layout)) {
+      auto source = VisitExpr(rhs->args_.front());
+      auto view = CreateOpCallWithAttrs(kOpTileTransposeView, {source}, {}, {}, op->span_);
+      INTERNAL_CHECK_SPAN(EffectiveTileLayout(As<TileType>(view->GetType())) == cfg.output_layout, op->span_)
+          << "The selected transpose view must be the physical source's layout dual";
+      return FinishVecAssign(op->var_, view, cfg.output_layout, op->span_, op);
+    }
     if (detail::CanCopySingletonRowSum(rhs) && AsVarLike(rhs->args_[0])) {
       return RewriteSingletonRowSum(op, rhs);
     }

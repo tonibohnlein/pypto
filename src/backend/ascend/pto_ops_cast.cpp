@@ -169,10 +169,9 @@ OpScratchPlan PlanCastScratch(AscendPtoTarget target, const OpScratchRequest& re
   const DataType dst = *request.target_dtype;
   // A2/A3 emulates these OFF conversions with a vector helper. INT4 uses a
   // native saturating vconv; the other pairs do not need compiler scratch.
-  const bool helper_pair = (*source_dtype == DataType::FP32 && dst == DataType::INT16) ||
-                           (*source_dtype == DataType::FP16 &&
-                            (dst == DataType::INT16 || dst == DataType::INT8 || dst == DataType::UINT8));
-  if (!helper_pair) return {OpScratchStatus::NotRequired, std::nullopt, ""};
+  if (!ir::op_predicates::IsA2A3ScratchCastPair(*source_dtype, dst)) {
+    return {OpScratchStatus::NotRequired, std::nullopt, ""};
+  }
   if (!request.saturating) {
     return {OpScratchStatus::Unknown, std::nullopt, "TCVT effective saturation mode is required"};
   }

@@ -232,7 +232,7 @@ Ascend950 始终读取完整的 64 元素源向量。最后一次读取需落在
 
 | 字段 | 结果值的来源 |
 | ---- | ------------ |
-| `blayout` / `slayout` | 凡目标 space 自带 layout（`Mat`、`Acc`、`Left`、`Right`、`LeftScale`、`RightScale`），取**目标**的 implicit layout；扁平 space（`Vec`、`Bias` 等）则沿用源 tile 的 effective layout。两者都可由 `blayout` / `slayout` kwarg 覆盖 |
+| `blayout` / `slayout` | 凡目标 space 自带 layout（`Mat`、`Acc`、`Left`、`Right`、`LeftScale`、`RightScale`），取**目标**的 implicit layout；扁平 space（`Vec`、`Bias` 等）则沿用源 tile 的 effective layout，下述普通 Acc→Vec 传输除外。两者都可由 `blayout` / `slayout` kwarg 覆盖 |
 | `fractal` | **目标** space 的分块（boxing）粒度：`Acc`（L0C，NZ 分形）为 1024，MX scale tile 为 32，其余为 512。字节型 MX scale 的 Vec→Vec move 或 `FP8E8M0` scale 的 Vec→Mat move，在源和目标都采用 row/row 或 col/col 分块时保留源的 32 字节分块 |
 | `valid_shape` / `pad` | 从源带过来 |
 | `stride` / `start_offset` | 丢弃 —— 目标是稠密缓冲区 |
@@ -240,6 +240,13 @@ Ascend950 始终读取完整的 64 元素源向量。最后一次读取需落在
 layout 来自目标，因为它描述的是目标缓冲区如何分块，由
 `tile_view_semantics::GetImplicitTileLayout` 提供。`Right` 仍需就地覆盖：L0B 要求
 `blayout=row_major`，而 `[N, 1]` 形状的 implicit `blayout` 是 `col_major`。
+
+Acc→Vec move 同时省略两个布局参数时，默认解包为 ND
+（`row_major`、`none_box`）。编译器插入的 move 采用相同默认值。
+AutoLayout 保留显式布局。A5 的自动管道在未拆分、仅传输一次 Acc→Vec
+且无反向传输时，还可选择列步长按 32 字节对齐的 DN，若所有读取都是兼容的原生 NZ DMA
+写回，还可选择 FP32 NZ。管道输出的分块 tile 无法通过 reshape 转为逐元素
+运算使用的扁平视图。管道两端使用相同的选定布局。
 
 显式 Vec→Mat move 省略布局参数时，使用 Mat 默认的 `col_major` / `row_major`。
 暂存已经正确打包的 `FP8E8M0` scale 时，若供 `LeftScale` 使用，Mat move 的两个布局参数

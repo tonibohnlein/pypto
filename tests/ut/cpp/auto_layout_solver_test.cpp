@@ -255,10 +255,89 @@ void TestCostModelHardwareEquations() {
               a2a3.EstimateMoveCost(mat_tile, l0b, al::LayoutSpec::FractalZN(), al::LayoutSpec::FractalZN()),
           "L0A MTE1 bandwidth should exceed L0B");
 
-  // The A5 camodel MTE1 calibration reverses the ordering of the two ports.
   const auto nz = al::LayoutSpec::FractalNZ();
-  RequireNear(a5.EstimateMoveCost(mat_tile, l0a, nz, nz), mat_tile.ByteSize() / 206.3, 1e-9, "A5 L0A");
-  RequireNear(a5.EstimateMoveCost(mat_tile, l0b, nz, nz), mat_tile.ByteSize() / 223.8, 1e-9, "A5 L0B");
+  const auto zn_operand = al::LayoutSpec::FractalZN();
+  for (auto operand : {l0a, l0b}) {
+    auto source = mat_tile;
+    source.shape = operand.shape;
+    for (auto dtype : {DataType::FP16, DataType::BF16}) {
+      operand.dtype = source.dtype = dtype;
+      for (const auto& orientation : {nz, zn_operand}) {
+        RequireNear(a5.EstimateMoveCost(source, operand, orientation, operand.current_layout),
+                    3 + operand.ByteSize() / 256.0, 1e-9, "A5 complete LOAD_2DV2");
+      }
+    }
+  }
+  auto partial = mat_tile;
+  partial.has_dense_matrix_span = false;
+  RequireNear(a5.EstimateMoveCost(partial, l0a, zn_operand, nz), l0a.ByteSize() / 206.3 + 8, 1e-9,
+              "An uncalibrated window retains the original load price");
+  auto acc = acc_tile;
+  auto vec = acc;
+  vec.memory_space = MemorySpace::Vec;
+  const auto move = [&](const al::LayoutCostModel& model, const al::LayoutSpec& layout) {
+    return model.EstimateMoveCost(acc, vec, al::LayoutSpec::FractalAccNZ(), layout);
+  };
+  const auto fix_row = al::LayoutSpec::RowMajorFlat();
+  const auto fix_col = al::LayoutSpec::ColMajorFlat();
+  auto pack_input = vec;
+  pack_input.dtype = DataType::FP16;
+  pack_input.shape = {64, 16};
+  const auto padded = al::LayoutSpec::FractalNZRowPlusOne();
+  for (const auto& pitch : {nz, padded}) {
+    RequireNear(a5.EstimateVecToMatPackCost(pack_input, pitch), 101, 1e-9,
+                "single panel has no pitch effect");
+  }
+  pack_input.shape = {64, 48};
+  RequireNear(a5.EstimateVecToMatPackCost(pack_input, nz), 16 + 64 * 3.47, 1e-9, "plain NZ TMOV");
+  RequireNear(a5.EstimateVecToMatPackCost(pack_input, padded), 27 + 64 * 1.45, 1e-9, "padded NZ TMOV");
+  RequireNear(a5.EstimateMoveCost(pack_input, pack_input, fix_row, zn_operand),
+              44 + 64 * 48 * (2.0 / 256 + 0.25 / 4), 1e-9, "ZN TMOV source stride");
+  auto pointwise = pack_input;
+  pointwise.shape = {32, 64};
+  pointwise.dtype = DataType::FP32;
+  const pypto::backend::VecLoopOp binary_loop{pypto::backend::VecLoopKind::kBinary, DataType::FP32,
+                                              DataType::FP32};
+  RequireNear(a5.EstimateVecLoopCost(pointwise, fix_row, binary_loop), 85.2, 1e-9, "flat 32x64 ND");
+  RequireNear(a5.EstimateVecLoopCost(pointwise, nz, binary_loop), 85.2, 1e-9, "flat 8x256 NZ");
+  RequireNear(a2a3.EstimateVecLoopCost(pointwise, nz, binary_loop), a2a3.EstimateVecWorkCost(2048), 1e-9,
+              "A2/A3 retain the work estimate");
+  // The physical rows only disappear if all three descriptors can
+  // participate. A dynamic operand keeps the original row-wise prices.
+  RequireNear(a5.EstimateVecLoopCost(pointwise, fix_row, binary_loop, false), 210, 1e-9,
+              "dynamic ND operand");
+  RequireNear(a5.EstimateVecLoopCost(pointwise, nz, binary_loop, false), 90, 1e-9, "dynamic NZ operand");
+  pointwise.shape = {4, 128};
+  RequireNear(a5.EstimateVecLoopCost(pointwise, fix_row, binary_loop), 46, 1e-9, "one-cycle tie");
+  pointwise.shape = {8, 512};
+  RequireNear(a5.EstimateVecLoopCost(pointwise, fix_row, binary_loop), 152.4, 1e-9,
+              "wide rows retain the row loop");
+  pointwise.shape = {9, 8};
+  RequireNear(a5.EstimateVecLoopCost(pointwise, fix_row, binary_loop), 72, 1e-9,
+              "unproven final register read");
+  pointwise.shape = {32, 8};
+  RequireNear(a5.EstimateVecLoopCost(pointwise, nz, binary_loop), 41, 1e-9, "single flattened panel");
+  pointwise.shape = {32, 64};
+  pointwise.dtype = DataType::BF16;
+  const pypto::backend::VecLoopOp narrow_loop{pypto::backend::VecLoopKind::kNarrowCast, DataType::FP32,
+                                              DataType::BF16};
+  RequireNear(a5.EstimateVecLoopCost(pointwise, fix_row, narrow_loop), 210, 1e-9, "narrowing TCVT");
+  pointwise.has_dense_vec_span = false;
+  RequireNear(a5.EstimateVecLoopCost(pointwise, fix_row, narrow_loop), a5.EstimateVecWorkCost(2048), 1e-9,
+              "partial TCVT is outside the measured loop");
+  acc.shape = vec.shape = {64, 96};
+  RequireNear(move(a5, fix_row), 33 + 64 * 128 / 32, 1e-9, "ND steps along columns");
+  RequireNear(move(a5, fix_col), 36 + 64 * 96 / 32, 1e-9, "DN full span");
+  RequireNear(move(a5, nz), 30 + 64 * 96 / 32, 1e-9, "NZ charges only active boxes");
+  RequireNear(move(a2a3, fix_row), move(a2a3, fix_col), 1e-9, "no A5 FIXPIPE rates on A2/A3");
+  acc.shape = vec.shape = {48, 128};
+  Require(move(a5, fix_row) < move(a5, fix_col), "same area, opposite preference when DN steps along rows");
+  acc.shape = vec.shape = {16, 32};
+  acc.dtype = vec.dtype = DataType::INT32;
+  RequireNear(move(a5, fix_row), 33 + 16 * 32 / 32, 1e-9, "short INT32 ND span");
+  RequireNear(move(a5, fix_col), 36 + 16 * 32 / 32, 1e-9, "short INT32 DN span");
+  acc.shape = vec.shape = {64, 160};
+  RequireNear(move(a5, fix_row), 33 + 64 * 192 / 32, 1e-9, "three ND spans, no power-of-two rounding");
   RequireNear(a5.EstimateStoreCost(acc_tile, gm_out, al::LayoutSpec::ND()), 343.4 + 64 * (256.0 / 30.0), 1e-9,
               "A5 wide ND drain");
   auto narrow = acc_tile;
@@ -298,6 +377,11 @@ void TestCostModelHardwareEquations() {
 
   RequireNear(a5.EstimateMatmulCost(lhs_fp32, rhs_fp32, acc_fp32), 25 + 8 * 4 * 16 * 4, 1e-9,
               "A5 fp32 cube issue and work cycles");
+  auto narrow_a = l0a;
+  auto narrow_b = l0b;
+  narrow_a.shape = {16, 128};
+  narrow_b.shape = {128, 32};
+  RequireNear(a5.EstimateMatmulCost(narrow_a, narrow_b, acc_fp32), 25 + 3 * 8, 1e-9, "narrow A5 MAD");
   RequireNear(a5.EstimateMatmulCost(l0a, l0b, acc_fp32), 25 + 4 * 8 * 4, 1e-9, "A5 fp16 cube cycles");
 
   // MTE3 Vec store & ROW_BCAST_FLAT conversion.
@@ -357,6 +441,18 @@ void TestCostModelHardwareEquations() {
       a2a3.EstimateConversionCost(matrix, row, col),
       a2a3.vec_transpose_fixed_cycles + 2.0 * matrix.ByteSize() / a2a3.onchip_relayout_bytes_per_cycle, 1e-9,
       "The conversion charges transpose traffic, with a zero-copy dual view");
+  auto transpose = matrix;
+  transpose.vec_conversion_headroom.reset();
+  transpose.shape = {16, 128};
+  RequireNear(a5.EstimateConversionCost(transpose, row, col), 1136, 1e-9, "64-byte scatter stride");
+  RequireNear(a5.EstimateMoveCost(transpose, transpose, row, col), 1136, 1e-9, "same TTRANS price");
+  transpose.shape = {32, 64};
+  RequireNear(a5.EstimateConversionCost(transpose, row, col), 2160, 1e-9, "128-byte scatter stride");
+  transpose.dtype = DataType::BF16;
+  RequireNear(a5.EstimateConversionCost(transpose, row, col), 5232, 1e-9, "narrow scatter");
+  RequireNear(a5.EstimateConversionCost(transpose, col, row), 1119.2, 1e-9, "view before gather");
+  transpose.shape = {48, 64};
+  RequireNear(a5.EstimateConversionCost(transpose, row, col), 3992, 1e-9, "odd block stride");
   matrix.is_vec_slice = true;
   Require(
       a2a3.SupportsVecTileConversion(matrix, row, col) && !a2a3.SupportsVecTileConversion(matrix, col, row),
@@ -1307,7 +1403,7 @@ void TestVecToMatFanoutAndPhysicalFootprint() {
           "An unresolved pipe cannot produce a total peak estimate");
 }
 
-void TestDirectNzWriteValidation() {
+void TestVecToMatHandoffValidation() {
   const auto flat = al::LayoutSpec::RowMajorFlat();
   const auto plain = al::LayoutSpec::FractalNZ();
   const auto padded = al::LayoutSpec::FractalNZRowPlusOne();
@@ -1315,18 +1411,18 @@ void TestDirectNzWriteValidation() {
   valid.vec_to_mat_source = 1;
   valid.input_layouts = {flat, flat};
   valid.direct_nz_write = al::NzWritePitch::Plain;
-  valid.ValidateDirectNzWrite();
+  valid.ValidateVecToMatHandoff();
   Require(valid.PhysicalHandoffLayout() == plain, "A plain writer uses NZ even when its demand is flat");
 
   const auto must_reject = [](const al::OperatorConfig& config, std::string_view diagnostic) {
     try {
-      config.ValidateDirectNzWrite();
+      config.ValidateVecToMatHandoff();
     } catch (const pypto::Error& error) {
       Require(std::string_view(error.what()).find(diagnostic) != std::string_view::npos,
-              "Malformed direct write must report the matching diagnostic");
+              "Malformed handoff must report the matching diagnostic");
       return;
     }
-    Require(false, "Malformed direct write must be rejected");
+    Require(false, "Malformed handoff must be rejected");
   };
   auto config = valid;
   config.vec_to_mat_source.reset();
@@ -1355,10 +1451,48 @@ void TestDirectNzWriteValidation() {
 
   config.direct_nz_write.reset();
   config.input_layouts.at(1) = padded;
-  config.ValidateDirectNzWrite();
+  config.ValidateVecToMatHandoff();
   Require(config.PhysicalHandoffLayout() == padded, "An authored padded source needs no direct write event");
   config.register_padding_begin = 0;
   must_reject(config, "padding event requires a direct NZ write");
+
+  const auto dn = al::LayoutSpec::ColMajorFlat();
+  al::OperatorConfig view_pack;
+  view_pack.input_layouts = {dn};
+  view_pack.output_layout = al::LayoutSpec::FractalZN();
+  view_pack.vec_to_mat_source = 0;
+  view_pack.required_source_input = 0;
+  view_pack.private_vec_bytes = 8192;
+  for (const auto& pitch : {plain, padded}) {
+    view_pack.mat_view_pack = pitch;
+    view_pack.ValidateVecToMatHandoff();
+    Require(view_pack.PhysicalHandoffLayout() == pitch, "The Mat-view pack retains its selected NZ pitch");
+  }
+
+  config = view_pack;
+  config.direct_nz_write = al::NzWritePitch::Plain;
+  must_reject(config, "mutually exclusive");
+  config = view_pack;
+  config.vec_to_mat_source.reset();
+  must_reject(config, "source slot");
+  config = view_pack;
+  config.mat_view_pack = flat;
+  must_reject(config, "Invalid Mat-view pack NZ pitch");
+  config = view_pack;
+  config.input_layouts.front() = flat;
+  must_reject(config, "requires a single DN source");
+  config = view_pack;
+  config.required_source_layout = flat;
+  must_reject(config, "requires a single DN source");
+  config = view_pack;
+  config.output_layout = plain;
+  must_reject(config, "requires a ZN result");
+  config = view_pack;
+  config.private_vec_bytes = 0;
+  must_reject(config, "requires a private Vec allocation charge");
+  config = view_pack;
+  config.local_vec_conversions.emplace_back(0, flat);
+  must_reject(config, "cannot also repack");
 }
 
 void TestDirectRegisterPaddingLifetime() {
@@ -1391,7 +1525,7 @@ void TestDirectRegisterPaddingLifetime() {
   auto zero_start = selected;
   auto& zero_config = zero_start.op_configs.at("push");
   zero_config.register_padding_begin = 0;
-  zero_config.ValidateDirectNzWrite();
+  zero_config.ValidateVecToMatHandoff();
   Require(zero_config.PhysicalHandoffLayout() == push.configs.front().PhysicalHandoffLayout(),
           "Both allocation starts must retain the same physical pitch");
   Require(!al::CheckVecConversionCapacity(instance, zero_start).empty(),
@@ -2183,7 +2317,7 @@ int main() {
     TestSeedComparesPositiveSingleAndFanoutGains();
     TestFMRestartsAtLateFanout();
     TestFMPolishesRetainedPrefix();
-    TestDirectNzWriteValidation();
+    TestVecToMatHandoffValidation();
     TestDirectRegisterPaddingLifetime();
     TestDirectCapacityRepairRequiresMatchingProducerLayout();
     TestCapacityRepairOfExplicitTranspose();

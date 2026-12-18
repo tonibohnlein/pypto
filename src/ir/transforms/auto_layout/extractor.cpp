@@ -54,6 +54,7 @@
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/auto_name_utils.h"
+#include "pypto/ir/transforms/utils/core_affinity.h"
 #include "pypto/ir/transforms/utils/cross_core_pipe.h"
 #include "pypto/ir/transforms/utils/declared_allocation.h"
 #include "pypto/ir/transforms/utils/implicit_vec_scratch.h"
@@ -225,12 +226,7 @@ ValueNode VecTransposeGeometry(const TileTypePtr& tile) {
   geometry.shape = StaticShape(tile->shape_).value_or(std::vector<int64_t>{});
   geometry.dtype = tile->dtype_;
   geometry.memory_space = tile->GetMemorySpace().value_or(MemorySpace::Vec);
-  const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
-  const auto offset = As<ConstInt>(view.start_offset);
-  geometry.has_dense_vec_span = view.stride.empty() &&
-                                (!view.start_offset || (offset && offset->value_ == 0)) &&
-                                view.pad == PadValue::null && view.compact == CompactMode::null &&
-                                tile_view_semantics::ShapeExprListsEquivalent(view.valid_shape, tile->shape_);
+  geometry.has_dense_vec_span = backend::HasDenseTileSpan(*tile);
   return geometry;
 }
 
@@ -2379,6 +2375,14 @@ class PostInferInstanceExtractor {
       vec_fifo_source_facts_.Analyze(func->body_, nullptr, /*track_insert_windows=*/can_plan_aiv_insert_);
     }
     RegisterGmDefinitions(func->body_);
+    auto pipe = backend_ ? detail::AnalyzeVecPipeStorage(func, *backend_) : detail::VecPipeAnalysis{};
+    // The automatic FIXPIPE mode is shared by every payload on the pipe.
+    // Only one unsplit, one-way transfer can choose a mode independently.
+    if (cross_core && cross_core->supports_c2v_fixpipe_epilogue && !has_manual_flags_ &&
+        !has_explicit_pipe_or_split_ && pipe.storage.kind == VecMemoryRegion::PipeStorageKind::Automatic &&
+        pipe.storage.direction_mask == core_affinity::kDirMaskC2V && pipe.popped_vec.size() == 1) {
+      configurable_c2v_ = pipe.popped_vec.front().get();
+    }
     AnalyzeVecTiles(func);
     for (const auto& formal : func->params_) {
       if (As<TileType>(formal->GetType())) RegisterTileVar(formal, std::nullopt);
@@ -2388,11 +2392,14 @@ class PostInferInstanceExtractor {
     WalkStmt(func->body_);
     FinalizeMutableVecConfigs(begin);
     FinalizeVecValidity();
+    FinalizeVecLoopPrices(pipe);
+    FinalizeTransposeViews();
+    FinalizeMatFifoViews();
     FinalizeRhsTransposes();
     FinalizeSplitGathers();
     if (backend_) {
       vec_memory_.capacity = backend_->GetMemSize(MemorySpace::Vec);
-      ModelPipeStorage(func);
+      ModelPipeStorage(std::move(pipe));
       uint64_t reserved_bytes = vec_memory_.pipe_storage.kind == VecMemoryRegion::PipeStorageKind::Authored
                                     ? vec_memory_.pipe_storage.vec_bytes
                                     : 0;
@@ -2431,8 +2438,7 @@ class PostInferInstanceExtractor {
   }
 
  private:
-  void ModelPipeStorage(const FunctionPtr& function) {
-    auto facts = detail::AnalyzeVecPipeStorage(function, *backend_);
+  void ModelPipeStorage(detail::VecPipeAnalysis facts) {
     auto& pipe = vec_memory_.pipe_storage;
     pipe = std::move(facts.storage);
     pipe.mandatory_vec_bytes = pipe.vec_bytes;
@@ -2637,6 +2643,46 @@ class PostInferInstanceExtractor {
     }
   }
 
+  // Projected tuples and set_validshape may invalidate a seemingly dense
+  // operand, including across a loop backedge. Price only after both analyses.
+  void FinalizeVecLoopPrices(const detail::VecPipeAnalysis& pipe) {
+    // A received FIFO descriptor is bound by TPOP. Even a full incoming
+    // tile cannot be replaced with a local allocation descriptor.
+    for (const auto& pop : pipe.popped_vec) {
+      if (auto* node = LookupTileValue(pop.get())) nonlocal_vec_handles_.insert(node->name);
+    }
+    for (const auto& [index, traversal] : vec_loop_operations_) {
+      auto& op = instance_.operations[index];
+      const auto& dst = instance_.values.at(op.output);
+      const auto dense = [&](const std::string& name) {
+        const auto& value = instance_.values.at(name);
+        return value.has_dense_vec_span && !value.is_strided_subview && !value.is_vec_slice &&
+               !value.has_mutated_vec_validity && value.shape == dst.shape &&
+               value.dtype == traversal.input_dtype;
+      };
+      if (!std::all_of(op.inputs.begin(), op.inputs.end(), dense)) continue;
+      for (auto& config : op.configs) {
+        // Price the operands actually read by the instruction. A private
+        // adapter or conversion gives even an external input a local tile.
+        bool uniform = true;
+        bool local = true;
+        for (size_t slot = 0; slot < op.inputs.size(); ++slot) {
+          const auto layout = config.ExecutionInputLayout(slot);
+          uniform &= layout == config.output_layout;
+          const auto& name = op.inputs[slot];
+          if (nonlocal_vec_handles_.count(name) && layout == instance_.values.at(name).current_layout) {
+            local = false;
+          }
+        }
+        if (!uniform) continue;
+        config.op_cost_cycles = model_.EstimateVecLoopCost(dst, config.output_layout, traversal, local);
+        if (config.output_layout == dst.current_layout) {
+          state_.declared_prices.at(index).cycles = config.op_cost_cycles;
+        }
+      }
+    }
+  }
+
   void FinalizeVecValidity() {
     if (vec_validity_adjustments_.empty()) return;
     std::unordered_set<const Var*> roots;
@@ -2742,8 +2788,7 @@ class PostInferInstanceExtractor {
       auto& op = instance_.operations[index];
       const auto& output = instance_.values.at(op.output);
       const auto reserved = vec_storage_inputs_.find(op.op_id);
-      const bool control =
-          op.op_name == "control.if_join" || op.op_name == kVecLoopInitOp || op.op_name == kVecLoopYieldOp;
+      const bool control = IsVecControlTransfer(op);
       auto configure = [&](OperatorConfig& cfg) {
         if (cfg.vec_to_mat_source) {
           const size_t slot = *cfg.vec_to_mat_source;
@@ -3169,13 +3214,26 @@ class PostInferInstanceExtractor {
       }
     };
 
+    size_t c2v_stores = 0;
     auto visit_call = [&](const CallPtr& call, const VarPtr& lhs) {
       ClassifyVecCallRoles(call, lhs);
+      if (lhs && lhs.get() == configurable_c2v_) {
+        const auto src = call->args_.empty() ? nullptr : As<TileType>(call->args_.front()->GetType());
+        if (!IsOp(call, "tile.move") || !src || src->GetMemorySpace() != MemorySpace::Acc ||
+            call->HasKwarg("blayout") || call->HasKwarg("slayout")) {
+          configurable_c2v_ = nullptr;
+        } else if (src->dtype_ == DataType::FP32) {
+          // Configured NZ2NZ writes FP32 in standard 512-byte boxes.
+          check_tile_eligible(lhs);
+          return;
+        }
+      }
       const std::string& op_name = call->op_->name_;
       if (IsOp(call, "tile.load") && lhs && As<TileType>(lhs->GetType())) {
         check_load_or_store_nz(call, lhs, !call->args_.empty() ? call->args_[0] : nullptr, false);
       } else if (IsOp(call, "tile.store") && call->args_.size() >= 3) {
         if (auto tv = AsVarLike(call->args_[0]); tv && As<TileType>(tv->GetType())) {
+          if (tv.get() == configurable_c2v_) ++c2v_stores;
           check_load_or_store_nz(call, tv, call->args_[2], true);
         }
       } else if ((IsOp(call, "tile.create") || IsOp(call, "tile.full")) && lhs &&
@@ -3253,6 +3311,12 @@ class PostInferInstanceExtractor {
     };
     scan_calls(scan_calls, func->body_);
 
+    // Native NZ DMA consumes the boxed descriptor. The pointwise path
+    // requires a flat view that PTOAS cannot form from a boxed TPOP.
+    if (configurable_c2v_ && (!c2v_stores || tile_reads_[configurable_c2v_] != c2v_stores)) {
+      mark_disqualified(configurable_c2v_);
+    }
+
     // Propagate non-row-expand consumer usage across Var aliases so aliased row vectors
     // consumed outside `tile.row_expand_add` never receive `ROW_BCAST_FLAT`.
     std::vector<const Var*> aliases_to_visit(vec_non_row_expand_consumer_vars_.begin(),
@@ -3315,7 +3379,8 @@ class PostInferInstanceExtractor {
     std::vector<LayoutSpec> candidates{cur_layout};
     const LayoutSpec other =
         cur_layout == LayoutSpec::RowMajorFlat() ? LayoutSpec::ColMajorFlat() : LayoutSpec::RowMajorFlat();
-    if (model_.SupportsVecTileConversion(detail::VecTransposeGeometry(tile_type), cur_layout, other)) {
+    if (var.get() == configurable_c2v_ ||
+        model_.SupportsVecTileConversion(detail::VecTransposeGeometry(tile_type), cur_layout, other)) {
       candidates.push_back(other);
     }
     if (vec_nz_eligible_vars_.count(var.get()) != 0) {
@@ -3384,8 +3449,10 @@ class PostInferInstanceExtractor {
     node.admissible_layouts = std::move(admissible);
     node.producer_op_id = producer_op_id;
     node.is_strided_subview = is_strided_subview;
-    node.has_dense_vec_span =
-        space == MemorySpace::Vec && detail::VecTransposeGeometry(tile_type).has_dense_vec_span;
+    node.has_dense_vec_span = space == MemorySpace::Vec && backend::HasDenseTileSpan(*tile_type);
+    if (space == MemorySpace::Mat || space == MemorySpace::Left || space == MemorySpace::Right) {
+      node.has_dense_matrix_span = backend::HasDenseTileSpan(*tile_type);
+    }
     node.is_vec_slice = is_vec_slice;
     const bool track_conversion_domain =
         space == MemorySpace::Vec && (can_plan_aiv_insert_ || can_plan_mixed_fifo_);
@@ -3408,6 +3475,7 @@ class PostInferInstanceExtractor {
         vec_other_uses_[name] = tile.last;
         tile.registered_name = name;
       }
+      nonlocal_vec_handles_.insert(name);
       vec_definitions_.emplace(name, definition);
     }
     instance_.AddValue(std::move(node));
@@ -3426,7 +3494,13 @@ class PostInferInstanceExtractor {
     }
   }
 
+  static bool IsVecControlTransfer(const OperationNode& op) {
+    return op.op_name == "control.if_join" || op.op_name == kVecLoopInitOp || op.op_name == kVecLoopYieldOp;
+  }
+
   void AddOperation(OperationNode operation, LayoutCostModel::LoadPrice declared_price = {0}) {
+    // Even a pure loop or join can carry a descriptor from a different region.
+    if (IsVecControlTransfer(operation)) nonlocal_vec_handles_.insert(operation.output);
     state_.declared_prices.push_back(declared_price);
     vec_memory_.operation_positions.push_back(++vec_position_);
     ++vec_position_;  // The writer inserts conversion instructions after the operation.
@@ -3691,7 +3765,7 @@ class PostInferInstanceExtractor {
           << "Padded Vec-to-Mat producer has no valid allocation event";
       config.register_padding_begin = allocation->second;
     }
-    config.ValidateDirectNzWrite();
+    config.ValidateVecToMatHandoff();
   }
 
   bool BuildVecToMatConfigs(OperationNode& op, const VecToMatHandoffSpec& handoff,
@@ -3872,6 +3946,64 @@ class PostInferInstanceExtractor {
     return BuildVecToMatConfigs(op, handoff, cap ? &*cap : nullptr, &*boundary, incumbent);
   }
 
+  // Preserve the physical FIFO protocol. The consumer can use the transpose
+  // bit of its existing operand load only if every reader accepts a ZN view.
+  struct MatFifoReaders {
+    size_t producer;
+    std::vector<size_t> operands;
+  };
+
+  void FinalizeMatFifoViews() {
+    const auto dn = LayoutSpec::ColMajorFlat();
+    const auto zn = LayoutSpec::FractalZN();
+    for (const auto& [var, fifo] : mat_fifo_readers_) {
+      if (fifo.operands.empty() || fifo.operands.size() != tile_reads_.at(var)) continue;
+      auto& op = instance_.operations[fifo.producer];
+      const auto& input = instance_.values.at(op.inputs.front());
+      const auto& mat = instance_.values.at(op.output);
+      if (!input.has_dense_vec_span || input.has_mutable_vec_backing || input.has_mutated_vec_validity ||
+          input.has_native_fifo_writer || input.shape != mat.shape || input.shape.size() != 2 ||
+          input.current_layout != LayoutSpec::RowMajorFlat() ||
+          std::find(input.admissible_layouts.begin(), input.admissible_layouts.end(), dn) ==
+              input.admissible_layouts.end()) {
+        continue;
+      }
+      auto physical = input;
+      std::swap(physical.shape[0], physical.shape[1]);
+      if (!IsNzCompatibleShape(physical.shape, physical.dtype)) continue;
+      const auto transfer = detail::EstimateVecToMatTransfer(model_, input, mat, false).TotalCycles();
+      const auto before = op.configs.size();
+      for (const auto& pitch : {LayoutSpec::FractalNZ(), LayoutSpec::FractalNZRowPlusOne()}) {
+        // The original FIFO boundary proved payload and pitch support.
+        const auto storage = model_.GetVecConversionStorage(physical, LayoutSpec::RowMajorFlat(), pitch);
+        if (!storage) continue;
+        OperatorConfig cfg{op.op_id,
+                           op.op_name,
+                           {dn},
+                           zn,
+                           transfer + model_.EstimateVecToMatPackCost(physical, pitch),
+                           "Vec-to-Mat transpose view " + pitch.ShortName()};
+        cfg.vec_to_mat_source = 0;
+        cfg.required_source_input = 0;
+        cfg.mat_view_pack = pitch;
+        cfg.private_vec_bytes = storage->destination_bytes + storage->scratch_bytes;
+        cfg.ValidateVecToMatHandoff();
+        op.configs.push_back(std::move(cfg));
+      }
+      if (op.configs.size() == before) continue;
+      for (size_t index : fifo.operands) {
+        auto& load = instance_.operations[index];
+        const auto& dst = instance_.values.at(load.output);
+        load.configs.push_back({load.op_id,
+                                load.op_name,
+                                {zn},
+                                dst.current_layout,
+                                model_.EstimateMoveCost(mat, dst, zn, dst.current_layout),
+                                "MTE1 from ZN Mat view"});
+      }
+    }
+  }
+
   void ExtractMove(const AssignStmtPtr& op, const CallPtr& rhs) {
     if (rhs->args_.empty()) return;
     auto src_arg = AsVarLike(rhs->args_[0]);
@@ -3888,9 +4020,48 @@ class PostInferInstanceExtractor {
     op_node.inputs = {src_name};
     op_node.output = dst_node->name;
     op_node.invocations = InvocationCount(model_.expected_uses, loop_multiplier_);
+    const bool ordinary_move = IsOp(rhs, "tile.move") && rhs->kwargs_.size() == 1 && rhs->attrs_.empty() &&
+                               !GetDeclaredAlloc(op->var_->GetType()) && dst_node->has_dense_matrix_span;
     if (IsOp(rhs, "tile.move") && AddVecToMatConfigs(op_node, rhs, 0, src_arg, *dst_node)) {
+      if (ordinary_move && !policy_.forced_vec_to_mat && !has_manual_flags_ && !has_explicit_pipe_or_split_ &&
+          !pending_pipeline_lowering_ && dst_node->memory_space == MemorySpace::Mat &&
+          dst_node->current_layout == LayoutSpec::FractalNZ() &&
+          IsNzCompatibleShape(dst_node->shape, dst_node->dtype)) {
+        mat_fifo_readers_.emplace(op->var_.get(), MatFifoReaders{instance_.operations.size(), {}});
+      }
       AddOperation(std::move(op_node));
       return;
+    }
+    if (IsOp(rhs, "tile.move") && src_node->memory_space == MemorySpace::Acc &&
+        dst_node->memory_space == MemorySpace::Vec) {
+      const auto& input = src_node->current_layout;
+      const auto c0 = TryC0Elements(dst_node->dtype);
+      // NZ2DN writes with a physical row pitch aligned to a 32-byte block.
+      // A Vec transpose may still be available even when direct DN is not.
+      const bool dn =
+          c0 && dst_node->shape.size() == 2 && dst_node->shape[0] > 0 && dst_node->shape[0] % *c0 == 0;
+      for (const auto& output : dst_node->admissible_layouts) {
+        if (output != dst_node->current_layout &&
+            (op->var_.get() != configurable_c2v_ ||
+             !(output == LayoutSpec::FractalNZ() || (dn && output == LayoutSpec::ColMajorFlat())))) {
+          continue;
+        }
+        const double cycles = model_.EstimateMoveCost(*src_node, *dst_node, input, output);
+        op_node.configs.push_back(OperatorConfig{
+            op_id, op_node.op_name, {input}, output, cycles, "Acc->Vec " + output.ShortName()});
+      }
+      AddOperation(std::move(op_node));
+      return;
+    }
+    if (ordinary_move && src_node->memory_space == MemorySpace::Mat && src_node->dtype == dst_node->dtype &&
+        src_node->shape == dst_node->shape &&
+        ((dst_node->memory_space == MemorySpace::Left &&
+          dst_node->current_layout == LayoutSpec::FractalNZ()) ||
+         (dst_node->memory_space == MemorySpace::Right &&
+          dst_node->current_layout == LayoutSpec::FractalZN()))) {
+      if (auto it = mat_fifo_readers_.find(src_arg.get()); it != mat_fifo_readers_.end()) {
+        it->second.operands.push_back(instance_.operations.size());
+      }
     }
     // Other cross-space moves and extracts do not lower private Vec operands.
     if (dst_node->memory_space != MemorySpace::Vec) vec_storage_inputs_[op_id].insert(0);
@@ -4474,6 +4645,37 @@ class PostInferInstanceExtractor {
     return true;
   }
 
+  // A physical transpose produces independent storage. Only replace it
+  // with an alias after writes through projections and validity edits on
+  // either backing are known. Keep the original UB footprint as an upper
+  // bound for both choices (the view extends its input by one tile at most).
+  void FinalizeTransposeViews() {
+    for (size_t index : logical_transposes_) {
+      auto& op = instance_.operations[index];
+      const auto& src = instance_.values.at(op.inputs.front());
+      const auto& dst = instance_.values.at(op.output);
+      const auto can_alias = [](const ValueNode& value) {
+        return value.has_dense_vec_span && !value.is_vec_slice && !value.is_strided_subview &&
+               !value.has_mutable_vec_backing && !value.has_mutated_vec_validity;
+      };
+      if (!can_alias(src) || !can_alias(dst) || op.configs.empty()) continue;
+      for (const auto& input : src.admissible_layouts) {
+        for (const auto& output : dst.admissible_layouts) {
+          if (!IsFlatVecTransposePair(input, output)) continue;
+          auto view = op.configs.front();
+          view.input_layouts.front() = input;
+          view.output_layout = output;
+          view.op_cost_cycles = 0;
+          view.notes = "Zero-copy transpose view";
+          // A view aliases its actual source. A newly allocated conversion
+          // would have a different lifetime and is already a physical option.
+          view.required_source_input = 0;
+          op.configs.push_back(std::move(view));
+        }
+      }
+    }
+  }
+
   void ExtractGenericTileOp(const AssignStmtPtr& op, const CallPtr& rhs) {
     if (ExtractVecToMatInsert(rhs, op->var_)) return;
     if (!As<TileType>(op->var_->GetType())) return;
@@ -4540,7 +4742,20 @@ class PostInferInstanceExtractor {
     };
     double declared_cost = 0;
     std::vector<OperatorConfig> configs;
-    if (detail::PreservesTileDescriptors(rhs)) {
+    if (IsOp(rhs, "tile.transpose") && first_input && first_input->shape.size() == 2 &&
+        first_input->memory_space == MemorySpace::Vec && dst_node->memory_space == MemorySpace::Vec &&
+        first_input->current_layout == LayoutSpec::RowMajorFlat() &&
+        dst_node->current_layout == LayoutSpec::RowMajorFlat()) {
+      declared_cost = model_.EstimateVecAdapterCost(*first_input, LayoutSpec::ColMajorFlat());
+      configs.push_back(OperatorConfig{op_id, op_name, input_layouts(), dst_node->current_layout,
+                                       declared_cost, "Physical Vec transpose"});
+      const auto src_type = As<TileType>(rhs->args_[0]->GetType());
+      const auto dst_type = As<TileType>(op->var_->GetType());
+      if (!src_type->memref_ && !dst_type->memref_ && !GetDeclaredAlloc(src_type) &&
+          !GetDeclaredAlloc(dst_type)) {
+        logical_transposes_.push_back(instance_.operations.size());
+      }
+    } else if (detail::PreservesTileDescriptors(rhs)) {
       // Reshape pairs define how the output addresses the input's bytes.
       // Preserve those descriptors at every rank and memory space. Packed
       // casts likewise rely on their carrier geometry, and fill retains its
@@ -4596,14 +4811,18 @@ class PostInferInstanceExtractor {
                                        LayoutSpec::RowMajorFlat(), declared_cost, "Col expand " + op_name});
     } else {
       configs = BuildPointwiseVecConfigs(op_id, op_name, rhs, tile_inputs, *dst_node);
-      // Keep the work bound common to all representations. The optional
-      // profile query omits workspace slots from the runtime operands.
+      // Use a traversal price only for matching full-tile lowerings. Other
+      // implementations retain a common work bound, including workspace.
       int64_t elements = dst_node->NumElements();
       for (const auto& [_, _name, input] : tile_inputs) {
         elements = std::max(elements, input->NumElements());
       }
       declared_cost = model_.EstimateVecWorkCost(elements);
       for (auto& config : configs) config.op_cost_cycles = declared_cost;
+      if (const auto traversal = backend::ClassifyVecLoop(rhs);
+          traversal && tile_inputs.size() == rhs->args_.size()) {
+        vec_loop_operations_.emplace_back(instance_.operations.size(), *traversal);
+      }
     }
 
     AddOperation(OperationNode{op_id, op_name, std::move(inp_names), dst_node->name,
@@ -4664,7 +4883,9 @@ class PostInferInstanceExtractor {
       }
       if (IsOp(rhs, "tile.create")) {
         ++vec_position_;
-        RegisterTileVar(op->var_, std::nullopt);
+        if (const auto* created = RegisterTileVar(op->var_, std::nullopt)) {
+          nonlocal_vec_handles_.erase(created->name);
+        }
         ++vec_position_;
       } else if (IsOp(rhs, "tile.load")) {
         ExtractLoad(op, rhs);
@@ -4976,7 +5197,7 @@ class PostInferInstanceExtractor {
       if (!type || type->GetMemorySpace() != space || type->dtype_ != dtype || type->memref_ ||
           GetDeclaredAlloc(type) || StaticShape(type->shape_) != std::vector<int64_t>{m, n})
         return false;
-      return detail::VecTransposeGeometry(type).has_dense_vec_span && EffectiveTileLayout(type) == layout;
+      return backend::HasDenseTileSpan(*type) && EffectiveTileLayout(type) == layout;
     };
     const auto flat = LayoutSpec::RowMajorFlat();
     if (!matches(source, MemorySpace::Vec, payload, rows, cols, flat) ||
@@ -5335,6 +5556,8 @@ class PostInferInstanceExtractor {
   VarUnionFind vec_storage_;
   std::unordered_set<const Var*> vec_written_vars_;
   std::vector<ExprPtr> vec_validity_adjustments_;
+  std::vector<std::pair<size_t, backend::VecLoopOp>> vec_loop_operations_;
+  std::unordered_set<std::string> nonlocal_vec_handles_;
   bool pending_pipeline_lowering_ = false;
   std::unordered_map<const Var*, std::vector<ExprPtr>> vec_tuple_sources_;
   std::vector<std::pair<VarPtr, ExprPtr>> vec_projection_aliases_;
@@ -5352,6 +5575,9 @@ class PostInferInstanceExtractor {
   const NzRegisterProducerPlans* register_producers_ = nullptr;
   const scalar_offset_facts::ScalarOffsetFacts* insert_facts_ = nullptr;
   LayoutWritebackBindings* bindings_ = nullptr;
+  std::vector<size_t> logical_transposes_;
+  std::unordered_map<const Var*, MatFifoReaders> mat_fifo_readers_;
+  const Var* configurable_c2v_ = nullptr;
   bool has_manual_flags_ = false;
   bool has_explicit_pipe_or_split_ = false;
   std::unordered_map<const Call*, size_t> handoff_diagnostic_indices_;

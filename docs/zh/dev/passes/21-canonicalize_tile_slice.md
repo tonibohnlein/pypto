@@ -23,9 +23,18 @@ PTO ISA 支持 Mat 上的 `pto.subview` 作为零拷贝别名（无数据搬运�
 base + (off_row * base_cols + off_col) * storage_bits
 ```
 
-因此 FP32 的列切片 `[:, 1:2]` 只比对齐的源分配多 4 字节。把这个 subview 直接喂给 `tile.muls` 等普通向量算子可能导致设备卡死（#1789）。本 pass 会将地址未对齐的 Vec slice 操作数替换为新的 `tile.extract(..., target_memory=Vec)`；新分配满足对齐要求，而可证明对齐的 slice 仍保持零拷贝。对于动态偏移，若标量 SSA 算术能证明其已知倍数产生的行或列位移满足 32 字节对齐，也会保持零拷贝。
+因此 FP32 的列切片 `[:, 1:2]` 只比对齐的源分配多 4 字节。把这个 subview 直接喂给 `tile.muls` 等普通向量算子可能导致设备卡死（#1789）。本 pass 会将地址未对齐的 Vec slice 操作数替换为新的 `tile.extract(..., target_memory=Vec)`；新分配满足对齐要求。回写目的地必须保留原存储，需要复制的未对齐目的地会被拒绝。对于动态偏移，若标量 SSA 算术能证明其已知倍数产生的行或列位移满足 32 字节对齐，也会保持零拷贝。
 
-两种 Vec 实例化只要可证明等价，就把 `tile.extract` 放在 **slice 的定义处**，使拷贝留在作者书写 slice 的位置——尤其是同一个 `pl.split_aiv` 区域内——且有多个消费者的 slice 只拷贝一次。slice 是在被消费时才读取源的视图，因此在定义处拷贝只有在两处之间没有任何写入该存储时才等价；若可能有写入到达，则改为在每个消费者之前放置 extract（见[Vec extract 的放置位置](#vec-extract-的放置位置)）。
+已对齐的 Vec slice 的各行之间仍可能存在间隔。例如，`[8, 96]` tile 内的 `[8, 8]` 窗口的行间距为 96 个元素。
+只读 reshape 为 `[1, 64]` 或按 tile 形状线性化索引的标量读取需要稠密副本。
+支持实际行间距的算术指令和 store 保留子视图，普通 SSA 别名也会保留此信息。
+所有用法都需要稠密操作数且源存储只读时，可以共享同一个 extract。
+同时存在支持实际行间距的读取和需要稠密操作数的读取时，只有后者使用 extract。
+如果 reshape 的结果用作写入目标或其地址被借用，则保留原存储，以便相应的下沉步骤检查视图要求。
+如果需要稠密副本的 reshape 在后续使用时可能观察到对原存储的写入，则报告错误。
+目标无需临时 tile 时，原生 ND cast 可使用源的行间距。
+
+Vec 实例化只要可证明等价，就把 `tile.extract` 放在 **slice 的定义处**，使拷贝留在作者书写 slice 的位置——尤其是同一个 `pl.split_aiv` 区域内——且有多个消费者的 slice 只拷贝一次。slice 是在被消费时才读取源的视图，因此在定义处拷贝只有在两处之间没有任何写入该存储时才等价；若可能有写入到达，则改为在每个消费者之前放置 extract（见[Vec extract 的放置位置](#vec-extract-的放置位置)）。
 
 对于 `tile.dequant`，原生指令要求两个系数操作数使用同一个 tile 类型。
 当任一系数引用 slice 或其他元数据视图时，两者均在消费者处被复制到形状一致的对齐 FP32 列 tile。
@@ -74,7 +83,15 @@ program_canon = passes.canonicalize_tile_slice()(program)
    - **`tile.matmul` / `tile.matmul_acc` / `tile.matmul_bias` 的操作数**（仅 Mat slice） → 该操作数被替换为一个新的 `tile.extract(base, off_row, off_col, slice_shape, target_memory=Left|Right)`——lhs 操作数用 `Left`，rhs 操作数用 `Right`。（`tile.matmul_acc` 的累加器操作数位于 `Acc`，永远不会是 Mat slice。）
    - **`tile.col_expand_*` 的操作数**（仅 Vec slice） → 当惰性 `pto.textract` 不是恒等拷贝时——即偏移是动态的，或窗口在基 tile 中不连续（行数大于 1 *且* 比基 tile 窄）——该操作数被替换为一个新的 `tile.extract(base, off_row, off_col, slice_shape, target_memory=Vec)`。两个操作数都会检查。常量偏移且窗口连续的 slice 保持原样。
    - **普通 call 的操作数**（仅 Vec slice，位于 `AssignStmt` 或 `EvalStmt` 中） → 计算 `(base_byte_offset * 8 + (off_row * base_cols + off_col) * storage_bits) mod 256`。取模前会计入已知的具体 MemRef 字节偏移；内存规划哨兵值按对齐的根分配处理，而非常量基址偏移无法在静态证明。分析会沿普通别名、加减法及乘法追踪标量 SSA 定义，以证明动态倍数仍满足对齐。若结果非零或无法证明，则把操作数替换为新的 `tile.extract(base, off_row, off_col, slice_shape, target_memory=Vec)`。`tile.slice` 自身会被跳过，以便剥离链式视图；`tile.extract` 使用上面的直接折叠规则。
-   - **SSA 逃逸 (SSA escape)**（仅 Vec slice） → 未对齐 slice 经过普通别名赋值时，在别名定义处进行物化。未对齐的循环初始值在进入循环前物化，并通过其 `IterArg` 替换；由 `yield` 携带的未对齐值则在 yield 前物化。这样别名和循环携带的 SSA 身份无法绕过普通 call 的查找。
+     在已证明的分配根上，循环归纳变量继承起点和步长的公因子。例如 FP32 的列偏移
+     `0, 8, 16, ...` 保持 32 字节对齐。剥离三参数父视图时必须计入绝对偏移。显式指定有效范围的视图隐藏了起始地址。
+     来源不明时禁用归纳变量证明。若需要拷贝，同一函数式调用中重复读取同一切片 SSA 值
+     可以共享一次提取。写回、工作区和未知副作用禁止共享。即使切片表达式相同，
+     后续调用也必须读取自己的源数据版本。
+   - **SSA 转发**（仅 Vec slice）——普通别名保留 slice 的来源。如果父存储可能被写入，在实际读取处插入对齐副本。
+     循环初始值或 yield 需要稠密值且存储只读时，可以共享定义处的副本。
+     循环初始值的副本只会重新绑定循环参数，其他引用仍可读取原始窗口。
+     如果循环携带值或合并别名可能观察到后续写入或原始地址，pass 将报告错误。
 
    Vec 消费者规则只作用于第 2 步未规划的 slice——即其存储可能在定义与消费者之间被写入的 slice。此时只有放在消费者处的拷贝才能读到视图本应读到的内容。
 
@@ -367,7 +384,8 @@ stride，应放宽或删除该拒绝，而不是把它保留为长期规则。
 | 喂给 `tile.col_expand_*` 的常量偏移**非连续** Vec `tile.slice`（多行 *且* 比基 tile 窄，如 `t[:, a:b]`） | 替换为 `tile.extract(target_memory=Vec)`；删除 slice（#2010——稠密重排会写在自己仍然存活的源上） |
 | 喂给 `tile.col_expand_*` 的常量偏移**连续** Vec `tile.slice`（单行，或覆盖源的全部列） | 保持原样（惰性 textract 是安全的恒等拷贝；继续共享源缓冲区） |
 | 喂给普通 call、继承地址无法证明按 32 字节对齐的 Vec `tile.slice` | 替换为 `tile.extract(target_memory=Vec)`；删除 slice（#1789） |
-| 喂给普通 call、继承地址可证明按 32 字节对齐的 Vec `tile.slice` | 保持原样；继续使用零拷贝 subview |
+| 可证明基址按 32 字节对齐、且消费者支持其实际行间距的 Vec `tile.slice` | 保持零拷贝子视图 |
+| 已对齐且带行间距的 Vec `tile.slice` 用于需要稠密操作数的只读消费者 | 在消费者之前重新打包到新的 Vec tile；若所有用法均可共享副本，则在 slice 定义处打包 |
 | 被上述某条 Vec 规则实例化、且其存储在 function 中从未被写入的 Vec `tile.slice` | **定义**被替换为 `tile.extract`；所有消费者读取它（一次拷贝，位于作者的区域中） |
 | 被上述某条 Vec 规则实例化、且其存储在 function 中可能被写入的 Vec `tile.slice` | 在**每个消费者**之前插入 extract；删除 slice |
 | 链式 Mat `tile.slice`（slice 的 slice） | 剥离；累加偏移 |

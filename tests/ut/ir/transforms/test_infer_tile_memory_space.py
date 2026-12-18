@@ -658,13 +658,9 @@ class TestInferTileMemorySpaceOtherOps:
                     y_mat, target_memory=pl.MemorySpace.Right
                 )
                 z_tile: pl.Tile[[16, 128], pl.FP32, pl.MemorySpace.Acc] = pl.matmul(x_left, y_right)
-                # ISA constraint: Acc→Vec data path lands ND in Vec; the inserted
-                # move pins blayout=row_major, slayout=none_box on its kwargs.
+                # The ordinary pipe unboxes to ND without pinning a layout.
                 z_tile_V: pl.Tile[[16, 128], pl.FP32, pl.MemorySpace.Vec] = pl.move(
-                    z_tile,
-                    target_memory=pl.MemorySpace.Vec,
-                    blayout=pl.TileLayout.row_major,
-                    slayout=pl.TileLayout.none_box,
+                    z_tile, target_memory=pl.MemorySpace.Vec
                 )
                 w_tile: pl.Tile[[16, 128], pl.FP32, pl.MemorySpace.Vec] = pl.tile.add(z_tile_V, z_tile_V)
                 out_0: pl.Tensor[[16, 128], pl.FP32] = pl.store(w_tile, [0, 0], out_0)
@@ -1722,10 +1718,7 @@ class TestAutoMoveInsertion:
                 # The move this test guards: the phi operand is narrowed to Vec
                 # before the cast, giving ExpandMixedKernel a real CV boundary.
                 acc_Vec: pl.Tile[[16, 128], pl.FP32, pl.MemorySpace.Vec] = pl.move(
-                    acc,
-                    target_memory=pl.MemorySpace.Vec,
-                    blayout=pl.TileLayout.row_major,
-                    slayout=pl.TileLayout.none_box,
+                    acc, target_memory=pl.MemorySpace.Vec
                 )
                 narrowed: pl.Tile[[16, 128], pl.BF16, pl.MemorySpace.Vec] = pl.cast(
                     acc_Vec, pl.BF16, mode="rint"
@@ -4851,12 +4844,7 @@ class TestRewrittenTileLayout:
                 self,
                 x: pl.Tile[[32, 128], pl.FP32, pl.Mem.Acc, pl.TileView(valid_shape=[17, 96])],
             ):
-                x_Vec = pl.move(
-                    x,
-                    target_memory=pl.Mem.Vec,
-                    blayout=pl.TileLayout.row_major,
-                    slayout=pl.TileLayout.none_box,
-                )
+                x_Vec = pl.move(x, target_memory=pl.Mem.Vec)
                 value = pl.mul(x_Vec, 1.0)
                 alias = value
                 alias2 = alias
@@ -4887,12 +4875,7 @@ class TestRewrittenTileLayout:
         class Expected:
             @pl.function(type=pl.FunctionType.AIV)
             def kernel(self, x: pl.Tile[[32, 128], pl.FP32, pl.Mem.Acc]):
-                x_Vec = pl.move(
-                    x,
-                    target_memory=pl.Mem.Vec,
-                    blayout=pl.TileLayout.row_major,
-                    slayout=pl.TileLayout.none_box,
-                )
+                x_Vec = pl.move(x, target_memory=pl.Mem.Vec)
                 value = pl.mul(x_Vec, 1.0)
                 for i, (acc, held) in pl.range(stop, init_values=(value, value)):
                     alias = held
@@ -4925,12 +4908,7 @@ class TestRewrittenTileLayout:
         class Expected:
             @pl.function(type=pl.FunctionType.AIV)
             def kernel(self, x: pl.Tile[[32, 128], pl.FP32, pl.Mem.Acc], count: pl.Scalar[pl.INT32]):
-                x_Vec = pl.move(
-                    x,
-                    target_memory=pl.Mem.Vec,
-                    blayout=pl.TileLayout.row_major,
-                    slayout=pl.TileLayout.none_box,
-                )
+                x_Vec = pl.move(x, target_memory=pl.Mem.Vec)
                 value = pl.mul(x_Vec, 1.0)
                 for acc, remaining in pl.while_(init_values=(value, count)):
                     pl.cond(remaining > 0)

@@ -55,6 +55,10 @@ def _parity_records(output, kind):
 def test_private_transpose_price_uses_consumer_lifetime(tmp_path, ascend_backend):
     # The other 64 KiB load dies before the DN store in both orders. Its
     # lifetime affects the space at the write, where a shared copy would go.
+    # 64 x 256 FP32 scatters at a 256-byte indexed pitch, four repeats per row.
+    transpose = 32 + 2.5 * 64 * 4 + 64 * 256
+    expected = transpose + 65536 / 192
+
     def price(release_first):
         write = "changed = pl.tile.write(b, [0, 0], pl.const(1.0, pl.FP32))"
         release = "z = pl.store(a, [0, 0], z)"
@@ -96,13 +100,12 @@ class PrivateTranspose:
         diagnostics = subprocess.check_output([*cmd, "--dump-costs"], text=True)
         candidates = csv.DictReader(diagnostics.splitlines(), delimiter="\t")
         assert any(
-            row["op_id"] == store["op_id"]
-            and float(row["cycles_per_invocation"]) == pytest.approx(512 + 65536 / 192)
+            row["op_id"] == store["op_id"] and float(row["cycles_per_invocation"]) == pytest.approx(expected)
             for row in candidates
         )
         return float(store["cycles_per_invocation"])
 
-    assert price(False) == price(True) == pytest.approx(512 + 65536 / 192)
+    assert price(False) == price(True) == pytest.approx(expected)
 
 
 def test_each_store_uses_its_own_destination_layout(ascend_backend):
@@ -513,11 +516,303 @@ def vec_to_mat_probe_capture(tmp_path, ascend_backend, request):
     return _capture_before_auto_layout(tmp_path, _fifo_program(**getattr(request, "param", {})))
 
 
+def _acc_pipe_candidates(tmp_path, program, target="a5"):
+    probe, capture = _capture_before_auto_layout(tmp_path, program)
+    parity = subprocess.check_output(
+        [str(probe), str(capture), "--backend", target, "--dump-parity"], text=True
+    )
+    rows = [
+        row
+        for row in _parity_records(parity, "candidate")
+        if row["op_name"] == "tile.move" and row["input_layouts"].startswith("acc_nz_1024/")
+    ]
+    assert rows
+    return [row["output_layout"].split("/")[0] for row in rows]
+
+
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("pinned", [False, True])
+def test_logical_transpose_selects_writeback_or_physical_copy(tmp_path, ascend_backend, pinned):
+    layout = ", blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.none_box" if pinned else ""
+    program = pl.parse_program(f"""
+@pl.program
+class LogicalTranspose:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, x: pl.Tensor[[32, 64], pl.BF16], w: pl.Tensor[[64, 96], pl.BF16],
+               out: pl.Out[pl.Tensor[[96, 32], pl.FP32]]):
+        a = pl.load(x, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
+        b = pl.load(w, [0, 0], [64, 96], target_memory=pl.Mem.Mat)
+        acc = pl.matmul(a, b)
+        data = pl.move(acc, pl.Mem.Vec{layout})
+        result = pl.tile.transpose(data, 0, 1)
+        out = pl.store(result, [0, 0], out)
+""")
+    rewritten = tmp_path / "selected.msgpack"
+    rewritten.write_bytes(core_ir.serialize(run_through_auto_layout(program)))
+    pto = _lower_after_auto_layout(rewritten, tmp_path / "lowered")["kernels/kernel.pto"]
+    assert pto.count("pto.ttrans ") == int(pinned)
+    assert pto.count("layout = nz2dn, quant = no_convert, relu = no_relu") == (0 if pinned else 2)
+    if not pinned:
+        assert pto.index("pto.treshape") < pto.index("pto.tstore") < pto.index("pto.tfree_from_aic")
+
+
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("write", ["", "data", "result"])
+def test_transpose_alias_requires_immutable_storage(tmp_path, ascend_backend, write):
+    update = f"changed = pl.tile.write({write}, [0, 0], pl.const(1.0, pl.FP32))" if write else ""
+    program = pl.parse_program(f"""
+@pl.program
+class VectorTranspose:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, x: pl.Tensor[[32, 64], pl.FP32],
+               out: pl.Out[pl.Tensor[[64, 32], pl.FP32,
+                                     pl.TensorView(stride=[1, 64], layout=pl.TensorLayout.DN)]]):
+        data = pl.load(x, [0, 0], [32, 64], target_memory=pl.Mem.Vec)
+        result = pl.tile.transpose(data, 0, 1)
+        {update}
+        out = pl.store(result, [0, 0], out)
+""")
+    probe, capture = _capture_before_auto_layout(tmp_path, program)
+    parity = subprocess.check_output(
+        [str(probe), str(capture), "--backend", "a5", "--dump-parity"], text=True
+    )
+    choices = [r for r in _parity_records(parity, "candidate") if r["op_name"] == "tile.transpose"]
+    assert choices
+    assert any(r["output_layout"].startswith("flat_col_major") for r in choices) == (not write)
+
+
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("layout", ["implicit", "nd", "dn"])
+def test_acc_to_vec_matches_dn_destination(tmp_path, ascend_backend, layout):
+    # An authored ND is binding even though the output would prefer DN.
+    kwargs = {
+        "implicit": "",
+        "nd": ", blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.none_box",
+        "dn": ", blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.none_box",
+    }[layout]
+    program = pl.parse_program(f"""
+@pl.program
+class AccPipe:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, x: pl.Tensor[[64, 64], pl.FP16], y: pl.Tensor[[64, 128], pl.FP16],
+               z: pl.Out[pl.Tensor[[64, 128], pl.FP32,
+                                   pl.TensorView(stride=[1, 64], layout=pl.TensorLayout.DN)]]):
+        a = pl.load(x, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
+        b = pl.load(y, [0, 0], [64, 128], target_memory=pl.Mem.Mat)
+        acc = pl.matmul(a, b)
+        vec = pl.move(acc, pl.Mem.Vec{kwargs})
+        z = pl.store(vec, [0, 0], z)
+""")
+    if layout == "implicit":
+        assert _acc_pipe_candidates(tmp_path, program, "a2a3") == ["flat_row_major"]
+    assert (
+        _acc_pipe_candidates(tmp_path, program)
+        == {
+            "implicit": ["flat_row_major", "flat_col_major"],
+            "nd": ["flat_row_major"],
+            "dn": ["flat_col_major"],
+        }[layout]
+    )
+    chosen = run_through_auto_layout(program)
+    rewritten = tmp_path / "selected.msgpack"
+    rewritten.write_bytes(core_ir.serialize(chosen))
+    pto = _lower_after_auto_layout(rewritten, tmp_path / "lowered")["kernels/kernel.pto"]
+    assert pto.count("layout = nz2dn, quant = no_convert, relu = no_relu") == (0 if layout == "nd" else 2)
+    assert pto.count("pto.ttrans ") == int(layout == "nd")
+    (pop,) = [line for line in pto.splitlines() if "pto.tpop_from_aic" in line]
+    assert ("blayout=row_major" if layout == "nd" else "blayout=col_major") in pop
+
+
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("mode", ["shared", "bidirectional", "split"])
+def test_shared_acc_pipe_keeps_ordinary_layout(tmp_path, ascend_backend, mode):
+    setup = ""
+    if mode == "bidirectional":
+        source = (
+            "v = pl.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Vec)\n        a = pl.move(v, pl.Mem.Mat)"
+        )
+        consumer = "scaled = pl.tile.muls(acc, 2.0)\n        z = pl.store(scaled, [0, 0], z)"
+    elif mode == "split":
+        setup = 'pl.func_attr({"split_aiv": True})'
+        source = "a = pl.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Mat)"
+        consumer = (
+            "vec = pl.move(acc, pl.Mem.Vec)\n        for _ in pl.split_aiv(2, mode=pl.SplitMode.NONE):"
+            "\n            z = pl.store(vec, [0, 0], z)"
+        )
+    else:
+        source = "a = pl.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Mat)"
+        consumer = (
+            "other = pl.matmul(b, a)\n        scaled = pl.tile.add(acc, other)"
+            "\n        z = pl.store(scaled, [0, 0], z)"
+        )
+    program = pl.parse_program(f"""
+@pl.program
+class SharedPipe:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, x: pl.Tensor[[32, 32], pl.FP16], y: pl.Tensor[[32, 32], pl.FP16],
+               z: pl.Out[pl.Tensor[[32, 32], pl.FP32]]):
+        {setup}
+        {source}
+        b = pl.load(y, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+        acc = pl.matmul(a, b)
+        {consumer}
+""")
+    assert _acc_pipe_candidates(tmp_path, program) == ["flat_row_major"] * (2 if mode == "shared" else 1)
+    rewritten = tmp_path / "selected.msgpack"
+    rewritten.write_bytes(core_ir.serialize(run_through_auto_layout(program)))
+    pto = _lower_after_auto_layout(rewritten, tmp_path / "lowered")["kernels/kernel.pto"]
+    assert "acc_push_epilogue" not in pto
+    pops = [line for line in pto.splitlines() if "pto.tpop_from_aic" in line]
+    assert len(pops) == (2 if mode == "shared" else 1)
+    assert all("blayout=row_major, slayout=none_box" in pop for pop in pops)
+
+
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("pointwise", [False, True])
+def test_acc_pipe_uses_native_nz_only_at_boxed_consumers(tmp_path, ascend_backend, pointwise):
+    # Repeated Mat reads favor a private NZ tensor. A native DMA store
+    # accepts the boxed TPOP directly, but a flattened pointwise consumer
+    # would require an illegal boxed-to-flat reshape.
+    consume = "pl.tile.muls(acc, 2.0)" if pointwise else "pl.move(acc, pl.Mem.Vec)"
+    program = pl.parse_program(f"""
+@pl.program
+class PrivateNZ:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, x: pl.Tensor[[64,64], pl.FP32], w: pl.Tensor[[64,64], pl.FP32],
+               dst: pl.Out[pl.Tensor[[64,64], pl.FP32]]) -> pl.Tensor[[64,64], pl.FP32]:
+        a = pl.load(x, [0,0], [64,64], target_memory=pl.Mem.Mat)
+        b = pl.load(w, [0,0], [64,64], target_memory=pl.Mem.Mat)
+        acc = pl.matmul(a, b)
+        vec = {consume}
+        return pl.store(vec, [0,0], dst)
+
+    @pl.function(type=pl.FunctionType.InCore)
+    def read(self, x: pl.Tensor[[64,64], pl.FP32], w: pl.Tensor[[64,64], pl.FP32],
+             dst: pl.Out[pl.Tensor[[64,64], pl.FP32]]) -> pl.Tensor[[64,64], pl.FP32]:
+        a = pl.load(x, [0,0], [64,64], target_memory=pl.Mem.Mat)
+        b = pl.load(w, [0,0], [64,64], target_memory=pl.Mem.Mat)
+        return pl.store(pl.matmul(a,b), [0,0], dst)
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, x: pl.Tensor[[64,64], pl.FP32], w: pl.Tensor[[64,64], pl.FP32],
+             dst: pl.Out[pl.Tensor[[64,64], pl.FP32]]) -> pl.Tensor[[64,64], pl.FP32]:
+        mid = pl.tensor.create([64,64], dtype=pl.FP32)
+        mid = self.kernel(x,w,mid)
+        for i in pl.range(64):
+            dst = self.read(mid,w,dst)
+        return dst
+""")
+    expected = ["flat_row_major", "flat_col_major"]
+    if not pointwise:
+        expected.append("fractal_nz")
+    assert _acc_pipe_candidates(tmp_path, program) == expected
+    rewritten = tmp_path / "selected.msgpack"
+    rewritten.write_bytes(core_ir.serialize(run_through_auto_layout(program)))
+    pto = _lower_after_auto_layout(rewritten, tmp_path / "lowered")["kernels/kernel.pto"]
+    assert pto.count("layout = nz2nz, quant = no_convert, relu = no_relu") == (0 if pointwise else 2)
+    if not pointwise:
+        assert "pto.treshape" not in pto
+        assert pto.index("pto.tpop_from_aic") < pto.index("pto.tstore") < pto.index("pto.tfree_from_aic")
+        assert "blayout=col_major, slayout=row_major, fractal=512" in pto
+
+
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
+def test_add_price_matches_flattened_panel_loop(tmp_path, ascend_backend):
+    # Both dense physical shapes use 32 register repeats without a row loop.
+    # The Mat consumers can still favor the NZ backing at equal add prices.
+    program = pl.parse_program("""
+@pl.program
+class PanelTraversal:
+    @pl.function(type=pl.FunctionType.InCore)
+    def multiply(self, x: pl.Tensor[[32, 64], pl.FP32], w: pl.Tensor[[64, 64], pl.FP32],
+                 dst: pl.Out[pl.Tensor[[32, 64], pl.FP32]]) -> pl.Tensor[[32, 64], pl.FP32]:
+        a = pl.load(x, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
+        b = pl.load(w, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
+        return pl.store(pl.matmul(a, b), [0, 0], dst)
+
+    @pl.function(type=pl.FunctionType.InCore)
+    def point(self, x: pl.Tensor[[32, 64], pl.FP32],
+                 dst: pl.Out[pl.Tensor[[32, 64], pl.FP32]]) -> pl.Tensor[[32, 64], pl.FP32]:
+        a = pl.load(x, [0, 0], [32, 64], target_memory=pl.Mem.Vec)
+        v = pl.tile.add(a, a)
+        return pl.store(v, [0, 0], dst)
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, x: pl.Tensor[[32, 64], pl.FP32], w: pl.Tensor[[64, 64], pl.FP32],
+             dst: pl.Out[pl.Tensor[[32, 64], pl.FP32]]) -> pl.Tensor[[32, 64], pl.FP32]:
+        mid = pl.tensor.create([32, 64], dtype=pl.FP32)
+        mid = self.multiply(x, w, mid)
+        out = pl.tensor.create([32, 64], dtype=pl.FP32)
+        out = self.point(mid, out)
+        for i in pl.range(64):
+            dst = self.multiply(out, w, dst)
+        return dst
+""")
+    probe, capture = _capture_before_auto_layout(tmp_path, program)
+    parity = subprocess.check_output(
+        [str(probe), str(capture), "--backend", "a5", "--dump-parity"], text=True
+    )
+    prices = {
+        row["output_layout"].split("/")[0]: float(row["cycles_per_invocation"])
+        for row in _parity_records(parity, "candidate")
+        if row["op_name"] == "tile.add"
+    }
+    assert prices == {"flat_row_major": 85.2, "fractal_nz": 85.2}
+    rewritten = tmp_path / "selected.msgpack"
+    rewritten.write_bytes(core_ir.serialize(run_through_auto_layout(program)))
+    files = _lower_after_auto_layout(rewritten, tmp_path / "lowered")
+    (add,) = [
+        line
+        for name, pto in files.items()
+        if name.endswith(".pto")
+        for line in pto.splitlines()
+        if "pto.tadd " in line
+    ]
+    assert add.count("rows=8, cols=256, v_row=8, v_col=256") == 3
+
+
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("right", [False, True])
+@pytest.mark.parametrize("pinned", [False, True])
+def test_fifo_transpose_uses_mat_view_only_for_flexible_slot(tmp_path, ascend_backend, right, pinned):
+    layout = ", blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major" if pinned else ""
+    other, output = ("16, 64", "16, 32") if right else ("32, 16", "64, 16")
+    operands = "b, m" if right else "m, b"
+    program = pl.parse_program(f"""
+@pl.program
+class FifoTranspose:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, x: pl.Tensor[[32, 64], pl.FP16], w: pl.Tensor[[{other}], pl.FP16],
+               y: pl.Out[pl.Tensor[[{output}], pl.FP32]]):
+        a = pl.load(x, [0, 0], [32, 64], target_memory=pl.Mem.Vec)
+        v = pl.tile.transpose(a, 0, 1)
+        m = pl.move(v, pl.Mem.Mat{layout})
+        b = pl.load(w, [0, 0], [{other}], target_memory=pl.Mem.Mat)
+        y = pl.store(pl.matmul({operands}), [0, 0], y)
+""")
+    rewritten = tmp_path / "selected.msgpack"
+    rewritten.write_bytes(core_ir.serialize(run_through_auto_layout(program)))
+    pto = _lower_after_auto_layout(rewritten, tmp_path / "lowered")["kernels/kernel.pto"]
+    assert pto.count("pto.ttrans ") == int(pinned)
+    (push,) = [line for line in pto.splitlines() if "pto.tpush_to_aic(" in line]
+    (pop,) = [line for line in pto.splitlines() if "pto.tpop_from_aiv" in line]
+    physical = "rows=64, cols=32" if pinned else "rows=32, cols=64"
+    assert physical in push and physical in pop
+    if not pinned:
+        assert "compact=2" in push and "compact=2" not in pop
+        view = next(line for line in pto.splitlines() if "pto.treshape " in line and "loc=mat" in line)
+        assert "rows=64, cols=32" in view and "blayout=row_major, slayout=col_major" in view
+        load = "pto.tmov ins(" + view.split("=")[0].strip()
+        assert pto.index(pop) < pto.index(view) < pto.index(load) < pto.index("pto.tfree_from_aiv")
+
+
 @pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
 @pytest.mark.parametrize("cols", [16, 32])
-def test_dn_load_can_transpose_before_fifo(tmp_path, ascend_backend, cols):
-    # DN loads produce a column-major tile. A one-panel handoff reads the
-    # transposed tile directly. A wider handoff also needs a local NZ copy.
+@pytest.mark.parametrize("pinned", [False, True])
+def test_dn_load_can_transpose_before_fifo(tmp_path, ascend_backend, cols, pinned):
+    # An explicit NZ Mat slot requires the original physical Vec transpose.
+    # A flexible slot can instead carry the transpose of the logical tile.
+    layout = ", blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major" if pinned else ""
     program = pl.parse_program(f"""
 @pl.program
 class DNInput:
@@ -526,7 +821,7 @@ class DNInput:
                                   pl.TensorView(stride=[1, 32], layout=pl.TensorLayout.DN)],
                b: pl.Tensor[[{cols}, 16], pl.FP16], y: pl.Out[pl.Tensor[[32, 16], pl.FP32]]):
         a = pl.load(x, [0, 0], [32, {cols}], target_memory=pl.Mem.Vec)
-        m = pl.move(a, pl.Mem.Mat)
+        m = pl.move(a, pl.Mem.Mat{layout})
         rhs = pl.load(b, [0, 0], [{cols}, 16], target_memory=pl.Mem.Mat)
         y = pl.store(pl.matmul(m, rhs), [0, 0], y)
 """)
@@ -535,11 +830,14 @@ class DNInput:
     rewritten.write_bytes(core_ir.serialize(result))
     files = _lower_after_auto_layout(rewritten, tmp_path / "lowered")
     lines = files["kernels/kernel.pto"].splitlines()
-    assert sum("pto.ttrans " in line for line in lines) == 1
+    assert sum("pto.ttrans " in line for line in lines) == int(pinned)
     (push,) = [line for line in lines if "pto.tpush_to_aic(" in line]
     value = push.split("pto.tpush_to_aic(")[1].split(" :")[0]
     copies = [line for line in lines if "pto.tmov ins(" in line and f"outs({value} :" in line]
-    assert len(copies) == int(cols > 16)
+    assert len(copies) == int(not pinned or cols > 16)
+    if not pinned:
+        assert f"rows={cols}, cols=32" in push
+        assert any("pto.treshape " in line and "loc=mat" in line for line in lines)
 
 
 @pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)

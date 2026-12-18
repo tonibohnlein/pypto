@@ -37,7 +37,9 @@ class TileShapeVerifier {
   explicit TileShapeVerifier(PTOCodegen& cg);
 
   void Reset();
+  /// Called after the signature binds each planned tile to its emitted name.
   void PrepareFunction(const ir::FunctionPtr& func);
+  [[nodiscard]] bool HasStableValidity(const std::string& name, const ir::TileType& type) const;
 
   struct LoopState {
     size_t entry;
@@ -125,7 +127,8 @@ class TileShapeVerifier {
   };
   std::vector<ShapeNode> shape_nodes_{ShapeNode{}};
   size_t shape_position_ = 0;
-  std::set<const ir::Var*> cube_validity_mutated_bases_;
+  std::map<const ir::Var*, std::set<int>> validity_mutated_widths_;
+  std::unordered_set<std::string> independent_validity_descriptors_;
   std::set<size_t> cube_shape_open_loop_headers_;
   std::vector<WritebackShape> writeback_shapes_;
   std::vector<ScaledInsertShape> scaled_insert_shapes_;

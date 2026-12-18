@@ -1283,17 +1283,14 @@ class TileMemorySpaceMutator : public IRMutator {
         }
       }
 
-      // ISA constraint on the Acc→Vec data path: the destination tile is ND
-      // (row_major, none_box). The hardware cube→vec pipe (tpush_to_aiv /
-      // tpop_from_aic) un-fractalizes the data during transfer, so the tile
-      // arriving in Vec is physically ND regardless of the source's NZ form
-      // in Acc. Label the move's dst accordingly so downstream consumers see
-      // the correct layout without a redundant repair tmov.
+      // Use tile.move's ordinary Acc->Vec default, just as for an authored
+      // move without layout keywords. Consumer preferences are not an
+      // instruction to configure a physical cross-core pipe.
       auto producer_mem_it = var_memory_.find(var);
       if (producer_mem_it != var_memory_.end() && producer_mem_it->second == MemorySpace::Acc &&
           key.second == MemorySpace::Vec) {
-        required_blayout = TileLayout::row_major;
-        required_slayout = TileLayout::none_box;
+        required_blayout.reset();
+        required_slayout.reset();
       }
 
       const bool needs_mx_scale_staging =

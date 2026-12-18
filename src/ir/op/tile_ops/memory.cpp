@@ -940,7 +940,17 @@ TypePtr DeduceTileMoveType(const std::vector<ExprPtr>& args,
 
   TileView tile_view;
   tile_view_semantics::SetTileLayout(tile_view, dst_layout);
-  if (!destination_dictates_layout) {
+  // The ordinary Acc->Vec transport unboxes NZ to ND. Keep omitted
+  // layout keywords implicit so an automatic pipe can choose a different
+  // physical writeback later. Partial overrides retain their source defaults.
+  const bool default_acc_to_vec =
+      space == MemorySpace::Vec && tile_type->GetMemorySpace() == MemorySpace::Acc &&
+      std::none_of(kwargs.begin(), kwargs.end(),
+                   [](const auto& kw) { return kw.first == "blayout" || kw.first == "slayout"; });
+  if (default_acc_to_vec) {
+    tile_view.blayout = TileLayout::row_major;
+    tile_view.slayout = TileLayout::none_box;
+  } else if (!destination_dictates_layout) {
     tile_view.blayout = source_view.blayout;
     tile_view.slayout = source_view.slayout;
   }

@@ -266,7 +266,7 @@ The deduced result `TileView` splits by field:
 
 | Field | Source of the result value |
 | ----- | -------------------------- |
-| `blayout` / `slayout` | The **destination** space's implicit layout wherever it has one of its own (`Mat`, `Acc`, `Left`, `Right`, `LeftScale`, `RightScale`); for the flat spaces (`Vec`, `Bias`, …) the source tile's effective layout carries over. A `blayout` / `slayout` kwarg overrides either |
+| `blayout` / `slayout` | The **destination** space's implicit layout wherever it has one of its own (`Mat`, `Acc`, `Left`, `Right`, `LeftScale`, `RightScale`); for the flat spaces (`Vec`, `Bias`, …) the source tile's effective layout carries over except for the ordinary Acc-to-Vec transfer below. A `blayout` / `slayout` kwarg overrides either |
 | `fractal` | The **destination** space's boxing granularity: `Acc` (L0C, NZ-boxed) is 1024, MX scale tiles are 32, everything else 512. A Vec-to-Vec move of a byte-valued MX scale, or a Vec-to-Mat move of an `FP8E8M0` scale, preserves the source's 32-byte boxes when both source and destination use row/row or col/col boxing |
 | `valid_shape` / `pad` | Carried over from the source |
 | `stride` / `start_offset` | Dropped — the destination is a dense buffer |
@@ -275,6 +275,15 @@ The layout comes from the destination because it describes how that buffer is
 boxed; `tile_view_semantics::GetImplicitTileLayout` supplies it. `Right` needs a
 local override — L0B requires `blayout=row_major` even for an `[N, 1]` shape,
 whose implicit `blayout` is `col_major`.
+
+An Acc-to-Vec move with both layout keywords omitted unboxes to ND
+(`row_major`, `none_box`). Compiler-inserted moves use the same default.
+AutoLayout preserves explicit layouts. An automatic, unsplit A5 pipe
+with a single Acc-to-Vec transfer and no reverse transfer can also
+produce DN with a 32-byte aligned column stride or FP32 NZ if
+all reads are compatible native NZ DMA stores. A boxed pipe tile cannot
+be reshaped to the flat view used by the pointwise path. The selected
+layout applies to both peers.
 
 An explicit Vec-to-Mat move with omitted layout keywords uses Mat's
 `col_major` / `row_major` defaults. To stage an already packed `FP8E8M0`

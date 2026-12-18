@@ -23,9 +23,20 @@ Independently, PTO vector instructions require tile operand base addresses to be
 base + (off_row * base_cols + off_col) * storage_bits
 ```
 
-so an FP32 column slice at `[:, 1:2]` starts only 4 bytes past an aligned allocation. Feeding that subview directly to an ordinary vector op such as `tile.muls` can hang the device (#1789). The pass therefore replaces an unaligned Vec slice operand with a fresh `tile.extract(..., target_memory=Vec)`. The new allocation is aligned; provably aligned slices remain zero-copy. Dynamic offsets are also kept zero-copy when scalar SSA arithmetic proves that their known multiple produces a 32-byte-aligned row or column displacement.
+so an FP32 column slice at `[:, 1:2]` starts only 4 bytes past an aligned allocation. Feeding that subview directly to an ordinary vector op such as `tile.muls` can hang the device (#1789). The pass therefore replaces an unaligned Vec slice operand with a fresh `tile.extract(..., target_memory=Vec)`. The new allocation is aligned. A writeback destination must retain the original storage.
+An unaligned destination that would require a copy is rejected. Dynamic offsets are also kept zero-copy when scalar SSA arithmetic proves that their known multiple produces a 32-byte-aligned row or column displacement.
 
-Both Vec materializations place the `tile.extract` **at the slice's definition** whenever that is provably equivalent, so the copy stays where the author wrote the slice — in particular inside the same `pl.split_aiv` region — and a slice with several consumers is copied once. A slice is a view that reads its source when consumed, so a copy taken at the definition is equivalent only when nothing writes that storage in between; when a write may reach it, the extract is placed before each consumer instead (see [Where a Vec extract goes](#where-a-vec-extract-goes)).
+An aligned Vec slice can still have gaps between its rows. For example, an `[8, 8]` window of an `[8, 96]`
+tile has a row pitch of 96 elements. A read-only reshape to `[1, 64]` and a scalar read that linearizes indices
+against the tile shape require a dense copy. Arithmetic and stores with native pitched operands retain the
+subview, including through plain SSA aliases. When every use needs a dense operand and the source storage
+is read-only, the pass can share one extract. When native and dense reads are mixed, only the dense reads
+use extracts. A reshape whose result feeds a write or an address borrower keeps its storage identity
+so the corresponding lowering can enforce its view requirements. A reshape requiring a dense copy reports
+an error if a write to its original storage may be observed by a later use of the reshaped alias.
+Native ND casts can use the source pitch when the target requires no scratch tile.
+
+Vec materializations place the `tile.extract` **at the slice's definition** whenever that is provably equivalent, so the copy stays where the author wrote the slice — in particular inside the same `pl.split_aiv` region — and a slice with several consumers is copied once. A slice is a view that reads its source when consumed, so a copy taken at the definition is equivalent only when nothing writes that storage in between; when a write may reach it, the extract is placed before each consumer instead (see [Where a Vec extract goes](#where-a-vec-extract-goes)).
 
 For `tile.dequant`, the native instruction requires a single tile type for both coefficient operands.
 When either coefficient refers to a slice or other metadata view, both are copied at the consumer into matching
@@ -79,7 +90,19 @@ For each InCore-typed function, in four steps:
    - **`tile.matmul` / `tile.matmul_acc` / `tile.matmul_bias` operand** (Mat slices only) → the operand is replaced by a fresh `tile.extract(base, off_row, off_col, slice_shape, target_memory=Left|Right)` — `Left` for the lhs operand, `Right` for the rhs. (The `tile.matmul_acc` accumulator operand is `Acc`-resident and never a Mat slice, so it is not rewritten here; it is instead checked for L0C contiguity — see [Acc accumulator windows](#acc-accumulator-windows).)
    - **`tile.col_expand_*` operand** (Vec slices only) → when the lazy `pto.textract` would not be an identity copy — a dynamic offset, or a window that is not contiguous in the base tile (more than one row *and* narrower than the base) — the operand is replaced by a fresh `tile.extract(base, off_row, off_col, slice_shape, target_memory=Vec)`. Both operands are checked. Contiguous const-offset windows are left untouched.
    - **Ordinary call operand** (Vec slices only, in either an `AssignStmt` or an `EvalStmt`) → compute `(base_byte_offset * 8 + (off_row * base_cols + off_col) * storage_bits) mod 256`. A known concrete MemRef byte offset is included before the modulo calculation; the allocation-planning sentinel is treated as an aligned root, while a non-constant base offset is not statically provable. Scalar SSA definitions are followed through aliases, addition/subtraction, and multiplication to prove aligned dynamic multiples. If the result is nonzero or cannot be proved, replace the operand by a fresh `tile.extract(base, off_row, off_col, slice_shape, target_memory=Vec)`. `tile.slice` itself is skipped so chained views can be peeled, and `tile.extract` uses the direct folding rule above.
-   - **SSA escape** (Vec slices only) → an unaligned slice assigned through a plain alias is materialized at the alias definition. An unaligned loop initializer is materialized before the loop and substituted through its `IterArg`; an unaligned value carried by `yield` is materialized before the yield. This prevents aliases and loop-carried identities from bypassing the ordinary-call lookup.
+     At a proven allocation root the induction variable of a range inherits
+     the common divisibility of its start and step. For example, FP32 columns
+     `0, 8, 16, ...` preserve 32-byte alignment. Include the absolute offset
+     of a peeled three-argument parent. A view with explicit validity or another hidden origin cannot use the induction
+     proof. When a copy is necessary, repeated reads of the same slice SSA
+     value in one functional call can share it. Writeback, scratch and
+     unknown effects prevent sharing. A later call observes its own source
+     version, even if the slice expression is identical.
+   - **SSA forwarding** (Vec slices only) → a plain alias retains the slice's origin. When its parent
+     can be written, the alignment copy goes at the actual read. A loop initializer or yield that needs
+     a dense value can share a definition-site copy for read-only storage. An initializer copy rebinds
+     only the loop argument, so other references can still read the original window. If a carried or
+     merged alias could observe a later write or its original address, the pass reports an error.
 
    The Vec consumer rules apply only to a slice step 2 did not plan — one whose storage may be written between the definition and the consumer. There, only a copy placed at the consumer reads what the view would have read.
 
@@ -398,7 +421,8 @@ deleted rather than kept.
 | Static-offset **non-contiguous** Vec `tile.slice` (multi-row *and* narrower than its base, e.g. `t[:, a:b]`) feeding a `tile.col_expand_*` op | Replaced by `tile.extract(target_memory=Vec)`; slice dropped (#2010 — the dense repack would run on top of its own live source) |
 | Static-offset **contiguous** Vec `tile.slice` (single row, or full source width) feeding a `tile.col_expand_*` op | Untouched (the lazy textract is a safe identity copy; keeps sharing the source buffer) |
 | Vec `tile.slice` feeding an ordinary call, inherited address not provably 32-byte aligned | Replaced by `tile.extract(target_memory=Vec)`; slice dropped (#1789) |
-| Vec `tile.slice` feeding an ordinary call, inherited address provably 32-byte aligned | Untouched; keeps the zero-copy subview |
+| Vec `tile.slice` with a provably aligned base feeding a consumer that accepts its physical pitch | Untouched; keeps the zero-copy subview |
+| Aligned, pitched Vec `tile.slice` feeding a read-only consumer that requires a dense operand | Repacked into a fresh Vec tile before the consumer or at the slice definition when every use can share it |
 | Vec `tile.slice` that one of the Vec rows above materializes, storage never written in the function | The **definition** is replaced by the `tile.extract`; every consumer reads it (one copy, in the author's region) |
 | Vec `tile.slice` that one of the Vec rows above materializes, storage possibly written in the function | The extract is inserted before **each consumer**; slice dropped |
 | Chained Mat `tile.slice` (slice of a slice) | Peeled; offsets accumulated |

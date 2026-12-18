@@ -55,6 +55,8 @@ Coverage:
   ``tile.reshape``, and an unassigned ``EvalStmt`` accumulator call).
 """
 
+from textwrap import indent
+
 import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
@@ -1027,6 +1029,180 @@ class TestUnalignedVecSlice:
 
         ir.assert_structural_equal(_run_pass(Before), Before)
 
+    @pytest.mark.parametrize(
+        ("start", "stop", "step", "aligned"),
+        [(0, 128, 64, True), (8, 64, 32, True), (1, 64, 32, False), (0, 64, 31, False)],
+    )
+    def test_pitched_square_requires_aligned_loop_origin_and_step(self, start, stop, step, aligned):
+        """A read-only square can use the parent's pitch when every trip is aligned."""
+
+        def program(window):
+            return pl.parse_program(
+                f"""@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, parent: pl.Tile[[16, 128], pl.FP32, pl.Mem.Vec],
+               seed: pl.Tile[[16, 64], pl.FP32, pl.Mem.Vec]) -> pl.Tile[[16, 64], pl.FP32, pl.Mem.Vec]:
+        for col, (acc,) in pl.pipeline({start}, {stop}, {step}, stage=2, init_values=(seed,)):
+            chunk = {window}
+            squared = pl.tile.mul(chunk, chunk)
+            updated = pl.tile.add(acc, squared)
+            result = pl.yield_(updated)
+        return result
+"""
+            )
+
+        before = program("pl.tile.slice(parent, [16, 64], [0, col])")
+        expected = (
+            before
+            if aligned
+            else program("pl.tile.extract(parent, 0, col, [16, 64], target_memory=pl.Mem.Vec)")
+        )
+        ir.assert_structural_equal(_run_pass(before), expected)
+
+    @pytest.mark.parametrize("origin", [1, 8])
+    def test_loop_alignment_includes_plain_parent_offset(self, origin):
+        """Aligned induction alone cannot cancel a four-byte parent offset."""
+
+        def program(outer, inner):
+            return pl.parse_program(
+                f"""@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, parent: pl.Tile[[8, 96], pl.FP32, pl.Mem.Vec],
+               seed: pl.Tile[[8, 8], pl.FP32, pl.Mem.Vec]) -> pl.Tile[[8, 8], pl.FP32, pl.Mem.Vec]:
+        {outer}
+        for col, (acc,) in pl.range(0, 64, 8, init_values=(seed,)):
+            chunk = {inner}
+            squared = pl.tile.mul(chunk, chunk)
+            updated = pl.tile.add(acc, squared)
+            result = pl.yield_(updated)
+        return result
+"""
+            )
+
+        before = program(
+            f"outer = pl.tile.slice(parent, [8, 64], [0, {origin}])",
+            "pl.tile.slice(outer, [8, 8], [0, col])",
+        )
+        expected = (
+            before
+            if origin == 8
+            else program("", "pl.tile.extract(parent, 0, 1 + col, [8, 8], target_memory=pl.Mem.Vec)")
+        )
+        ir.assert_structural_equal(_run_pass(before), expected)
+
+    def test_full_valid_child_does_not_hide_partial_grandparent_offset(self):
+        """The last window starts at FP32 column 9, despite a relative offset of 8."""
+
+        def program(inner):
+            return pl.parse_program(
+                f"""@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, parent: pl.Tile[[8, 96], pl.FP32, pl.Mem.Vec]) -> pl.Tile[[8, 8], pl.FP32, pl.Mem.Vec]:
+        partial = pl.tile.slice(parent, [8, 64], [0, 1], valid_shape=[8, 56])
+        full = pl.tile.slice(partial, [8, 32], [0, 7], valid_shape=[8, 32])
+        chunk = {inner}
+        squared = pl.tile.mul(chunk, chunk)
+        return squared
+"""
+            )
+
+        before = program("pl.tile.slice(full, [8, 8], [0, 1])")
+        expected = program("pl.tile.extract(full, 0, 1, [8, 8], target_memory=pl.Mem.Vec)")
+        ir.assert_structural_equal(_run_pass(before), expected)
+
+    def test_loop_alignment_does_not_assume_merged_partial_views_are_allocations(self):
+        """A merge can hide distinct view offsets even when both valid extents agree."""
+
+        def program(inner):
+            return pl.parse_program(
+                f"""@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, flag: pl.Scalar[pl.INDEX], parent: pl.Tile[[8, 96], pl.FP32, pl.Mem.Vec],
+               seed: pl.Tile[[8, 8], pl.FP32, pl.Mem.Vec]) -> pl.Tile[[8, 8], pl.FP32, pl.Mem.Vec]:
+        if flag > 0:
+            left = pl.tile.slice(parent, [8, 64], [0, 0], valid_shape=[8, 56])
+            outer = pl.yield_(left)
+        else:
+            right = pl.tile.slice(parent, [8, 64], [0, 1], valid_shape=[8, 56])
+            outer = pl.yield_(right)
+        for col, (acc,) in pl.range(0, 56, 8, init_values=(seed,)):
+            chunk = {inner}
+            squared = pl.tile.mul(chunk, chunk)
+            updated = pl.tile.add(acc, squared)
+            result = pl.yield_(updated)
+        return result
+"""
+            )
+
+        before = program("pl.tile.slice(outer, [8, 8], [0, col])")
+        expected = program("pl.tile.extract(outer, 0, col, [8, 8], target_memory=pl.Mem.Vec)")
+        ir.assert_structural_equal(_run_pass(before), expected)
+
+    def test_full_width_view_after_rank_change_stays_zero_copy(self):
+        """A rank-one load and its full-width row share a physical origin."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(self, source: pl.Tensor[[128], pl.BF16]) -> pl.Tile[[1, 128], pl.FP32]:
+                flat = pl.tile.load(source, [0], [128])
+                row = pl.tile.reshape(flat, [1, 128])
+                view = pl.tile.slice(row, [1, 128], [0, 0])
+                converted = pl.tile.cast(view, pl.FP32, mode="none")
+                return converted
+
+        ir.assert_structural_equal(_run_pass(Before), Before)
+
+    def test_read_only_copies_are_shared_within_one_call_only(self):
+        """Each consumer must see the source version on its own side of the write."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self, parent: pl.Tile[[8, 32], pl.FP32, pl.Mem.Vec]
+            ) -> pl.Tile[[8, 8], pl.FP32, pl.Mem.Vec]:
+                chunk = pl.tile.slice(parent, [8, 8], [0, 1])
+                first = pl.tile.mul(chunk, chunk)
+                _padded = pl.tile.fillpad_inplace(parent, pad_value=0)
+                second = pl.tile.add(chunk, chunk)
+                return pl.tile.add(first, second)
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self, parent: pl.Tile[[8, 32], pl.FP32, pl.Mem.Vec]
+            ) -> pl.Tile[[8, 8], pl.FP32, pl.Mem.Vec]:
+                left = pl.tile.extract(parent, 0, 1, [8, 8], target_memory=pl.Mem.Vec)
+                first = pl.tile.mul(left, left)
+                _padded = pl.tile.fillpad_inplace(parent, pad_value=0)
+                right = pl.tile.extract(parent, 0, 1, [8, 8], target_memory=pl.Mem.Vec)
+                second = pl.tile.add(right, right)
+                return pl.tile.add(first, second)
+
+        ir.assert_structural_equal(_run_pass(Before), Expected)
+
+    def test_unaligned_writeback_cannot_reuse_a_read_operand_copy(self):
+        @pl.program
+        class Program:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self, parent: pl.Tile[[8, 32], pl.FP32, pl.Mem.Vec]
+            ) -> pl.Tile[[8, 8], pl.FP32, pl.Mem.Vec]:
+                chunk = pl.tile.slice(parent, [8, 8], [0, 1])
+                result = pl.tile.assemble(chunk, chunk, [0, 0])
+                return result
+
+        # The destination aliases a caller-owned tile, even if only the
+        # writeback result is read explicitly inside this function.
+        with pytest.raises(ValueError, match="requires a 32-byte-aligned Vec slice destination"):
+            _run_pass(Program)
+
     def test_dynamic_column_into_muls_materialized(self):
         """A dynamic column cannot be proved aligned and is materialized."""
 
@@ -1241,6 +1417,359 @@ class TestUnalignedVecSlice:
                 return out
 
         ir.assert_structural_equal(_run_pass(Before), Expected)
+
+
+class TestPitchedVecSlice:
+    @pytest.mark.parametrize("offset", [8, "col"])
+    def test_nested_window_repacked_once_for_dense_reshapes(self, offset):
+        def program(window):
+            return pl.parse_program(
+                f"""@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, parent: pl.Tile[[8, 96], pl.FP32, pl.Mem.Vec],
+               out: pl.Out[pl.Tensor[[7, 64], pl.FP32]]) -> pl.Tensor[[7, 64], pl.FP32]:
+        for col in pl.range(0, 56, 8):
+            {window}
+            alias = chunk
+            row = pl.tile.reshape(alias, [1, 64])
+            panel = pl.tile.reshape(chunk, [2, 32])
+            flat = pl.tile.reshape(panel, [1, 64])
+            out = pl.tile.store(pl.tile.add(row, flat), [col // 8, 0], out)
+        return out
+"""
+            )
+
+        # Each source row occupies 96 elements, even for a window whose base
+        # address is aligned. Both reshapes should read the same packed copy.
+        before = program(
+            "outer = pl.tile.slice(parent, [8, 64], [0, 8])\n"
+            "            source = outer\n"
+            f"            chunk = pl.tile.slice(source, [8, 8], [0, {offset}])"
+        )
+        absolute = "16" if offset == 8 else "8 + col"
+        expected = program(
+            f"chunk = pl.tile.extract(parent, 0, {absolute}, [8, 8], target_memory=pl.Mem.Vec)"
+        )
+        ir.assert_structural_equal(_run_pass(before), expected)
+
+    def test_deep_slice_chain_preserves_folded_and_induction_alignment(self):
+        depth = 64
+        # The static 1 + 7 prefix is aligned even though each term is not.
+        # Every later offset uses induction and has a pitch-aware consumer.
+        steps = "\n".join(
+            f"            w{i + 1} = pl.tile.slice(w{i}, [8, 64], [0, col])\n"
+            f"            v{i + 1} = pl.tile.add(v{i}, w{i + 1})"
+            for i in range(depth)
+        )
+        program = pl.parse_program(
+            f"""@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, parent: pl.Tile[[8, 72], pl.FP32, pl.Mem.Vec],
+               seed: pl.Tile[[8, 64], pl.FP32, pl.Mem.Vec]) -> pl.Tile[[8, 64], pl.FP32, pl.Mem.Vec]:
+        for col, (v0,) in pl.range(0, 8, 8, init_values=(seed,)):
+            outer = pl.tile.slice(parent, [8, 71], [0, 1])
+            w0 = pl.tile.slice(outer, [8, 64], [0, 7])
+{steps}
+            result = pl.yield_(v{depth})
+        return result
+"""
+        )
+        ir.assert_structural_equal(_run_pass(program), program)
+
+    def test_scalar_read_repacks_after_parent_write_and_sub_stays_pitched(self):
+        def program(materialize, operand):
+            return pl.parse_program(
+                f"""@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, parent: pl.Tile[[8, 96], pl.FP32, pl.Mem.Vec]) -> pl.Tile[[8, 8], pl.FP32]:
+        chunk = pl.tile.slice(parent, [8, 8], [0, 8])
+        alias = chunk
+        diff = pl.tile.sub(alias, alias)
+        _padded = pl.tile.fillpad_inplace(parent, pad_value=0)
+        {materialize}
+        value = pl.tile.read({operand}, [1, 0])
+        return pl.tile.adds(diff, value)
+"""
+            )
+
+        before = program("", "alias")
+        # Scalar addressing uses the tile's logical width, so it needs the
+        # current packed values. TSUB accepts the native pitch before the write.
+        expected = program("dense = pl.tile.extract(parent, 0, 8, [8, 8], target_memory=pl.Mem.Vec)", "dense")
+        ir.assert_structural_equal(_run_pass(before), expected)
+
+    @pytest.mark.parametrize(
+        "forward",
+        [
+            "bits = pl.tile.reinterpret_view(chunk, pl.INT32)\n"
+            "alias = pl.tile.reinterpret_view(bits, pl.FP32)",
+            "alias = pl.tile.set_validshape(chunk, 8, 8)",
+            "for i, (state,) in pl.range(0, 2, 1, init_values=(chunk,)):\n    alias = pl.yield_(state)",
+            "if flag > 0:\n    alias = pl.yield_(chunk)\nelse:\n    alias = pl.yield_(chunk)",
+        ],
+    )
+    def test_read_only_escape_preserves_window_values(self, forward):
+        def program(window):
+            return pl.parse_program(
+                f"""@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, parent: pl.Tile[[8, 96], pl.FP32, pl.Mem.Vec],
+               flag: pl.Scalar[pl.INDEX]) -> pl.Tile[[1, 64], pl.FP32]:
+        chunk = {window}
+{indent(forward, "        ")}
+        return pl.tile.reshape(alias, [1, 64])
+"""
+            )
+
+        # These uses may replace a pitched descriptor with a dense handle.
+        # Pack before that happens and preserve the same values on every path.
+        before = program("pl.tile.slice(parent, [8, 8], [0, 8])")
+        expected = program("pl.tile.extract(parent, 0, 8, [8, 8], target_memory=pl.Mem.Vec)")
+        ir.assert_structural_equal(_run_pass(before), expected)
+
+    @pytest.mark.parametrize("placement", ["before_reshape", "before_read", "after_read"])
+    def test_parent_write_must_not_stale_a_pitched_reshape(self, placement):
+        def program(source):
+            write = "modified = pl.tile.assemble(parent, patch, [0, 8])"
+            return pl.parse_program(
+                f"""@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, parent: pl.Tile[[8, 96], pl.FP32, pl.Mem.Vec],
+               patch: pl.Tile[[8, 8], pl.FP32, pl.Mem.Vec]) -> pl.Tile[[1, 64], pl.FP32]:
+        chunk = pl.tile.slice(parent, [8, 8], [0, 8])
+        {write if placement == "before_reshape" else ""}
+        {source}
+        alias = flat
+        {write if placement == "before_read" else ""}
+        result = pl.tile.mul(alias, alias)
+        {write if placement == "after_read" else ""}
+        return result
+"""
+            )
+
+        before = program("flat = pl.tile.reshape(chunk, [1, 64])")
+        if placement == "before_read":
+            with pytest.raises(ValueError, match="pitched tile view that observes a later write"):
+                _run_pass(before)
+            return
+        after = ir.python_print(_run_pass(before))
+        extract = after.index("tile.extract(")
+        write = after.index("tile.assemble(")
+        assert (write < extract) == (placement == "before_reshape")
+        assert extract < after.index("tile.reshape(")
+
+    @pytest.mark.parametrize("trips", [1, 2])
+    def test_reshape_read_can_observe_parent_write_across_loop_backedge(self, trips):
+        program = pl.parse_program(
+            f"""@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, parent: pl.Tile[[8, 96], pl.FP32, pl.Mem.Vec],
+               patch: pl.Tile[[8, 8], pl.FP32, pl.Mem.Vec],
+               out: pl.Out[pl.Tensor[[2, 64], pl.FP32]]) -> pl.Tensor[[2, 64], pl.FP32]:
+        chunk = pl.tile.slice(parent, [8, 8], [0, 8])
+        flat = pl.tile.reshape(chunk, [1, 64])
+        alias = flat
+        for i in pl.range({trips}):
+            pl.tile.store(alias, [i, 0], out)
+            changed = pl.tile.assemble(parent, patch, [0, 8])
+        return out
+"""
+        )
+        if trips == 2:
+            with pytest.raises(ValueError, match="pitched tile view that observes a later write"):
+                _run_pass(program)
+            return
+        # In the one-trip control the store is the only read and precedes the write.
+        after = ir.python_print(_run_pass(program))
+        assert after.index("tile.extract(") < after.index("tile.store(") < after.index("tile.assemble(")
+
+    def test_effect_only_set_validshape_keeps_original_view(self):
+        @pl.program
+        class Program:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(self, parent: pl.Tile[[8, 96], pl.FP32, pl.Mem.Vec]) -> pl.Tile[[8, 8], pl.FP32]:
+                chunk = pl.tile.slice(parent, [8, 8], [0, 8])
+                pl.tile.set_validshape(chunk, 8, 4)
+                return pl.tile.mul(chunk, chunk)
+
+        # Repacking here would update an unused temporary's validity and
+        # hide the original descriptor mutation from the native later read.
+        ir.assert_structural_equal(_run_pass(Program), Program)
+
+    @pytest.mark.parametrize("offset", [1, 8])
+    def test_slice_writeback_must_reach_the_parent(self, offset):
+        program = pl.parse_program(
+            f"""@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, parent: pl.Tile[[8, 96], pl.FP32, pl.Mem.Vec],
+               patch: pl.Tile[[8, 8], pl.FP32, pl.Mem.Vec]) -> pl.Tile[[8, 96], pl.FP32]:
+        chunk = pl.tile.slice(parent, [8, 8], [0, {offset}])
+        alias = chunk
+        changed = pl.tile.assemble(alias, patch, [0, 0])
+        squared = pl.tile.mul(parent, parent)
+        return squared
+"""
+        )
+        if offset == 1:
+            with pytest.raises(
+                ValueError, match="copying the destination would discard writes to the parent"
+            ):
+                _run_pass(program)
+        else:
+            ir.assert_structural_equal(_run_pass(program), program)
+
+    def test_unaligned_transpose_alias_must_observe_a_later_write(self):
+        @pl.program
+        class Program:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                parent: pl.Tile[[8, 96], pl.FP32, pl.Mem.Vec],
+                patch: pl.Tile[[8, 8], pl.FP32, pl.Mem.Vec],
+            ) -> pl.Tile[[8, 8], pl.FP32]:
+                chunk = pl.tile.slice(parent, [8, 8], [0, 1])
+                alias = pl.tile.transpose_view(chunk)
+                changed = pl.tile.assemble(parent, patch, [0, 0])
+                squared = pl.tile.mul(alias, alias)
+                return squared
+
+        with pytest.raises(ValueError, match="tile.transpose_view cannot repack an unaligned tile view"):
+            _run_pass(Program)
+
+    def test_unaligned_plain_alias_reads_after_parent_write(self):
+        @pl.program
+        class Program:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                parent: pl.Tile[[8, 32], pl.FP32, pl.Mem.Vec],
+                patch: pl.Tile[[8, 8], pl.FP32, pl.Mem.Vec],
+            ) -> pl.Tile[[8, 8], pl.FP32]:
+                chunk = pl.tile.slice(parent, [8, 8], [0, 1])
+                alias = chunk
+                changed = pl.tile.assemble(parent, patch, [0, 0])
+                result = pl.tile.mul(alias, alias)
+                return result
+
+        after = ir.python_print(_run_pass(Program))
+        assert after.count("tile.extract(") == 1
+        assert after.index("tile.assemble(") < after.index("tile.extract(") < after.index("tile.mul(")
+
+    @pytest.mark.parametrize("case", ["captured", "carry", "result", "yield", "readonly"])
+    def test_loop_initializer_repacking_respects_window_aliases(self, case):
+        def program(initializer, extra=""):
+            write = "changed = pl.tile.assemble(parent, patch, [0, 8])" if case != "readonly" else ""
+            read = "state" if case in ("carry", "readonly") else "alias"
+            yielded = "alias" if case == "yield" else "state"
+            result_read = "pl.tile.store(result, [16, 0], out)" if case in ("result", "yield") else ""
+            return pl.parse_program(
+                f"""@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, parent: pl.Tile[[8, 96], pl.FP32, pl.Mem.Vec],
+               patch: pl.Tile[[8, 8], pl.FP32, pl.Mem.Vec],
+               out: pl.Out[pl.Tensor[[24, 8], pl.FP32]]) -> pl.Tensor[[24, 8], pl.FP32]:
+        chunk = pl.tile.slice(parent, [8, 8], [0, 8])
+        alias = chunk
+        {extra}
+        for i, (state,) in pl.range(2, init_values=({initializer},)):
+            {write}
+            pl.tile.store({read}, [i * 8, 0], out)
+            result = pl.yield_({yielded})
+        {result_read}
+        return out
+"""
+            )
+
+        before = program("alias")
+        if case in ("carry", "result"):
+            with pytest.raises(ValueError, match="at loop entry when the carried alias"):
+                _run_pass(before)
+            return
+        if case == "captured":
+            expected = program(
+                "initial", "initial = pl.tile.extract(parent, 0, 8, [8, 8], target_memory=pl.Mem.Vec)"
+            )
+            ir.assert_structural_equal(_run_pass(before), expected)
+            return
+
+        after = ir.python_print(_run_pass(before))
+        if case == "yield":
+            # The outgoing slice is read after the in-loop write. It must
+            # still refer to the original window rather than the initial copy.
+            assert after.count("tile.extract(") == 2
+            assert after.index("tile.assemble(") < after.rindex("tile.extract(")
+        else:
+            assert after.count("tile.extract(") == 1
+
+    @pytest.mark.parametrize("placement", ["early", "other_arm", "late", "readonly"])
+    def test_branch_yield_repacking_respects_later_parent_write(self, placement):
+        write = "changed = pl.tile.assemble(parent, patch, [0, 8])"
+        program = pl.parse_program(
+            f"""@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, parent: pl.Tile[[8, 96], pl.FP32, pl.Mem.Vec],
+               patch: pl.Tile[[8, 8], pl.FP32, pl.Mem.Vec], flag: pl.Scalar[pl.INDEX],
+               out: pl.Out[pl.Tensor[[8, 8], pl.FP32]]) -> pl.Tensor[[8, 8], pl.FP32]:
+        chunk = pl.tile.slice(parent, [8, 8], [0, 8])
+        alias = chunk
+        {write if placement == "early" else ""}
+        if flag > 0:
+            chosen = pl.yield_(alias)
+        else:
+            {write if placement == "other_arm" else ""}
+            chosen = pl.yield_(chunk)
+        {write if placement == "late" else ""}
+        out = pl.tile.store(chosen, [0, 0], out)
+        return out
+"""
+        )
+        if placement == "late":
+            with pytest.raises(ValueError, match="at yield when the carried or merged alias"):
+                _run_pass(program)
+            return
+        after = ir.python_print(_run_pass(program))
+        if placement == "early":
+            assert after.index("tile.assemble(") < after.index("tile.extract(")
+        if placement == "other_arm":
+            assert (
+                after.index("tile.extract(") < after.index("tile.assemble(") < after.rindex("tile.extract(")
+            )
+        assert "tile.extract(" in after
+
+    def test_simt_reshape_keeps_original_storage_for_borrow_check(self):
+        @pl.program
+        class Program:
+            @pl.function(type=pl.FunctionType.SIMT)
+            def read(
+                self, local: pl.Tile[[1, 64], pl.FP32, pl.Mem.Vec], out: pl.InOut[pl.Tensor[[1, 1], pl.FP32]]
+            ):
+                value = pl.simt.load(local, [0, 8])
+                pl.simt.store(out, [0, 0], value)
+
+            @pl.function(type=pl.FunctionType.AIV)
+            def kernel(
+                self, parent: pl.Tile[[8, 96], pl.FP32, pl.Mem.Vec], out: pl.InOut[pl.Tensor[[1, 1], pl.FP32]]
+            ):
+                chunk = pl.tile.slice(parent, [8, 8], [0, 8])
+                row = pl.tile.reshape(chunk, [1, 64])
+                alias = row
+                result = pl.simt.launch(
+                    self.read, alias, out, block_dims=(1, 1, 1), result_param_indices=(1,)
+                )
+                return result
+
+        # Copying would hide the unsupported pitch from the borrow check
+        # and change the address the helper sees.
+        ir.assert_structural_equal(_run_pass(Program), Program)
 
 
 class TestSliceIntoColExpand:

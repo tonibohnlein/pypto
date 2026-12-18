@@ -656,8 +656,6 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
   fs_->core.current_function = func;
   fs_->core.truncating_floor_div_mod = PrepareScalarFloorDivMod(func->body_, func->params_);
 
-  tile_shape_verifier_->PrepareFunction(func);
-
   auto mx = PrepareMxScaleBindings(func, emit_tile_addr_);
   fs_->tile.mx_scale_subview_data = std::move(mx.scale_subview_data);
   fs_->tile.tuple_element_index = CollectTupleConsumers(func->body_, vf_emitter_->Program());
@@ -671,6 +669,7 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
   fs_->tile.var_to_memref = fs_->tile.tile_storage_plan->var_to_memref;
 
   const auto views = EmitFunctionSignature(func, dyn_vars);
+  tile_shape_verifier_->PrepareFunction(func);
 
   // Decide which declared multi-slot allocations become ptoas multi-buffer
   // regions. Runs here, after the constants indent is set (the region's shared
@@ -1431,6 +1430,24 @@ void PTOCodegen::RegisterTileViewName(const std::string& ssa_name, const std::st
                                             : (reshape_source.empty() ? ssa_name : reshape_source);
 }
 
+std::shared_ptr<const ir::TileType> PTOCodegen::GetStableTileDescriptor(const std::string& name) const {
+  // Use the registered physical descriptor, not the type of a later SSA
+  // alias. A full-span static reshape already has the required type.
+  if (HasPhysicalSubviewBacking(name)) return nullptr;
+  const auto it = fs_->tile.ssa_to_tile_type.find(name);
+  if (it == fs_->tile.ssa_to_tile_type.end()) return nullptr;
+  if (IsTileViewName(name)) {
+    if (IsMutableTileName(name) ||
+        GetSSATileBufType(name) != GetViewTileBufTypeStringFromTileType(it->second)) {
+      return nullptr;
+    }
+  } else if (!IsMutableTileName(name) || !fs_->tile.emitted_tile_alloc_names.count(name)) {
+    return nullptr;
+  }
+  if (!tile_shape_verifier_->HasStableValidity(name, *it->second)) return nullptr;
+  return it->second;
+}
+
 bool PTOCodegen::IsTileViewName(const std::string& ssa_name) const {
   return fs_->tile.tile_view_names.count(ssa_name) > 0;
 }
@@ -2139,7 +2156,8 @@ void PTOCodegen::VisitStmt_(const AssignStmtPtr& op) {
         return;
       }
     } else if (auto tile_type = As<TileType>(op->var_->GetType());
-               tile_type && (!tile_type->memref_ || !emit_tile_addr_ || IsParameterBackedTile(tile_type))) {
+               tile_type && (!tile_type->memref_ || !emit_tile_addr_ || IsParameterBackedTile(tile_type) ||
+                             HasPhysicalSubviewBacking(LookupVarName(rhs_var)))) {
       // Bare tile SSA alias (`lhs = rhs`) under memory_planner=PTOAS. `lhs` and
       // `rhs` denote the identical tile value, so `lhs` must resolve to `rhs`'s
       // CURRENT SSA binding. This matters when `rhs` is a view (tile.reshape /
@@ -2152,8 +2170,8 @@ void PTOCodegen::VisitStmt_(const AssignStmtPtr& op) {
       // ptoas rejects for shape mismatch. Following `rhs` binds `lhs` to the
       // `[N, 1]` view SSA so the write-back has matching src/dst shapes — the
       // same shape the `s = pl.mul(...)`-style yield (no bare alias) already
-      // gets. Under PyPTO (emit_tile_addr_) the baked address already aliases
-      // the two allocs, so this is a no-op there and is left untouched.
+      // gets. Under PyPTO (emit_tile_addr_) a subview must keep this binding
+      // too, since the baked address alone cannot represent the parent's pitch.
       const std::string rhs_ssa = LookupVarName(rhs_var);
       if (!rhs_ssa.empty()) {
         BindVarToMlir(op->var_, rhs_ssa);

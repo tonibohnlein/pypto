@@ -19,6 +19,7 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <optional>
 #include <set>
 #include <string>
@@ -271,25 +272,45 @@ bool OperatorConfig::operator==(const OperatorConfig& other) const {
          register_padding_begin == other.register_padding_begin && issue_cycles == other.issue_cycles &&
          required_source_input == other.required_source_input && rhs_transpose == other.rhs_transpose &&
          private_vec_bytes == other.private_vec_bytes &&
-         required_source_layout == other.required_source_layout;
+         required_source_layout == other.required_source_layout && mat_view_pack == other.mat_view_pack;
 }
 
 LayoutSpec OperatorConfig::PhysicalHandoffLayout() const {
   INTERNAL_CHECK(vec_to_mat_source && *vec_to_mat_source < input_layouts.size())
       << "Missing or invalid Vec-to-Mat source slot for " << op_id;
+  INTERNAL_CHECK(!mat_view_pack || !direct_nz_write)
+      << "Mat-view pack and direct NZ write are mutually exclusive for " << op_id;
+  if (mat_view_pack) {
+    INTERNAL_CHECK(mat_view_pack->IsVecToMatNz()) << "Invalid Mat-view pack NZ pitch for " << op_id;
+    return *mat_view_pack;
+  }
   if (!direct_nz_write) return ExecutionInputLayout(*vec_to_mat_source);
   if (*direct_nz_write == NzWritePitch::Plain) return LayoutSpec::FractalNZ();
   INTERNAL_CHECK(*direct_nz_write == NzWritePitch::RowPlusOne) << "Unknown NZ write pitch for " << op_id;
   return LayoutSpec::FractalNZRowPlusOne();
 }
 
-void OperatorConfig::ValidateDirectNzWrite() const {
+void OperatorConfig::ValidateVecToMatHandoff() const {
   if (!direct_nz_write) {
     INTERNAL_CHECK(!register_padding_begin)
         << "Register padding event requires a direct NZ write for " << op_id;
-    return;
   }
+  if (!vec_to_mat_source && !direct_nz_write && !mat_view_pack) return;
+
   const auto physical = PhysicalHandoffLayout();
+  if (mat_view_pack) {
+    const auto dn = LayoutSpec::ColMajorFlat();
+    INTERNAL_CHECK(input_layouts.size() == 1 && input_layouts.front() == dn &&
+                   required_source_input == vec_to_mat_source && RequiredSourceLayout() == dn)
+        << "Mat-view pack requires a single DN source for " << op_id;
+    INTERNAL_CHECK(output_layout == LayoutSpec::FractalZN())
+        << "Mat-view pack requires a ZN result for " << op_id;
+    INTERNAL_CHECK(private_vec_bytes > 0)
+        << "Mat-view pack requires a private Vec allocation charge for " << op_id;
+    INTERNAL_CHECK(local_vec_conversions.empty())
+        << "Mat-view pack cannot also repack its handoff source for " << op_id;
+  }
+  if (!direct_nz_write) return;
   INTERNAL_CHECK(std::none_of(local_vec_conversions.begin(), local_vec_conversions.end(),
                               [&](const auto& conversion) { return conversion.first == *vec_to_mat_source; }))
       << "Direct NZ write cannot also repack its handoff source for " << op_id;
@@ -331,6 +352,17 @@ double LayoutCostModel::EstimateVecToMatPackCost(const ValueNode& source, const 
   // Only logical lanes are written. Reserving a pad row issues no store.
   const int64_t row_bytes = source.shape[1] * DTypeByteWidth(source.dtype);
   const int64_t chunks = (row_bytes + 255) / 256;
+  const auto& pack = layout_spec_->pricing.vec_pack;
+  if (pack && (source.has_dense_vec_span || source.has_full_fifo_repack_span) && row_bytes % 32 == 0 &&
+      target.IsVecToMatNz()) {
+    const int64_t panels = row_bytes / 32;
+    // A second panel is required for a change of pitch to affect addressing.
+    if (panels == 1) return pack->single_panel_setup + source.shape[0];
+    if (target.compact == CompactMode::row_plus_one) {
+      return pack->padded_setup + source.shape[0] * chunks * pack->padded_chunk_cycles;
+    }
+    return pack->plain_setup + source.shape[0] * (panels + chunks * pack->plain_chunk_cycles);
+  }
   const double addressing =
       EstimateVecToMatPanelStrideCost(row_bytes / 32, chunks, target.compact == CompactMode::row_plus_one);
   const double traffic = 2.0 * chunks * 256 / onchip_relayout_bytes_per_cycle;
@@ -397,6 +429,31 @@ bool LayoutCostModel::SupportsAccNzStore(const ValueNode& src_node, const ValueN
 
 double LayoutCostModel::EstimateVecWorkCost(int64_t elements) const {
   return static_cast<double>(elements) / vec_elements_per_cycle;
+}
+
+double LayoutCostModel::EstimateVecLoopCost(const ValueNode& output, const LayoutSpec& layout,
+                                            const backend::VecLoopOp& traversal,
+                                            bool allow_static_views) const {
+  const auto& rates = layout_spec_->pricing.vec_loop;
+  const double fallback = EstimateVecWorkCost(output.NumElements());
+  if (!rates || output.dtype != traversal.output_dtype || !output.has_dense_vec_span ||
+      output.shape.size() != 2 || output.is_strided_subview || output.is_vec_slice ||
+      output.has_mutated_vec_validity) {
+    return fallback;
+  }
+  int64_t rows = output.shape[0];
+  int64_t cols = output.shape[1];
+  if (traversal.kind == backend::VecLoopKind::kBinary && layout == LayoutSpec::FractalNZ() &&
+      IsNzCompatibleShape(output.shape, output.dtype)) {
+    // The writer presents the physical NZ allocation as a flat panel matrix.
+    const int panel = 32 / DTypeByteWidth(output.dtype);
+    rows = output.shape[1] / panel;
+    cols = output.shape[0] * panel;
+  } else if (layout != LayoutSpec::RowMajorFlat()) {
+    return fallback;
+  }
+  const auto plan = rates->Plan(traversal, rows, cols, allow_static_views);
+  return plan ? plan->cycles : fallback;
 }
 
 double LayoutCostModel::EstimateVbrcbCost(int64_t rows) const {
@@ -607,9 +664,57 @@ double LayoutCostModel::EstimateMoveCost(const ValueNode& src_node, const ValueN
                                          const LayoutSpec& src_layout, const LayoutSpec& dst_layout) const {
   const double total_bytes = static_cast<double>(dst_node.ByteSize());
   if (src_node.memory_space == MemorySpace::Vec && dst_node.memory_space == MemorySpace::Vec) {
-    const bool transpose = IsFlatVecTransposePair(src_layout, dst_layout);
-    return (transpose ? vec_transpose_fixed_cycles : 0.0) +
-           (transpose ? 2.0 : 1.0) * total_bytes / onchip_relayout_bytes_per_cycle;
+    if (IsFlatVecTransposePair(src_layout, dst_layout)) return EstimateVecAdapterCost(src_node, dst_layout);
+    const auto& pack = layout_spec_->pricing.vec_pack;
+    if (pack && src_layout == LayoutSpec::RowMajorFlat() && dst_layout == LayoutSpec::FractalZN() &&
+        src_node.has_dense_vec_span && dst_node.has_dense_vec_span && src_node.dtype == dst_node.dtype &&
+        src_node.shape.size() == 2 && src_node.shape == dst_node.shape) {
+      // TMOV to ZN uses VGATHER2. Byte payloads use 16-bit indices.
+      const int w = DTypeByteWidth(src_node.dtype);
+      const int64_t stride = src_node.shape[1] * w;
+      if ((w == 1 || w == 2 || w == 4) && src_node.shape[0] * w % 32 == 0 && src_node.shape[1] % 16 == 0) {
+        const double period = pack->gather_period_bytes;
+        const double conflict = std::gcd(stride, pack->gather_period_bytes) / period;
+        return pack->gather_setup + src_node.shape[0] * src_node.shape[1] *
+                                        (std::max(w, 2) / 256.0 + (w == 1 ? 0.5 : 0.25) * conflict);
+      }
+    }
+    return total_bytes / onchip_relayout_bytes_per_cycle;
+  }
+  const auto& fix = layout_spec_->pricing.acc_to_vec;
+  if (fix && src_node.memory_space == MemorySpace::Acc && dst_node.memory_space == MemorySpace::Vec &&
+      src_node.dtype == dst_node.dtype && DTypeByteWidth(dst_node.dtype) == 4 && dst_node.shape.size() == 2 &&
+      src_node.shape == dst_node.shape) {
+    // Short active spans scale linearly. Longer spans step by the mode's
+    // service width, even when the destination has a larger physical pitch.
+    const auto span = [](double extent, int width) {
+      return extent <= width / 2 ? extent : std::ceil(extent / width) * width;
+    };
+    const double rows = static_cast<double>(dst_node.shape[0]);
+    const double cols = static_cast<double>(dst_node.shape[1]);
+    if (dst_layout == LayoutSpec::RowMajorFlat()) {
+      return fix->nd_setup_cycles + rows * span(cols, fix->nd_span_elements) * 4 / fix->bytes_per_cycle;
+    }
+    if (dst_layout == LayoutSpec::ColMajorFlat()) {
+      return fix->dn_setup_cycles + cols * span(rows, fix->dn_span_elements) * 4 / fix->bytes_per_cycle;
+    }
+    if (dst_layout == LayoutSpec::FractalNZ()) {
+      return fix->nz_setup_cycles + total_bytes / fix->bytes_per_cycle;
+    }
+  }
+  // The transpose bit on LOAD_2DV2 does not add a second instruction.
+  // Only apply the measured rate to complete operand loads, not submatrix extracts.
+  const auto& load = layout_spec_->pricing.matrix_load;
+  const bool left = dst_node.memory_space == MemorySpace::Left && dst_layout == LayoutSpec::FractalNZ();
+  const bool right = dst_node.memory_space == MemorySpace::Right && dst_layout == LayoutSpec::FractalZN();
+  if (load && (left || right) && src_node.memory_space == MemorySpace::Mat &&
+      (src_layout == LayoutSpec::FractalNZ() || src_layout == LayoutSpec::FractalZN()) &&
+      (src_node.dtype == DataType::FP16 || src_node.dtype == DataType::BF16) &&
+      src_node.dtype == dst_node.dtype && src_node.has_dense_matrix_span && dst_node.has_dense_matrix_span &&
+      src_node.shape.size() == 2 && src_node.shape == dst_node.shape && src_node.shape[0] % 16 == 0 &&
+      src_node.shape[1] % 16 == 0) {
+    const auto& rate = left ? mte1_l0a_bytes_per_cycle : mte1_l0b_bytes_per_cycle;
+    return load->setup + total_bytes / rate.value_or(load->bytes_per_cycle);
   }
   double bw = mte1_l1_to_l0_bytes_per_cycle;
   if (dst_node.memory_space == MemorySpace::Left) {
@@ -638,7 +743,12 @@ double LayoutCostModel::EstimateMatmulCost(const ValueNode& lhs_node, const Valu
   const int fp32_passes = mad_fp32_passes.value_or(l0_costs_.mad_fp32_passes);
   const int cpr = (bpe == 4) ? std::max(1, fp32_passes) : std::max(1, bpe / 2);
   const int k_fractal = std::max(1, l0_costs_.mad_k_fractal_bytes / bpe);
-  const int64_t fractals = ((m_dim + 15) / 16) * ((n_dim + 15) / 16) * ((k_dim + k_fractal - 1) / k_fractal);
+  const int64_t m = (m_dim + 15) / 16;
+  const int64_t n = (n_dim + 15) / 16;
+  const bool half = lhs_node.dtype == DataType::FP16 || lhs_node.dtype == DataType::BF16;
+  const int64_t long_side =
+      half ? std::max({m, n, layout_spec_->pricing.half_mad_min_long_side}) : std::max(m, n);
+  const int64_t fractals = std::min(m, n) * long_side * ((k_dim + k_fractal - 1) / k_fractal);
   return cube_issue_overhead_cycles.value_or(l0_costs_.mad_head_cycles) +
          static_cast<double>(cpr) * static_cast<double>(fractals) * (4096.0 / cube_macs_per_cycle);
 }
@@ -770,8 +880,31 @@ double LayoutCostModel::EstimateVecAdapterCost(const ValueNode& val_node,
   if (dst_layout.IsVecToMatNz()) {
     return EstimateVecToMatPackCost(val_node, dst_layout);
   }
-  // TTRANS reads the original tile and writes its transposed copy. The
-  // companion transpose view simply reinterprets the same allocation.
+  const auto& rates = layout_spec_->pricing.vec_transpose;
+  const int bytes = DTypeByteWidthSafe(val_node.dtype);
+  if (rates && bytes > 0 && val_node.shape.size() == 2 && !val_node.is_strided_subview &&
+      (dst_layout == LayoutSpec::RowMajorFlat() || dst_layout == LayoutSpec::ColMajorFlat())) {
+    // Column-to-row starts with a view, so TTRANS sees the reversed shape.
+    // A5 scatters wide sources and gathers tall or square ones. The indexed
+    // stride is the destination pitch for scatter and source pitch for gather.
+    const bool view_first = dst_layout == LayoutSpec::RowMajorFlat();
+    const auto rows = val_node.shape[view_first ? 1 : 0];
+    const auto cols = val_node.shape[view_first ? 0 : 1];
+    const bool scatter = rows < cols;
+    const int64_t outer = std::min(rows, cols);
+    const int64_t inner = std::max(rows, cols);
+    // Byte transposes use 16-bit indices and process half a vector at once.
+    const int lanes = 256 / std::max(bytes, 2);
+    const double repeats = static_cast<double>(outer) * std::ceil(static_cast<double>(inner) / lanes);
+    const auto period = rates->stride_period_bytes;
+    const double stride_factor = static_cast<double>(std::gcd(outer * bytes, period)) / period;
+    const double access = static_cast<double>(val_node.NumElements()) * stride_factor;
+    const double service = scatter && bytes < 4 ? rates->narrow_scatter_factor * access : access;
+    const double issue = scatter ? rates->scatter_setup + rates->scatter_per_repeat * repeats
+                                 : rates->gather_setup + rates->gather_per_repeat * repeats;
+    return vec_transpose_fixed_cycles + issue + service;
+  }
+  // Fallback for targets without an indexed-access calibration.
   return vec_transpose_fixed_cycles +
          (2.0 * static_cast<double>(val_node.ByteSize()) / onchip_relayout_bytes_per_cycle);
 }

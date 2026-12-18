@@ -115,6 +115,73 @@ enum class RhsTransposeSupport {
   IncompatibleMxConsumer,
 };
 
+/// Steady-state FIXPIPE service for an unconverted 32-bit Acc-to-Vec tile.
+/// Effective spans describe work, never storage pitch or legality.
+struct AccToVecCosts {
+  double bytes_per_cycle;
+  double nd_setup_cycles;
+  double dn_setup_cycles;
+  double nz_setup_cycles;
+  int nd_span_elements;
+  int dn_span_elements;
+};
+
+/// TTRANS indexed access costs in model cycles for dense Vec tiles.
+struct VecTransposeCosts {
+  double scatter_setup;
+  double scatter_per_repeat;
+  double gather_setup;
+  double gather_per_repeat;
+  double narrow_scatter_factor;
+  int64_t stride_period_bytes;
+};
+
+/// Steady-state service of a full 16-bit LOAD_2DV2 on either operand port.
+struct MatrixLoadCosts {
+  double setup;
+  double bytes_per_cycle;
+};
+
+/// Ordinary UB TMOV. Register producers have a separate store loop.
+struct VecPackCosts {
+  double single_panel_setup;
+  double plain_setup;
+  double plain_chunk_cycles;
+  double padded_setup;
+  double padded_chunk_cycles;
+  double gather_setup;
+  int64_t gather_period_bytes;
+};
+
+enum class VecLoopKind { kBinary, kNarrowCast };
+
+/// Recognized opcode and payload types for the calibrated native loop.
+struct VecLoopOp {
+  VecLoopKind kind;
+  DataType input_dtype;
+  DataType output_dtype;
+};
+
+/// A one-row tile can already use the flat helper without an extra view.
+struct VecLoopPlan {
+  double cycles;
+  bool use_static_views;
+};
+
+/// Rates for Vector loops, expressed in cycles per 256-byte register chunk.
+struct VecLoopCosts {
+  double setup;
+  double row_overhead;
+  double binary_chunk_cycles;
+  double narrow_cast_chunk_cycles;
+  double flat_setup;
+
+  /// Select the traversal of a dense physical rectangle. A multirow flat
+  /// traversal requires full, immutable descriptors for *all* participants.
+  [[nodiscard]] std::optional<VecLoopPlan> Plan(const VecLoopOp& op, int64_t rows, int64_t cols,
+                                                bool allow_static_views) const;
+};
+
 struct AscendLayoutPricing {
   GmToMatCostModel gm_to_mat{};
   /// Cost charged for expanding a column into a Vec row-broadcast operand.
@@ -124,6 +191,12 @@ struct AscendLayoutPricing {
   VecToMatAnalyticalCosts vec_to_mat_analytical{};
   /// Native column add/multiply row loop, independent of any subsequent transfer.
   std::optional<VecBroadcastCosts> column_arithmetic = std::nullopt;
+  std::optional<AccToVecCosts> acc_to_vec = std::nullopt;
+  std::optional<VecTransposeCosts> vec_transpose = std::nullopt;
+  std::optional<MatrixLoadCosts> matrix_load = std::nullopt;
+  std::optional<VecPackCosts> vec_pack = std::nullopt;
+  int64_t half_mad_min_long_side = 1;
+  std::optional<VecLoopCosts> vec_loop = std::nullopt;
 };
 
 struct AscendLayoutSpec {
@@ -140,6 +213,12 @@ struct AscendLayoutSpec {
 /// Tile-level TTRANS supports this payload set. Storage width alone cannot
 /// establish that the native instruction accepts the dtype.
 [[nodiscard]] bool SupportsFlatVecTransposeDtype(DataType dtype);
+
+/// Recognize the native binary and narrowing cast loops with calibrated traversal.
+[[nodiscard]] std::optional<VecLoopOp> ClassifyVecLoop(const std::shared_ptr<const ir::Call>& call);
+
+/// No offset, padding, explicit stride or partial validity. Layout is checked separately.
+[[nodiscard]] bool HasDenseTileSpan(const ir::TileType& tile);
 
 /// Whether the native elementwise lowering can traverse an NZ box as flat storage.
 [[nodiscard]] bool CanFlattenVecNzPointwise(const std::shared_ptr<const ir::Call>& call);

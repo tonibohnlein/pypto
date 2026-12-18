@@ -238,6 +238,29 @@ void TestScopedHandoffForce() {
   assert(rejected);
 }
 
+void TestVecLoopClassification() {
+  const auto span = ir::Span::unknown();
+  const auto make_tile = [&](DataType dtype) {
+    auto type = std::make_shared<ir::TileType>(std::vector<int64_t>{16, 64}, dtype, std::nullopt,
+                                               std::nullopt, ir::MemorySpace::Vec);
+    return std::make_shared<ir::Var>("tile", type, span);
+  };
+  const auto fp32 = make_tile(DataType::FP32);
+  const auto fp16 = make_tile(DataType::FP16);
+  const auto& reg = ir::OpRegistry::GetInstance();
+  const auto binary = backend::ClassifyVecLoop(reg.Create("tile.sub", {fp16, fp16}, {}, span));
+  assert(binary && binary->kind == backend::VecLoopKind::kBinary && binary->output_dtype == DataType::FP16);
+  assert(!backend::ClassifyVecLoop(reg.Create("tile.maximum", {fp32, fp32}, {}, span)));
+  assert(!backend::ClassifyVecLoop(
+      reg.Create("tile.add", {make_tile(DataType::INT32), make_tile(DataType::INT32)}, {}, span)));
+  const auto narrow = backend::ClassifyVecLoop(
+      reg.Create("tile.cast", {fp32}, {{"target_type", DataType::BF16}, {"mode", 1}}, span));
+  assert(narrow && narrow->kind == backend::VecLoopKind::kNarrowCast &&
+         narrow->input_dtype == DataType::FP32 && narrow->output_dtype == DataType::BF16);
+  assert(!backend::ClassifyVecLoop(
+      reg.Create("tile.cast", {fp32}, {{"target_type", DataType::BF16}, {"mode", 2}}, span)));
+}
+
 void TestFlatNzPointwiseEligibility() {
   const auto span = ir::Span::unknown();
   const std::vector<int64_t> dims{32, 32};
@@ -377,7 +400,7 @@ void TestPricedCoreWithPrivateAdapters() {
   model.expected_uses = 3;
   const auto baseline = al::ExtractLayoutInstance(program, model);
   auto rates = model;
-  rates.onchip_relayout_bytes_per_cycle /= 2;
+  rates.vec_transpose_fixed_cycles += 10;
   const auto repriced = al::ExtractLayoutInstance(program, rates);
   const auto& op = baseline.operations.back();
   const auto& priced = repriced.operations.back();
@@ -387,7 +410,7 @@ void TestPricedCoreWithPrivateAdapters() {
     auto actual = priced.configs[i];
     assert(original.local_vec_conversions.size() == 2);
     assert(actual.op_cost_cycles > original.op_cost_cycles && actual.issue_cycles == original.issue_cycles);
-    double expected = model.EstimateVecWorkCost(16 * 64);
+    double expected = 37 + 16;  // Both private ND adapters supply full-width TADD operands.
     for (const auto& [slot, layout] : original.local_vec_conversions) {
       expected += model.EstimateVecAdapterCost(baseline.values.at(op.inputs.at(slot)), layout);
     }
@@ -2384,6 +2407,7 @@ int main() {
   TestIndexedLayoutPruning();
   TestOptInLoweringSchedule();
   TestScopedHandoffForce();
+  TestVecLoopClassification();
   TestFlatNzPointwiseEligibility();
   TestInputUseConstraints();
   TestPricedCoreWithPrivateAdapters();

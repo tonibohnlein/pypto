@@ -15,6 +15,7 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -29,6 +30,7 @@
 #include <vector>
 
 #include "pypto/backend/ascend/ascend_capabilities.h"
+#include "pypto/backend/ascend/ascend_layout_spec.h"
 #include "pypto/backend/ascend/ascend_pto_ops.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
@@ -47,6 +49,7 @@
 #include "pypto/ir/phase.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/tile_view_semantics.h"
+#include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
 #include "src/backend/ascend/pto_ops_internal.h"
@@ -222,6 +225,72 @@ static bool RequiresRowMajorLayout(std::string_view op_name) {
   return RowMajorOps().count(op_name) > 0;
 }
 
+using TileOperand = std::pair<std::string, std::string>;
+
+// PTO-ISA dispatches to its flat loop only when *every* descriptor proves
+// full width. Specialize just this instruction: unrelated consumers may
+// need dynamic validity, a row boundary, or a different traversal.
+static bool TryEmitFlatBinary(const std::string& name, const CallPtr& op, codegen::PTOCodegen& codegen) {
+  const auto* spec = codegen.GetBackend().GetExtension<AscendLayoutSpec>();
+  if (!spec || !spec->pricing.vec_loop) return false;
+  const auto traversal = ClassifyVecLoop(op);
+  if (!traversal || traversal->kind != VecLoopKind::kBinary || !AsVarLike(op->args_[0]) ||
+      !AsVarLike(op->args_[1])) {
+    return false;
+  }
+  const std::array<std::string, 3> names{codegen.GetExprAsCode(op->args_[0]),
+                                         codegen.GetExprAsCode(op->args_[1]),
+                                         codegen.GetCurrentResultTarget()};
+  const auto dst = codegen.GetStableTileDescriptor(names.back());
+  if (!dst || dst->shape_.size() != 2 || dst->dtype_ != traversal->output_dtype) return false;
+  const auto rows = ir::GetConstantDimension(dst->shape_[0]);
+  const auto cols = ir::GetConstantDimension(dst->shape_[1]);
+  if (!rows || !cols) return false;
+  const auto plan = spec->pricing.vec_loop->Plan(*traversal, *rows, *cols, true);
+  if (!plan || !plan->use_static_views) return false;
+
+  const auto bytes = static_cast<uint64_t>(*rows * *cols * dst->dtype_.GetBit() / 8);
+  std::array<ir::TileTypePtr, 3> tiles;
+  std::array<int64_t, 3> offsets{};
+  for (size_t i = 0; i < names.size(); ++i) {
+    const auto tile = codegen.GetStableTileDescriptor(names[i]);
+    if (!tile || tile->GetMemorySpace() != ir::MemorySpace::Vec || tile->dtype_ != dst->dtype_ ||
+        !ir::tile_view_semantics::ShapeExprListsEquivalent(tile->shape_, dst->shape_) ||
+        !HasDenseTileSpan(*tile)) {
+      return false;
+    }
+    const auto view = ir::tile_view_semantics::GetEffectiveTileView(*tile);
+    if (view.blayout != ir::TileLayout::row_major || view.slayout != ir::TileLayout::none_box) return false;
+    const auto ref = ir::GetDefinedMemRef(tile);
+    const auto offset = As<ir::ConstInt>(ref->byte_offset_);
+    if (!offset || offset->value_ < 0 || offset->value_ % 32 != 0 || ref->size_ < bytes) return false;
+    offsets[i] = offset->value_;
+    tiles[i] = tile;
+  }
+  // An in-place write visits exactly its input elements. A shifted overlap
+  // could change the order of reads relative to earlier writes.
+  for (size_t i = 0; i < 2; ++i) {
+    const auto distance = std::max(offsets[i], offsets[2]) - std::min(offsets[i], offsets[2]);
+    if (distance && static_cast<uint64_t>(distance) < bytes) return false;
+  }
+
+  // Validate the entire triple before emitting anything and keep repeated
+  // operands (including the result of an in-place call) on one handle.
+  std::array<TileOperand, 3> operands;
+  for (size_t i = 0; i < names.size(); ++i) {
+    const auto prior = std::find(names.begin(), names.begin() + i, names[i]);
+    if (prior != names.begin() + i) {
+      operands[i] = operands[prior - names.begin()];
+      continue;
+    }
+    auto alias =
+        codegen.EnsureTileView(names[i], codegen.GetSSATileBufType(names[i]), tiles[i], "full_width");
+    operands[i] = {alias, codegen.GetSSATileBufType(alias)};
+  }
+  codegen.Emit(name + " " + pto_ops_detail::FormatInsOutsClause({operands[0], operands[1]}, {operands[2]}));
+  return true;
+}
+
 // Helper function for N-ary operations (unary, binary, ternary, etc.)
 static std::string MakeNaryCodegenPTO(const std::string& pto_op_name, size_t arity, const CallPtr& op,
                                       codegen::CodegenBase& codegen_base,
@@ -247,6 +316,7 @@ static std::string MakeNaryCodegenPTO(const std::string& pto_op_name, size_t ari
     EmitInsOuts(codegen, pto_op_name, ins);
     return "";
   }
+  if (arity == 2 && TryEmitFlatBinary(pto_op_name, op, codegen)) return "";
   // The pto.tcolexpand* family requires materialized tile data — their hardware
   // lowering reads physical tile rows/cols from the operand type, which is
   // incorrect for a pto.subview alias.  Other tile ops (tmov, tfillpad, tadd,
@@ -332,8 +402,6 @@ static void CheckMatmulOperandArch(const CallPtr& op, size_t lhs_index, size_t r
   const auto support = CheckAscendMatmulSupport(codegen.GetBackend(), family, op, lhs_index, rhs_index);
   CHECK_SPAN(support.status != OpSupportStatus::Unsupported, op->span_) << support.reason;
 }
-
-using TileOperand = std::pair<std::string, std::string>;
 
 // A5 GEMV compares valid extents from operand types. Use a local descriptor
 // for each narrowed input, including K-packed FP4, and for its one-row result.

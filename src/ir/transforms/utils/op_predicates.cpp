@@ -74,6 +74,12 @@ bool CastRequiresDisjointSource(const CallPtr& call, bool is_a2a3) {
   return result_bits > source_bits || (is_a2a3 && result_bits < source_bits);
 }
 
+bool IsA2A3ScratchCastPair(DataType source, DataType destination) {
+  return (source == DataType::FP32 && destination == DataType::INT16) ||
+         (source == DataType::FP16 && (destination == DataType::INT16 || destination == DataType::INT8 ||
+                                       destination == DataType::UINT8));
+}
+
 namespace {
 
 bool HasRole(const CallPtr& call, CrossCoreRole expected) {

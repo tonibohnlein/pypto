@@ -162,6 +162,8 @@ struct ValueNode {
   bool has_native_fifo_writer = false;
   // A set_validshape may have changed the active descriptor through this backing.
   bool has_mutated_vec_validity = false;
+  // Extracts, partial windows and compact tiles may use a different MTE1 lowering.
+  bool has_dense_matrix_span = true;
 
   [[nodiscard]] int64_t NumElements() const;
   [[nodiscard]] int64_t ByteSize() const;
@@ -213,6 +215,9 @@ struct OperatorConfig {
   // Some consumers require a physical source layout before a conversion.
   // Defaults to the demanded input layout when required_source_input is set.
   std::optional<LayoutSpec> required_source_layout = std::nullopt;
+  // A DN Vec input can pack its row-major transpose into an NZ FIFO.
+  // The Mat result is the ZN transpose view of the physical slot.
+  std::optional<LayoutSpec> mat_view_pack = std::nullopt;
   [[nodiscard]] std::optional<LayoutSpec> RequiredSourceLayout() const;
   [[nodiscard]] bool HasSharedVecToMatPack() const {
     return vec_to_mat_source && required_source_input == vec_to_mat_source && !direct_nz_write &&
@@ -222,7 +227,7 @@ struct OperatorConfig {
   [[nodiscard]] LayoutSpec ExecutionInputLayout(size_t index) const;
   /// Layout of the operand that reaches a modeled Vec-to-Mat handoff.
   [[nodiscard]] LayoutSpec PhysicalHandoffLayout() const;
-  void ValidateDirectNzWrite() const;
+  void ValidateVecToMatHandoff() const;
 
   bool operator==(const OperatorConfig& other) const;
   bool operator!=(const OperatorConfig& other) const { return !(*this == other); }
@@ -310,6 +315,10 @@ struct LayoutCostModel {
   [[nodiscard]] bool SupportsAccNzStoreColumns(int64_t columns) const;
   [[nodiscard]] bool SupportsAccNzStore(const ValueNode& src_node, const ValueNode& dst_node) const;
   [[nodiscard]] double EstimateVecWorkCost(int64_t elements) const;
+  /// The backend has classified the opcode and element types. The caller proves dense inputs.
+  [[nodiscard]] double EstimateVecLoopCost(const ValueNode& output, const LayoutSpec& layout,
+                                           const backend::VecLoopOp& traversal,
+                                           bool allow_static_views = true) const;
   [[nodiscard]] double EstimateVbrcbCost(int64_t rows) const;
 
   struct NzLoadAccess {

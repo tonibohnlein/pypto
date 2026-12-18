@@ -732,12 +732,7 @@ def test_aic_gather_folds_into_vector_to_cube_boundary():
                 slayout=pl.TileLayout.row_major,
             )
             pl.tile.tpush_to_aic(half2_nz, split=1)
-            z_vec: pl.Tile[
-                [128, 128],
-                pl.FP32,
-                pl.Mem.Vec,
-                pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major),
-            ] = pl.tile.tpop_from_aic(split=0)
+            z_vec: pl.Tile[[128, 128], pl.FP32, pl.Mem.Vec] = pl.tile.tpop_from_aic(split=0)
             out_store: pl.Tensor[[128, 128], pl.FP32] = pl.tile.store(z_vec, [0, 0], out_0)
             pl.system.tfree_to_aic(z_vec)
             return out_store

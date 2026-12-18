@@ -598,6 +598,10 @@ class PTOCodegen : public CodegenBase {
   /// `tile.slice` given a runtime `valid_shape` renders `v_row=?, v_col=?`, the
   /// same way an alloc-backed handle does.
   bool IsTileViewName(const std::string& ssa_name) const;
+  /// Local allocation with stable validity, or an already static full-span
+  /// descriptor. Exclude subviews and updates through aliases or backedges.
+  std::shared_ptr<const ir::TileType> GetStableTileDescriptor(const std::string& ssa_name) const;
+
   /// Record a local dynamic-valid allocation or an initialized dynamic reshape
   /// of such a handle. Subviews and control-flow arguments are not eligible.
   void RegisterMutableTileName(const std::string& ssa_name);

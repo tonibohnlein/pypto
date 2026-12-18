@@ -19,6 +19,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -39,6 +40,7 @@
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
+#include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
 #include "src/codegen/pto/pto_function_state.h"
@@ -60,23 +62,77 @@ void TileShapeVerifier::Reset() {
   full_dense_fifo_sources_.clear();
   shape_nodes_.assign(1, ShapeNode{});
   shape_position_ = 0;
-  cube_validity_mutated_bases_.clear();
+  validity_mutated_widths_.clear();
+  independent_validity_descriptors_.clear();
   cube_shape_open_loop_headers_.clear();
   writeback_shapes_.clear();
   scaled_insert_shapes_.clear();
 }
 
 void TileShapeVerifier::PrepareFunction(const ir::FunctionPtr& func) {
-  // Collect storage potentially affected by set_validshape before emission.
-  // Loop backedges and phi aliases cannot be resolved from the current
-  // emission prefix alone. Over-approximating aliases by base is safe.
-  class CubeValidityUpdates : public ir::IRVisitor {
+  // Track updates before emission so a loop can observe a later update on
+  // its backedge. For addressed tiles, straight-line SSA definitions also let
+  // us distinguish independent descriptors that recycle the same address.
+  class TileValidityUpdates : public ir::IRVisitor {
    public:
-    std::set<const ir::Var*> bases;
+    using Widths = std::map<const ir::Var*, std::set<int>>;
+
+    explicit TileValidityUpdates(bool track_origins) : track_origins_(track_origins) {}
+
+    Widths widths;
     bool has_unbound = false;
     bool has_selected_nd_fifo = false;
 
+    bool HasIndependentDescriptor(const TileVarAllocEntry& entry) const {
+      if (entry.is_parameter_backed || ambiguous_bases_.count(entry.base_ptr)) return false;
+      const auto origin = origins_.find(entry.var.get());
+      if (origin == origins_.end()) return false;
+      const auto update = origin_widths_.find(origin->second);
+      return update == origin_widths_.end() || !update->second.count(entry.tile_type->dtype_.GetBit());
+    }
+
    protected:
+    void VisitStmt_(const ir::AssignStmtPtr& stmt) override {
+      if (track_origins_ && As<ir::TileType>(stmt->var_->GetType())) {
+        if (const auto source = ir::op_predicates::GetBufferAliasSource(stmt->value_)) {
+          const auto origin = origins_.find(ir::AsVarLike(source).get());
+          if (origin != origins_.end()) origins_.emplace(stmt->var_.get(), origin->second);
+        } else if (const auto call = As<ir::Call>(stmt->value_)) {
+          const auto* op = ir::LookupOpEntry(call->op_);
+          if (ir::IsOp(call, "tile.create") || (op && op->GetExecutionMemoryAccessEvidence() ==
+                                                          ir::ExecutionMemoryAccessEvidence::Functional)) {
+            origins_.emplace(stmt->var_.get(), stmt->var_.get());
+          }
+        }
+      }
+      ir::IRVisitor::VisitStmt_(stmt);
+    }
+
+    void VisitLoopStmt_(const ir::LoopStmtPtr& loop) override {
+      if (track_origins_) {
+        for (const auto& arg : loop->iter_args_) {
+          MarkAmbiguous(arg);
+          MarkAmbiguous(arg->initValue_);
+        }
+        for (const auto& result : loop->return_vars_) MarkAmbiguous(result);
+      }
+      ir::IRVisitor::VisitLoopStmt_(loop);
+    }
+
+    void VisitStmt_(const ir::IfStmtPtr& stmt) override {
+      if (track_origins_) {
+        for (const auto& result : stmt->return_vars_) MarkAmbiguous(result);
+      }
+      ir::IRVisitor::VisitStmt_(stmt);
+    }
+
+    void VisitControlFlowBody(const ir::ControlFlowBodyPtr& body) override {
+      if (track_origins_) {
+        for (const auto& value : body->yield_values_) MarkAmbiguous(value);
+      }
+      ir::IRVisitor::VisitControlFlowBody(body);
+    }
+
     void VisitExpr_(const ir::CallPtr& call) override {
       if (call->HasAttr(backend::kVecToMatFifoHandoffAttr) && !call->args_.empty()) {
         if (const auto type = As<ir::TileType>(call->args_[0]->GetType())) {
@@ -89,22 +145,76 @@ void TileShapeVerifier::PrepareFunction(const ir::FunctionPtr& func) {
         const auto tile = As<ir::TileType>(call->args_[0]->GetType());
         const auto ref = tile ? tile->memref_.value_or(nullptr) : nullptr;
         if (ref && ref->base_) {
-          bases.insert(ref->base_.get());
+          widths[ref->base_.get()].insert(tile->dtype_.GetBit());
+          if (track_origins_) {
+            const auto origin = origins_.find(ir::AsVarLike(call->args_[0]).get());
+            if (origin != origins_.end()) {
+              origin_widths_[origin->second].insert(tile->dtype_.GetBit());
+            } else {
+              ambiguous_bases_.insert(ref->base_.get());
+            }
+          }
         } else {
           has_unbound = true;
         }
       }
       ir::IRVisitor::VisitExpr_(call);
     }
-  } updates;
+
+   private:
+    void MarkAmbiguous(const ir::ExprPtr& value) {
+      // A join or carry can bind a handle other than the visible SSA origin.
+      const auto tile = ir::GetTileTypeWithMemRef(value->GetType());
+      if (tile) ambiguous_bases_.insert(ir::GetDefinedMemRef(tile)->base_.get());
+    }
+
+    bool track_origins_;
+    std::unordered_map<const ir::Var*, const ir::Var*> origins_;
+    Widths origin_widths_;
+    std::unordered_set<const ir::Var*> ambiguous_bases_;
+  } updates(cg_.emit_tile_addr_);
   updates.VisitStmt(func->body_);
   if (updates.has_selected_nd_fifo) {
     ir::VecFifoSourceFacts source_facts;
     source_facts.Analyze(func->body_);
     full_dense_fifo_sources_ = source_facts.FullDenseSources();
   }
-  cube_validity_mutated_bases_ = std::move(updates.bases);
+  validity_mutated_widths_ = std::move(updates.widths);
   has_unbound_validity_update_ = updates.has_unbound;
+  const auto& storage = *cg_.fs_->tile.tile_storage_plan;
+  if (cg_.emit_tile_addr_ && !validity_mutated_widths_.empty()) {
+    for (const auto& entry : storage.tile_var_allocs) {
+      if (validity_mutated_widths_.count(entry.base_ptr) && updates.HasIndependentDescriptor(entry)) {
+        independent_validity_descriptors_.insert(cg_.LookupVarName(entry.var));
+      }
+    }
+  }
+  // The addressless planner can reset a reused handle for a dynamic if
+  // result without an explicit tile.set_validshape in the input IR. Include
+  // these writes before emitting the loop containing the join.
+  if (!cg_.emit_tile_addr_) {
+    for (const auto& [_, phi] : storage.if_return_tile_allocs) {
+      if (!phi.has_dynamic_valid_shape) continue;
+      const auto& tile = phi.logical_spec.tile_type;
+      if (tile->GetMemorySpace() != ir::MemorySpace::Vec) continue;
+      const auto ref = tile->memref_.value_or(nullptr);
+      if (ref && ref->base_) {
+        validity_mutated_widths_[ref->base_.get()].insert(tile->dtype_.GetBit());
+      } else {
+        has_unbound_validity_update_ = true;
+      }
+    }
+  }
+}
+
+bool TileShapeVerifier::HasStableValidity(const std::string& name, const ir::TileType& type) const {
+  if (has_unbound_validity_update_) return false;
+  const auto ref = type.memref_.value_or(nullptr);
+  if (!ref || !ref->base_) return false;
+  // Different element widths require distinct descriptors even when the UB address is reused.
+  const auto changed = validity_mutated_widths_.find(ref->base_.get());
+  return changed == validity_mutated_widths_.end() || !changed->second.count(type.dtype_.GetBit()) ||
+         independent_validity_descriptors_.count(name);
 }
 
 TileShapeVerifier::LoopState TileShapeVerifier::EnterLoop(std::optional<int64_t> trip_count) {
@@ -253,7 +363,7 @@ std::shared_ptr<const ir::TileType> TileShapeVerifier::GetStaticCubeOperandType(
   }
   const auto ref = tile->memref_.value_or(nullptr);
   const bool may_be_mutated =
-      has_unbound_validity_update_ || (ref && cube_validity_mutated_bases_.count(ref->base_.get()));
+      has_unbound_validity_update_ || (ref && validity_mutated_widths_.count(ref->base_.get()));
   auto view = ir::tile_view_semantics::GetEffectiveTileView(*tile);
   if (may_be_mutated) {
     bool undefined = false;

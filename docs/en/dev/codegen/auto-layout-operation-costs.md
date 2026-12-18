@@ -35,19 +35,127 @@ rates. A cost estimate ranks implementations within the legal set.
 
 | Work | Estimate |
 | ---- | -------- |
-| Ordinary Vec arithmetic | Elements divided by Vec throughput. Dense column expansion also has issue terms per row and per register chunk where the backend specifies them. |
+| Ordinary Vec arithmetic | The fallback divides elements by Vec throughput. A5 has measured loop rates for selected operations. Dense column expansion also has issue terms per row and per register chunk where the backend specifies them. |
 | Cube MAD | Target issue overhead plus the number of M, N, and K fractals, scaled by the dtype's passes and target throughput. M and N use 16-element blocks. K uses the target's fractal byte width divided by the operand byte width. |
 | ND load into Mat | Payload bytes divided by contiguous or strided bandwidth. The per-row, per-C0 addressing term is currently zero on both targets. Short strided rows pay a penalty based on the gap to the target's access granularity. |
 | NZ load into Mat | Batch count times valid rows times column blocks times 32 bytes, divided by NZ bandwidth. The window must fit the target's addressing encoding. The model has a per-extra-burst issue term, currently zero on both targets. |
 | Materialized GM input pack | Fixed setup plus payload bytes divided by the packing rate. |
-| Vec transpose | Fixed setup plus one read and one write of the payload at the on-chip relayout rate. A companion view can reuse those bytes. |
-| A5 flat-to-NZ Vec repack | Fixed setup plus row work. For each row, the model charges a read and write of each 256-byte chunk, including a masked final chunk. Plain NZ also pays an addressing term proportional to the nonnegative difference between 32-byte panels and chunks. |
+| Vec transpose | A5 estimates indexed access and issue work for a physical transpose. The fallback charges setup and two payload transfers. An eligible transpose view costs zero cycles. |
+| A5 flat Vec repack | The ordinary NZ loop depends on the row and panel counts. Direct ZN uses indexed gathers. The formulas below apply to full tiles. |
 | Vec-to-Mat transfer and subsequent move | Each reader pays for its payload transfer and any subsequent Mat-to-operand move, using the applicable rates and layout costs. |
 
 Repeated Mat loads can receive a modeled L2 reread discount on traffic beyond
 the source footprint. Extra issue cycles still apply on every invocation. The
 cost estimates describe the compiler's objective. Elapsed time also depends
 on overlap, synchronization, memory behavior, dispatch, and setup.
+
+## A5 instruction and traversal estimates
+
+The following rates use 1.65 model cycles per ns on Ascend950PR. A service
+rate from a repeated loop estimates work under that dispatch protocol.
+It does not predict the latency of a whole kernel.
+
+- Full FP16/BF16 Mat-to-Left/Right loads aligned to 16 elements in both
+  dimensions cost `3 + bytes/256` with either setting of the transpose bit.
+  The A5 MAD work for those types uses `min(m,n) × max(m,n,3) × k`, where
+  m, n and k are the corresponding dimensions rounded up in units of 16.
+  The existing issue overhead is unchanged. For fixed operand types and
+  dimensions the MAD cost is common to both input orientations.
+- For a dense ordinary pack from R × C, let w be bytes per element,
+  `P = Cw/32` and `Q = ceil(P/8)`. One panel costs `37 + R` at either
+  pitch. Otherwise plain NZ costs `16 + R × (P + 0.47Q)` and RowPlusOne
+  costs `27 + 1.45RQ`. The latter can underestimate wide rows. Padding
+  still consumes UB at every pitch where it is present. A matching explicit
+  ZN gather costs `44 + RC × (max(w,2)/256 + f × gcd(Cw,128)/128)`, with
+  f = 0.5 for bytes and 0.25 for halfwords and words. This estimate alone
+  does not introduce a new conversion.
+- For dense FP16/FP32 TADD, TSUB and TMUL, let R × C be the physical
+  rectangle seen by the instruction and w the element size in bytes.
+  A plain NZ backing of logical shape M × N uses `[N/C0, M × C0]` with
+  `C0 = 32/w`. The row loop costs `18 + R × max(5 + Q, 2.1Q)` cycles for
+  `Q = ceil(Cw/256)`. The flat loop costs `max(37 + P, 18 + 2.1P)` for
+  `P = ceil(RCw/256)`. A single physical row already uses the flat loop.
+  On multiple rows the backend requests static views only when the flat
+  estimate saves more than one cycle. This is a ranking tolerance.
+- The A5 emitter checks all inputs and the destination before creating
+  operation-local, same-shape static views. They must have matching, fully
+  valid dense rectangles, 32-byte row alignment, whole 256-byte registers
+  across the payload and a representable 16-bit repeat count. Vector loads
+  read whole registers even when stores are masked. Subviews, uncertain
+  validity, shifted overlaps and unproven handles retain their original
+  descriptors. A repeated operand uses one alias. Other consumers keep
+  their original validity. These views require no additional storage.
+  With PyPTO memory planning, consecutive allocations may reuse a UB address
+  while retaining separate descriptors. A validity update to the earlier
+  allocation then leaves a later independently defined descriptor eligible.
+- Layout extraction and PTO emission use the same backend traversal query.
+  Layout extraction applies it after resolving validity updates and projected aliases. Private conversions supply the actual local
+  operands. Emission rechecks the final storage plan and may decline a view.
+  Matching multirow FP32-to-BF16 round-to-nearest-even casts keep the row
+  estimate with two output bytes and a rate of 2.75 instead of 2.1.
+  Other operations keep their fallback.
+
+An automatic unsplit FIFO can accept the row-major transpose view of
+a column-major Vec source. The implementation packs that physical shape
+into NZ, transfers the NZ slot, and reads the Mat slot through its ZN
+transpose view. This option requires full aligned FP16/BF16 tiles, an
+unconstrained Mat slot and compatible operand loads for every reader.
+The configuration charges its private pack and UB footprint for either
+plain or RowPlusOne NZ. This route requires a DN source and a ZN result
+and is mutually exclusive with a direct register write. The ordinary
+repack and shared-copy choices remain available. Explicit slots, split
+protocols and partial windows keep their existing contracts.
+
+## Physical transposes and views
+
+A logical rank-two Vec transpose can use a view when the actual source
+and result have opposite flat layouts. Extraction checks that both spans
+are dense, fully valid and immutable, with no slices, pinned storage or
+validity updates. A view cannot request a newly materialized input.
+The physical transpose remains available. The solver retains the original
+storage bound to cover the longer input lifetime. For example, a Cube
+write in DN followed by a row-major transpose view may replace an ND
+write followed by a physical transpose.
+
+For a dense physical A5 `TTRANS`, let R and C be the instruction's input
+dimensions after any view and w the element size in bytes. Set
+`a = min(R,C)`, `b = max(R,C)`, `k = a × ceil(b / (256 / max(w,2)))`
+and `u = R × C × gcd(a × w,128) / 128`. In addition to the configurable
+fixed cost, the Ascend950 estimate in model cycles is
+
+- Scatter (R < C) costs `32 + 2.5 × k + f × u`, with f = 5 below four bytes and 1 otherwise.
+- Gather (R ≥ C) costs `60 + 1.1 × k + u`.
+
+The 128-byte period fits the indexed UB pitch. It says nothing about GM
+cache lines or legal alignment. The calibration used full tiles of one,
+two and four bytes on Ascend950PR at 1.65 model cycles per ns. Mean absolute
+percentage error on 73 additional dense cases was 1.36%. Strided subviews
+and targets without this calibration retain the byte-based estimate.
+
+## A5 Cube-to-Vector writes
+
+An unannotated Acc-to-Vec move receives ND by default. On an automatic,
+unsplit, one-way pipe with one eligible transfer, the same move may instead
+produce DN directly, or FP32 NZ when all users accept the boxed DMA
+representation. The pipe has a single physical mode. Multiple messages
+cannot select independent modes on it. Explicit descriptors stay fixed.
+Any downstream conversion still competes at its usual cost. A pointwise
+kernel expecting a flat panel view cannot consume the boxed tile directly.
+
+For an unconverted 32-bit M × N move, the preliminary Ascend950PR estimates
+in model cycles are `33 + M × R(N,64) / 32` for ND,
+`36 + N × R(M,32) / 32` for DN and `30 + M × N / 32` for NZ.
+`R(x,b)` is x up to b/2 and otherwise rounds x up to a multiple of b.
+These steps estimate work on the active extent. They do not increase the
+allocation or constrain the candidate shapes.
+
+The fit uses the per-message slope of repeated full-tile transfers on a
+two-slot pipe. The shared rate of 0.019 ns per element and setup terms of
+20, 22 and 18 ns use a nominal conversion of 1.65 model cycles per ns.
+The fit covers aligned full tiles with dimensions divisible by 16.
+Other geometries are extrapolations. Varying legal UB offsets and row
+strides independently did not establish a placement penalty. The cost of
+a separate Vector transpose or GM store may still depend on stride.
 
 ## A5 handoffs and shared storage
 

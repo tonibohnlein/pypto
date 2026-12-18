@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/core/dtype.h"
 #include "pypto/ir/expr.h"
 
 namespace pypto {
@@ -34,6 +35,9 @@ bool IsDCacheBypassWrite(const CallPtr& call);
 /// BF16 to packed FP4 also requires disjoint buffers on A5.
 /// Callers without a resolved target must conservatively pass is_a2a3=true.
 bool CastRequiresDisjointSource(const CallPtr& call, bool is_a2a3);
+
+/// A2/A3 uses scratch for these dtype pairs when cast saturation is off.
+[[nodiscard]] bool IsA2A3ScratchCastPair(DataType source, DataType destination);
 
 /// Payload/scale argument indices of the MX matrix instruction families.
 std::vector<std::pair<size_t, size_t>> GetMxDataScalePairs(const CallPtr& call);

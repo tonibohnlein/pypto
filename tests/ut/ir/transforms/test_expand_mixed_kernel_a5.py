@@ -113,12 +113,7 @@ def test_unused_scalar_store_alias_survives_mixed_kernel_split():
         def main_aiv(self, x: pl.Tensor[[16, 16], pl.FP16], flag: pl.Out[pl.Tensor[[1], pl.INT32]]):
             pipe = pl.system.reserve_buffer(name="main_c2v_slot_buffer", size=2048, base=-1)
             pl.system.aiv_initialize_pipe(pipe, pl.const(0, pl.INT32), dir_mask=1, slot_size=1024, slot_num=2)
-            vec: pl.Tile[
-                [16, 16],
-                pl.FP32,
-                pl.Mem.Vec,
-                pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major),
-            ] = pl.tile.tpop_from_aic(split=0)
+            vec: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec] = pl.tile.tpop_from_aic(split=0)
             value = pl.tile.read(vec, [0, 0])
             pl.system.tfree_to_aic(vec)
             _published = pl.tensor.write(
@@ -244,10 +239,7 @@ class Expected:
     def main_aiv(self, {params}) -> {output}:
         buf = pl.system.reserve_buffer(name="main_c2v_slot_buffer", size=8192, base=-1)
         pl.system.aiv_initialize_pipe(buf, pl.const(0, pl.INT32), dir_mask=1, slot_size=4096, slot_num=2)
-        data: pl.Tile[[32, 32], pl.FP32, pl.Mem.Vec,
-                      pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major)] = (
-            pl.tpop_from_aic(split=0)
-        )
+        data: pl.Tile[[32, 32], pl.FP32, pl.Mem.Vec] = pl.tpop_from_aic(split=0)
         for half, (outer,) in pl.range(2, init_values=(y,)):{writes}
             result = pl.yield_(updated)
         pl.system.tfree_to_aic(data)
@@ -5073,18 +5065,12 @@ class TestDCERegression:
                 gate_1 = pl.tile.muls(gate_0, 0.0)
                 up_1 = pl.tile.muls(up_0, 0.0)
                 for i, (gate_iter, up_iter) in pl.range(2, init_values=(gate_1, up_1)):
-                    g_vec: pl.Tile[
-                        [4, 32],
-                        pl.FP32,
-                        pl.Mem.Vec,
-                        pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major),
-                    ] = pl.tpop_from_aic(shape=[4, 32], dtype=pl.FP32, split=0)
-                    u_vec: pl.Tile[
-                        [4, 32],
-                        pl.FP32,
-                        pl.Mem.Vec,
-                        pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major),
-                    ] = pl.tpop_from_aic(shape=[4, 32], dtype=pl.FP32, split=0)
+                    g_vec: pl.Tile[[4, 32], pl.FP32, pl.Mem.Vec] = pl.tpop_from_aic(
+                        shape=[4, 32], dtype=pl.FP32, split=0
+                    )
+                    u_vec: pl.Tile[[4, 32], pl.FP32, pl.Mem.Vec] = pl.tpop_from_aic(
+                        shape=[4, 32], dtype=pl.FP32, split=0
+                    )
                     gate_new = pl.tile.add(gate_iter, g_vec)
                     up_new = pl.tile.add(up_iter, u_vec)
                     gate_out, up_out = pl.yield_(gate_new, up_new)
@@ -5208,20 +5194,14 @@ class TestDCERegression:
                 vec_init = pl.tile.create([16, 128], dtype=pl.FP32, target_memory=pl.MemorySpace.Vec)
                 vec_zero = pl.tile.muls(vec_init, 0.0)
                 for i, (vec_acc,) in pl.range(4, init_values=(vec_zero,)):
-                    z_vec: pl.Tile[
-                        [16, 128],
-                        pl.FP32,
-                        pl.Mem.Vec,
-                        pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major),
-                    ] = pl.tpop_from_aic(shape=[16, 128], dtype=pl.FP32, split=0)
+                    z_vec: pl.Tile[[16, 128], pl.FP32, pl.Mem.Vec] = pl.tpop_from_aic(
+                        shape=[16, 128], dtype=pl.FP32, split=0
+                    )
                     vec_new = pl.tile.add(vec_acc, z_vec)
                     vec_out = pl.yield_(vec_new)
-                final_vec: pl.Tile[
-                    [16, 128],
-                    pl.FP32,
-                    pl.Mem.Vec,
-                    pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major),
-                ] = pl.tpop_from_aic(shape=[16, 128], dtype=pl.FP32, split=0)
+                final_vec: pl.Tile[[16, 128], pl.FP32, pl.Mem.Vec] = pl.tpop_from_aic(
+                    shape=[16, 128], dtype=pl.FP32, split=0
+                )
                 result = pl.tile.add(vec_out, final_vec)
                 out_0 = pl.store(result, [0, 0], out_0)
                 return out_0
