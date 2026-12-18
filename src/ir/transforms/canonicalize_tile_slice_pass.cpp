@@ -1000,27 +1000,7 @@ bool IsColExpandMaterializingOp(const OpPtr& op) {
          IsOp(op, "tile.col_expand_expdif");
 }
 
-/// Sharing requires a positive read-only contract. A default Read effect
-/// alone says nothing about undeclared operands, scratch or writeback.
-bool CanShareOperandExtracts(const CallPtr& call) {
-  const auto* entry = LookupOpEntry(call->op_);
-  if (!entry || entry->GetIRStage() != OpIRStage::Functional ||
-      entry->GetExecutionMemoryAccessEvidence() != ExecutionMemoryAccessEvidence::Functional ||
-      op_predicates::BuiltinWritebackArgIndex(call->op_, call->args_.size())) {
-    return false;
-  }
-  for (size_t i = 0; i < call->args_.size(); ++i) {
-    if (entry->IsLaneInvariantArg(i) || ArgEffectWrites(entry->GetArgEffect(i, call->kwargs_))) {
-      return false;
-    }
-  }
-  return true;
-}
-
-/// Pure value consumers can read an independent dense copy. An unknown
-/// effect or an address-sensitive operand has no such substitution contract.
 bool IsIdempotentValidShape(const CallPtr& call) {
-  if (!IsOp(call, "tile.set_validshape")) return false;
   return tile_view_semantics::ShapeExprListsEquivalent(GetValidShape(As<TileType>(call->args_[0]->GetType())),
                                                        {call->args_[1], call->args_[2]});
 }
@@ -1031,18 +1011,81 @@ bool IsPackedFp4Tile(const ExprPtr& value) {
 }
 
 bool IsPackedCarrierView(const CallPtr& call) {
-  if (!IsOp(call, "tile.reinterpret_view")) return false;
   const auto dst = As<TileType>(call->GetType());
   return IsPackedFp4Tile(call->args_[0]) || (dst && dst->dtype_.IsPackedFp4());
 }
 
-bool IsDenseMetadataView(const CallPtr& call) {
-  return IsOp(call, "tile.reshape") || IsIdempotentValidShape(call) ||
-         (IsOp(call, "tile.reinterpret_view") && !IsPackedCarrierView(call));
-}
+struct SliceOperandUse {
+  bool may_write_bytes = false;
+  bool observes_address = false;
+  bool requires_original_destination = false;
+};
 
-bool CanCopyPitchedOperand(const CallPtr& call) {
-  return CanShareOperandExtracts(call) || IsDenseMetadataView(call) || IsOp(call, "tile.read");
+struct SliceCallUse {
+  std::vector<SliceOperandUse> operands;
+  std::optional<size_t> alias_input;
+  bool window_op = false;
+  bool col_expand = false;
+  bool view_only = false;
+  bool dense_metadata = false;
+  bool transpose_view = false;
+  bool rewrite_operands = false;
+  bool share_extracts = false;
+  bool may_copy_dense_read = false;
+
+  bool NeedsDenseRead(const CallPtr& call, size_t index, const backend::Backend* target) const {
+    return may_copy_dense_read && !backend::SupportsPitchedVecRead(target, call, index);
+  }
+};
+
+/// Definitions and rewrites consult the same call facts. Scratch can
+/// invalidate its storage and block sharing without being a writeback
+/// destination. Descriptor mutations and carrier views observe addresses.
+SliceCallUse ClassifySliceCall(const CallPtr& call, bool named_result) {
+  SliceCallUse facts;
+  const auto* entry = LookupOpEntry(call->op_);
+  const auto writeback = op_predicates::BuiltinWritebackArgIndex(call->op_, call->args_.size());
+  const bool functional = entry && entry->GetIRStage() == OpIRStage::Functional;
+  const bool reg_access = entry && entry->GetRegSpec().has_value();
+  const bool slice = IsOp(call, "tile.slice");
+  const bool reinterpret_view = IsOp(call, "tile.reinterpret_view");
+  const bool packed_carrier = reinterpret_view && IsPackedCarrierView(call);
+  const bool validity_update = IsOp(call, "tile.set_validshape");
+  const bool idempotent = validity_update && IsIdempotentValidShape(call);
+  facts.window_op = slice || IsOp(call, "tile.extract");
+  facts.col_expand = IsColExpandMaterializingOp(call->op_) && call->args_.size() == 2;
+  facts.dense_metadata = IsOp(call, "tile.reshape") || idempotent || (reinterpret_view && !packed_carrier);
+  facts.transpose_view = IsOp(call, "tile.transpose_view");
+  facts.view_only = slice || facts.dense_metadata || facts.transpose_view;
+  facts.rewrite_operands =
+      !facts.window_op && !packed_carrier && (!validity_update || (named_result && idempotent));
+
+  // A default Read effect is insufficient evidence that an operator has no
+  // side effects or workspace. Sharing needs a positive functional contract.
+  facts.share_extracts =
+      functional && !writeback &&
+      entry->GetExecutionMemoryAccessEvidence() == ExecutionMemoryAccessEvidence::Functional;
+  facts.operands.reserve(call->args_.size());
+  for (size_t i = 0; i < call->args_.size(); ++i) {
+    const auto role = entry ? entry->GetLaneInvariantArgKind(i) : std::nullopt;
+    const bool effect_writes = functional && ArgEffectWrites(entry->GetArgEffect(i, call->kwargs_));
+    const bool workspace = role == LaneInvariantArg::Scratch;
+    const bool indexed_destination = role == LaneInvariantArg::AbsoluteIndexedDestination;
+    const bool writeback_here = writeback == i;
+    auto& operand = facts.operands.emplace_back();
+    operand.may_write_bytes = !entry || reg_access || effect_writes || workspace || indexed_destination ||
+                              (writeback_here && !validity_update);
+    operand.observes_address = (writeback_here && validity_update) || (packed_carrier && i == 0);
+    operand.requires_original_destination =
+        !validity_update && (writeback_here || indexed_destination || effect_writes);
+    facts.share_extracts &= !role && !effect_writes;
+  }
+  if (named_result && !call->args_.empty() && op_predicates::OutputInheritsSourceBuffer(call->op_->name_)) {
+    facts.alias_input = writeback.value_or(0);
+  }
+  facts.may_copy_dense_read =
+      facts.rewrite_operands && (facts.share_extracts || facts.dense_metadata || IsOp(call, "tile.read"));
+  return facts;
 }
 
 /// Phase 1b — the facts that decide whether a Vec slice can be materialized
@@ -1202,11 +1245,6 @@ class SliceStorageAnalysis : public IRVisitor {
   void VisitStmt_(const AssignStmtPtr& op) override {
     if (!op || !op->var_) return;
     if (auto call = As<Call>(op->value_)) {
-      if (IsDenseMetadataView(call) || IsOp(call, "tile.transpose_view")) {
-        // A preceding write in a repeating loop can execute again on the
-        // backedge. Include the whole enclosing loop in the check.
-        alias_copy_start_.emplace(op->var_.get(), loop_start_.value_or(position_));
-      }
       RecordCall(call, op->var_);
     } else if (auto source = AsVarLike(op->value_)) {
       uses_[source.get()].vec_operand = true;
@@ -1311,60 +1349,28 @@ class SliceStorageAnalysis : public IRVisitor {
 
   void RecordCall(const CallPtr& call, const VarPtr& result) {
     if (!call || !call->op_) return;
-    // Track whether every consumer wants the same dense copy. A native
-    // consumer or a chained view should keep the original window.
-    const bool window_op = IsOp(call, "tile.slice") || IsOp(call, "tile.extract");
-    const bool col_expand = IsColExpandMaterializingOp(call->op_) && call->args_.size() == 2;
-    const bool copyable = !window_op && CanCopyPitchedOperand(call);
-    const bool view_only =
-        IsOp(call, "tile.slice") || IsDenseMetadataView(call) || IsOp(call, "tile.transpose_view");
+    const auto facts = ClassifySliceCall(call, static_cast<bool>(result));
+    if (result && (facts.dense_metadata || facts.transpose_view)) {
+      // A preceding write in a repeating loop can execute again on the
+      // backedge. Include the whole enclosing loop in the check.
+      alias_copy_start_.emplace(result.get(), loop_start_.value_or(position_));
+    }
     for (size_t i = 0; i < call->args_.size(); ++i) {
-      if (!view_only) RecordRead(call->args_[i]);
-      if (!AsVarLike(call->args_[i])) continue;
-      auto& uses = RecordUse(call->args_[i]);
-      const bool dense = copyable && !backend::SupportsPitchedVecRead(target_, call, i);
-      uses.vec_operand |= !window_op;
-      uses.col_expand |= col_expand;
+      const auto& arg = call->args_[i];
+      const auto& operand = facts.operands[i];
+      if (operand.may_write_bytes || operand.observes_address) MarkWritten(arg, operand.may_write_bytes);
+      if (!facts.view_only) RecordRead(arg);
+      if (!AsVarLike(arg)) continue;
+      // A native consumer or chained view should retain the original window.
+      auto& uses = RecordUse(arg);
+      const bool dense = facts.NeedsDenseRead(call, i, target_);
+      uses.vec_operand |= !facts.window_op;
+      uses.col_expand |= facts.col_expand;
       uses.dense_read |= dense;
       uses.other_use |= !dense;
     }
-
-    auto& registry = OpRegistry::GetInstance();
-    if (!registry.IsRegistered(call->op_->name_)) {
-      // A user function or an unregistered op: nothing says which operands it
-      // writes, so assume all of them.
-      for (const auto& arg : call->args_) MarkWritten(arg);
-      return;
-    }
-    const auto writeback = op_predicates::BuiltinWritebackArgIndex(call->op_, call->args_.size());
-    if (writeback.has_value()) {
-      MarkWritten(call->args_[*writeback], !IsOp(call, "tile.set_validshape"));
-    }
-    const auto& entry = registry.GetEntry(call->op_->name_);
-    for (size_t i = 0; i < call->args_.size(); ++i) {
-      auto kind = entry.GetLaneInvariantArgKind(i);
-      const bool writes = entry.GetIRStage() == OpIRStage::Functional &&
-                          ArgEffectWrites(entry.GetArgEffect(i, call->kwargs_));
-      if (writes || (kind.has_value() && *kind != LaneInvariantArg::IndexAddressedSource)) {
-        MarkWritten(call->args_[i]);
-      }
-    }
-    if (entry.GetRegSpec()) {
-      for (const auto& arg : call->args_) MarkWritten(arg);
-    }
-    if (IsPackedCarrierView(call)) {
-      // A packed reinterpret views the original byte-carrier storage. Keep
-      // its offset and pitch visible through earlier reshapes and aliases so
-      // codegen can enforce the packed alias contract.
-      MarkWritten(call->args_[0], /*writes_bytes=*/false);
-    }
-    if (IsOp(call, "tile.tpush_to_aiv_direct")) {
-      peer_writebacks_.push_back(call);
-    }
-    if (result && !call->args_.empty() && op_predicates::OutputInheritsSourceBuffer(call->op_->name_)) {
-      const size_t source_index = writeback.value_or(0);
-      if (source_index < call->args_.size()) Union(result, call->args_[source_index]);
-    }
+    if (IsOp(call, "tile.tpush_to_aiv_direct")) peer_writebacks_.push_back(call);
+    if (facts.alias_input) Union(result, call->args_[*facts.alias_input]);
   }
 
   /// A loop IterArg names its initializer's storage on entry and its yielded
@@ -2194,23 +2200,11 @@ class CanonicalizeMutator : public IRMutator {
   /// window still needs a copy before a dense reshape or flat scalar read.
   /// Place these copies at the use so parent writes before it remain visible.
   std::optional<MaterializedCall> TryMaterializeVecCall(const CallPtr& call, const VarPtr& result = nullptr) {
-    if (!call || !call->op_ || IsOp(call, "tile.slice") || IsOp(call, "tile.extract") ||
-        IsPackedCarrierView(call)) {
-      return std::nullopt;
-    }
-
-    // A runtime validity update must reach the original descriptor. Repacking
-    // is equivalent only for a named result whose valid shape is unchanged.
-    const bool validity_update = IsOp(call, "tile.set_validshape");
-    if (validity_update && (!result || !IsIdempotentValidShape(call))) return std::nullopt;
-    const bool metadata = IsDenseMetadataView(call);
-    const bool transpose_view = IsOp(call, "tile.transpose_view");
+    if (!call || !call->op_) return std::nullopt;
+    const auto facts = ClassifySliceCall(call, static_cast<bool>(result));
+    if (!facts.rewrite_operands) return std::nullopt;
     const bool observes_address = result && observed_aliases_.count(result.get());
-    if (metadata && observes_address) return std::nullopt;
-    const auto* entry = LookupOpEntry(call->op_);
-    const auto writeback = op_predicates::BuiltinWritebackArgIndex(call->op_, call->args_.size());
-    const bool share = CanShareOperandExtracts(call);
-    const bool copyable = share || metadata || IsOp(call, "tile.read");
+    if (facts.dense_metadata && observes_address) return std::nullopt;
     const Span& sp = call->span_;
     std::vector<StmtPtr> extracts;
     std::vector<ExprPtr> new_args = call->args_;
@@ -2226,30 +2220,26 @@ class CanonicalizeMutator : public IRMutator {
         new_args[i] = copy->second;
         continue;
       }
-      const bool needs_dense = copyable && !backend::SupportsPitchedVecRead(storage_.Target(), call, i) &&
-                               NeedsDenseEscape(operand, it->second);
+      const bool needs_dense =
+          facts.NeedsDenseRead(call, i, storage_.Target()) && NeedsDenseEscape(operand, it->second);
       const bool unaligned = NeedsAlignedVecMaterialization(it->second);
       if (!unaligned && !needs_dense) continue;
-      const bool writes_operand =
-          writeback == i ||
-          (entry && (entry->GetLaneInvariantArgKind(i) == LaneInvariantArg::AbsoluteIndexedDestination ||
-                     (entry->GetIRStage() == OpIRStage::Functional &&
-                      ArgEffectWrites(entry->GetArgEffect(i, call->kwargs_)))));
-      CHECK_SPAN(!unaligned || validity_update || !writes_operand, sp)
+      CHECK_SPAN(!unaligned || !facts.operands[i].requires_original_destination, sp)
           << call->op_->name_ << " requires a 32-byte-aligned Vec slice destination; "
           << "copying the destination would discard writes to the parent tile";
-      CHECK_SPAN(!transpose_view || !observes_address, sp)
+      CHECK_SPAN(!facts.transpose_view || !observes_address, sp)
           << "tile.transpose_view cannot repack an unaligned slice whose address is observed";
-      CHECK_SPAN((!metadata && !transpose_view) || !result ||
+      CHECK_SPAN((!facts.dense_metadata && !facts.transpose_view) || !result ||
                      !storage_.MayObserveLaterWrite(it->second.base.get(), result.get()),
                  sp)
-          << call->op_->name_ << (transpose_view ? " cannot repack an unaligned" : " cannot repack a pitched")
+          << call->op_->name_
+          << (facts.transpose_view ? " cannot repack an unaligned" : " cannot repack a pitched")
           << " tile view that observes a later write; "
           << "use tile.extract for an independent snapshot or form the view after the write";
       auto extract = BuildOperandExtract(operand, it->second, MemorySpace::Vec, sp);
       extracts.push_back(extract);
       new_args[i] = extract->var_;
-      if (share) copies.emplace(operand.get(), extract->var_);
+      if (facts.share_extracts) copies.emplace(operand.get(), extract->var_);
     }
     if (extracts.empty()) return std::nullopt;
 
