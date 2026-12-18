@@ -17,12 +17,12 @@ import pytest
 from pypto import backend, codegen, ir, passes
 
 
-def _emit(program, target, planner=passes.MemoryPlanner.PYPTO):
+def _emit(program, target, planner=passes.MemoryPlanner.PYPTO, strategy=ir.OptimizationStrategy.Default):
     backend.reset_for_testing()
     backend.set_backend_type(target)
     try:
         with passes.PassContext([], memory_planner=planner):
-            optimized = ir.PassManager.get_strategy(ir.OptimizationStrategy.Default).run_passes(program)
+            optimized = ir.PassManager.get_strategy(strategy).run_passes(program)
         func = next(f for f in optimized.functions.values() if f.name == "kernel")
         return codegen.PTOCodegen().generate(
             ir.Program([func], "kernel", optimized.span),
@@ -30,6 +30,29 @@ def _emit(program, target, planner=passes.MemoryPlanner.PYPTO):
         )
     finally:
         backend.reset_for_testing()
+
+
+@pytest.mark.parametrize("strategy", [ir.OptimizationStrategy.Default, ir.OptimizationStrategy.AutoLayout])
+def test_partial_window_binary_reads_one_dense_extract_from_original_pitch(strategy):
+    @pl.program
+    class PartialWindow:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self, x: pl.Tensor[[8, 96], pl.FP32], out: pl.Out[pl.Tensor[[8, 56], pl.FP32]]
+        ) -> pl.Tensor[[8, 56], pl.FP32]:
+            parent = pl.tile.load(x, [0, 0], [8, 96], target_memory=pl.Mem.Vec)
+            outer = pl.tile.slice(parent, [8, 64], [0, 1], valid_shape=[8, 56])
+            for col in pl.range(0, 56, 8):
+                chunk = pl.tile.slice(outer, [8, 8], [0, col])
+                product = pl.tile.mul(chunk, chunk)
+                out = pl.tile.store(product, [0, col], out)
+            return out
+
+    pto = _emit(PartialWindow, backend.BackendType.Ascend950, strategy=strategy)
+    (extract,) = [line for line in pto.splitlines() if "pto.textract " in line]
+    assert "rows=8, cols=96" in extract
+    (binary,) = [line for line in pto.splitlines() if "pto.tmul " in line]
+    assert re.search(r"ins\((%\w+), \1 :", binary)
 
 
 @pytest.mark.parametrize(

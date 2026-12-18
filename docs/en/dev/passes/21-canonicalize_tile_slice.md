@@ -64,7 +64,7 @@ initializer cannot be materialized using the A5 ND-only Vec-to-Vec extract.
 
 **Invalidates**: nothing.
 
-**When to use**: Always, as part of the default tile-stage pipeline. The pass also handles full-rank packed FP4 ND slices with explicit valid extents.
+**When to use**: Always, as part of the default tile-stage pipeline. The pass also handles proven reads through partial ND Vec windows and full-rank packed FP4 ND slices with explicit valid extents.
 
 ## API
 
@@ -92,6 +92,7 @@ For each InCore-typed function, in four steps:
 
 3. **Rewrite consumers** — for each remaining slice:
    - **`tile.extract(slice, ir, ic, shape)`** → `tile.extract(base, ir + off_row, ic + off_col, shape)`. The extract reads the slice's source directly; the index add is constant-folded when both terms are `ConstInt`.
+   - **Bounded reads through partial ND Vec windows** can bypass an unaligned intermediate descriptor. Each slice proves that its valid rectangle fits the preceding rectangle and that its physical shape fits the source. A requested read must fit entirely, including its last loop iteration. The proof carries absolute offsets from the original allocation, so an explicit `tile.extract` or a required read copy can use the original pitch. When the composed address is aligned, the slice can use the original allocation directly. Read copies stay at the read, and other uses keep their storage identity. An unknown origin, bound, or descriptor validity update leaves the existing lowering in place.
    - **`tile.matmul` / `tile.matmul_acc` / `tile.matmul_bias` operand** (Mat slices only) → the operand is replaced by a fresh `tile.extract(base, off_row, off_col, slice_shape, target_memory=Left|Right)` — `Left` for the lhs operand, `Right` for the rhs. (The `tile.matmul_acc` accumulator operand is `Acc`-resident and never a Mat slice, so it is not rewritten here; it is instead checked for L0C contiguity — see [Acc accumulator windows](#acc-accumulator-windows).)
    - **`tile.col_expand_*` operand** (Vec slices only) → when the lazy `pto.textract` would not be an identity copy — a dynamic offset, or a window that is not contiguous in the base tile (more than one row *and* narrower than the base) — the operand is replaced by a fresh `tile.extract(base, off_row, off_col, slice_shape, target_memory=Vec)`. Both operands are checked. Contiguous const-offset windows are left untouched.
    - **Ordinary call operand** (Vec slices only, in either an `AssignStmt` or an `EvalStmt`) → compute `(base_byte_offset * 8 + (off_row * base_cols + off_col) * storage_bits) mod 256`. A known concrete MemRef byte offset is included before the modulo calculation; the allocation-planning sentinel is treated as an aligned root, while a non-constant base offset is not statically provable. Scalar SSA definitions are followed through aliases, addition/subtraction, and multiplication to prove aligned dynamic multiples. If the result is nonzero or cannot be proved, replace the operand by a fresh `tile.extract(base, off_row, off_col, slice_shape, target_memory=Vec)`. `tile.slice` itself is skipped so chained views can be peeled, and `tile.extract` uses the direct folding rule above.

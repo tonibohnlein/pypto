@@ -55,7 +55,7 @@ transpose view、交换轴的向量 reshape 及降低秩的列 slice 保留相�
 
 **失效属性 (Invalidated)**：无。
 
-**何时使用**：一律在默认 tile 阶段流水线中运行。也处理带有显式有效范围、保留完整秩的打包 FP4 ND 切片。
+**何时使用**：一律在默认 tile 阶段流水线中运行。也处理部分有效的 ND Vec 窗口中可证明安全的读取，以及带有显式有效范围、保留完整秩的打包 FP4 ND 切片。
 
 ## API
 
@@ -83,6 +83,7 @@ program_canon = passes.canonicalize_tile_slice()(program)
 
 3. **改写消费者 (Rewrite consumers)** —— 对每个剩余的 slice：
    - **`tile.extract(slice, ir, ic, shape)`** → `tile.extract(base, ir + off_row, ic + off_col, shape)`。extract 直接读取 slice 的源 tile；当两个加数都是 `ConstInt` 时对索引加法做常量折叠。
+   - **部分有效的 ND Vec 窗口中的有界读取**可以绕过未对齐的中间描述符。每个切片都需证明其有效矩形位于前一个有效矩形内，并且其物理范围位于源范围内。整个读取范围（包括最后一次循环迭代）必须在有效范围内。分析保留相对于原始分配的绝对偏移，使显式 `tile.extract` 或必要的读取拷贝可以沿用原始行间距。若合成地址满足对齐要求，切片可以直接引用原始分配。读取拷贝留在实际读取处，其他使用保留存储别名。来源或边界未知，或者描述符的有效范围可能被更新时，沿用现有下沉规则。
    - **`tile.matmul` / `tile.matmul_acc` / `tile.matmul_bias` 的操作数**（仅 Mat slice） → 该操作数被替换为一个新的 `tile.extract(base, off_row, off_col, slice_shape, target_memory=Left|Right)`——lhs 操作数用 `Left`，rhs 操作数用 `Right`。（`tile.matmul_acc` 的累加器操作数位于 `Acc`，永远不会是 Mat slice。）
    - **`tile.col_expand_*` 的操作数**（仅 Vec slice） → 当惰性 `pto.textract` 不是恒等拷贝时——即偏移是动态的，或窗口在基 tile 中不连续（行数大于 1 *且* 比基 tile 窄）——该操作数被替换为一个新的 `tile.extract(base, off_row, off_col, slice_shape, target_memory=Vec)`。两个操作数都会检查。常量偏移且窗口连续的 slice 保持原样。
    - **普通 call 的操作数**（仅 Vec slice，位于 `AssignStmt` 或 `EvalStmt` 中） → 计算 `(base_byte_offset * 8 + (off_row * base_cols + off_col) * storage_bits) mod 256`。取模前会计入已知的具体 MemRef 字节偏移；内存规划哨兵值按对齐的根分配处理，而非常量基址偏移无法在静态证明。分析会沿普通别名、加减法及乘法追踪标量 SSA 定义，以证明动态倍数仍满足对齐。若结果非零或无法证明，则把操作数替换为新的 `tile.extract(base, off_row, off_col, slice_shape, target_memory=Vec)`。`tile.slice` 自身会被跳过，以便剥离链式视图；`tile.extract` 使用上面的直接折叠规则。

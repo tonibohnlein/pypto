@@ -1419,6 +1419,72 @@ class Program:
         ir.assert_structural_equal(_run_pass(Before), Expected)
 
 
+class TestPartialVecWindow:
+    @pytest.mark.parametrize("explicit", [False, True], ids=["slice", "extract"])
+    @pytest.mark.parametrize("valid_cols", [64, 63], ids=["exact-end", "short-valid"])
+    def test_bounded_read_rebases_but_preserves_valid_tail(self, explicit, valid_cols):
+        def program(window, read):
+            return pl.parse_program(f"""@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, x: pl.Tensor[[16, 128], pl.FP16], patch: pl.Tensor[[8, 16], pl.FP16],
+               out: pl.Out[pl.Tensor[[8, 64], pl.FP16]]) -> pl.Tensor[[8, 64], pl.FP16]:
+        parent = pl.tile.load(x, [0, 0], [16, 128], target_memory=pl.Mem.Vec)
+        update = pl.tile.load(patch, [0, 0], [8, 16], target_memory=pl.Mem.Vec)
+{indent(window, "        ")}
+        for col in pl.range(0, 63, 16):
+            replaced = pl.tile.assemble(parent, update, [2, 1])
+            chunk = {read}
+            product = pl.tile.mul(chunk, chunk)
+            out = pl.tile.store(product, [0, col], out)
+        return out
+""")
+
+        nested = (
+            "pl.tile.extract(alias, 0, col, [8, 16], target_memory=pl.Mem.Vec)"
+            if explicit
+            else "pl.tile.slice(alias, [8, 16], [0, col])"
+        )
+        before = program(
+            f"outer = pl.tile.slice(parent, [8, 80], [2, 1], valid_shape=[8, {valid_cols}])\nalias = outer",
+            nested,
+        )
+        after = _run_pass(before)
+        if valid_cols == 64:
+            # The extract follows the in-place write and its single result supplies both reads.
+            kernel = after.get_function("kernel")
+            parent, _, loop, _ = kernel.body.stmts
+            write, extract, product, _ = loop.body.stmts.stmts
+            assert write.value.op.name == "tile.assemble"
+            assert extract.value.op.name == "tile.extract"
+            base, row, col, _ = extract.value.args
+            assert base.same_as(parent.var) and row.value == 2
+            assert isinstance(col, ir.Add) and col.left.value == 1 and col.right.same_as(loop.loop_var)
+            assert all(arg.same_as(extract.var) for arg in product.value.args)
+        else:
+            assert "valid_shape=[8, 63]" in after.as_python()
+            assert "tile.extract(parent" not in after.as_python()
+
+    def test_aligned_partial_parent_keeps_one_extract_for_distinct_reads(self):
+        @pl.program
+        class Program:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(self, x: pl.Tensor[[8, 96], pl.FP32]) -> pl.Tile[[8, 8], pl.FP32]:
+                parent = pl.tile.load(x, [0, 0], [8, 96], target_memory=pl.Mem.Vec)
+                outer = pl.tile.slice(parent, [8, 64], [0, 8], valid_shape=[8, 56])
+                chunk = pl.tile.slice(outer, [8, 8], [0, 1])
+                squared = pl.tile.mul(chunk, chunk)
+                doubled = pl.tile.add(chunk, chunk)
+                result = pl.tile.add(squared, doubled)
+                return result
+
+        after = _run_pass(Program)
+        kernel = after.get_function("kernel")
+        _, outer, extract, squared, doubled, _, _ = kernel.body.stmts
+        assert extract.value.op.name == "tile.extract" and extract.value.args[0].same_as(outer.var)
+        assert all(arg.same_as(extract.var) for arg in (*squared.value.args, *doubled.value.args))
+
+
 class TestPitchedVecSlice:
     @pytest.mark.parametrize("offset", [8, "col"])
     def test_nested_window_repacked_once_for_dense_reshapes(self, offset):

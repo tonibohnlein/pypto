@@ -81,6 +81,65 @@ def _tile_buf_types(op_line: str) -> list[str]:
     return re.findall(r"!pto\.tile_buf<[^>]+>", op_line)
 
 
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("strategy", [OptimizationStrategy.Default, OptimizationStrategy.AutoLayout])
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
+@pytest.mark.parametrize(
+    ("origin", "form"),
+    [
+        (1, "slice"),
+        (8, "slice"),
+        (1, "extract"),
+        (8, "extract"),
+        (1, "cancel"),
+        (1, "cancel-deep"),
+        (1, "store"),
+    ],
+)
+def test_bounded_partial_vec_window_assembles(tmp_path, strategy, planner, origin, form):
+    if find_ptoas_binary() is None:
+        pytest.skip("PTOAS is not available")
+    read = {
+        "slice": "pl.tile.slice(outer, [8, 8], [0, col])",
+        "extract": "pl.tile.extract(outer, 0, col, [8, 8], target_memory=pl.Mem.Vec)",
+        "cancel": "pl.tile.slice(outer, [8, 8], [0, 7])",
+        "cancel-deep": "pl.tile.extract(middle, 0, 0, [8, 8], target_memory=pl.Mem.Vec)",
+        "store": "pl.tile.slice(outer, [8, 8], [0, 0])",
+    }[form]
+    middle = "middle = pl.tile.slice(outer, [8, 32], [0, 7])" if form == "cancel-deep" else ""
+    result = "chunk" if form == "store" else "pl.tile.mul(chunk, chunk)"
+    program = pl.parse_program(f"""@pl.program
+class PartialWindow:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, x: pl.Tensor[[8, 96], pl.FP32],
+               out: pl.Out[pl.Tensor[[8, 56], pl.FP32]]) -> pl.Tensor[[8, 56], pl.FP32]:
+        parent = pl.tile.load(x, [0, 0], [8, 96], target_memory=pl.Mem.Vec)
+        outer = pl.tile.slice(parent, [8, 64], [0, {origin}], valid_shape=[8, 56])
+        {middle}
+        for col in pl.range(0, 56, 8):
+            chunk = {read}
+            result = {result}
+            out = pl.tile.store(result, [0, col], out)
+        return out
+""")
+    reset_for_testing()
+    set_backend_type(BackendType.Ascend950)
+    try:
+        with passes.PassContext([], memory_planner=planner):
+            optimized = PassManager.get_strategy(strategy).run_passes(program)
+        kernel = next(f for f in optimized.functions.values() if f.name == "kernel")
+        single = _ir.Program([kernel], kernel.name, optimized.span)
+        mlir = codegen.PTOCodegen().generate(single, emit_tile_addr=planner == passes.MemoryPlanner.PYPTO)
+        cpp = pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path), memory_planner=planner)
+        assert ("TSTORE(" if form == "store" else "TMUL(") in cpp, cpp
+        if form == "cancel":
+            assert "TEXTRACT(" not in cpp, cpp
+        elif form != "slice" or origin == 1:
+            assert "TEXTRACT(" in cpp, cpp
+    finally:
+        reset_for_testing()
+
+
 # ── reserve_buffer: base resolution deferred to ptoas ────────────────────────
 
 

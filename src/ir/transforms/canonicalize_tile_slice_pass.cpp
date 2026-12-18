@@ -169,6 +169,7 @@
 #include "pypto/backend/common/vec_operand_access.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
+#include "pypto/ir/arith/const_fold.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
@@ -187,6 +188,7 @@
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
+#include "pypto/ir/transforms/utils/scalar_offset_facts.h"
 #include "pypto/ir/transforms/utils/tile_conversion_utils.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
@@ -291,6 +293,92 @@ struct SliceInfo {
   SliceOffset source_off_col;  ///< Column offset relative to `source`, before peeling.
   bool transposed = false;     ///< Vec coefficient coordinates swap the parent's axes.
 };
+
+/// Normalize an integer into [0, modulus), including negative offsets.
+int64_t PositiveModulo(int64_t value, int64_t modulus) {
+  int64_t result = value % modulus;
+  return result < 0 ? result + modulus : result;
+}
+
+/// Return the slice base-address offset modulo the 32-byte Vec operand
+/// alignment, in bits, when it can be proved statically.  The root tile's
+/// allocation is aligned; the slice adds
+/// `(row * base_cols + col) * storage_bits`.
+///
+/// Dynamic offsets remain safe when their scalar SSA expressions have a
+/// known multiple that makes the corresponding row/column bit offset a
+/// multiple of the alignment. Calculating entirely modulo 256 avoids
+/// overflow for large static shapes and also handles packed sub-byte dtypes
+/// correctly.
+std::optional<int64_t> VecSliceAddressModulo(const SliceInfo& info, bool use_induction) {
+  auto base_tile = info.base ? As<TileType>(info.base->GetType()) : nullptr;
+  if (!base_tile || base_tile->shape_.size() != 2) return std::nullopt;
+
+  const int64_t storage_bits = static_cast<int64_t>(storage_size::GetStorageBitWidth(base_tile->dtype_));
+  if (storage_bits <= 0) return std::nullopt;
+
+  // Root allocations use the -1 planning sentinel and are aligned. Preserve
+  // a concrete MemRef byte offset when one is already known; a symbolic base
+  // offset makes the inherited address unprovable.
+  int64_t base_bits = 0;
+  if (base_tile->memref_.has_value()) {
+    auto byte_offset = As<ConstInt>((*base_tile->memref_)->byte_offset_);
+    if (!byte_offset) return std::nullopt;
+    if (byte_offset->value_ >= 0) {
+      base_bits = PositiveModulo(byte_offset->value_, kVecOperandAlignmentBytes) * kBitsPerByte;
+    }
+  }
+
+  auto col = As<ConstInt>(info.off_col.value);
+  int64_t col_bits = 0;
+  if (col) {
+    col_bits =
+        PositiveModulo(col->value_, kVecOperandAlignmentBits) * storage_bits % kVecOperandAlignmentBits;
+  } else {
+    const int64_t col_multiple =
+        use_induction ? info.off_col.divisors.induction : info.off_col.divisors.scalar;
+    if (col_multiple * storage_bits % kVecOperandAlignmentBits != 0) return std::nullopt;
+  }
+
+  auto row = As<ConstInt>(info.off_row.value);
+  if (row && row->value_ == 0) return (base_bits + col_bits) % kVecOperandAlignmentBits;
+
+  auto base_cols = As<ConstInt>(base_tile->shape_[1]);
+  if (!base_cols) return std::nullopt;
+  const int64_t row_stride_bits =
+      PositiveModulo(base_cols->value_, kVecOperandAlignmentBits) * storage_bits % kVecOperandAlignmentBits;
+  if (!row) {
+    const int64_t row_multiple =
+        use_induction ? info.off_row.divisors.induction : info.off_row.divisors.scalar;
+    return row_multiple * row_stride_bits % kVecOperandAlignmentBits == 0
+               ? std::optional<int64_t>((base_bits + col_bits) % kVecOperandAlignmentBits)
+               : std::nullopt;
+  }
+
+  const int64_t row_bits =
+      PositiveModulo(row->value_, kVecOperandAlignmentBits) * row_stride_bits % kVecOperandAlignmentBits;
+  return (base_bits + row_bits + col_bits) % kVecOperandAlignmentBits;
+}
+
+/// A local valid rectangle already proved to fit all its ancestors. Keep the
+/// absolute address separately so each child only checks its own edge.
+struct RectangularVecWindow {
+  SliceInfo location;
+  std::vector<ExprPtr> valid_shape;
+  bool through_partial = false;
+  bool unaligned_parent = false;
+};
+
+bool IsRectangularVecTile(const TileTypePtr& tile) {
+  if (!tile || tile->shape_.size() != 2 ||
+      tile->memory_space_.value_or(MemorySpace::Vec) != MemorySpace::Vec || tile->memref_ ||
+      tile->dtype_.IsPackedFp4() || tile_view_semantics::IsMxScaleView(*tile)) {
+    return false;
+  }
+  const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
+  return view.blayout == TileLayout::row_major && view.slayout == TileLayout::none_box &&
+         view.compact == CompactMode::null && view.stride.empty() && !view.start_offset;
+}
 
 /// Resolve a scalar Var that is known to be a direct ConstInt SSA definition.
 ExprPtr ResolveKnownConstInt(const ExprPtr& expr,
@@ -607,6 +695,25 @@ class SliceCollector : public IRVisitor {
   /// Pure metadata view definitions considered for coefficient cleanup.
   std::vector<VarPtr> removable_view_order;
 
+  const RectangularVecWindow* FindRectangularVecWindow(const Var* var) const {
+    const auto it = rectangular_vec_windows_.find(var);
+    return it == rectangular_vec_windows_.end() ? nullptr : &it->second;
+  }
+
+  std::optional<SliceInfo> ProveRectangularVecRead(const RectangularVecWindow& source, const ExprPtr& row,
+                                                   const ExprPtr& col, const std::vector<ExprPtr>& shape,
+                                                   const Span& span) const {
+    const auto row_offset = ResolveKnownConstInt(row, known_consts_);
+    const auto col_offset = ResolveKnownConstInt(col, known_consts_);
+    if (!FitsRectangle(row_offset, col_offset, shape, source.valid_shape)) return std::nullopt;
+    auto result = source.location;
+    result.off_row = AddSliceOffsets(
+        result.off_row, {row_offset, KnownMultipleModuloAlignment(row_offset, multiples_)}, span);
+    result.off_col = AddSliceOffsets(
+        result.off_col, {col_offset, KnownMultipleModuloAlignment(col_offset, multiples_)}, span);
+    return result;
+  }
+
   /// Pure view ancestors of actual scale/offset operands. Only these may
   /// become dead when coefficient copies replace the views.
   std::unordered_set<const Var*> CoefficientViewChain() const {
@@ -647,8 +754,12 @@ class SliceCollector : public IRVisitor {
           if (source) coefficient_view_sources_.emplace(op->var_.get(), source.get());
         }
       }
-      if (As<ScalarType>(op->var_->GetType())) {
+      if (const auto lhs = As<ScalarType>(op->var_->GetType())) {
         multiples_.emplace(op->var_.get(), KnownMultipleModuloAlignment(op->value_, multiples_));
+        const auto rhs = As<ScalarType>(op->value_->GetType());
+        if (rhs && lhs->dtype_.IsInt() && lhs->dtype_ == rhs->dtype_) {
+          scalar_definitions_.emplace(op->var_.get(), op->value_);
+        }
       }
       if (As<ConstInt>(op->value_)) {
         known_consts_.emplace(op->var_.get(), op->value_);
@@ -656,6 +767,7 @@ class SliceCollector : public IRVisitor {
         auto it = known_consts_.find(source.get());
         if (it != known_consts_.end()) known_consts_.emplace(op->var_.get(), it->second);
       }
+      RecordRectangularVecWindow(op, call, tile);
     }
     if (auto window = ParseSliceWindow(op, windows, known_consts_, multiples_, /*require_canonical=*/false)) {
       windows.emplace(op->var_.get(), *window);
@@ -695,6 +807,9 @@ class SliceCollector : public IRVisitor {
       return;
     }
     if (packed_windows.count(op->var_.get())) slice_order.push_back(op->var_);
+    if (const auto* window = FindRectangularVecWindow(op->var_.get()); window && window->through_partial) {
+      slice_order.push_back(op->var_);
+    }
     if (packed_windows.count(op->var_.get()) || coefficient_views.count(op->var_.get())) {
       removable_view_order.push_back(op->var_);
     }
@@ -735,6 +850,7 @@ class SliceCollector : public IRVisitor {
       const auto step = KnownMultipleModuloAlignment(for_stmt->step_, multiples_);
       multiples_.emplace(for_stmt->loop_var_.get(),
                          AlignmentDivisors{1, std::gcd(start.induction, step.induction)});
+      RecordBoundedLoop(for_stmt);
     }
     IRVisitor::VisitLoopStmt_(op);
     // A while trip count cannot prove that the back edge executes.
@@ -761,6 +877,122 @@ class SliceCollector : public IRVisitor {
   }
 
  private:
+  void RecordBoundedLoop(const ForStmtPtr& loop) {
+    const auto start = As<ConstInt>(ResolveKnownConstInt(loop->start_, known_consts_));
+    const auto stop = As<ConstInt>(ResolveKnownConstInt(loop->stop_, known_consts_));
+    const auto step = As<ConstInt>(ResolveKnownConstInt(loop->step_, known_consts_));
+    if (!start || !stop || !step || start->value_ < 0 || stop->value_ <= start->value_ || step->value_ <= 0) {
+      return;
+    }
+    const auto dtype = As<ScalarType>(loop->loop_var_->GetType())->dtype_;
+    const auto distance = stop->value_ - 1 - start->value_;
+    const auto last = stop->value_ - 1 - distance % step->value_;
+    int64_t next;
+    if (__builtin_add_overflow(last, step->value_, &next) || !arith::detail::ConstIntFitsDtype(next, dtype) ||
+        !arith::detail::ConstIntFitsDtype(stop->value_, dtype)) {
+      return;
+    }
+    loop_ranges_.emplace(loop->loop_var_.get(), scalar_offset_facts::LoopRange{start, stop, step});
+  }
+
+  bool FitsRectangle(const ExprPtr& row, const ExprPtr& col, const std::vector<ExprPtr>& shape,
+                     const std::vector<ExprPtr>& bound) const {
+    if (shape.size() != 2 || bound.size() != 2) return false;
+    return scalar_offset_facts::IsProvableWindowWithin(row, shape[0], bound[0], scalar_facts_) &&
+           scalar_offset_facts::IsProvableWindowWithin(col, shape[1], bound[1], scalar_facts_);
+  }
+
+  void RecordRectangularVecWindow(const AssignStmtPtr& assign, const CallPtr& call, const TileTypePtr& tile) {
+    if (!IsRectangularVecTile(tile)) return;
+    const auto* key = assign->var_.get();
+    if (const auto alias = AsVarLike(assign->value_)) {
+      if (const auto* window = FindRectangularVecWindow(alias.get())) {
+        const auto source_tile = As<TileType>(alias->GetType());
+        if (source_tile->dtype_ == tile->dtype_ &&
+            tile_view_semantics::ShapeExprListsEquivalent(source_tile->shape_, tile->shape_) &&
+            tile_view_semantics::ShapeExprListsEquivalent(GetValidShape(source_tile), GetValidShape(tile))) {
+          rectangular_vec_windows_.emplace(key, *window);
+        }
+      }
+      return;
+    }
+    const auto* entry = call ? LookupOpEntry(call->op_) : nullptr;
+    if (!entry) return;
+    if (IsOp(call, "tile.slice")) {
+      const auto& args = call->args_;
+      const auto source = AsVarLike(args[0]);
+      const auto* parent = FindRectangularVecWindow(source.get());
+      const auto offsets = As<MakeTuple>(args[2]);
+      const auto drop_dims = args.size() == 5 ? As<MakeTuple>(args[4]) : nullptr;
+      if (!parent || !offsets || offsets->elements_.size() != 2 ||
+          (args.size() == 5 && (!drop_dims || !drop_dims->elements_.empty())) ||
+          call->HasKwarg("pad_value")) {
+        return;
+      }
+      auto valid = tile->shape_;
+      if (args.size() >= 4) {
+        const auto requested = As<MakeTuple>(args[3]);
+        if (!requested) return;
+        if (!requested->elements_.empty()) valid = requested->elements_;
+      }
+      for (auto& extent : valid) extent = ResolveKnownConstInt(extent, known_consts_);
+      const auto positive_const = [](const ExprPtr& extent) {
+        const auto value = As<ConstInt>(extent);
+        return value && value->value_ > 0;
+      };
+      if (valid.size() != 2 || !positive_const(valid[0]) || !positive_const(valid[1])) return;
+      const auto zero = std::make_shared<ConstInt>(0, DataType::INDEX, assign->span_);
+      const auto row = ResolveKnownConstInt(offsets->elements_[0], known_consts_);
+      const auto col = ResolveKnownConstInt(offsets->elements_[1], known_consts_);
+      if (!FitsRectangle(zero, zero, valid, tile->shape_) ||
+          !FitsRectangle(row, col, tile->shape_, As<TileType>(source->GetType())->shape_)) {
+        return;
+      }
+      if (auto location = ProveRectangularVecRead(*parent, row, col, valid, assign->span_)) {
+        const bool partial =
+            parent->through_partial || !tile_view_semantics::ShapeExprListsEquivalent(valid, tile->shape_);
+        const bool unaligned_parent =
+            parent->unaligned_parent || VecSliceAddressModulo(parent->location, true) != 0;
+        rectangular_vec_windows_.emplace(
+            key, RectangularVecWindow{std::move(*location), std::move(valid), partial, unaligned_parent});
+      }
+      return;
+    }
+    // No inference from an absent definition, a control-flow join, or a call
+    // that can return storage inherited from another value.
+    if (tile->memory_space_ != MemorySpace::Vec ||
+        op_predicates::OutputInheritsSourceBuffer(call->op_->name_) ||
+        !tile_view_semantics::ShapeExprListsEquivalent(GetValidShape(tile), tile->shape_) ||
+        !As<ConstInt>(tile->shape_[0]) || !As<ConstInt>(tile->shape_[1])) {
+      return;
+    }
+    if (entry->GetIRStage() != OpIRStage::Functional || entry->GetRegSpec() ||
+        entry->GetExecutionMemoryAccessEvidence() == ExecutionMemoryAccessEvidence::Unknown) {
+      return;
+    }
+    const SliceOffset zero{std::make_shared<ConstInt>(0, DataType::INDEX, assign->span_),
+                           ConstantDivisors(0)};
+    const SliceInfo location{assign->var_, zero, zero, MemorySpace::Vec, false, assign->var_, zero, zero};
+    rectangular_vec_windows_.emplace(key, RectangularVecWindow{location, tile->shape_});
+  }
+
+  std::unordered_map<const Var*, RectangularVecWindow> rectangular_vec_windows_;
+  std::unordered_map<const Var*, ExprPtr> scalar_definitions_;
+  std::unordered_map<const Var*, scalar_offset_facts::LoopRange> loop_ranges_;
+  const scalar_offset_facts::ScalarOffsetFacts scalar_facts_{
+      [this](const VarPtr& var) -> ExprPtr {
+        const auto def = scalar_definitions_.find(var.get());
+        return def == scalar_definitions_.end() ? nullptr : def->second;
+      },
+      [this](const VarPtr& var) {
+        const auto range = loop_ranges_.find(var.get());
+        return range == loop_ranges_.end() ? scalar_offset_facts::LoopRange{} : range->second;
+      },
+      {},
+      {},
+      {},
+      false};
+
   /// The two loop edges that only become resolvable after the body is visited.
   ///
   /// **Back edge (a correctness check, not a binding).**  A carried accumulator
@@ -1019,6 +1251,7 @@ struct SliceOperandUse {
   bool may_write_bytes = false;
   bool observes_address = false;
   bool requires_original_destination = false;
+  bool can_rebase_read = false;
 };
 
 struct SliceCallUse {
@@ -1059,6 +1292,9 @@ SliceCallUse ClassifySliceCall(const CallPtr& call, bool named_result) {
   facts.view_only = slice || facts.dense_metadata || facts.transpose_view;
   facts.rewrite_operands =
       !facts.window_op && !packed_carrier && (!validity_update || (named_result && idempotent));
+  if (named_result && !call->args_.empty() && op_predicates::OutputInheritsSourceBuffer(call->op_->name_)) {
+    facts.alias_input = writeback.value_or(0);
+  }
 
   // A default Read effect is insufficient evidence that an operator has no
   // side effects or workspace. Sharing needs a positive functional contract.
@@ -1078,10 +1314,10 @@ SliceCallUse ClassifySliceCall(const CallPtr& call, bool named_result) {
     operand.observes_address = (writeback_here && validity_update) || (packed_carrier && i == 0);
     operand.requires_original_destination =
         !validity_update && (writeback_here || indexed_destination || effect_writes);
+    operand.can_rebase_read = functional && !facts.view_only && !operand.may_write_bytes &&
+                              !operand.observes_address && !operand.requires_original_destination &&
+                              facts.alias_input != i;
     facts.share_extracts &= !role && !effect_writes;
-  }
-  if (named_result && !call->args_.empty() && op_predicates::OutputInheritsSourceBuffer(call->op_->name_)) {
-    facts.alias_input = writeback.value_or(0);
   }
   facts.may_copy_dense_read =
       facts.rewrite_operands && (facts.share_extracts || facts.dense_metadata || IsOp(call, "tile.read"));
@@ -1236,6 +1472,14 @@ class SliceStorageAnalysis : public IRVisitor {
     return written_roots_.count(Find(var)) != 0;
   }
 
+  bool MayChangeValidity(const Var* var) {
+    if (!validity_roots_resolved_) {
+      for (const auto* updated : validity_writes_) validity_roots_.insert(Find(updated));
+      validity_roots_resolved_ = true;
+    }
+    return validity_roots_.count(Find(var)) != 0;
+  }
+
   void VisitStmt(const StmtPtr& stmt) override {
     ++position_;
     IRVisitor::VisitStmt(stmt);
@@ -1355,12 +1599,17 @@ class SliceStorageAnalysis : public IRVisitor {
       // backedge. Include the whole enclosing loop in the check.
       alias_copy_start_.emplace(result.get(), loop_start_.value_or(position_));
     }
+    const bool updates_validity = IsOp(call, "tile.set_validshape") || !LookupOpEntry(call->op_);
     for (size_t i = 0; i < call->args_.size(); ++i) {
       const auto& arg = call->args_[i];
       const auto& operand = facts.operands[i];
       if (operand.may_write_bytes || operand.observes_address) MarkWritten(arg, operand.may_write_bytes);
       if (!facts.view_only) RecordRead(arg);
-      if (!AsVarLike(arg)) continue;
+      const auto var = AsVarLike(arg);
+      if (!var) continue;
+      if (updates_validity && (operand.observes_address || operand.may_write_bytes)) {
+        validity_writes_.push_back(var.get());
+      }
       // A native consumer or chained view should retain the original window.
       auto& uses = RecordUse(arg);
       const bool dense = facts.NeedsDenseRead(call, i, target_);
@@ -1453,6 +1702,9 @@ class SliceStorageAnalysis : public IRVisitor {
   std::unordered_map<const Var*, const Var*> parent_;
   std::vector<const Var*> written_;
   std::unordered_set<const Var*> written_roots_;
+  std::vector<const Var*> validity_writes_;
+  std::unordered_set<const Var*> validity_roots_;
+  bool validity_roots_resolved_ = false;
   bool written_roots_resolved_ = false;
   size_t position_ = 0;
   std::optional<size_t> loop_start_;
@@ -1702,6 +1954,7 @@ class CanonicalizeMutator : public IRMutator {
  public:
   CanonicalizeMutator(const SliceCollector& collector, SliceStorageAnalysis& storage)
       : storage_(storage),
+        collector_(collector),
         slices_(collector.slices),
         slice_aliases_(collector.slice_aliases),
         indirect_origins_(storage.IndirectOrigins(collector)),
@@ -1754,7 +2007,19 @@ class CanonicalizeMutator : public IRMutator {
       // Packed decoders read byte carriers at the consumer. Direct NZ casts
       // need the original descriptor for their native alignment check.
       if (IsPackedFp4Tile(slice_var)) continue;
-      auto& info = slices_.at(slice_var.get());
+      auto slice = slices_.find(slice_var.get());
+      if (slice == slices_.end()) continue;
+      auto& info = slice->second;
+      if (const auto* proven = ProvenVecSliceRead(slice_var)) {
+        // Only an aligned view can replace the descriptor without changing
+        // storage identity. Copies through an unaligned parent stay at reads.
+        if (!NeedsAlignedVecMaterialization(*proven)) {
+          info.base = proven->base;
+          info.off_row = proven->off_row;
+          info.off_col = proven->off_col;
+        }
+        continue;
+      }
       if (auto alias = slice_aliases_.find(slice_var.get()); alias != slice_aliases_.end()) {
         // The alias assignment itself will already be rebound to the extract.
         // Keeping an entry here would let a later call copy the old parent again.
@@ -1787,6 +2052,32 @@ class CanonicalizeMutator : public IRMutator {
     const auto it = slices_.find(src.get());
     const auto src_tile = As<TileType>(call->args_[0]->GetType());
     const auto dst_tile = As<TileType>(call->GetType());
+    if (LookupOpEntry(call->op_) && call->args_.size() == 4 && src_tile && dst_tile &&
+        dst_tile->memory_space_ == MemorySpace::Vec && src_tile->dtype_ == dst_tile->dtype_ &&
+        !call->HasKwarg("pre_quant") && !call->GetKwarg<bool>("pre_relu", false) &&
+        src == AsVarLike(op->args_[0])) {
+      const auto* window = collector_.FindRectangularVecWindow(src.get());
+      if (CanRebaseVecRead(window) &&
+          (window->unaligned_parent || NeedsAlignedVecMaterialization(window->location))) {
+        if (auto location = collector_.ProveRectangularVecRead(*window, op->args_[1], op->args_[2],
+                                                               dst_tile->shape_, call->span_)) {
+          auto args = call->args_;
+          args[0] = VisitExpr(location->base);
+          args[1] = VisitExpr(location->off_row.value);
+          args[2] = VisitExpr(location->off_col.value);
+          // The old symbolic validity equals the full extent on the proven
+          // domain. Keep the type and attrs carried by the existing SSA use.
+          return std::make_shared<Call>(call->op_, std::move(args), call->kwargs_, call->attrs_,
+                                        call->GetType(), call->span_);
+        }
+      }
+    }
+    if (const auto* proven = src ? ProvenVecSliceRead(src) : nullptr;
+        proven && !NeedsAlignedVecMaterialization(*proven)) {
+      // This descriptor is already rebased. Leave unproven reads relative to
+      // its own type so the ordinary fold cannot widen their valid rectangle.
+      return result;
+    }
     if (src && src_tile && dst_tile && dst_tile->memory_space_ == MemorySpace::Mat &&
         (call->args_.size() == 5 || call->HasKwarg("pre_quant") || call->GetKwarg<bool>("pre_relu", false) ||
          src_tile->dtype_ != dst_tile->dtype_)) {
@@ -1814,6 +2105,23 @@ class CanonicalizeMutator : public IRMutator {
         // the definition before its uses, so the remap is in place in time.
         var_remap_[op->var_.get()] = planned->second->var_;
         return planned->second;
+      }
+      const auto slice = As<Call>(op->value_);
+      if (IsOp(slice, "tile.slice") && LookupOpEntry(slice->op_)) {
+        if (const auto* proven = ProvenVecSliceRead(op->var_);
+            proven && !NeedsAlignedVecMaterialization(*proven)) {
+          // Offsets may cancel the misalignment of an intermediate view.
+          // Keep the same storage and let dead-view cleanup discard it.
+          auto assign = MutableCopy(op);
+          auto args = slice->args_;
+          args[0] = VisitExpr(proven->base);
+          args[2] = std::make_shared<MakeTuple>(
+              std::vector<ExprPtr>{VisitExpr(proven->off_row.value), VisitExpr(proven->off_col.value)},
+              slice->span_);
+          assign->value_ = std::make_shared<Call>(slice->op_, std::move(args), slice->kwargs_, slice->attrs_,
+                                                  slice->GetType(), slice->span_);
+          return assign;
+        }
       }
     }
     auto base = IRMutator::VisitStmt_(op);
@@ -2102,77 +2410,6 @@ class CanonicalizeMutator : public IRMutator {
     return out;
   }
 
-  /// Normalize an integer into [0, modulus), including negative offsets.
-  static int64_t PositiveModulo(int64_t value, int64_t modulus) {
-    int64_t result = value % modulus;
-    return result < 0 ? result + modulus : result;
-  }
-
-  /// Return the slice base-address offset modulo the 32-byte Vec operand
-  /// alignment, in bits, when it can be proved statically.  The root tile's
-  /// allocation is aligned; the slice adds
-  /// `(row * base_cols + col) * storage_bits`.
-  ///
-  /// Dynamic offsets remain safe when their scalar SSA expressions have a
-  /// known multiple that makes the corresponding row/column bit offset a
-  /// multiple of the alignment. Calculating entirely modulo 256 avoids
-  /// overflow for large static shapes and also handles packed sub-byte dtypes
-  /// correctly.
-  std::optional<int64_t> VecSliceAddressModulo(const SliceInfo& info, bool allow_loop_alignment) const {
-    // Exploit induction divisibility only with a known allocation origin. For
-    // unpeeled views retain the scalar-only decision: forcing a relative
-    // TEXTRACT cannot repair a hidden base offset and would copy even an
-    // unchanged zero-offset view of a reshaped allocation.
-    const bool use_induction = allow_loop_alignment && !indirect_origins_.count(info.base.get());
-    auto base_tile = info.base ? As<TileType>(info.base->GetType()) : nullptr;
-    if (!base_tile || base_tile->shape_.size() != 2) return std::nullopt;
-
-    const int64_t storage_bits = static_cast<int64_t>(storage_size::GetStorageBitWidth(base_tile->dtype_));
-    if (storage_bits <= 0) return std::nullopt;
-
-    // Root allocations use the -1 planning sentinel and are aligned. Preserve
-    // a concrete MemRef byte offset when one is already known; a symbolic base
-    // offset makes the inherited address unprovable.
-    int64_t base_bits = 0;
-    if (base_tile->memref_.has_value()) {
-      auto byte_offset = As<ConstInt>((*base_tile->memref_)->byte_offset_);
-      if (!byte_offset) return std::nullopt;
-      if (byte_offset->value_ >= 0) {
-        base_bits = PositiveModulo(byte_offset->value_, kVecOperandAlignmentBytes) * kBitsPerByte;
-      }
-    }
-
-    auto col = As<ConstInt>(info.off_col.value);
-    int64_t col_bits = 0;
-    if (col) {
-      col_bits =
-          PositiveModulo(col->value_, kVecOperandAlignmentBits) * storage_bits % kVecOperandAlignmentBits;
-    } else {
-      const int64_t col_multiple =
-          use_induction ? info.off_col.divisors.induction : info.off_col.divisors.scalar;
-      if (col_multiple * storage_bits % kVecOperandAlignmentBits != 0) return std::nullopt;
-    }
-
-    auto row = As<ConstInt>(info.off_row.value);
-    if (row && row->value_ == 0) return (base_bits + col_bits) % kVecOperandAlignmentBits;
-
-    auto base_cols = As<ConstInt>(base_tile->shape_[1]);
-    if (!base_cols) return std::nullopt;
-    const int64_t row_stride_bits =
-        PositiveModulo(base_cols->value_, kVecOperandAlignmentBits) * storage_bits % kVecOperandAlignmentBits;
-    if (!row) {
-      const int64_t row_multiple =
-          use_induction ? info.off_row.divisors.induction : info.off_row.divisors.scalar;
-      return row_multiple * row_stride_bits % kVecOperandAlignmentBits == 0
-                 ? std::optional<int64_t>((base_bits + col_bits) % kVecOperandAlignmentBits)
-                 : std::nullopt;
-    }
-
-    const int64_t row_bits =
-        PositiveModulo(row->value_, kVecOperandAlignmentBits) * row_stride_bits % kVecOperandAlignmentBits;
-    return (base_bits + row_bits + col_bits) % kVecOperandAlignmentBits;
-  }
-
   /// True when the slice is explicitly Vec-resident or still awaits the
   /// default Vec assignment from InferTileMemorySpace.
   static bool IsVecOrUnassigned(const SliceInfo& info) {
@@ -2183,13 +2420,29 @@ class CanonicalizeMutator : public IRMutator {
   /// aligned.  Unknown shape/offset cases are materialized conservatively.
   bool NeedsAlignedVecMaterialization(const SliceInfo& info, bool allow_loop_alignment = true) const {
     if (!IsVecOrUnassigned(info)) return false;
-    auto address_modulo = VecSliceAddressModulo(info, allow_loop_alignment);
+    // Induction divisibility only helps when the backing allocation is known.
+    const bool use_induction = allow_loop_alignment && !indirect_origins_.count(info.base.get());
+    auto address_modulo = VecSliceAddressModulo(info, use_induction);
     return !address_modulo.has_value() || *address_modulo != 0;
   }
 
   bool NeedsDenseEscape(const VarPtr& operand, const SliceInfo& info) const {
     return IsVecOrUnassigned(info) &&
            (!IsContiguousWindow(operand, info) || NeedsAlignedVecMaterialization(info, false));
+  }
+
+  bool CanRebaseVecRead(const RectangularVecWindow* window) {
+    return window && window->through_partial && !indirect_origins_.count(window->location.base.get()) &&
+           !storage_.MayChangeValidity(window->location.base.get());
+  }
+
+  const SliceInfo* ProvenVecSliceRead(const VarPtr& operand) {
+    const auto* window = collector_.FindRectangularVecWindow(operand.get());
+    if (!CanRebaseVecRead(window) || !window->unaligned_parent) return nullptr;
+    const auto tile = As<TileType>(operand->GetType());
+    return tile_view_semantics::ShapeExprListsEquivalent(tile->shape_, window->valid_shape)
+               ? &window->location
+               : nullptr;
   }
 
   bool NeedsControlFlowCopy(const VarPtr& operand, const SliceInfo& info) const {
@@ -2211,18 +2464,24 @@ class CanonicalizeMutator : public IRMutator {
     // A source can change between calls. Within one functional call, repeated
     // reads of the same slice Var observe the same version and window.
     std::unordered_map<const Var*, VarPtr> copies;
+    bool rebased_partial = false;
     for (size_t i = 0; i < call->args_.size(); ++i) {
       auto operand = AsVarLike(call->args_[i]);
       if (!operand || IsPackedFp4Tile(operand)) continue;
-      auto it = slices_.find(operand.get());
-      if (it == slices_.end()) continue;
       if (auto copy = copies.find(operand.get()); copy != copies.end()) {
         new_args[i] = copy->second;
         continue;
       }
+      const auto* proven = facts.operands[i].can_rebase_read ? ProvenVecSliceRead(operand) : nullptr;
+      const auto* info = proven;
+      if (!info) {
+        const auto it = slices_.find(operand.get());
+        if (it == slices_.end()) continue;
+        info = &it->second;
+      }
       const bool needs_dense =
-          facts.NeedsDenseRead(call, i, storage_.Target()) && NeedsDenseEscape(operand, it->second);
-      const bool unaligned = NeedsAlignedVecMaterialization(it->second);
+          facts.NeedsDenseRead(call, i, storage_.Target()) && NeedsDenseEscape(operand, *info);
+      const bool unaligned = NeedsAlignedVecMaterialization(*info);
       if (!unaligned && !needs_dense) continue;
       CHECK_SPAN(!unaligned || !facts.operands[i].requires_original_destination, sp)
           << call->op_->name_ << " requires a 32-byte-aligned Vec slice destination; "
@@ -2230,19 +2489,27 @@ class CanonicalizeMutator : public IRMutator {
       CHECK_SPAN(!facts.transpose_view || !observes_address, sp)
           << "tile.transpose_view cannot repack an unaligned slice whose address is observed";
       CHECK_SPAN((!facts.dense_metadata && !facts.transpose_view) || !result ||
-                     !storage_.MayObserveLaterWrite(it->second.base.get(), result.get()),
+                     !storage_.MayObserveLaterWrite(info->base.get(), result.get()),
                  sp)
           << call->op_->name_
           << (facts.transpose_view ? " cannot repack an unaligned" : " cannot repack a pitched")
           << " tile view that observes a later write; "
           << "use tile.extract for an independent snapshot or form the view after the write";
-      auto extract = BuildOperandExtract(operand, it->second, MemorySpace::Vec, sp);
+      auto extract = BuildOperandExtract(operand, *info, MemorySpace::Vec, sp);
+      rebased_partial |= proven != nullptr;
       extracts.push_back(extract);
       new_args[i] = extract->var_;
       if (facts.share_extracts) copies.emplace(operand.get(), extract->var_);
     }
     if (extracts.empty()) return std::nullopt;
 
+    if (rebased_partial) {
+      // Preserve the original result's symbolic valid shape. The proof makes
+      // it equivalent to the input copy's static validity at every read.
+      auto new_call = std::make_shared<Call>(call->op_, std::move(new_args), call->kwargs_, call->attrs_,
+                                             call->GetType(), sp);
+      return MaterializedCall{std::move(extracts), std::move(new_call)};
+    }
     auto& reg = OpRegistry::GetInstance();
     auto new_call = reg.Create(call->op_->name_, new_args, call->kwargs_, sp);
     return MaterializedCall{std::move(extracts), std::move(new_call)};
@@ -2297,6 +2564,7 @@ class CanonicalizeMutator : public IRMutator {
   }
 
   SliceStorageAnalysis& storage_;
+  const SliceCollector& collector_;
   /// Own copy: planning rebases chained windows in place.
   std::unordered_map<const Var*, SliceInfo> slices_;
   const std::unordered_map<const Var*, const Var*>& slice_aliases_;
@@ -2324,7 +2592,9 @@ class VarUseCollector : public IRVisitor {
     const bool coefficient_view = coefficient_views_ && coefficient_views_->count(var);
     const bool removable = coefficient_views_
                                ? coefficient_view
-                               : collector_.slices.count(var) || collector_.packed_windows.count(var);
+                               : collector_.slices.count(var) || collector_.packed_windows.count(var) ||
+                                     (collector_.FindRectangularVecWindow(var) &&
+                                      collector_.FindRectangularVecWindow(var)->through_partial);
     if (removable) {
       if (const auto source = AsVarLike(op->value_)) {
         slice_sources.emplace(var, source.get());
