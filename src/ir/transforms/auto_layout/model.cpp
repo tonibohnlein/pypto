@@ -37,6 +37,7 @@
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/storage_size.h"
 #include "pypto/ir/tile_view_semantics.h"
+#include "pypto/ir/transforms/utils/acc_nz_store.h"
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/type.h"
 
@@ -415,7 +416,7 @@ backend::NzMatLoadEncoding LayoutCostModel::GetNzMatLoadEncoding() const {
 }
 
 bool LayoutCostModel::SupportsAccNzStoreColumns(int64_t columns) const {
-  return columns > 0 && (!acc_nz_store_max_columns_ || columns <= *acc_nz_store_max_columns_);
+  return SupportsAccNzStoreWidth(columns, acc_nz_store_max_columns_);
 }
 
 bool LayoutCostModel::SupportsAccNzStore(const ValueNode& src_node, const ValueNode& dst_node) const {
@@ -426,8 +427,8 @@ bool LayoutCostModel::SupportsAccNzStore(const ValueNode& src_node, const ValueN
   const int64_t cols = dst_node.shape.back();
   return src_node.memory_space == MemorySpace::Acc && src_node.shape.size() >= 2 &&
          SupportsAccNzStoreColumns(src_node.shape.back()) &&
-         src_node.shape[src_node.shape.size() - 2] == rows && src_node.dtype == DataType::FP32 &&
-         dst_node.dtype == DataType::FP32 && (rows % 16) == 0 && (cols % 16) == 0 &&
+         src_node.shape[src_node.shape.size() - 2] == rows &&
+         SupportsAccNzChannelSplit(src_node.dtype, dst_node.dtype) && (rows % 16) == 0 && (cols % 16) == 0 &&
          IsNzCompatibleShape(dst_node.shape, dst_node.dtype);
 }
 
@@ -456,8 +457,8 @@ double LayoutCostModel::EstimateVecLoopCost(const ValueNode& output, const Layou
   } else if (layout != LayoutSpec::RowMajorFlat()) {
     return fallback;
   }
-  const auto plan = rates->Plan(traversal, rows, cols, allow_static_views);
-  return plan ? plan->cycles : fallback;
+  const auto geometry = backend::GetVecLoopGeometry(traversal, rows, cols);
+  return geometry ? rates->Plan(traversal, *geometry, allow_static_views).cycles : fallback;
 }
 
 double LayoutCostModel::EstimateVbrcbCost(int64_t rows) const {
@@ -758,8 +759,7 @@ double LayoutCostModel::EstimateMatmulCost(const ValueNode& lhs_node, const Valu
 }
 
 double LayoutCostModel::EstimateStoreCost(const ValueNode& src_node, const ValueNode& dst_node,
-                                          const LayoutSpec& dst_layout,
-                                          const std::optional<LayoutSpec>& /*src_layout*/) const {
+                                          const LayoutSpec& dst_layout) const {
   const double total_bytes = static_cast<double>(src_node.ByteSize());
   if (src_node.memory_space == MemorySpace::Vec) {
     return EstimateVecGmTransferCost(*this, src_node, dst_node, dst_layout, mte3_vec_bytes_per_cycle,

@@ -513,6 +513,7 @@ JIT lower 和 compile 可通过 `RunConfig` 接收相同选项。`nz_inputs` 允
 选择 ND 或 NZ。`reusable_tensors` 让符合条件的打包在 `expected_uses` 次调用中
 只计费一次。若要评估复用权重已打包后的单次调用，设置 `steady_state=True` 并保留
 `expected_uses=1`。
+JIT 缓存键将两个名称元组分别视为集合。调整任一元组中的名称顺序或重复名称均可复用同一编译结果。
 
 单芯片加载器可在分配设备内存之前查询选定的存储布局。通过
 `ir.CompiledProgram.from_dir(...)` 重新加载后也能使用相同的查询。
@@ -532,6 +533,8 @@ print(weight.layout, weight.physical_shape, weight.c0)
 使用 `compiled.prepare_inputs({"w": tensor})` 打包逻辑权重以便复用。驻留在设备上的
 `DeviceTensor` 必须已经采用选定的字节顺序。仅凭形状和数据类型无法验证字节顺序。
 分布式产物通过 `DistributedCompiledProgram.input_layouts` 提供允许选择布局的 HOST 参数槽位。
+公开输入布局不变时，可以通过 `get_simpler_callable()` 导出原始 CHIP，即使产物含有编译器
+添加的标量上下文槽位。输入需要重新打包时，请通过编译后的程序执行。
 
 建议使用具名输入。底层接口 `passes.auto_layout(allow_external_input_relayout=True)`
 允许修改所有符合条件的输入，调用方须提供选定的存储表示。C++ 调用方可直接使用

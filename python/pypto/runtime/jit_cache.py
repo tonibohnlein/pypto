@@ -251,8 +251,8 @@ def compile_option_identity(  # noqa: PLR0913 — each option occupies one artif
             (
                 "input_layout_policy",
                 (
-                    input_layout_policy.nz_inputs,
-                    input_layout_policy.reusable_tensors,
+                    tuple(sorted(set(input_layout_policy.nz_inputs))),
+                    tuple(sorted(set(input_layout_policy.reusable_tensors))),
                     input_layout_policy.expected_uses,
                     input_layout_policy.steady_state,
                 ),

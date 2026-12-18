@@ -90,28 +90,59 @@ def test_input_layouts_describe_immutable_entry_slots(tmp_path, c0):
         setattr(layouts[1], "layout", "ND")
 
 
-def test_input_layouts_exclude_compiler_context_suffix(tmp_path):
+@pytest.mark.parametrize("has_context", [False, True])
+def test_public_input_slots_allow_compiler_context_suffix(tmp_path, has_context):
     # PROGRAM artifacts can gain communication contexts after the caller slots.
     weight = _ParamInfo("w", ir.ParamDirection.In, (32, 64), DataType.FP32, "ND")
     ctx = _ParamInfo("window_ctx", ir.ParamDirection.In, None, DataType.UINT64)
-    metadata = ArtifactMetadata((weight,), (weight, ctx), 0, "a2a3sim", BackendType.Ascend910)
+    lowered = (weight, ctx) if has_context else (weight,)
+    metadata = ArtifactMetadata((weight,), lowered, 0, "a2a3sim", BackendType.Ascend910)
     metadata.write(tmp_path)
     program = CompiledProgram.from_dir(tmp_path)
     assert list(program.input_layouts) == [0]
     tensor = torch.ones(32, 64)
     assert program.prepare_inputs({"w": tensor})["w"] is tensor
+    chip = object()
+    with _fake_compile_and_assemble((chip, "test_runtime", {})):
+        exported = program.get_simpler_callable()
+    assert exported.callable is chip
+    assert exported.runtime_name == "test_runtime"
 
 
-@pytest.mark.parametrize("missing", [True, False])
-def test_input_layouts_reject_mismatched_tensor_slots(tmp_path, missing):
+@pytest.mark.parametrize("malformed", ["missing", "extra_tensor", "scalar_in_tensor_slot"])
+def test_public_input_apis_reject_mismatched_tensor_slots(tmp_path, malformed):
     weight = _ParamInfo("w", ir.ParamDirection.In, (32, 64), DataType.FP32, "ND")
     extra = _ParamInfo("extra", ir.ParamDirection.In, (32, 64), DataType.FP32, "ND")
-    lowered = () if missing else (weight, extra)
+    scalar = _ParamInfo("w", ir.ParamDirection.In, None, DataType.FP32)
+    lowered = {"missing": (), "extra_tensor": (weight, extra), "scalar_in_tensor_slot": (scalar,)}[malformed]
+    error = (
+        "Incompatible lowered metadata"
+        if malformed == "scalar_in_tensor_slot"
+        else "Incompatible lowered parameter count"
+    )
     metadata = ArtifactMetadata((weight,), lowered, 0, "a2a3sim", BackendType.Ascend910)
     metadata.write(tmp_path)
     program = CompiledProgram.from_dir(tmp_path)
-    with pytest.raises(ValueError, match="Incompatible lowered parameter count"):
+    with pytest.raises(ValueError, match=error):
         _ = program.input_layouts
+    with pytest.raises(ValueError, match=error):
+        program.prepare_inputs({"w": torch.ones(32, 64)})
+    with pytest.raises(ValueError, match=error):
+        program.get_simpler_callable()
+
+
+def test_raw_export_rejects_relayout_with_compiler_context_suffix(tmp_path):
+    weight = _ParamInfo("w", ir.ParamDirection.In, (32, 64), DataType.FP32, "ND")
+    blocked = _ParamInfo("w", ir.ParamDirection.In, (1, 8, 2, 16, 8), DataType.FP32, "NZ")
+    ctx = _ParamInfo("window_ctx", ir.ParamDirection.In, None, DataType.UINT64)
+    metadata = ArtifactMetadata((weight,), (blocked, ctx), 0, "a2a3sim", BackendType.Ascend910)
+    metadata.write(tmp_path)
+    program = CompiledProgram.from_dir(tmp_path)
+    assert program.input_layouts[0].layout == "NZ"
+    logical = torch.arange(32 * 64, dtype=torch.float32).reshape(32, 64)
+    assert not torch.equal(program.prepare_inputs({"w": logical})["w"], logical)
+    with pytest.raises(ValueError, match="Raw CHIP export cannot bind relaid-out inputs"):
+        program.get_simpler_callable()
 
 
 def test_input_layouts_reject_inconsistent_blocked_c0(tmp_path):

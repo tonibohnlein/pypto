@@ -293,6 +293,9 @@ struct LayoutCostModel {
   double mte3_vec_bytes_per_cycle = 192.0;
   double mte3_vec_strided_bytes_per_cycle = 96.0;
   double vec_strided_burst_penalty_cycles = 3.0;
+  // Initial Vec-to-Cube payload rate inherited from the original estimate.
+  // Independent of the Mat-to-operand MTE1 calibration.
+  double vec_to_mat_bytes_per_cycle = 129.7;
   double mte1_l1_to_l0_bytes_per_cycle = 129.7;
   std::optional<double> mte1_l0a_bytes_per_cycle;
   std::optional<double> mte1_l0b_bytes_per_cycle;
@@ -362,8 +365,7 @@ struct LayoutCostModel {
   [[nodiscard]] double EstimateMatmulCost(const ValueNode& lhs_node, const ValueNode& rhs_node,
                                           const ValueNode& out_node) const;
   [[nodiscard]] double EstimateStoreCost(const ValueNode& src_node, const ValueNode& dst_node,
-                                         const LayoutSpec& dst_layout,
-                                         const std::optional<LayoutSpec>& src_layout = std::nullopt) const;
+                                         const LayoutSpec& dst_layout) const;
   [[nodiscard]] bool SupportsVecTileConversion(const ValueNode& val_node, const LayoutSpec& src_layout,
                                                const LayoutSpec& dst_layout) const;
   /// Storage sizes for a materializable layout pair, before capacity constraints.
@@ -390,20 +392,6 @@ struct LayoutCostModel {
 using CustomConversionCostMap =
     std::unordered_map<std::string,
                        std::unordered_map<std::pair<LayoutSpec, LayoutSpec>, double, LayoutPairHash>>;
-
-/// Per-invocation charges owned by a Vec-to-Mat transfer candidate.
-struct VecToMatCost {
-  enum class Repack { None, Private, Shared };
-  Repack repack = Repack::None;
-  double store_cycles = 0;
-  double transfer_cycles = 0;
-  double repack_cycles = 0;  // Shared copies belong to the conversion graph.
-  double post_move_cycles = 0;
-
-  [[nodiscard]] double TotalCycles() const {
-    return store_cycles + transfer_cycles + repack_cycles + post_move_cycles;
-  }
-};
 
 /// Vec pressure events for one kernel call site, indexed by operation and value.
 struct VecMemoryRegion {

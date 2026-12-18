@@ -31,6 +31,10 @@ For example, Ascend910 and Ascend950 have different NZ load encodings. The
 same estimator first resolves a legal transfer, then applies the target's
 rates. A cost estimate ranks implementations within the legal set.
 
+AutoLayout and FIXPIPE writeback share the checks for physical NZ Acc
+descriptors. AutoLayout separately proves its supported store window, and
+the NZ backing view uses checked plane extents when converted to a 2-D ND alias.
+
 ## Analytical estimates
 
 | Work | Estimate |
@@ -42,7 +46,7 @@ rates. A cost estimate ranks implementations within the legal set.
 | Materialized GM input pack | Fixed setup plus payload bytes divided by the packing rate. |
 | Vec transpose | A5 estimates indexed access and issue work for a physical transpose. The fallback charges setup and two payload transfers. An eligible transpose view costs zero cycles. |
 | A5 flat Vec repack | The ordinary NZ loop depends on the row and panel counts. Direct ZN uses indexed gathers. The formulas below apply to full tiles. |
-| Vec-to-Mat transfer and subsequent move | Each reader pays for its payload transfer and any subsequent Mat-to-operand move, using the applicable rates and layout costs. |
+| Vec-to-Mat transfer and subsequent move | Payload transfer uses an independent estimate of 129.7 bytes per cycle. A split reader pays for one lane. The Mat-to-operand move uses its own MTE1 estimate. |
 
 Repeated Mat loads can receive a modeled L2 reread discount on traffic beyond
 the source footprint. Extra issue cycles still apply on every invocation. The
@@ -75,8 +79,8 @@ It does not predict the latency of a whole kernel.
   `C0 = 32/w`. The row loop costs `18 + R × max(5 + Q, 2.1Q)` cycles for
   `Q = ceil(Cw/256)`. The flat loop costs `max(37 + P, 18 + 2.1P)` for
   `P = ceil(RCw/256)`. A single physical row already uses the flat loop.
-  On multiple rows the backend requests static views only when the flat
-  estimate saves more than one cycle. This is a ranking tolerance.
+  Once a multirow traversal is eligible for static views, the flat estimate
+  must save more than one cycle to select it.
 - The A5 emitter checks all inputs and the destination before creating
   operation-local, same-shape static views. They must have matching, fully
   valid dense rectangles, 32-byte row alignment, whole 256-byte registers
@@ -181,6 +185,11 @@ into a private allocation for its transfer.
 | Direct outlined VF write | The coupled configuration prices the VF stores at the chosen NZ pitch and the reader transfer. |
 | Direct native producer write | The producer implementation is priced once. The compiler intersects the pitches supported by its readers and each reader pays its own transfer. |
 
+Extraction prunes unsupported ordinary layouts and establishes a fallback
+before admitting native writer pitches. Each pitch must serve every reader
+with compatible storage and execution counts. Final pricing fills in the
+native writer, fallback, and private adapter charges for that fixed catalog.
+
 An ordinary repack can use a fully initialized source even when no direct
 register recipe is available. Direct writers also require a supported producer
 recipe, compatible uses, and proof of ownership and lifetime. Authored
@@ -192,6 +201,19 @@ and any per-kernel BUFID override must be disabled. A caller using BUFID with
 manual tokens can provide and synchronize its own NZ source.
 The [backend layout repair pass](../passes/24-resolve_backend_op_layouts.md)
 describes the ordinary explicit AIV path.
+
+Native producer discovery records the register operation and numerical mode
+used by pricing and writeback. The FP32 narrowing variants require saturation
+off and preserve RINT or ROUND. Column add zeroes inactive lanes. The tail
+gather and NZ store operate on the same active lanes.
+
+A callee reached through different GM bindings can use direct native
+production when its local producer and all readers pass the same proofs.
+Identical choices share a kernel and its synthesized helper. A different
+pitch or a repack choice uses a separate variant with its own backing.
+Multi-binding callees keep ordinary lowering for authored VF writers and
+split peers, whose helper or pipe ownership can extend outside the cloned
+body.
 
 As a simple cost example, consider a producer priced at 32 cycles, a pack at
 48, and two transfers at 32 each. A shared pack totals 144 cycles. Two private
@@ -234,6 +256,7 @@ must be able to encode N/16 and K/32. Each product's paired `FP8E8M0`
 RightScale tile must have a full (K/32)×N valid region and the expected MX scale
 layout. The products retain their scale operands and share the cost of one pack,
 transfer, and Right load.
+The transpose route is enabled for plain `tile.matmul_mx` readers.
 
 | Route | Execution | Additional modeled peak UB for a 128×128 payload |
 | ----- | --------- | -----------------------------------------------: |
@@ -249,7 +272,10 @@ FP4 operands retain their existing representations.
 
 ## Probe and verification
 
-Build the native probe in an existing CMake build with testing enabled.
+The default CMake build with testing enabled builds the native probe.
+For the Python unit tests, pass `--require-auto-layout-probe` to require an
+executable probe. Set `PYPTO_AUTO_LAYOUT_SOLVER` when using a different build
+directory.
 Its input is a serialized `Program` captured after
 [InferTileMemorySpace](../passes/22-infer_tile_memory_space.md) and before
 AutoLayout. Use the backend that produced the capture. The A5 handoff
@@ -277,6 +303,18 @@ for each revision. Keep the input, backend, solver mode, and capacity identical
 and compare the candidate catalog and selections as well as objective totals.
 Check candidate legality independently of modeled ranking. After writeback,
 run the remaining pipeline passes to generate the program's final artifacts.
+`explain-vec-to-mat` verifies each selected handoff against the emitted
+instructions. When several bindings reuse one specialized function, each
+binding's selected configuration is checked against that function's handoff.
+Bindings share a variant when their emitted layouts and implementations agree,
+including physical FIFO pitch and local adapters. Modeled prices do not affect
+that comparison.
+
+The C++ `ApplyLayoutAssignment` entry point completes partial assignments from
+the extracted catalog. Omitted backings prefer the authored layouts where
+possible. A join can carry the layout already shared by its branches. Explicit
+GM layout requests still require a supported ABI, and Vec capacity is checked
+before writeback.
 
 Use a site ID from `list-vec-to-mat` to force an available route, such as
 `mat-view` for an eligible MX Right handoff. For a native FIFO with factored

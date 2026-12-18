@@ -415,6 +415,8 @@ std::string_view RejectionName(al::VecToMatRejection reason) {
       return "unproved-source-window";
     case Reason::NoProducerImplementation:
       return "no-producer-implementation";
+    case Reason::UnprovenVariantOwnership:
+      return "unproven-variant-ownership";
     case Reason::PitchRejected:
       return "no-legal-candidate-for-pitch";
     case Reason::SourceValidityChanged:
@@ -1145,7 +1147,8 @@ int main(int argc, char** argv) try {
   al::LayoutWritebackBindings bindings;
   const auto extract_start =
       time_parity ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-  auto problem = al::ExtractLayoutInstance(program, {}, {}, {}, writeback_path.empty() ? nullptr : &bindings);
+  const bool needs_writeback = !writeback_path.empty() || (!dump_costs && !dump_parity);
+  auto problem = al::ExtractLayoutInstance(program, {}, {}, {}, needs_writeback ? &bindings : nullptr);
   if (time_parity) {
     std::cerr << "phase\tmode\tms\nextract\t\t" << ElapsedMilliseconds(extract_start) << '\n';
   }
@@ -1235,7 +1238,7 @@ int main(int argc, char** argv) try {
                 << '\t' << round << '\t' << std::setprecision(10) << ms << '\t';
       if (rejected.empty()) {
         if (round == 1 && result.writeback_issues.empty()) {
-          al::ApplyLayoutAssignment(program, result.WritebackAssignment());
+          al::detail::ApplySolvedLayout(problem, bindings, result.WritebackAssignment());
         }
         std::cout << std::setprecision(17) << result.TotalCostCycles() << '\t' << result.stats.evaluated_moves
                   << '\t' << result.stats.termination_reason << '\t'

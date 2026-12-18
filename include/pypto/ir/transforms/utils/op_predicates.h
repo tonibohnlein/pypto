@@ -40,6 +40,7 @@ bool CastRequiresDisjointSource(const CallPtr& call, bool is_a2a3);
 [[nodiscard]] bool IsA2A3ScratchCastPair(DataType source, DataType destination);
 
 /// Payload/scale argument indices of the MX matrix instruction families.
+std::vector<std::pair<size_t, size_t>> GetMxDataScalePairs(const Call& call);
 std::vector<std::pair<size_t, size_t>> GetMxDataScalePairs(const CallPtr& call);
 
 /// Whether a destination-passing load is a dense MX scale transfer.

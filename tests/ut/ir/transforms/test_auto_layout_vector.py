@@ -11,7 +11,6 @@
 
 import csv
 import subprocess
-from pathlib import Path
 from textwrap import indent
 
 import pypto.language as pl
@@ -27,21 +26,12 @@ _TILE_RESHAPE = ir.get_op("tile.reshape").name
 _TILE_SELS = ir.get_op("tile.sels").name
 
 
-def _capture_before_auto_layout(tmp_path, program):
-    probe = Path(__file__).resolve().parents[4] / "build/tests/ut/cpp/auto_layout_solver"
-    if not probe.is_file():
-        pytest.skip("Build the standalone auto_layout_solver target for the probe test")
+@pytest.fixture
+def capture_auto_layout_probe(tmp_path, auto_layout_probe, capture_before_auto_layout):
+    def capture(program):
+        return auto_layout_probe, capture_before_auto_layout(program, tmp_path / "before.msgpack")
 
-    prefix = passes.PassPipeline()
-    for step in ir.PassManager.get_strategy(ir.OptimizationStrategy.AutoLayout).passes:
-        if step.get_name() == "AutoLayout":
-            break
-        prefix.add_pass(step)
-    else:
-        pytest.fail("AutoLayout is missing from the pipeline")
-    capture = tmp_path / "before.msgpack"
-    capture.write_bytes(core_ir.serialize(prefix.run(program)))
-    return probe, capture
+    return capture
 
 
 def _parity_records(output, kind):
@@ -52,7 +42,7 @@ def _parity_records(output, kind):
 
 
 @pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
-def test_private_transpose_price_uses_consumer_lifetime(tmp_path, ascend_backend):
+def test_private_transpose_price_uses_consumer_lifetime(ascend_backend, capture_auto_layout_probe):
     # The other 64 KiB load dies before the DN store in both orders. Its
     # lifetime affects the space at the write, where a shared copy would go.
     # 64 x 256 FP32 scatters at a 256-byte indexed pitch, four repeats per row.
@@ -77,7 +67,7 @@ class PrivateTranspose:
         {second}
         out = pl.store(changed, [0, 0], out)
 """)
-        probe, capture = _capture_before_auto_layout(tmp_path, program)
+        probe, capture = capture_auto_layout_probe(program)
         cmd = [str(probe), str(capture), "--backend", "a5"]
         # The read needs the 64 KiB backing, a 64 KiB destination and 64 KiB
         # of TTRANS scratch. Those allocations fit at the read in both orders.
@@ -379,9 +369,9 @@ class BackingReads:
     return program
 
 
-def test_private_load_transpose_price_uses_native_load(tmp_path, ascend_backend):
+def test_private_load_transpose_price_uses_native_load(ascend_backend, capture_auto_layout_probe):
     program = _vec_conversion_reads_program("direct", source_dn=True)
-    probe, capture = _capture_before_auto_layout(tmp_path, program)
+    probe, capture = capture_auto_layout_probe(program)
     cmd = [str(probe), str(capture), "--backend", "a2a3"]
     output = subprocess.check_output([*cmd, "--dump-parity", "--solver-mode", "auto"], text=True)
     (adapter,) = [row for row in _parity_records(output, "private_conversion") if row["slot"] == ""]
@@ -511,13 +501,147 @@ def _lower_after_auto_layout(capture, output_dir):
 
 
 @pytest.fixture
-def vec_to_mat_probe_capture(tmp_path, ascend_backend, request):
+def vec_to_mat_probe_capture(ascend_backend, request, capture_auto_layout_probe):
     """Export the dynamic FIFO fixture before layout selection."""
-    return _capture_before_auto_layout(tmp_path, _fifo_program(**getattr(request, "param", {})))
+    return capture_auto_layout_probe(_fifo_program(**getattr(request, "param", {})))
 
 
-def _acc_pipe_candidates(tmp_path, program, target="a5"):
-    probe, capture = _capture_before_auto_layout(tmp_path, program)
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize(
+    ("routes", "writer"),
+    [
+        (None, "rint"),
+        (None, "floor"),
+        (None, "mutated"),
+        (("plain-private", "plain-private"), "rint"),
+        (("plain-private", "row-plus-one-private"), "rint"),
+        (("row-plus-one-private", "plain-private"), "rint"),
+        (("register-nz", "register-nz"), "rint"),
+        (("register-row-plus-one", "register-row-plus-one"), "rint"),
+        (("register-nz", "register-row-plus-one"), "rint"),
+        (("register-row-plus-one", "register-nz"), "rint"),
+        (("register-row-plus-one", "row-plus-one-private"), "rint"),
+        (("row-plus-one-private", "register-row-plus-one"), "rint"),
+    ],
+)
+def test_shared_kernel_verifies_each_handoff_site(
+    tmp_path, ascend_backend, capture_auto_layout_probe, routes, writer
+):
+    cast_mode = "floor" if writer == "floor" else "rint"
+    mutate = writer == "mutated"
+
+    @pl.program
+    class TwoBindings:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            x: pl.Tensor[[32, 128], pl.BF16],
+            weight: pl.Tensor[[128, 128], pl.INT8],
+            scale: pl.Tensor[[1, 128], pl.FP32],
+            out: pl.Out[pl.Tensor[[32, 128], pl.FP32]],
+        ) -> pl.Tensor[[32, 128], pl.FP32]:
+            a = pl.load(x, [0, 0], [32, 128], target_memory=pl.Mem.Mat)
+            w = pl.load(weight, [0, 0], [128, 128], target_memory=pl.Mem.Vec)
+            s = pl.load(scale, [0, 0], [1, 128], target_memory=pl.Mem.Vec)
+            half = pl.tile.cast(w, target_type=pl.FP16, mode="round")
+            full = pl.tile.cast(half, target_type=pl.FP32, mode="round")
+            dequantized = pl.tile.col_expand_mul(full, s)
+            v = pl.tile.cast(dequantized, target_type=pl.BF16, mode=cast_mode)
+            if mutate:
+                pl.tile.write(v, [0, 0], pl.const(0.0, pl.BF16))
+            b = pl.move(v, pl.Mem.Right)
+            return pl.store(pl.matmul(a, b), [0, 0], out)
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(
+            self,
+            x: pl.Tensor[[32, 128], pl.BF16],
+            w0: pl.Tensor[[128, 128], pl.INT8],
+            s0: pl.Tensor[[1, 128], pl.FP32],
+            w1: pl.Tensor[[128, 128], pl.INT8],
+            s1: pl.Tensor[[1, 128], pl.FP32],
+            out0: pl.Out[pl.Tensor[[32, 128], pl.FP32]],
+            out1: pl.Out[pl.Tensor[[32, 128], pl.FP32]],
+        ) -> tuple[pl.Tensor[[32, 128], pl.FP32], pl.Tensor[[32, 128], pl.FP32]]:
+            first = self.kernel(x, w0, s0, out0)
+            second = self.kernel(x, w1, s1, out1)
+            return first, second
+
+    probe, capture = capture_auto_layout_probe(TwoBindings)
+    rewritten = tmp_path / "selected.msgpack"
+    output = subprocess.check_output(
+        [str(probe), "explain-vec-to-mat", str(capture), "--write-priced-ir", str(rewritten)],
+        text=True,
+        timeout=120,
+    )
+    report = list(csv.DictReader(output.splitlines(), delimiter="\t"))
+    selected = [row for row in report if row["selection"] == "selected"]
+    assert len({row["op_id"] for row in selected}) == 2
+    assert {row["writeback"] for row in selected} <= (
+        {"verified-ir"} if writer == "rint" else {"verified-ir", "backend-or-baseline"}
+    )
+    assert len({row["route"] for row in selected}) == 1
+    for site in selected:
+        writers = [
+            row for row in report if row["op_id"] == site["op_id"] and row["route"].startswith("register-")
+        ]
+        assert {row["route"] for row in writers} == {"register-nz", "register-row-plus-one"}
+        assert {row["availability"] for row in writers} == {
+            "legal-estimate" if writer == "rint" else "missing"
+        }
+    if routes is not None:
+        args = [f"{row['op_id']}={route}" for row, route in zip(selected, routes, strict=True)]
+        # The force command verifies each of the assigned pitches in the emitted IR.
+        subprocess.run(
+            [str(probe), "force-vec-to-mat-sites", str(capture), str(rewritten), *args],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+    else:
+        routes = tuple(row["route"] for row in selected)
+    written = ir.deserialize_from_file(str(rewritten))
+    assert isinstance(written, ir.Program)
+    functions = {fn.name: fn for fn in written.functions.values()}
+    main = functions["main"]
+    assert isinstance(main.body, ir.SeqStmts)
+    calls = [
+        stmt.value.op.name
+        for stmt in main.body.stmts
+        if isinstance(stmt, ir.AssignStmt)
+        and isinstance(stmt.value, ir.Call)
+        and isinstance(stmt.value.op, ir.GlobalVar)
+    ]
+    assert len(calls) == 2
+    assert len(set(calls)) == len(set(routes))
+    helpers = {fn.name for fn in functions.values() if fn.func_type == ir.FunctionType.VF}
+    assert len(helpers) == len({route for route in routes if route.startswith("register-")})
+    assert set(calls) == functions.keys() - helpers - {"main"}
+    for callee, route in zip(calls, routes, strict=True):
+        body = functions[callee].body
+        assert isinstance(body, ir.SeqStmts)
+        called_helpers = {
+            stmt.value.op.name
+            for stmt in body.stmts
+            if isinstance(stmt, ir.AssignStmt)
+            and isinstance(stmt.value, ir.Call)
+            and isinstance(stmt.value.op, ir.GlobalVar)
+            and stmt.value.op.name in helpers
+        }
+        if route.startswith("register-"):
+            (helper,) = called_helpers
+            dest = functions[helper].params[-1].type
+            assert isinstance(dest, ir.TileType)
+            assert dest.get_effective_tile_view().compact == (
+                ir.CompactMode.row_plus_one if route == "register-row-plus-one" else ir.CompactMode.null
+            )
+        else:
+            assert not called_helpers
+
+
+def _acc_pipe_candidates(capture_auto_layout_probe, program, target="a5"):
+    probe, capture = capture_auto_layout_probe(program)
     parity = subprocess.check_output(
         [str(probe), str(capture), "--backend", target, "--dump-parity"], text=True
     )
@@ -558,7 +682,7 @@ class LogicalTranspose:
 
 @pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
 @pytest.mark.parametrize("write", ["", "data", "result"])
-def test_transpose_alias_requires_immutable_storage(tmp_path, ascend_backend, write):
+def test_transpose_alias_requires_immutable_storage(ascend_backend, write, capture_auto_layout_probe):
     update = f"changed = pl.tile.write({write}, [0, 0], pl.const(1.0, pl.FP32))" if write else ""
     program = pl.parse_program(f"""
 @pl.program
@@ -572,7 +696,7 @@ class VectorTranspose:
         {update}
         out = pl.store(result, [0, 0], out)
 """)
-    probe, capture = _capture_before_auto_layout(tmp_path, program)
+    probe, capture = capture_auto_layout_probe(program)
     parity = subprocess.check_output(
         [str(probe), str(capture), "--backend", "a5", "--dump-parity"], text=True
     )
@@ -583,7 +707,7 @@ class VectorTranspose:
 
 @pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
 @pytest.mark.parametrize("layout", ["implicit", "nd", "dn"])
-def test_acc_to_vec_matches_dn_destination(tmp_path, ascend_backend, layout):
+def test_acc_to_vec_matches_dn_destination(tmp_path, ascend_backend, layout, capture_auto_layout_probe):
     # An authored ND is binding even though the output would prefer DN.
     kwargs = {
         "implicit": "",
@@ -604,9 +728,9 @@ class AccPipe:
         z = pl.store(vec, [0, 0], z)
 """)
     if layout == "implicit":
-        assert _acc_pipe_candidates(tmp_path, program, "a2a3") == ["flat_row_major"]
+        assert _acc_pipe_candidates(capture_auto_layout_probe, program, "a2a3") == ["flat_row_major"]
     assert (
-        _acc_pipe_candidates(tmp_path, program)
+        _acc_pipe_candidates(capture_auto_layout_probe, program)
         == {
             "implicit": ["flat_row_major", "flat_col_major"],
             "nd": ["flat_row_major"],
@@ -625,7 +749,7 @@ class AccPipe:
 
 @pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
 @pytest.mark.parametrize("mode", ["shared", "bidirectional", "split"])
-def test_shared_acc_pipe_keeps_ordinary_layout(tmp_path, ascend_backend, mode):
+def test_shared_acc_pipe_keeps_ordinary_layout(tmp_path, ascend_backend, mode, capture_auto_layout_probe):
     setup = ""
     if mode == "bidirectional":
         source = (
@@ -657,7 +781,9 @@ class SharedPipe:
         acc = pl.matmul(a, b)
         {consumer}
 """)
-    assert _acc_pipe_candidates(tmp_path, program) == ["flat_row_major"] * (2 if mode == "shared" else 1)
+    assert _acc_pipe_candidates(capture_auto_layout_probe, program) == ["flat_row_major"] * (
+        2 if mode == "shared" else 1
+    )
     rewritten = tmp_path / "selected.msgpack"
     rewritten.write_bytes(core_ir.serialize(run_through_auto_layout(program)))
     pto = _lower_after_auto_layout(rewritten, tmp_path / "lowered")["kernels/kernel.pto"]
@@ -669,7 +795,9 @@ class SharedPipe:
 
 @pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
 @pytest.mark.parametrize("pointwise", [False, True])
-def test_acc_pipe_uses_native_nz_only_at_boxed_consumers(tmp_path, ascend_backend, pointwise):
+def test_acc_pipe_uses_native_nz_only_at_boxed_consumers(
+    tmp_path, ascend_backend, pointwise, capture_auto_layout_probe
+):
     # Repeated Mat reads favor a private NZ tensor. A native DMA store
     # accepts the boxed TPOP directly, but a flattened pointwise consumer
     # would require an illegal boxed-to-flat reshape.
@@ -705,7 +833,7 @@ class PrivateNZ:
     expected = ["flat_row_major", "flat_col_major"]
     if not pointwise:
         expected.append("fractal_nz")
-    assert _acc_pipe_candidates(tmp_path, program) == expected
+    assert _acc_pipe_candidates(capture_auto_layout_probe, program) == expected
     rewritten = tmp_path / "selected.msgpack"
     rewritten.write_bytes(core_ir.serialize(run_through_auto_layout(program)))
     pto = _lower_after_auto_layout(rewritten, tmp_path / "lowered")["kernels/kernel.pto"]
@@ -717,7 +845,7 @@ class PrivateNZ:
 
 
 @pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
-def test_add_price_matches_flattened_panel_loop(tmp_path, ascend_backend):
+def test_add_price_matches_flattened_panel_loop(tmp_path, ascend_backend, capture_auto_layout_probe):
     # Both dense physical shapes use 32 register repeats without a row loop.
     # The Mat consumers can still favor the NZ backing at equal add prices.
     program = pl.parse_program("""
@@ -748,7 +876,7 @@ class PanelTraversal:
             dst = self.multiply(out, w, dst)
         return dst
 """)
-    probe, capture = _capture_before_auto_layout(tmp_path, program)
+    probe, capture = capture_auto_layout_probe(program)
     parity = subprocess.check_output(
         [str(probe), str(capture), "--backend", "a5", "--dump-parity"], text=True
     )
@@ -1080,7 +1208,9 @@ def test_native_fifo_forces_writer_pack_and_transfer(vec_to_mat_probe_capture, t
 
 @pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
 @pytest.mark.parametrize("split", [False, True])
-def test_native_writer_emits_insert_and_split_gather(tmp_path, ascend_backend, split):
+def test_native_writer_emits_insert_and_split_gather(
+    tmp_path, ascend_backend, split, capture_auto_layout_probe
+):
     body = (
         """
 @pl.program
@@ -1110,7 +1240,7 @@ class NativeWriter:
         placed = pl.tile.assemble(dst, value, [0, 0])
 """
     )
-    probe, capture = _capture_before_auto_layout(tmp_path, pl.parse_program(body))
+    probe, capture = capture_auto_layout_probe(pl.parse_program(body))
     report = subprocess.check_output([str(probe), "list-vec-to-mat", str(capture)], text=True)
     op = "tile.aic_gather" if split else "tile.assemble"
     rows = list(csv.DictReader(report.splitlines(), delimiter="\t"))

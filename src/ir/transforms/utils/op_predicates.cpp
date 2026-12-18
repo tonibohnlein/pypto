@@ -40,15 +40,19 @@ bool IsDCacheBypassWrite(const CallPtr& call) {
          call->GetKwarg<int>("cache") == static_cast<int>(CachePolicy::kDCacheBypass);
 }
 
-std::vector<std::pair<size_t, size_t>> GetMxDataScalePairs(const CallPtr& call) {
-  if (IsOp(call, "tile.matmul_mx") || IsOp(call, "tile.matmul_mx_bias") || IsOp(call, "tile.gemv_mx") ||
-      IsOp(call, "tile.gemv_mx_bias")) {
+std::vector<std::pair<size_t, size_t>> GetMxDataScalePairs(const Call& call) {
+  if (IsOp(call.op_, "tile.matmul_mx") || IsOp(call.op_, "tile.matmul_mx_bias") ||
+      IsOp(call.op_, "tile.gemv_mx") || IsOp(call.op_, "tile.gemv_mx_bias")) {
     return {{0, 1}, {2, 3}};
   }
-  if (IsOp(call, "tile.matmul_mx_acc") || IsOp(call, "tile.gemv_mx_acc")) {
+  if (IsOp(call.op_, "tile.matmul_mx_acc") || IsOp(call.op_, "tile.gemv_mx_acc")) {
     return {{1, 2}, {3, 4}};
   }
   return {};
+}
+
+std::vector<std::pair<size_t, size_t>> GetMxDataScalePairs(const CallPtr& call) {
+  return call ? GetMxDataScalePairs(*call) : std::vector<std::pair<size_t, size_t>>{};
 }
 
 bool IsMxScaleGather(const CallPtr& call) {

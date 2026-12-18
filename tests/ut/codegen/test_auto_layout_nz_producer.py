@@ -10,11 +10,9 @@
 """AutoLayout selection and emission for A5 Vec-to-Mat producers."""
 
 import csv
-import os
 import re
 import subprocess
 from contextlib import nullcontext
-from pathlib import Path
 
 import pypto.language as pl
 import pytest
@@ -137,11 +135,13 @@ def _register_fifo_input(
     mask = "pl.reg.active_mask(63, lanes=64)" if defect == "mask" else "pl.reg.full_mask(lanes=64)"
     side_param = f", side: pl.Out[pl.Tensor[[{rows},{cols}],pl.{dtype}]]" if second_reader else ""
     observe_nd = "pl.store(nd, [0,0], side)" if second_reader else ""
+    return_type = "" if second_reader else f" -> pl.Tensor[[{rows},64],pl.FP32]"
+    return_value = "" if second_reader else " out"
     trip_param = ", trips: pl.Scalar[pl.INDEX]" if epochs == "trips" else ""
     function = pl.parse(f"""@pl.function(type=pl.FunctionType.InCore)
 def kernel(a: pl.Tensor[[2,{rows},{cols}],pl.FP32], b: pl.Tensor[[{cols},64],pl.{dtype}],
            out: pl.Out[pl.Tensor[[{rows},64],pl.FP32]]{side_param}{trip_param}
-           ) -> pl.Tensor[[{rows},64],pl.FP32]:
+           ){return_type}:
     for e in pl.range({epochs}):
         x = pl.tile.load(a, [e%2,0,0], [1,{rows},{cols}], [1,{rows},{cols}], target_memory=pl.Mem.Vec)
         flat = pl.reshape(x, [{rows * cols}])
@@ -154,7 +154,7 @@ def kernel(a: pl.Tensor[[2,{rows},{cols}],pl.FP32], b: pl.Tensor[[{cols},64],pl.
         rhs = pl.load(b, [0,0], [{cols},64], target_memory=pl.Mem.Mat)
         mat = pl.tile.move(nd, target_memory=pl.Mem.Mat)
         out = pl.store(pl.matmul(mat, rhs), [0,0], out)
-    return out
+    return{return_value}
 """)
     assert isinstance(function, ir.Function)
     return ir.Program([function], "RegisterFifo", SPAN)
@@ -367,7 +367,7 @@ def test_register_fifo_routes(shape, epochs, route, pitch, repack, direct_nz_pro
     )
 
 
-def test_direct_register_fifo_preserves_other_reader(direct_nz_probe):
+def test_direct_register_fifo_preserves_other_reader(direct_nz_probe, capture_before_auto_layout):
     solver, directory = direct_nz_probe
     with passes.PassContext(
         [],
@@ -375,12 +375,8 @@ def test_direct_register_fifo_preserves_other_reader(direct_nz_probe):
         _backend=backend.get_backend_instance(backend.BackendType.Ascend950),
     ):
         program = _register_fifo_input(64, second_reader=True)
-        for step in PassManager.get_strategy(OptimizationStrategy.AutoLayout).passes:
-            if step.get_name() == "AutoLayout":
-                break
-            program = step(program)
-        before, after = directory / "before.msgpack", directory / "after.msgpack"
-        ir.serialize_to_file(program, str(before))
+        before = capture_before_auto_layout(program, directory / "before.msgpack")
+        after = directory / "after.msgpack"
         result = subprocess.run(
             [str(solver), "force-vec-to-mat", str(before), str(after), "mixed-fifo", "register-row-plus-one"],
             capture_output=True,
@@ -786,12 +782,8 @@ def test_unpriced_nz_register_producer_uses_existing_route(strategy, extra_use):
 
 
 @pytest.fixture
-def direct_nz_probe(tmp_path):
-    root = Path(__file__).resolve().parents[3]
-    solver = Path(os.environ.get("PYPTO_AUTO_LAYOUT_SOLVER", root / "build/tests/ut/cpp/auto_layout_solver"))
-    if not solver.is_file():
-        pytest.skip("Build the auto_layout_solver compiler probe or set PYPTO_AUTO_LAYOUT_SOLVER")
-    return solver, tmp_path
+def direct_nz_probe(auto_layout_probe, tmp_path):
+    return auto_layout_probe, tmp_path
 
 
 @pytest.mark.ptoas_compile
@@ -1191,8 +1183,7 @@ class BroadcastFifo:
         (128, "48", "mutated", False),
     ],
 )
-def test_repeated_native_fifo_ranking(cols, epochs, scale_placement, direct, direct_nz_probe):
-    solver, directory = direct_nz_probe
+def test_repeated_native_fifo_ranking(cols, epochs, scale_placement, direct, tmp_path):
     trip_arg = ", trips: pl.Scalar[pl.INDEX]" if epochs == "trips" else ""
     scale_load = f"scales = pl.load(s, [0,0], [1,{cols}], target_memory=pl.Mem.Vec)"
     outer_load = scale_load if scale_placement != "local" else ""
@@ -1213,7 +1204,12 @@ class RepeatedNativeFifo:
             mat = pl.move(product, pl.Mem.Mat)
             pl.store(pl.matmul(mat,right), [(epoch % 2) * 32,0], out)
 """)
-    lowered = _lower_fifo_route(program, None, solver, directory)
+    with passes.PassContext(
+        [],
+        memory_planner=passes.MemoryPlanner.PYPTO,
+        _backend=backend.get_backend_instance(backend.BackendType.Ascend950),
+    ):
+        lowered = PassManager.get_strategy(OptimizationStrategy.AutoLayout).run_passes(program)
     endpoints = [
         f
         for f in lowered.functions.values()
@@ -1230,7 +1226,7 @@ class RepeatedNativeFifo:
         assert "slayout=none_box" in push
     if direct:
         assert "compact=2" in push
-        assert "pto.vsstb" in _compile_native_register_source(bundle.helpers[0].source, directory)
+        assert "pto.vsstb" in _compile_native_register_source(bundle.helpers[0].source, tmp_path)
 
 
 @pytest.mark.parametrize(
@@ -1279,7 +1275,9 @@ def check():
         (16, 128, "register-nz", "short_reservation"),
     ],
 )
-def test_authored_split_fifo_register_producer(rows, columns, route, defect, direct_nz_probe):
+def test_authored_split_fifo_register_producer(
+    rows, columns, route, defect, direct_nz_probe, capture_before_auto_layout
+):
     solver, directory = direct_nz_probe
     n = rows * columns
     payload = 4 * n
@@ -1345,14 +1343,10 @@ class SplitProducer:
 """)
     a5 = backend.get_backend_instance(backend.BackendType.Ascend950)
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, _backend=a5):
+        source = capture_before_auto_layout(program, directory / "split.msgpack")
         pipeline = PassManager.get_strategy(OptimizationStrategy.AutoLayout).passes
         layout = next(i for i, step in enumerate(pipeline) if step.get_name() == "AutoLayout")
-        for step in pipeline[:layout]:
-            assert isinstance(program, ir.Program)
-            program = step(program)
-    source = directory / "split.msgpack"
     target = directory / "selected.msgpack"
-    ir.serialize_to_file(program, str(source))
     if defect in ("short_write", "neutral_offset"):
         listed = subprocess.run(
             [str(solver), "list-vec-to-mat", str(source)],
@@ -1418,7 +1412,7 @@ class SplitProducer:
 
 
 @pytest.mark.ptoas_compile
-def test_authored_split_fifo_native_full_without_vf(direct_nz_probe):
+def test_authored_split_fifo_native_full_without_vf(direct_nz_probe, capture_before_auto_layout):
     solver, directory = direct_nz_probe
     program = pl.parse("""@pl.program
 class SplitNative:
@@ -1441,13 +1435,10 @@ class SplitNative:
 """)
     a5 = backend.get_backend_instance(backend.BackendType.Ascend950)
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, _backend=a5):
+        before = capture_before_auto_layout(program, directory / "native_split.msgpack")
         pipeline = PassManager.get_strategy(OptimizationStrategy.AutoLayout).passes
         layout = next(i for i, step in enumerate(pipeline) if step.get_name() == "AutoLayout")
-        for step in pipeline[:layout]:
-            assert isinstance(program, ir.Program)
-            program = step(program)
-    before, after = directory / "native_split.msgpack", directory / "native_split_selected.msgpack"
-    ir.serialize_to_file(program, str(before))
+    after = directory / "native_split_selected.msgpack"
     listed = subprocess.run(
         [str(solver), "list-vec-to-mat", str(before)],
         check=True,

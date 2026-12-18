@@ -217,6 +217,46 @@ inline bool IsBlockedNzShape(const std::vector<ExprPtr>& shape, DataType dtype,
   return fractal && line && fractal->value_ == kNzFractalRow && line->value_ == NzC0Elems(dtype, c0);
 }
 
+/// Compute the static ND plane alias of an NZ backing without overflowing either extent.
+/// The caller supplies the validated panel width and the source coordinate system.
+inline std::optional<std::pair<int64_t, int64_t>> GetStaticNzBackingPlane(const std::vector<ExprPtr>& shape,
+                                                                          int64_t c0, bool blocked) {
+  if (c0 <= 0) return std::nullopt;
+  int64_t batch = 1;
+  int64_t column_blocks, rows;
+  if (blocked) {
+    if (shape.size() != kNzBlockedRank || !IsConstValue(shape[3], kNzFractalRow) ||
+        !IsConstValue(shape[4], c0))
+      return std::nullopt;
+    const auto b = As<ConstInt>(shape[0]);
+    const auto c = As<ConstInt>(shape[1]);
+    const auto r = As<ConstInt>(shape[2]);
+    if (!b || !c || !r || b->value_ <= 0 || c->value_ <= 0 || r->value_ <= 0 ||
+        __builtin_mul_overflow(r->value_, kNzFractalRow, &rows))
+      return std::nullopt;
+    batch = b->value_;
+    column_blocks = c->value_;
+  } else {
+    if (shape.size() < 2) return std::nullopt;
+    for (size_t i = 0; i + 2 < shape.size(); ++i) {
+      const auto extent = As<ConstInt>(shape[i]);
+      if (!extent || extent->value_ <= 0 || __builtin_mul_overflow(batch, extent->value_, &batch))
+        return std::nullopt;
+    }
+    const auto r = As<ConstInt>(shape[shape.size() - 2]);
+    const auto c = As<ConstInt>(shape.back());
+    if (!r || !c || r->value_ <= 0 || c->value_ <= 0 || r->value_ % kNzFractalRow != 0 || c->value_ % c0 != 0)
+      return std::nullopt;
+    rows = r->value_;
+    column_blocks = c->value_ / c0;
+  }
+  std::pair<int64_t, int64_t> plane;
+  if (__builtin_mul_overflow(batch, column_blocks, &plane.first) ||
+      __builtin_mul_overflow(rows, c0, &plane.second))
+    return std::nullopt;
+  return plane;
+}
+
 /// Rewrite a logical shape ``[B, R, C]`` (or ``[R, C]``) into the canonical
 /// blocked NZ shape ``[B, C/c0, R/16, 16, c0]`` that pto-isa's ``Layout::NZ``
 /// GlobalTensor requires.

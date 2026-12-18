@@ -14,6 +14,7 @@ import os
 import subprocess
 import sys
 from collections.abc import Callable
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Final
 from unittest.mock import MagicMock, patch
@@ -29,7 +30,7 @@ from unittest.mock import MagicMock, patch
 os.environ.setdefault("PYPTO_SKIP_RUNTIME_PIN_CHECK", "1")
 
 import pytest
-from pypto import LogLevel, get_log_level, set_log_level
+from pypto import LogLevel, get_log_level, ir, set_log_level
 from pypto import backend as _backend
 from pypto.backend import BackendType
 from pypto.backend._ptoas_locate import check_ptoas_version, find_ptoas_binary
@@ -48,6 +49,23 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         action="store_true",
         help="Fail before running tests if a supported PTOAS compiler is unavailable.",
     )
+    parser.addoption(
+        "--require-auto-layout-probe",
+        action="store_true",
+        help="Fail before running tests if the AutoLayout compiler probe is unavailable.",
+    )
+
+
+def _auto_layout_probe_path() -> Path:
+    override = os.environ.get("PYPTO_AUTO_LAYOUT_SOLVER")
+    default = Path(__file__).resolve().parents[2] / "build/tests/ut/cpp/auto_layout_solver"
+    probe = Path(override).resolve() if override else default
+    if not probe.is_file() or not os.access(probe, os.X_OK):
+        raise FileNotFoundError(
+            f"AutoLayout compiler probe is missing or not executable at {probe}. "
+            "Build the auto_layout_solver target or set PYPTO_AUTO_LAYOUT_SOLVER."
+        )
+    return probe
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -56,6 +74,11 @@ def pytest_configure(config: pytest.Config) -> None:
         "markers",
         "ptoas_compile: invokes PTOAS compilation to check generated-code regressions",
     )
+    if config.getoption("--require-auto-layout-probe"):
+        try:
+            _auto_layout_probe_path()
+        except FileNotFoundError as exc:
+            raise pytest.UsageError(str(exc)) from exc
     if not config.getoption("--require-ptoas"):
         return
     binary = find_ptoas_binary()
@@ -65,6 +88,33 @@ def pytest_configure(config: pytest.Config) -> None:
         check_ptoas_version(binary)
     except RuntimeError as exc:
         raise pytest.UsageError(str(exc)) from exc
+
+
+@pytest.fixture(scope="session")
+def auto_layout_probe() -> Path:
+    """Locate the CLI used to inspect or force AutoLayout assignments."""
+    try:
+        return _auto_layout_probe_path()
+    except FileNotFoundError as exc:
+        if os.environ.get("PYPTO_AUTO_LAYOUT_SOLVER"):
+            pytest.fail(str(exc))
+        pytest.skip(str(exc))
+
+
+@pytest.fixture
+def capture_before_auto_layout() -> Callable[[ir.Program, Path], Path]:
+    """Capture the exact input to AutoLayout under the active pass context."""
+
+    def capture(program: ir.Program, output: Path) -> Path:
+        prefix = passes.PassPipeline()
+        for step in PassManager.get_strategy(OptimizationStrategy.AutoLayout).passes:
+            if step.get_name() == "AutoLayout":
+                ir.serialize_to_file(prefix.run(program), str(output))
+                return output
+            prefix.add_pass(step)
+        pytest.fail("AutoLayout is missing from the pipeline")
+
+    return capture
 
 
 @pytest.fixture

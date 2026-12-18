@@ -521,6 +521,8 @@ permits either ND or NZ for each named input. `reusable_tensors` allows the cost
 model to charge eligible packing once over `expected_uses` invocations. To score
 one invocation after reusable weights have been packed, set `steady_state=True`
 and leave `expected_uses=1`.
+JIT cache identity treats each name tuple as a set. Reordering or repeating
+names within either tuple reuses the same compilation.
 
 A single-chip loader can inspect the selected storage before allocating device
 memory. The same query works after `ir.CompiledProgram.from_dir(...)`.
@@ -543,6 +545,9 @@ Use `compiled.prepare_inputs({"w": tensor})` to pack a logical weight for
 reuse. A resident `DeviceTensor` must already have the selected byte order.
 Shape and dtype alone cannot verify the order. Distributed artifacts expose
 the offered HOST slots through `DistributedCompiledProgram.input_layouts`.
+Raw CHIP export via `get_simpler_callable()` supports unchanged public input
+layouts, including artifacts with compiler-added scalar context slots.
+Use the compiled program to dispatch inputs that require repacking.
 
 Prefer named offers. The low-level `passes.auto_layout(allow_external_input_relayout=True)`
 permits changes to every eligible input and requires the caller to supply the

@@ -121,6 +121,7 @@ enum class VecToMatRejection {
   UntrackedOperand,
   UnprovedSource,
   NoProducerImplementation,
+  UnprovenVariantOwnership,
   PitchRejected,
   SourceValidityChanged,
   SourceMayAlias,
@@ -153,9 +154,16 @@ struct LayoutWritebackBindings {
     VarPtr mat;  // Original private Mat move result when the chain has a staging site.
   };
   std::unordered_map<std::string, RhsTranspose> rhs_transposes;
+  struct Occurrence {
+    // Definitions include loop transfers, joins and tuple projections.
+    const Var* result = nullptr;
+    // Effects with no SSA definition use the containing statement and operand index.
+    const Stmt* statement = nullptr;
+    size_t operand = 0;
+  };
   struct Site {
     std::unordered_map<const Var*, std::string> value_names;
-    std::unordered_map<const Call*, std::string> standalone_handoffs;
+    std::vector<Occurrence> occurrences;  // Indexed relative to begin.
     size_t begin = 0;
     size_t end = 0;  // Half-open range in LayoutProblemInstance::operations.
   };
@@ -186,6 +194,9 @@ struct LayoutExtractionPolicy {
   bool allow_external_input_relayout = false;
   bool reselect_internal_layouts = false;
   std::optional<VecToMatForce> forced_vec_to_mat;
+  // Explicit writeback callers may supply a new GM ABI. Automatic selection
+  // receives no such permissions from this field.
+  const std::unordered_map<std::string, LayoutSpec>* supplied_layouts = nullptr;
 };
 
 /// Extract a `LayoutProblemInstance` from a post-`InferTileMemorySpace` `Program`.

@@ -76,7 +76,6 @@ constexpr const char* kOpTileTranspose = "tile.transpose";
 constexpr const char* kOpTileFull = "tile.full";
 constexpr const char* kOpTileReshape = "tile.reshape";
 constexpr const char* kOpTileRowExpand = "tile.row_expand";
-constexpr const char* kOpTileRowExpandAdd = "tile.row_expand_add";
 
 TensorTypePtr WithTensorLayout(const TensorTypePtr& tensor_type, TensorLayout layout) {
   if (IsA<DistributedTensorType>(tensor_type) || detail::TensorTypeLayout(tensor_type) == layout) {
@@ -282,18 +281,12 @@ std::unordered_set<const Var*> NzOffsetScalarVars(
 }
 
 std::vector<ExprPtr> NzBackingNdShapeExprs(const std::vector<ExprPtr>& shape, int64_t c0, const Span& span) {
-  auto static_dims = detail::StaticShape(shape);
-  if (static_dims.has_value() && static_dims->size() >= 2) {
-    int64_t batch = 1;
-    for (size_t i = 0; i + 2 < static_dims->size(); ++i) {
-      batch *= (*static_dims)[i];
-    }
-    const int64_t rows = (*static_dims)[static_dims->size() - 2];
-    const int64_t cols = (*static_dims)[static_dims->size() - 1];
-    return {
-        MakeIndexConst(batch * (cols / c0), span),
-        MakeIndexConst(rows * c0, span),
-    };
+  tensor_view_semantics::CheckNzLogicalRank(shape.size(), "backing shape", span);
+  if (std::all_of(shape.begin(), shape.end(), [](const auto& dim) { return As<ConstInt>(dim); })) {
+    const auto plane = tensor_view_semantics::GetStaticNzBackingPlane(shape, c0, /*blocked=*/false);
+    CHECK_SPAN(plane, span)
+        << "NZ backing ND plane requires positive aligned extents representable in int64_t";
+    return {MakeIndexConst(plane->first, span), MakeIndexConst(plane->second, span)};
   }
   ExprPtr c0_expr = MakeIndexConst(c0, span);
   ExprPtr cb_expr = MakeFloorDiv(shape.back(), c0_expr, span);
@@ -400,6 +393,18 @@ std::vector<LayoutSpec> SpecializationLayouts(const OperatorConfig& cfg) {
   return layouts;
 }
 
+auto EmittedOperationChoice(const OperatorConfig& cfg) {
+  auto adapters = cfg.local_vec_conversions;
+  std::sort(adapters.begin(), adapters.end());
+  // An unchanged ABI can still require a different pitch or materialization.
+  const auto pitch = cfg.vec_to_mat_source ? std::optional{cfg.PhysicalHandoffLayout()} : std::nullopt;
+  const auto view_destination =
+      cfg.mat_view_pack ? std::optional{cfg.mat_view_pack->destination} : std::nullopt;
+  return std::make_tuple(cfg.op_name, SpecializationLayouts(cfg), std::move(adapters),
+                         cfg.local_vec_load_layout, cfg.vec_to_mat_source, pitch, cfg.HasSharedVecToMatPack(),
+                         cfg.direct_nz_write, view_destination, cfg.rhs_transpose);
+}
+
 using ParamSig = std::vector<std::optional<TensorLayout>>;
 
 struct ParamSigHash {
@@ -424,6 +429,121 @@ struct LayoutSpecKeyHash {
 bool IsVecTileType(const TypePtr& type) {
   auto tt = As<TileType>(type);
   return tt && tt->GetMemorySpace().value_or(MemorySpace::Vec) == MemorySpace::Vec;
+}
+
+LayoutAssignment CompleteLayoutAssignment(const LayoutProblemInstance& instance,
+                                          const LayoutWritebackBindings& bindings,
+                                          const LayoutAssignment& requested) {
+  LayoutAssignment result{requested.value_layouts, {}};
+  std::vector<const Var*> results(instance.operations.size(), nullptr);
+  for (const auto& [_, site] : bindings.sites) {
+    for (size_t i = 0; i < site.occurrences.size(); ++i) results[site.begin + i] = site.occurrences[i].result;
+  }
+  const auto result_name = [&](size_t index) -> const std::string& {
+    return results[index] ? results[index]->name_hint_ : instance.operations[index].output;
+  };
+  const auto require_layout = [&](const std::string& value, const LayoutSpec& layout,
+                                  const std::string& name) {
+    const auto [found, inserted] = result.value_layouts.emplace(value, layout);
+    CHECK(inserted || found->second == layout)
+        << "Value layout for '" << name << "' contradicts its producer configuration";
+  };
+  for (const auto& [name, layout] : requested.value_layouts) {
+    const auto* value = instance.FindValue(name);
+    CHECK(value) << "AutoLayout assignment references unknown value '" << name << "'";
+    CHECK(!value->has_mutable_vec_backing || layout == value->current_layout)
+        << "AutoLayout cannot relayout the mutable Vec backing of '" << name << "'";
+    if (!value->producer_op_id) {
+      CHECK(std::find(value->admissible_layouts.begin(), value->admissible_layouts.end(), layout) !=
+            value->admissible_layouts.end())
+          << "AutoLayout cannot supply requested layout " << layout.ShortName() << " for '" << name << "'";
+    }
+  }
+
+  // Explicit recipes constrain their producer and required backing even when
+  // either operation is missing from the caller's partial assignment.
+  for (size_t i = 0; i < instance.operations.size(); ++i) {
+    const auto& op = instance.operations[i];
+    const auto given = requested.op_configs.find(op.op_id);
+    if (given == requested.op_configs.end()) continue;
+    require_layout(op.output, given->second.output_layout, result_name(i));
+    auto config = given->second;
+    const auto match = std::find_if(op.configs.begin(), op.configs.end(), [&](const auto& candidate) {
+      config.op_cost_cycles = candidate.op_cost_cycles;
+      config.issue_cycles = candidate.issue_cycles;
+      config.notes = candidate.notes;
+      return config == candidate;
+    });
+    CHECK(match != op.configs.end()) << "AutoLayout cannot produce requested layout "
+                                     << given->second.output_layout.ShortName() << " for '" << result_name(i)
+                                     << "' at " << op.op_name;
+    if (const auto slot = match->required_source_input) {
+      require_layout(op.inputs[*slot], *match->RequiredSourceLayout(), op.inputs[*slot]);
+    }
+    result.op_configs.emplace(op.op_id, *match);
+  }
+  for (const auto& [id, _] : requested.op_configs) {
+    CHECK(result.op_configs.count(id)) << "AutoLayout assignment references unknown operation '" << id << "'";
+  }
+
+  const auto layout_of = [&](const ValueNode& value) {
+    const auto selected = result.value_layouts.find(value.name);
+    return selected == result.value_layouts.end() ? value.current_layout : selected->second;
+  };
+  for (size_t i = 0; i < instance.operations.size(); ++i) {
+    const auto& op = instance.operations[i];
+    const auto& out = instance.values.at(op.output);
+    const auto required_output = result.value_layouts.find(op.output);
+    const bool fixes_output = required_output != result.value_layouts.end();
+    const auto output_layout = fixes_output ? required_output->second : out.current_layout;
+    const auto explicit_choice = result.op_configs.find(op.op_id);
+    const auto* candidates =
+        explicit_choice == result.op_configs.end() ? op.configs.data() : &explicit_choice->second;
+    const size_t count = explicit_choice == result.op_configs.end() ? op.configs.size() : 1;
+    const OperatorConfig* best = nullptr;
+    std::tuple<size_t, size_t, bool> best_score;
+    for (size_t c = 0; c < count; ++c) {
+      const auto& config = candidates[c];
+      if (fixes_output && config.output_layout != output_layout) continue;
+      size_t copies = 0;
+      bool compatible = true;
+      for (size_t slot = 0; slot < op.inputs.size(); ++slot) {
+        const auto& input = instance.values.at(op.inputs[slot]);
+        const auto layout = layout_of(input);
+        if (config.required_source_input == slot && config.RequiredSourceLayout() != layout) {
+          compatible = false;
+          break;
+        }
+        const auto required = config.input_layouts.at(slot);
+        if (required == layout) continue;
+        // Geometry is independent of the capacity of this particular
+        // assignment, which is checked after every choice is known.
+        if (input.has_mutable_vec_backing ||
+            !instance.cost_model.GetVecConversionStorage(input, layout, required)) {
+          compatible = false;
+          break;
+        }
+        ++copies;
+      }
+      if (!compatible) continue;
+      // Keep an authored result where possible. A join can instead carry a
+      // representation already shared by both branches, avoiding conversions.
+      const size_t changed_output = config.output_layout != output_layout;
+      const bool join = op.op_name == "control.if_join";
+      const bool changes_transpose = config.rhs_transpose == RhsTransposeRoute::MatView;
+      const auto score = join ? std::make_tuple(copies, changed_output, changes_transpose)
+                              : std::make_tuple(changed_output, copies, changes_transpose);
+      if (!best || score < best_score) {
+        best = &config;
+        best_score = score;
+      }
+    }
+    CHECK(best) << "AutoLayout cannot produce requested layout " << output_layout.ShortName() << " for '"
+                << result_name(i) << "' at " << op.op_name;
+    if (explicit_choice == result.op_configs.end()) result.op_configs.emplace(op.op_id, *best);
+    result.value_layouts.insert_or_assign(op.output, best->output_layout);
+  }
+  return result;
 }
 
 // Keep logical shapes, symbolic expressions and view metadata from the
@@ -494,70 +614,9 @@ class HostMatrixDispatchWriter : public IRMutator {
 class LayoutAssignmentWriter : public IRMutator {
  public:
   LayoutAssignmentWriter(const LayoutProblemInstance& instance, LayoutWritebackBindings& bindings,
-                         const LayoutAssignment& assignment, LayoutAssignment* inferred = nullptr)
-      : op_configs_(assignment.op_configs), instance_(instance), bindings_(bindings), inferred_(inferred) {
-    std::unordered_map<const NzRegisterProducerPlan*, size_t> selected_shared_producers;
-    for (const auto& [id, config] : op_configs_) {
-      config.ValidateVecToMatHandoff();
-      if (!config.direct_nz_write) continue;
-      const auto it = bindings.nz_register_producers.find(id);
-      INTERNAL_CHECK(it != bindings.nz_register_producers.end() && it->second)
-          << "Selected Vec-to-Mat register producer has no writeback plan for " << id;
-      const auto& plan = *it->second;
-      const auto physical = config.PhysicalHandoffLayout();
-      const bool padded = physical == LayoutSpec::FractalNZRowPlusOne();
-      const auto& type = padded ? plan.padded_type : plan.nz_type;
-      const auto backing = plan.allocation ? As<TileType>(plan.allocation->GetType()) : nullptr;
-      INTERNAL_CHECK(type && EffectiveTileLayout(type) == physical && backing &&
-                     backing->GetMemorySpace() == MemorySpace::Vec && backing->dtype_ == type->dtype_)
-          << "Selected Vec-to-Mat register producer has incompatible type or backing for " << id;
-      const auto required = config.RequiredSourceLayout().value_or(LayoutSpec::RowMajorFlat());
-      if (std::holds_alternative<NativeTileRecipe>(plan.recipe) && required.IsVecToMatNz()) {
-        INTERNAL_CHECK(required == physical && config.input_layouts.at(*config.vec_to_mat_source) == physical)
-            << "Native FIFO reader and register writer must use the same NZ pitch";
-      }
-      if (plan.shared_readers && ++selected_shared_producers[&plan] > 1) {
-        CHECK(nz_register_allocations_.at(plan.allocation.get()) == type)
-            << "Shared Vec-to-Mat readers require a common producer pitch";
-        continue;
-      }
-      const auto bind_allocation = [&](const VarPtr& backing) {
-        INTERNAL_CHECK(nz_register_allocations_.emplace(backing.get(), type).second)
-            << "Conflicting Vec-to-Mat backing assignment for " << id;
-      };
-      bind_allocation(plan.allocation);
-      std::visit(
-          [&](const auto& recipe) {
-            using T = std::decay_t<decltype(recipe)>;
-            if constexpr (std::is_same_v<T, NativeTileRecipe>) {
-              nz_tile_producers_.emplace(recipe.tile_producer.get(), required);
-            } else {
-              if constexpr (std::is_same_v<T, FlatCastVfRecipe>) {
-                bind_allocation(recipe.returned);
-                bind_allocation(recipe.reshaped);
-              } else if constexpr (std::is_same_v<T, DenseStoreVfRecipe>) {
-                bind_allocation(recipe.flat_argument);
-              }
-              const auto helper = MaterializeNzRegisterProducer(plan, padded);
-              INTERNAL_CHECK(helper) << "Failed to materialize Vec-to-Mat register helper for " << id;
-              INTERNAL_CHECK(nz_register_helpers_.emplace(helper->name_, helper).second)
-                  << "Conflicting Vec-to-Mat helper assignment for " << id;
-            }
-          },
-          plan.recipe);
-    }
-    for (const auto& [plan, readers] : selected_shared_producers) {
-      CHECK(readers == plan->shared_readers) << "Shared Vec-to-Mat rewrite requires every reader";
-    }
-    if (inferred_) {
-      for (const auto& op : instance_.operations) {
-        auto config = op_configs_.find(op.op_id);
-        if (config != op_configs_.end() && HasMutableVecBacking(op) &&
-            std::find(op.configs.begin(), op.configs.end(), config->second) == op.configs.end()) {
-          throw ValueError("Illegal AutoLayout configuration for mutable Vec backing at '" + op.op_id + "'");
-        }
-      }
-    }
+                         const LayoutAssignment& assignment)
+      : op_configs_(assignment.op_configs), instance_(instance), bindings_(bindings) {
+    for (const auto& [_, config] : op_configs_) config.ValidateVecToMatHandoff();
     std::unordered_set<std::string> unsupported_host_inputs;
     for (const auto& [_, root] : bindings.host_input_roots) {
       const auto* value = instance.FindValue(root);
@@ -581,10 +640,6 @@ class LayoutAssignmentWriter : public IRMutator {
         if (unsupported_host_inputs.count(name)) continue;
         tensor_layouts_.emplace(name, spec.tensor_layout);
       } else {
-        if (const auto* value = instance_.FindValue(name);
-            inferred_ && value && value->has_mutable_vec_backing && spec != value->current_layout) {
-          throw ValueError("AutoLayout cannot relayout the mutable Vec backing of '" + name + "'");
-        }
         tile_layouts_.emplace(name, spec);
       }
     }
@@ -632,8 +687,19 @@ class LayoutAssignmentWriter : public IRMutator {
       new_funcs.push_back(std::move(rewritten));
     };
     for (const auto& fn : extra_incore) function_names_.insert(fn->name_);
+    for (const auto& fn : incore_funcs) {
+      if (fn->HasAttr(kAttrExternalSource) || fn->requires_runtime_binding_) continue;
+      RegisterProducerRecipes(bindings_.sites.at(tile_prefixes_.at(fn->name_)));
+    }
     for (const auto& func : incore_funcs) rewrite(func);
     for (const auto& func : extra_incore) rewrite(func);
+    if (auto* written = bindings_.written_vec_to_mat_sites) {
+      for (const auto& [id, representative] : shared_operation_ids_) {
+        if (const auto actual = written->find(representative); actual != written->end()) {
+          written->emplace(id, actual->second);
+        }
+      }
+    }
     // After the InCore signatures and specializations, publish each callee's
     // result layouts before visiting the wrappers and callers that use them.
     for (auto it = orch.caller_first_order.rbegin(); it != orch.caller_first_order.rend(); ++it) {
@@ -1185,7 +1251,7 @@ class LayoutAssignmentWriter : public IRMutator {
         allocation != nz_register_allocations_.end()) {
       const auto& type = allocation->second;
       ExprPtr value;
-      if (nz_tile_producers_.count(rhs.get())) return RewriteDirectTileProducer(op, rhs, type);
+      if (nz_tile_producers_.count(op->var_.get())) return RewriteDirectTileProducer(op, rhs, type);
       if (IsOp(rhs, "tile.reshape")) {
         // The VF now returns the final 2-D tile. Forward it to the FIFO
         // without emitting a second tile descriptor at the same address.
@@ -1486,6 +1552,111 @@ class LayoutAssignmentWriter : public IRMutator {
     }
   }
 
+  static void RemapClonedOccurrences(LayoutWritebackBindings::Site& site, const StmtPtr& original,
+                                     const DeepCloneResult& clone) {
+    std::unordered_map<const Stmt*, const Stmt*> effects;
+    for (auto& occurrence : site.occurrences) {
+      if (occurrence.result) {
+        const auto copy = clone.var_map.find(occurrence.result);
+        INTERNAL_CHECK(copy != clone.var_map.end())
+            << "Missing cloned AutoLayout result " << occurrence.result->name_hint_;
+        occurrence.result = copy->second.get();
+      } else {
+        effects.emplace(occurrence.statement, nullptr);
+      }
+    }
+    if (effects.empty()) return;
+    // DeepClone can flatten sequence nodes but preserves effect statements.
+    auto collect = [](auto& self, const StmtPtr& stmt, std::vector<const Stmt*>& out) -> void {
+      if (As<EvalStmt>(stmt) || As<ReturnStmt>(stmt)) out.push_back(stmt.get());
+      for (const auto& child : detail::IterChildStmts(stmt)) self(self, child, out);
+    };
+    std::vector<const Stmt*> originals;
+    std::vector<const Stmt*> copies;
+    collect(collect, original, originals);
+    collect(collect, clone.cloned_body, copies);
+    INTERNAL_CHECK(originals.size() == copies.size()) << "AutoLayout clone changed effect count";
+    for (size_t i = 0; i < originals.size(); ++i) {
+      INTERNAL_CHECK(originals[i]->GetKind() == copies[i]->GetKind())
+          << "AutoLayout clone changed effect kind";
+      if (auto effect = effects.find(originals[i]); effect != effects.end()) effect->second = copies[i];
+    }
+    for (auto& occurrence : site.occurrences) {
+      if (!occurrence.statement) continue;
+      occurrence.statement = effects.at(occurrence.statement);
+      INTERNAL_CHECK(occurrence.statement) << "Missing cloned AutoLayout effect";
+    }
+  }
+
+  // Bind producer allocations only for bodies actually emitted. Separate
+  // variants own distinct SSA definitions and have separate reader groups.
+  void RegisterProducerRecipes(const LayoutWritebackBindings::Site& site,
+                               const std::unordered_map<const Var*, VarPtr>* copies = nullptr) {
+    std::unordered_map<const NzRegisterProducerPlan*, size_t> selected_shared_producers;
+    const auto mapped = [&](const VarPtr& original) -> const Var* {
+      if (!copies) return original.get();
+      const auto copy = copies->find(original.get());
+      INTERNAL_CHECK(copy != copies->end()) << "Missing cloned Vec-to-Mat backing " << original->name_hint_;
+      return copy->second.get();
+    };
+    for (size_t i = site.begin; i < site.end; ++i) {
+      const auto& id = instance_.operations[i].op_id;
+      const auto selected = op_configs_.find(id);
+      if (selected == op_configs_.end()) continue;
+      const auto& config = selected->second;
+      if (!config.direct_nz_write) continue;
+      const auto it = bindings_.nz_register_producers.find(id);
+      INTERNAL_CHECK(it != bindings_.nz_register_producers.end() && it->second)
+          << "Selected Vec-to-Mat register producer has no writeback plan for " << id;
+      const auto& plan = *it->second;
+      const auto physical = config.PhysicalHandoffLayout();
+      const bool padded = physical == LayoutSpec::FractalNZRowPlusOne();
+      const auto& type = padded ? plan.padded_type : plan.nz_type;
+      const auto backing = plan.allocation ? As<TileType>(plan.allocation->GetType()) : nullptr;
+      INTERNAL_CHECK(type && EffectiveTileLayout(type) == physical && backing &&
+                     backing->GetMemorySpace() == MemorySpace::Vec && backing->dtype_ == type->dtype_)
+          << "Selected Vec-to-Mat register producer has incompatible type or backing for " << id;
+      const auto required = config.RequiredSourceLayout().value_or(LayoutSpec::RowMajorFlat());
+      if (std::holds_alternative<NativeTileRecipe>(plan.recipe) && required.IsVecToMatNz()) {
+        INTERNAL_CHECK(required == physical && config.input_layouts.at(*config.vec_to_mat_source) == physical)
+            << "Native FIFO reader and register writer must use the same NZ pitch";
+      }
+      if (plan.shared_readers && ++selected_shared_producers[&plan] > 1) {
+        CHECK(nz_register_allocations_.at(mapped(plan.allocation)) == type)
+            << "Shared Vec-to-Mat readers require a common producer pitch";
+        continue;
+      }
+      const auto bind_allocation = [&](const VarPtr& backing) {
+        INTERNAL_CHECK(nz_register_allocations_.emplace(mapped(backing), type).second)
+            << "Conflicting Vec-to-Mat backing assignment for " << id;
+      };
+      bind_allocation(plan.allocation);
+      std::visit(
+          [&](const auto& recipe) {
+            using T = std::decay_t<decltype(recipe)>;
+            if constexpr (std::is_same_v<T, NativeTileRecipe>) {
+              nz_tile_producers_.emplace(mapped(plan.allocation), std::make_pair(&recipe, required));
+            } else {
+              INTERNAL_CHECK(!copies) << "An outlined Vec-to-Mat writer cannot be shared across variants";
+              if constexpr (std::is_same_v<T, FlatCastVfRecipe>) {
+                bind_allocation(recipe.returned);
+                bind_allocation(recipe.reshaped);
+              } else if constexpr (std::is_same_v<T, DenseStoreVfRecipe>) {
+                bind_allocation(recipe.flat_argument);
+              }
+              const auto helper = MaterializeNzRegisterProducer(plan, padded);
+              INTERNAL_CHECK(helper) << "Failed to materialize Vec-to-Mat register helper for " << id;
+              INTERNAL_CHECK(nz_register_helpers_.emplace(helper->name_, helper).second)
+                  << "Conflicting Vec-to-Mat helper assignment for " << id;
+            }
+          },
+          plan.recipe);
+    }
+    for (const auto& [plan, readers] : selected_shared_producers) {
+      CHECK(readers == plan->shared_readers) << "Shared Vec-to-Mat rewrite requires every reader";
+    }
+  }
+
   std::vector<FunctionPtr> RegisterCalleeSpecializations(
       const ProgramPtr& program, const std::unordered_map<std::string, FunctionPtr>& func_by_name,
       const OrchCallAnalysis& orch) {
@@ -1523,10 +1694,15 @@ class LayoutAssignmentWriter : public IRMutator {
       // Distinct sites can choose different tile layouts even with identical GM interfaces.
       // Compare choices in callee-local coordinates, independent of solver names and modeled cost.
       using TileChoices = std::vector<std::pair<size_t, LayoutSpec>>;
-      // Physical transpose and Mat view have identical input and output layouts.
-      using OpChoices = std::vector<std::tuple<std::string, std::vector<LayoutSpec>, RhsTransposeRoute>>;
+      using Choice = decltype(EmittedOperationChoice(OperatorConfig{}));
+      using OpChoices = std::vector<std::tuple<size_t, size_t, std::optional<Choice>>>;
+      struct Variant {
+        std::string name;
+        size_t first_operation;
+      };
       std::unordered_map<const Var*, size_t> tile_indices;
-      std::map<std::tuple<ParamSig, ParamSig, TileChoices, OpChoices>, std::string> variants;
+      std::unordered_map<const IRNode*, size_t> occurrence_indices;
+      std::map<std::tuple<ParamSig, ParamSig, TileChoices, OpChoices>, Variant> variants;
       for (size_t site_idx = 0; site_idx < sites.size(); ++site_idx) {
         const auto& site = sites[site_idx];
         ParamSig sig = SiteParamSignature(callee, site.arg_names);
@@ -1551,18 +1727,29 @@ class LayoutAssignmentWriter : public IRMutator {
         OpChoices ops;
         for (size_t i = tile_site.begin; i < tile_site.end; ++i) {
           const auto& id = instance_.operations[i].op_id;
+          const auto& occurrence = tile_site.occurrences[i - tile_site.begin];
+          const IRNode* node = occurrence.result ? static_cast<const IRNode*>(occurrence.result)
+                                                 : static_cast<const IRNode*>(occurrence.statement);
+          const auto index = occurrence_indices.try_emplace(node, occurrence_indices.size()).first->second;
           if (auto cfg = op_configs_.find(id); cfg != op_configs_.end()) {
-            ops.emplace_back(cfg->second.op_name, SpecializationLayouts(cfg->second),
-                             cfg->second.rhs_transpose);
+            ops.emplace_back(index, occurrence.operand, EmittedOperationChoice(cfg->second));
           } else {
-            ops.emplace_back();
+            ops.emplace_back(index, occurrence.operand, std::nullopt);
           }
         }
         auto [variant, new_variant] = variants.try_emplace(
-            std::make_tuple(sig, std::move(allocation_layouts), std::move(tiles), std::move(ops)));
-        std::string& spec_name = variant->second;
+            std::make_tuple(sig, std::move(allocation_layouts), std::move(tiles), std::move(ops)),
+            Variant{"", tile_site.begin});
+        std::string& spec_name = variant->second.name;
         if (!new_variant) {
           for (const auto* call : site.calls) specialized_calls_.emplace(call, spec_name);
+          if (bindings_.written_vec_to_mat_sites) {
+            for (size_t i = tile_site.begin; i < tile_site.end; ++i) {
+              const auto& representative =
+                  instance_.operations[variant->second.first_operation + i - tile_site.begin];
+              shared_operation_ids_.emplace(instance_.operations[i].op_id, representative.op_id);
+            }
+          }
           continue;
         }
         if (site_idx == 0) {
@@ -1613,7 +1800,9 @@ class LayoutAssignmentWriter : public IRMutator {
           for (size_t i = 0; i < callee->params_.size(); ++i) {
             cloned.var_map.emplace(callee->params_[i].get(), cloned_params[i]);
           }
+          RegisterProducerRecipes(tile_site, &cloned.var_map);
           RemapClonedRhsTransposes(tile_site, cloned.var_map);
+          RemapClonedOccurrences(tile_site, callee->body_, cloned);
           const auto& names = sites[site_idx].gm_names;
           for (const auto& [original, copy] : cloned.var_map) {
             if (auto it = names.find(original); it != names.end()) {
@@ -1759,137 +1948,6 @@ class LayoutAssignmentWriter : public IRMutator {
       }
     }
     return OperatorConfig{"fallback", rhs->op_->name_, {tile_lay}, LayoutSpec::Tensor(*gm_lay), 0.0};
-  }
-
-  std::optional<OperatorConfig> InferOpConfig(
-      const CallPtr& rhs, const VarPtr& lhs_var,
-      const std::unordered_map<const Var*, TensorLayout>& var_tensor_lays) const {
-    const std::string& op_name = rhs->op_->name_;
-    if (IsOp(rhs, kOpTileLoad)) {
-      return InferLoadConfig(rhs, lhs_var, var_tensor_lays);
-    }
-    if (IsOp(rhs, kOpTileStore)) {
-      return InferStoreConfig(rhs, var_tensor_lays);
-    }
-    if (IsOp(rhs, kOpTileMove) && lhs_var && !rhs->args_.empty()) {
-      auto src_arg = AsVarLike(rhs->args_[0]);
-      auto src_t = src_arg ? As<TileType>(src_arg->GetType()) : TileTypePtr(nullptr);
-      if (!src_t) {
-        return std::nullopt;
-      }
-      LayoutSpec src_lay = EffectiveTileLayout(src_t);
-      if (auto it = vec_prod_lay_.find(src_arg.get()); it != vec_prod_lay_.end()) {
-        src_lay = it->second;
-      }
-      auto lhs_t = As<TileType>(lhs_var->GetType());
-      if (lhs_t && (lhs_t->dtype_.IsPackedFp4() || src_t->dtype_.IsPackedFp4())) {
-        return OperatorConfig{
-            "fallback", op_name, {EffectiveTileLayout(src_t)}, EffectiveTileLayout(lhs_t), 0.0};
-      }
-      LayoutSpec dst_lay = src_lay;
-      if (auto found = LookupTileDesc(lhs_var)) {
-        dst_lay = *found;
-      } else if (lhs_t) {
-        dst_lay = EffectiveTileLayout(lhs_t);
-      }
-      return OperatorConfig{"fallback", op_name, {src_lay}, dst_lay, 0.0};
-    }
-
-    auto lhs_t = lhs_var ? As<TileType>(lhs_var->GetType()) : TileTypePtr(nullptr);
-    if (!lhs_t) {
-      return std::nullopt;
-    }
-    const auto tile_args = detail::TileOperands(rhs);
-    if (tile_args.empty() && !IsOp(rhs, kOpTileFull)) return std::nullopt;
-    auto input_layouts = [&](const std::optional<LayoutSpec>& data_layout = std::nullopt) {
-      std::vector<LayoutSpec> layouts;
-      layouts.reserve(tile_args.size());
-      for (const auto& [index, var] : tile_args) {
-        layouts.push_back(data_layout && !detail::IsTileWorkspace(rhs, index)
-                              ? *data_layout
-                              : EffectiveTileLayout(As<TileType>(var->GetType())));
-      }
-      return layouts;
-    };
-
-    const LayoutSpec original_output = EffectiveTileLayout(lhs_t);
-    if (detail::PreservesTileDescriptors(rhs)) {
-      return OperatorConfig{"fallback", op_name, input_layouts(), original_output, 0.0};
-    }
-    if (detail::RowReductionOps().count(op_name) != 0 || detail::ColReductionOps().count(op_name) != 0) {
-      const auto input = As<TileType>(tile_args.front().second->GetType());
-      auto shape = detail::StaticShape(input->shape_);
-      const bool singleton = shape && shape->size() == 2 && ((*shape)[0] == 1 || (*shape)[1] == 1);
-      auto inputs = singleton ? input_layouts() : input_layouts(LayoutSpec::RowMajorFlat());
-      return OperatorConfig{"fallback", op_name, std::move(inputs), original_output, 0.0};
-    }
-    if (detail::ColExpandOps().count(op_name) != 0) {
-      return OperatorConfig{"fallback", op_name, input_layouts(LayoutSpec::RowMajorFlat()), original_output,
-                            0.0};
-    }
-    if ((detail::OtherRowExpandOps().count(op_name) != 0 || IsOp(rhs, kOpTileRowExpandAdd)) &&
-        tile_args.size() >= 2) {
-      auto inputs = input_layouts(LayoutSpec::RowMajorFlat());
-      const auto& row_arg = tile_args[1].second;
-      auto vec_lay = LookupTileDesc(row_arg);
-      inputs[1] = IsOp(rhs, kOpTileRowExpandAdd) && vec_lay == LayoutSpec::RowBcastFlat()
-                      ? LayoutSpec::RowBcastFlat()
-                      : LayoutSpec::ColMajorFlat();
-      return OperatorConfig{"fallback", op_name, std::move(inputs), original_output, 0.0};
-    }
-    LayoutSpec out_lay = LookupTileDesc(lhs_var).value_or(EffectiveTileLayout(lhs_t));
-    if (out_lay == LayoutSpec::FractalNZ() && backend::CanFlattenVecNzPointwise(rhs)) {
-      return OperatorConfig{"fallback", op_name, input_layouts(LayoutSpec::FractalNZ()), out_lay, 0.0};
-    }
-    if (out_lay == LayoutSpec::FractalNZ()) out_lay = original_output;
-    auto in_lays = input_layouts();
-    for (size_t i = 0; i < tile_args.size(); ++i) {
-      const auto& [index, var] = tile_args[i];
-      if (detail::IsTileWorkspace(rhs, index)) continue;
-      if (detail::RequiredInputTileLayout(bindings_.backend, op_name, index) == TileLayout::row_major) {
-        const auto tile = As<TileType>(var->GetType());
-        auto shape = detail::StaticShape(tile->shape_);
-        if (!shape || shape->size() != 2 || ((*shape)[0] != 1 && (*shape)[1] != 1)) {
-          in_lays[i] = LayoutSpec::RowMajorFlat();
-        }
-      } else if (auto it = vec_prod_lay_.find(var.get()); it != vec_prod_lay_.end()) {
-        in_lays[i] = it->second;
-      }
-    }
-    return OperatorConfig{"fallback", op_name, std::move(in_lays), out_lay, 0.0};
-  }
-
-  std::optional<OperatorConfig> ResolveRequestedVecOutput(
-      const OperationNode* modeled, const CallPtr& rhs, const VarPtr& lhs, std::optional<OperatorConfig> cfg,
-      const std::unordered_map<const Var*, TensorLayout>& var_tensor_lays) const {
-    if (!lhs || !IsVecTileType(lhs->GetType())) return cfg;
-    auto requested = LookupTileDesc(lhs);
-    if (cfg) {
-      if (requested && *requested != cfg->output_layout) {
-        throw ValueError("Value layout for '" + lhs->name_hint_ + "' contradicts its producer configuration");
-      }
-      requested = cfg->output_layout;
-    }
-    if (!requested || IsOp(rhs, kOpTileLoad) || IsOp(rhs, kOpTileMove)) return cfg;
-    if (!modeled && *requested == EffectiveTileLayout(As<TileType>(lhs->GetType()))) return cfg;
-
-    // A tile's conversion domain can be wider than the layouts its producer can emit.
-    if (modeled) {
-      const auto preferred = cfg ? cfg : InferOpConfig(rhs, lhs, var_tensor_lays);
-      const OperatorConfig* fallback = nullptr;
-      for (const auto& candidate : modeled->configs) {
-        if (candidate.output_layout != *requested) continue;
-        if (preferred && candidate.input_layouts == preferred->input_layouts &&
-            candidate.local_vec_conversions == preferred->local_vec_conversions) {
-          return candidate;
-        }
-        // A value-only request leaves the choice of operand layouts to the writer.
-        if (!cfg && !fallback) fallback = &candidate;
-      }
-      if (fallback) return *fallback;
-    }
-    throw ValueError("AutoLayout cannot produce requested layout " + requested->ShortName() + " for '" +
-                     lhs->name_hint_ + "' at " + rhs->op_->name_);
   }
 
   const Var* VecAliasRoot(const Var* var) const {
@@ -2073,31 +2131,34 @@ class LayoutAssignmentWriter : public IRMutator {
       }
     }
 
-    size_t next = site.begin;
-    auto take_op = [&](const std::string& name, const VarPtr& output,
-                       const CallPtr& call = nullptr) -> const OperationNode* {
-      if (next == site.end) return nullptr;
-      const auto& op = instance_.operations[next];
-      if (name != op.op_name) return nullptr;
-      if (name == kOpTileStore) {
-        // A store whose source or destination was outside the model must not
-        // consume the configuration of the next modeled store.
-        if (!call || call->args_.size() < 3) return nullptr;
-        auto src = site.value_names.find(AsVarLike(call->args_[0]).get());
-        auto dst = site.value_names.find(AsVarLike(call->args_[2]).get());
-        const auto& modeled_dst = op.inputs.size() == 2 ? op.inputs[1] : op.output;
-        if (src == site.value_names.end() || src->second != op.inputs.front() ||
-            dst == site.value_names.end() || dst->second != modeled_dst) {
-          return nullptr;
-        }
-      } else if ((name == kOpTileAssemble || IsOp(call, "tile.tpush_to_aic")) && !output) {
-        const auto it = site.standalone_handoffs.find(call.get());
-        if (it == site.standalone_handoffs.end() || it->second != op.op_id) return nullptr;
-      } else if (output) {
-        auto it = site.value_names.find(output.get());
-        if (it == site.value_names.end() || it->second != op.output) return nullptr;
+    std::unordered_map<const Var*, size_t> result_operations;
+    std::unordered_map<const Stmt*, std::unordered_map<size_t, size_t>> effect_operations;
+    for (size_t i = 0; i < site.occurrences.size(); ++i) {
+      const auto& occurrence = site.occurrences[i];
+      const bool inserted =
+          occurrence.result ? result_operations.emplace(occurrence.result, i).second
+                            : effect_operations[occurrence.statement].emplace(occurrence.operand, i).second;
+      INTERNAL_CHECK(inserted) << "Duplicate AutoLayout operation occurrence in " << func->name_;
+    }
+    std::vector<bool> visited(site.occurrences.size(), false);
+    auto find_op = [&](const std::string& name, const VarPtr& output, const StmtPtr& statement = nullptr,
+                       size_t operand = 0) -> const OperationNode* {
+      size_t index;
+      if (output) {
+        const auto result = result_operations.find(output.get());
+        if (result == result_operations.end()) return nullptr;
+        index = result->second;
+      } else {
+        const auto effect = effect_operations.find(statement.get());
+        if (effect == effect_operations.end()) return nullptr;
+        const auto result = effect->second.find(operand);
+        if (result == effect->second.end()) return nullptr;
+        index = result->second;
       }
-      ++next;
+      const auto& op = instance_.operations[site.begin + index];
+      INTERNAL_CHECK(!visited[index] && name == op.op_name)
+          << "Invalid AutoLayout writeback occurrence for " << op.op_id << ": " << name;
+      visited[index] = true;
       return &op;
     };
     auto selected = [&](const OperationNode* op) -> std::optional<OperatorConfig> {
@@ -2108,14 +2169,6 @@ class LayoutAssignmentWriter : public IRMutator {
       }
       return std::nullopt;
     };
-    auto remember = [&](const OperationNode* op, const OperatorConfig& config) {
-      if (inferred_ && op) inferred_->op_configs.insert_or_assign(op->op_id, config);
-    };
-    const auto site_first = instance_.operations.begin() + static_cast<std::ptrdiff_t>(site.begin);
-    const auto site_last = instance_.operations.begin() + static_cast<std::ptrdiff_t>(site.end);
-    const bool has_op_configs = std::any_of(
-        site_first, site_last, [&](const OperationNode& op) { return op_configs_.count(op.op_id) != 0; });
-
     auto handle_call = [&](const StmtPtr& stmt, const CallPtr& rhs, const VarPtr& lhs_var,
                            size_t result_index = 0) {
       const std::string& op_name = rhs->op_->name_;
@@ -2144,30 +2197,32 @@ class LayoutAssignmentWriter : public IRMutator {
           return;
         }
       }
-      if (op_name == kOpTensorView && lhs_var) {
-        // An authored MX view has a zero-work factor across two GM
-        // descriptors. Consume it in order; generic writeback keeps the view.
-        take_op(op_name, lhs_var, rhs);
-        return;
-      }
+      const auto* modeled = find_op(op_name, lhs_var, stmt, result_index);
       if (op_name.rfind("tile.", 0) != 0) {
+        // An authored MX GM view has a zero-work factor; generic writeback keeps it.
         return;
       }
-      const auto* modeled = take_op(op_name, lhs_var, rhs);
       auto cfg = selected(modeled);
-      // A value-only request cannot specify which implementation to use.
-      // Preserve the physical transpose and account for its workspace.
-      if (!cfg && modeled && !modeled->configs.empty() &&
-          modeled->configs.front().rhs_transpose == RhsTransposeRoute::VecTranspose) {
-        cfg = modeled->configs.front();
-      }
-      if (inferred_) {
-        cfg = ResolveRequestedVecOutput(modeled, rhs, lhs_var, std::move(cfg), var_tensor_lays);
-      }
-      if (!cfg && (!has_op_configs || (inferred_ && modeled && HasMutableVecBacking(*modeled)))) {
-        cfg = InferOpConfig(rhs, lhs_var, var_tensor_lays);
-        if (cfg && modeled) {
-          cfg = ResolveMutableVecConfig(*modeled, std::move(*cfg), rhs->span_);
+      if (!modeled) {
+        // An operation outside the catalog keeps its authored representation.
+        // Honor explicit GM ABI changes only at the loads and stores that use it.
+        const bool load = IsOp(rhs, kOpTileLoad);
+        const size_t gm_slot = load ? 0 : 2;
+        if ((load || IsOp(rhs, kOpTileStore)) && rhs->args_.size() > gm_slot) {
+          if (const auto gm = AsVarLike(rhs->args_[gm_slot])) {
+            const auto type = AsTensorTypeLike(gm->GetType());
+            if (const auto layout = var_tensor_lays.find(gm.get());
+                type && layout != var_tensor_lays.end() && layout->second != detail::TensorTypeLayout(type)) {
+              cfg = load ? InferLoadConfig(rhs, lhs_var, var_tensor_lays)
+                         : InferStoreConfig(rhs, var_tensor_lays);
+            }
+          }
+        }
+        if (lhs_var && IsVecTileType(lhs_var->GetType()) && !cfg) {
+          const auto layout = LookupTileDesc(lhs_var);
+          CHECK_SPAN(!layout || *layout == EffectiveTileLayout(As<TileType>(lhs_var->GetType())), rhs->span_)
+              << "AutoLayout cannot produce requested layout " << layout->ShortName() << " for '"
+              << lhs_var->name_hint_ << "' at " << op_name;
         }
       }
       if (!cfg.has_value()) {
@@ -2180,7 +2235,6 @@ class LayoutAssignmentWriter : public IRMutator {
         }
         return;
       }
-      remember(modeled, *cfg);
       RecordPrescanCallOutputs(stmt, rhs, lhs_var, result_index, *cfg, var_tensor_lays);
       if (cfg->rhs_transpose == RhsTransposeRoute::MatView) {
         const auto& chain = bindings_.rhs_transposes.at(cfg->op_id);
@@ -2203,21 +2257,11 @@ class LayoutAssignmentWriter : public IRMutator {
       if (vec_slices_.count(source) != 0) vec_slices_.insert(var.get());
       if (source && !cfg.input_layouts.empty()) RecordVecDemandRaw(source, cfg.input_layouts[0]);
     };
-    auto loop_config = [&](const char* name, const VarPtr& var) -> std::optional<OperatorConfig> {
-      const auto* op = take_op(name, var);
-      auto config = selected(op);
-      // Extraction models each loop transfer with its single carried representation.
-      if (op && !config && !has_op_configs && op->configs.size() == 1) {
-        config = op->configs.front();
-        remember(op, *config);
-      }
-      return config;
-    };
     auto prescan_loop = [&](auto& self, const std::vector<IterArgPtr>& iter_args,
                             const ControlFlowBodyPtr& body, const std::vector<VarPtr>& return_vars) {
       for (const auto& ia : iter_args) {
         auto init_v = AsVarLike(ia->initValue_);
-        auto cfg = IsVecTileType(ia->GetType()) ? loop_config(kVecLoopInitOp, ia) : std::nullopt;
+        auto cfg = IsVecTileType(ia->GetType()) ? selected(find_op(kVecLoopInitOp, ia)) : std::nullopt;
         if (cfg) {
           record_loop_binding(ia, *cfg, init_v.get());
           vec_loop_inits_.insert(ia.get());
@@ -2230,7 +2274,8 @@ class LayoutAssignmentWriter : public IRMutator {
         const Var* yielded_var = AsVarLike(body->yield_values_[idx]).get();
         const Var* iter = idx < iter_args.size() ? iter_args[idx].get() : nullptr;
         const auto& result = return_vars[idx];
-        auto cfg = IsVecTileType(result->GetType()) ? loop_config(kVecLoopYieldOp, result) : std::nullopt;
+        auto cfg =
+            IsVecTileType(result->GetType()) ? selected(find_op(kVecLoopYieldOp, result)) : std::nullopt;
         if (cfg) {
           record_loop_binding(result, *cfg, yielded_var);
           if (vec_slices_.count(iter) != 0) vec_slices_.insert(result.get());
@@ -2257,7 +2302,7 @@ class LayoutAssignmentWriter : public IRMutator {
           }
         } else if (auto tile = As<TileType>(asg->var_->GetType());
                    tile && IsVecTileType(tile) && As<TupleGetItemExpr>(asg->value_)) {
-          take_op("tuple.get_item", asg->var_);
+          find_op("tuple.get_item", asg->var_);
           vec_prod_lay_.insert_or_assign(asg->var_.get(), EffectiveTileLayout(tile));
         }
         record_vec_binding(asg->var_);
@@ -2275,18 +2320,7 @@ class LayoutAssignmentWriter : public IRMutator {
           const Var* tv = AsVarLike(ifs->then_body_->yield_values_[idx]).get();
           const Var* ev = AsVarLike(ifs->else_body_->yield_values_[idx]).get();
           if (vec_slices_.count(tv) != 0 || vec_slices_.count(ev) != 0) vec_slices_.insert(rv.get());
-          const auto* join = take_op("control.if_join", rv);
-          auto join_cfg = selected(join);
-          if (join && !join_cfg && !has_op_configs) {
-            auto layout = LookupTileDesc(rv);
-            auto choice =
-                std::find_if(join->configs.begin(), join->configs.end(),
-                             [&](const OperatorConfig& cfg) { return cfg.output_layout == layout; });
-            if (choice != join->configs.end()) {
-              join_cfg = *choice;
-              remember(join, *choice);
-            }
-          }
+          const auto join_cfg = selected(find_op("control.if_join", rv));
           if (join_cfg.has_value()) {
             if_join_cfgs_[ifs.get()][idx] = *join_cfg;
             if (IsVecTileType(rv->GetType()) && join_cfg->output_layout.IsTile()) {
@@ -2321,23 +2355,6 @@ class LayoutAssignmentWriter : public IRMutator {
               if (it_t != vec_prod_lay_.end() && it_e != vec_prod_lay_.end() &&
                   it_t->second == it_e->second) {
                 AliasVarPrescanInfo(rv, tv, var_tensor_lays);
-              } else if (!has_op_configs && IsVecTileType(rv->GetType())) {
-                auto rt = As<TileType>(rv->GetType());
-                LayoutSpec fallback_lay = LookupTileDesc(rv).value_or(EffectiveTileLayout(rt));
-                if (auto shape = detail::StaticShape(rt->shape_)) {
-                  orig_tile_shapes_[rv.get()] = *shape;
-                }
-                vec_prod_lay_.insert_or_assign(rv.get(), fallback_lay);
-                RecordVecDemandRaw(tv, fallback_lay);
-                RecordVecDemandRaw(ev, fallback_lay);
-              }
-              // Without a selected join, both yields use the inferred result layout.
-              // Record that choice after resolving equal branch layouts so the
-              // capacity check sees exactly the conversions requested by writeback.
-              if (const auto it = vec_prod_lay_.find(rv.get());
-                  join && inferred_ && !has_op_configs && it != vec_prod_lay_.end()) {
-                const auto& layout = it->second;
-                remember(join, {join->op_id, join->op_name, {layout, layout}, layout});
               }
             }
           }
@@ -2361,42 +2378,10 @@ class LayoutAssignmentWriter : public IRMutator {
       }
     };
     walk(walk, func->body_);
-  }
-
-  bool HasMutableVecBacking(const OperationNode& op) const {
-    auto mutable_backing = [&](const std::string& name) {
-      return instance_.values.at(name).has_mutable_vec_backing;
-    };
-    return mutable_backing(op.output) || std::any_of(op.inputs.begin(), op.inputs.end(), mutable_backing);
-  }
-
-  OperatorConfig ResolveMutableVecConfig(const OperationNode& modeled, OperatorConfig inferred,
-                                         const Span& span) const {
-    if (!HasMutableVecBacking(modeled)) return inferred;
-    // Value-only writeback infers layout requirements as seen by the
-    // instruction. Recover the catalog's original backing and private copy.
-    for (const auto& config : modeled.configs) {
-      if (modeled.op_name == kOpTileStore && config.input_layouts.size() == 2) {
-        if (inferred.output_layout == config.input_layouts[1] &&
-            inferred.input_layouts[0] == config.ExecutionInputLayout(0)) {
-          return config;
-        }
-        continue;
-      }
-      if (config.local_vec_load_layout.value_or(config.output_layout) != inferred.output_layout ||
-          config.input_layouts.size() != inferred.input_layouts.size()) {
-        continue;
-      }
-      size_t operand = 0;
-      while (operand < config.input_layouts.size() &&
-             config.ExecutionInputLayout(operand) == inferred.input_layouts[operand]) {
-        ++operand;
-      }
-      if (operand == config.input_layouts.size()) return config;
-    }
-    CHECK_SPAN(false, span) << "AutoLayout cannot infer a legal configuration for mutable Vec backing at '"
-                            << modeled.op_id << "'";
-    return inferred;
+    const auto missing = std::find(visited.begin(), visited.end(), false);
+    INTERNAL_CHECK(missing == visited.end())
+        << "AutoLayout writeback missed "
+        << instance_.operations[site.begin + (missing - visited.begin())].op_id << " in " << func->name_;
   }
 
   std::pair<VarPtr, std::vector<StmtPtr>> MaterializeFlatVecTranspose(
@@ -3182,7 +3167,7 @@ class LayoutAssignmentWriter : public IRMutator {
     const auto span = op->span_;
     std::vector<StmtPtr> setup;
     const auto& cfg = assign_op_cfg_.at(op->var_.get());
-    const auto& layout = nz_tile_producers_.at(rhs.get());
+    const auto& [recipe, layout] = nz_tile_producers_.at(op->var_.get());
     CHECK_SPAN(cfg.output_layout == layout, span) << "Direct NZ tile producer has an incompatible assignment";
     const auto& op_name = rhs->op_->name_;
     const std::string stem = op_name.substr(op_name.find('.') + 1);
@@ -3213,7 +3198,7 @@ class LayoutAssignmentWriter : public IRMutator {
     do {
       name = current_func_name_ + "_" + stem + "_nz_" + std::to_string(next_producer_helper_++);
     } while (!function_names_.insert(name).second);
-    producer_helpers_.push_back(BuildNzTileProducer(name, rhs, params, dest, span));
+    producer_helpers_.push_back(BuildNzTileProducer(name, *recipe, params, dest, span));
     args.push_back(buffer);
     auto call = std::make_shared<Call>(std::make_shared<GlobalVar>(name), std::move(args),
                                        std::vector<std::pair<std::string, std::any>>{}, dest, span);
@@ -3292,8 +3277,8 @@ class LayoutAssignmentWriter : public IRMutator {
 
   const LayoutProblemInstance& instance_;
   LayoutWritebackBindings& bindings_;
+  std::unordered_map<std::string, std::string> shared_operation_ids_;
   HostMatrixDispatchWriter host_dispatch_writer_;
-  LayoutAssignment* inferred_;
   const LayoutWritebackBindings::Site* current_tile_site_ = nullptr;
   OrchCallAnalysis::GmNames gm_names_;
   std::unordered_map<std::string, std::string> tile_prefixes_;
@@ -3311,7 +3296,7 @@ class LayoutAssignmentWriter : public IRMutator {
   };
   std::unordered_map<const Var*, RhsMatPack> rhs_mat_packs_;
   std::unordered_map<const Var*, const LayoutWritebackBindings::RhsTranspose*> rhs_transpose_views_;
-  std::unordered_map<const Call*, LayoutSpec> nz_tile_producers_;
+  std::unordered_map<const Var*, std::pair<const NativeTileRecipe*, LayoutSpec>> nz_tile_producers_;
   std::unordered_map<const Var*, TileTypePtr> nz_register_allocations_;
   std::unordered_map<std::string, FunctionPtr> nz_register_helpers_;
   std::unordered_set<std::string> function_names_;
@@ -3348,14 +3333,13 @@ TypePtr SyncCallReturnType(const TypePtr& call_type, const std::vector<TypePtr>&
 
 ProgramPtr ApplyLayoutAssignment(const ProgramPtr& program, const LayoutAssignment& assignment) {
   LayoutWritebackBindings bindings;
-  const auto instance = ExtractLayoutInstance(program, {}, {}, {}, &bindings);
-  LayoutAssignment effective = assignment;
-  LayoutAssignmentWriter writer(instance, bindings, assignment, &effective);
-  auto rewritten = writer.Rewrite(bindings.program);
-  // Check the configurations that value-only writeback inferred from the actual IR.
-  const auto issues = CheckVecConversionCapacity(instance, effective);
+  LayoutExtractionPolicy policy;
+  policy.supplied_layouts = &assignment.value_layouts;
+  const auto instance = ExtractLayoutInstance(program, {}, {}, {}, &bindings, policy);
+  const auto completed = CompleteLayoutAssignment(instance, bindings, assignment);
+  const auto issues = CheckVecConversionCapacity(instance, completed);
   if (!issues.empty()) throw ValueError(issues.front());
-  return rewritten;
+  return detail::ApplySolvedLayout(instance, std::move(bindings), completed);
 }
 
 ProgramPtr detail::ApplySolvedLayout(const LayoutProblemInstance& instance, LayoutWritebackBindings bindings,

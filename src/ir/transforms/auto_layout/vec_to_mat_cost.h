@@ -12,15 +12,8 @@
 #ifndef SRC_IR_TRANSFORMS_AUTO_LAYOUT_VEC_TO_MAT_COST_H_
 #define SRC_IR_TRANSFORMS_AUTO_LAYOUT_VEC_TO_MAT_COST_H_
 
-#include <cstddef>
 #include <cstdint>
-#include <map>
-#include <optional>
-#include <utility>
-#include <vector>
 
-#include "pypto/backend/ascend/ascend_layout_spec.h"
-#include "pypto/ir/expr.h"
 #include "pypto/ir/transforms/auto_layout/model.h"
 
 namespace pypto::ir::auto_layout::detail {
@@ -28,13 +21,10 @@ namespace pypto::ir::auto_layout::detail {
 /// The authored backend transfer remaining after candidate writeback is discarded.
 enum class FallbackHandoffKind { Move, Insert };
 
-struct FallbackHandoffCost {
-  double cycles;
-  uint64_t packed_bytes;
-};
-
-[[nodiscard]] FallbackHandoffCost PriceFallbackHandoff(const LayoutCostModel& model, const ValueNode& source,
-                                                       const ValueNode& target, FallbackHandoffKind kind);
+[[nodiscard]] bool NeedsFallbackHandoffRepack(const ValueNode& source, const ValueNode& target,
+                                              FallbackHandoffKind kind);
+[[nodiscard]] double EstimateFallbackHandoffCost(const LayoutCostModel& model, const ValueNode& source,
+                                                 const ValueNode& target, bool repack);
 
 struct RhsTransposeCost {
   double cycles;
@@ -45,8 +35,9 @@ struct RhsTransposeCost {
 [[nodiscard]] RhsTransposeCost PriceRhsTranspose(const LayoutCostModel& model, const ValueNode& source,
                                                  const ValueNode& right, RhsTransposeRoute route);
 
-[[nodiscard]] VecToMatCost EstimateVecToMatTransfer(const LayoutCostModel& model, const ValueNode& source,
-                                                    const ValueNode& target, bool split);
+/// Price the transfer and post-move. The caller accounts for producers and adapters.
+[[nodiscard]] double EstimateVecToMatTransfer(const LayoutCostModel& model, const ValueNode& source,
+                                              const ValueNode& target, bool split);
 
 }  // namespace pypto::ir::auto_layout::detail
 

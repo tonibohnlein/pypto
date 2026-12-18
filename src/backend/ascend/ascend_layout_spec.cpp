@@ -36,6 +36,7 @@
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/storage_size.h"
 #include "pypto/ir/tile_view_semantics.h"
+#include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/packed_fp4_cast.h"
 #include "pypto/ir/transforms/utils/scalar_offset_facts.h"
 #include "pypto/ir/type.h"
@@ -104,7 +105,9 @@ RhsTransposeSupport CheckMxRightTransposeView(const AscendLayoutSpec& spec, cons
   if (!IsOp(consumer.op_, "tile.matmul_mx") || consumer.args_.size() != 4) {
     return Support::IncompatibleMxConsumer;
   }
-  const auto mx_right = As<TileType>(consumer.args_[2]->GetType());
+  const auto operands = op_predicates::GetMxDataScalePairs(consumer);
+  const auto [right_data, right_scale] = operands[1];
+  const auto mx_right = As<TileType>(consumer.args_[right_data]->GetType());
   if (!mx_right || mx_right->dtype_ != right.dtype_ || mx_right->GetMemorySpace() != MemorySpace::Right ||
       !ShapeExprListsEquivalent(mx_right->shape_, right.shape_)) {
     return Support::IncompatibleMxConsumer;
@@ -114,8 +117,8 @@ RhsTransposeSupport CheckMxRightTransposeView(const AscendLayoutSpec& spec, cons
       mx_right_view.slayout != right_view.slayout || mx_right_view.fractal != right_view.fractal) {
     return Support::IncompatibleMxConsumer;
   }
-  const auto lhs = As<TileType>(consumer.args_[0]->GetType());
-  const auto rhs_scale = As<TileType>(consumer.args_[3]->GetType());
+  const auto lhs = As<TileType>(consumer.args_[operands[0].first]->GetType());
+  const auto rhs_scale = As<TileType>(consumer.args_[right_scale]->GetType());
   const auto m = lhs && lhs->shape_.size() == 2 ? As<ConstInt>(lhs->shape_[0]) : nullptr;
   if (!m || m->value_ <= 0 || m->value_ % 16 || !IsConstValue(lhs->shape_[1], k->value_) || !rhs_scale ||
       rhs_scale->GetMemorySpace() != MemorySpace::RightScale || rhs_scale->shape_.size() != 2 ||
@@ -491,8 +494,7 @@ std::optional<VecLoopOp> ClassifyVecLoop(const ir::CallPtr& call) {
   return std::nullopt;
 }
 
-std::optional<VecLoopPlan> VecLoopCosts::Plan(const VecLoopOp& op, int64_t rows, int64_t cols,
-                                              bool allow_static_views) const {
+std::optional<VecLoopGeometry> GetVecLoopGeometry(const VecLoopOp& op, int64_t rows, int64_t cols) {
   if (rows <= 0 || cols <= 0) return std::nullopt;
   constexpr int64_t kRegisterBytes = 256;
   const int64_t lanes = kRegisterBytes * 8 / op.output_dtype.GetBit();
@@ -500,22 +502,29 @@ std::optional<VecLoopPlan> VecLoopCosts::Plan(const VecLoopOp& op, int64_t rows,
   if (op.kind == VecLoopKind::kNarrowCast) {
     // Only the multirow native TCVT loop has a separate calibration.
     if (rows == 1) return std::nullopt;
-    return VecLoopPlan{setup + rows * std::max(row_overhead + chunks, narrow_cast_chunk_cycles * chunks),
-                       false};
+    return VecLoopGeometry{rows, chunks, 0, false};
   }
 
   // TBinOps_1D_PostUpdate reads whole registers even for a masked tail
   // and uses a uint16_t repeat counter. Bound the product before multiplying.
   if (cols > lanes * std::numeric_limits<uint16_t>::max() / rows) return std::nullopt;
-  const int64_t repeats = (rows * cols + lanes - 1) / lanes;
+  const int64_t elements = rows * cols;
+  return VecLoopGeometry{rows, chunks, (elements + lanes - 1) / lanes,
+                         rows > 1 && cols % (lanes / 8) == 0 && elements % lanes == 0};
+}
+
+VecLoopPlan VecLoopCosts::Plan(const VecLoopOp& op, const VecLoopGeometry& geometry,
+                               bool full_width_descriptors) const {
+  const auto& [rows, chunks, repeats, admits_static_views] = geometry;
+  if (op.kind == VecLoopKind::kNarrowCast) {
+    return {setup + rows * std::max(row_overhead + chunks, narrow_cast_chunk_cycles * chunks), false};
+  }
   const double flat = std::max(flat_setup + repeats, setup + binary_chunk_cycles * repeats);
-  if (rows == 1) return VecLoopPlan{flat, false};
+  if (rows == 1) return {flat, false};
   const double loop = setup + rows * std::max(row_overhead + chunks, binary_chunk_cycles * chunks);
-  // Keep the native row loop within a cycle of a tie. A full-register
-  // payload avoids extending the last read past the allocation.
-  const bool specialize =
-      allow_static_views && cols % (lanes / 8) == 0 && (rows * cols) % lanes == 0 && flat + 1.0 < loop;
-  return VecLoopPlan{specialize ? flat : loop, specialize};
+  // Keep the native row loop within a cycle of a tie.
+  const bool specialize = full_width_descriptors && admits_static_views && flat + 1.0 < loop;
+  return {specialize ? flat : loop, specialize};
 }
 
 bool CanFlattenVecNzPointwise(const ir::CallPtr& call) {

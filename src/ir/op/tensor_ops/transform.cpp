@@ -731,48 +731,6 @@ TypePtr DeduceTensorViewType(const std::vector<ExprPtr>& args,
   if (is_nz_backing_alias_candidate) {
     const auto c0_override = src_type->tensor_view_ ? src_type->tensor_view_->c0 : std::nullopt;
     const int64_t c0 = tensor_view_semantics::NzC0Elems(src_type->dtype_, c0_override);
-    auto make_plane = [c0](int64_t batch, int64_t col_blocks,
-                           int64_t rows) -> std::optional<std::pair<int64_t, int64_t>> {
-      int64_t first;
-      int64_t second;
-      if (__builtin_mul_overflow(batch, col_blocks, &first) || __builtin_mul_overflow(rows, c0, &second)) {
-        return std::nullopt;
-      }
-      return std::make_pair(first, second);
-    };
-    auto nz_plane = [&](const std::vector<ExprPtr>& shape,
-                        bool blocked) -> std::optional<std::pair<int64_t, int64_t>> {
-      if (blocked) {
-        if (!tensor_view_semantics::IsBlockedNzShape(shape, src_type->dtype_, c0_override))
-          return std::nullopt;
-        auto batch = As<ConstInt>(shape[0]);
-        auto cols = As<ConstInt>(shape[1]);
-        auto rows = As<ConstInt>(shape[2]);
-        if (!batch || !cols || !rows || batch->value_ <= 0 || cols->value_ <= 0 || rows->value_ <= 0) {
-          return std::nullopt;
-        }
-        int64_t logical_rows;
-        if (__builtin_mul_overflow(rows->value_, tensor_view_semantics::kNzFractalRow, &logical_rows)) {
-          return std::nullopt;
-        }
-        return make_plane(batch->value_, cols->value_, logical_rows);
-      }
-      if (shape.size() < 2) return std::nullopt;
-      int64_t batch = 1;
-      for (size_t i = 0; i + 2 < shape.size(); ++i) {
-        auto extent = As<ConstInt>(shape[i]);
-        if (!extent || extent->value_ <= 0 || __builtin_mul_overflow(batch, extent->value_, &batch)) {
-          return std::nullopt;
-        }
-      }
-      auto rows = As<ConstInt>(shape[shape.size() - 2]);
-      auto cols = As<ConstInt>(shape.back());
-      if (!rows || !cols || rows->value_ <= 0 || cols->value_ <= 0 ||
-          rows->value_ % tensor_view_semantics::kNzFractalRow != 0 || cols->value_ % c0 != 0) {
-        return std::nullopt;
-      }
-      return make_plane(batch, cols->value_ / c0, rows->value_);
-    };
     auto extract_nd_plane = [&](const std::vector<ExprPtr>& shape) -> std::pair<int64_t, int64_t> {
       CHECK(shape.size() == 2) << "tensor.view: NZ backing ND alias must have rank 2, got " << shape.size();
       auto p0 = As<ConstInt>(shape[0]);
@@ -785,10 +743,11 @@ TypePtr DeduceTensorViewType(const std::vector<ExprPtr>& args,
     const auto& nz_shape = nz_source ? src_type->shape_ : new_shape;
     const auto nd_plane = extract_nd_plane(nz_source ? new_shape : src_type->shape_);
     const bool known_blocked = nz_source && tensor_view_semantics::IsNzBlocked(*src_type);
-    const auto expected = nz_plane(nz_shape, known_blocked);
+    const auto expected = tensor_view_semantics::GetStaticNzBackingPlane(nz_shape, c0, known_blocked);
     // An explicit ND backing can establish the coordinates of a new NZ
     // result. An existing NZ operand uses its TensorView's coordinates.
-    result_nz_blocked = !nz_source && expected != nd_plane && nz_plane(nz_shape, true) == nd_plane;
+    result_nz_blocked = !nz_source && expected != nd_plane &&
+                        tensor_view_semantics::GetStaticNzBackingPlane(nz_shape, c0, true) == nd_plane;
     CHECK(expected == nd_plane || result_nz_blocked)
         << "tensor.view: NZ<->ND backing alias requires 2D ND shape [B * (C / c0), R * c0], got ["
         << nd_plane.first << ", " << nd_plane.second << "]";

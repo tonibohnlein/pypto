@@ -29,7 +29,10 @@
 #include <variant>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_cross_core_plan.h"
+#include "pypto/backend/ascend/ascend_l0_spec.h"
 #include "pypto/backend/ascend/ascend_layout_spec.h"
+#include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/ascend/vec_to_mat_boundary.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
@@ -403,7 +406,7 @@ void TestVecToMatRoutes(int64_t width, int64_t parent_width, VecToMatFixture fix
     private_copies += selected.local_vec_conversions.size();
     const auto& src = instance.values.at(op.inputs[1]);
     const auto& dst = instance.values.at(op.output);
-    const auto transfer = al::detail::EstimateVecToMatTransfer(model, src, dst, false).TotalCycles();
+    const auto transfer = al::detail::EstimateVecToMatTransfer(model, src, dst, false);
     for (const auto& cfg : op.configs) {
       const auto layout = cfg.ExecutionInputLayout(1);
       const bool private_repack = !cfg.local_vec_conversions.empty();
@@ -496,7 +499,7 @@ void TestProjectedVecToMatSource(bool insert, bool slice) {
     assert(op.configs.size() == 1 && op.configs.front().notes == "Backend Vec-to-Mat transfer");
     const auto& input = instance.values.at(op.inputs[insert ? 1 : 0]);
     const auto& output = instance.values.at(op.output);
-    const auto transfer = al::detail::EstimateVecToMatTransfer(model, input, output, false).TotalCycles();
+    const auto transfer = al::detail::EstimateVecToMatTransfer(model, input, output, false);
     const auto plain = model.EstimateVecToMatPackCost(input, al::LayoutSpec::FractalNZ());
     const auto padded = model.EstimateVecToMatPackCost(input, al::LayoutSpec::FractalNZRowPlusOne());
     assert(padded < plain && op.configs.front().op_cost_cycles == transfer + plain);
@@ -1090,12 +1093,26 @@ void TestNzRegisterProducerScoring(bool tight_ub, bool expect_direct, bool speci
         ir::FunctionType::Orchestration);
     const auto multi =
         std::make_shared<ir::Program>(std::vector<ir::FunctionPtr>{entry, callee, vf}, "multi", span);
+    const auto& spec = model.GetBackend()->RequireExtension<backend::AscendLayoutSpec>();
+    const auto discovered = al::FindNzRegisterProducers(multi, spec, {});
+    const auto outlined = discovered.CapabilitiesFor(insert);
+    assert(outlined && std::holds_alternative<al::Register2DVfRecipe>(outlined->plan->recipe));
+    bindings.collect_vec_to_mat_diagnostics = true;
     const auto problem = al::ExtractLayoutInstance(multi, model, {}, {}, &bindings);
     assert(bindings.orch.call_sites.at("kernel").size() == 2);
     assert(bindings.nz_register_producers.empty());
+    assert(bindings.vec_to_mat_diagnostics.size() == 2);
+    for (const auto& site : bindings.vec_to_mat_diagnostics) {
+      assert(site.route_rejections.at("register-nz") == al::VecToMatRejection::UnprovenVariantOwnership);
+    }
     for (const auto& operation : problem.operations) {
       for (const auto& cfg : operation.configs) assert(!cfg.direct_nz_write);
     }
+    const auto result = al::SolveAutoLayout(problem);
+    const auto rewritten =
+        al::detail::ApplySolvedLayout(problem, std::move(bindings), result.WritebackAssignment());
+    const auto helper_type = ir::As<ir::TileType>(rewritten->GetFunction("vf")->params_.front()->GetType());
+    assert(al::EffectiveTileLayout(helper_type) == al::LayoutSpec::RowMajorFlat());
     return;
   }
   auto instance = al::ExtractLayoutInstance(program, model, {}, {}, &bindings);
@@ -1119,7 +1136,7 @@ void TestNzRegisterProducerScoring(bool tight_ub, bool expect_direct, bool speci
   assert(solution.conversions.empty());
   assert(selected.local_vec_conversions.size() == (expect_direct ? 0 : 1));
   const auto& output = instance.values.at(op.output);
-  const double transfer = al::detail::EstimateVecToMatTransfer(model, source, output, false).TotalCycles();
+  const double transfer = al::detail::EstimateVecToMatTransfer(model, source, output, false);
   const double pack =
       expect_direct ? 0.0 : model.EstimateVecToMatPackCost(source, selected.ExecutionInputLayout(1));
   assert(std::abs(selected.op_cost_cycles - transfer - (expect_direct ? 256.0 : 64.0) - pack) < 1e-9);
@@ -1266,7 +1283,7 @@ void TestSplitGatherWithSharedCast(bool manual_sync = false, bool narrow_lane = 
       assert(op.configs.size() == 4);
       const auto& source = instance.values.at(op.inputs.front());
       const auto& target = instance.values.at(op.output);
-      const double transfer = al::detail::EstimateVecToMatTransfer(model, source, target, true).TotalCycles();
+      const double transfer = al::detail::EstimateVecToMatTransfer(model, source, target, true);
       for (const auto& cfg : op.configs) {
         const auto layout = cfg.ExecutionInputLayout(0);
         const bool direct_write = cfg.direct_nz_write.has_value();
@@ -1359,6 +1376,105 @@ void TestSplitGatherWithSharedCast(bool manual_sync = false, bool narrow_lane = 
 }
 
 enum class SharedNativeCase { Shared, FlatReader, AliasValidity, SeparateBlock, EffectBoundary, Split };
+
+void TestHandoffTransferPricing() {
+  using Memory = ir::MemorySpace;
+  al::LayoutCostModel model;
+  model.SetBackend(*backend::GetBackendInstance(backend::BackendType::Ascend950));
+  const auto nz = al::LayoutSpec::FractalNZ();
+  const auto zn = al::LayoutSpec::FractalZN();
+  al::ValueNode source{"source", {32, 64}, DataType::BF16, Memory::Vec, al::LayoutSpec::RowMajorFlat()};
+  al::ValueNode mat{"mat", source.shape, source.dtype, Memory::Mat, nz};
+  al::ValueNode right{"right", source.shape, source.dtype, Memory::Right, zn};
+  auto joined = mat;
+  joined.shape[0] *= 2;
+  const auto cost = [&](const al::ValueNode& target, bool split = false) {
+    return al::detail::EstimateVecToMatTransfer(model, source, target, split);
+  };
+  const auto fallback = [&] { return al::detail::EstimateFallbackHandoffCost(model, source, right, true); };
+  const auto transfer = source.ByteSize() / 129.7;
+  assert(cost(mat) == transfer && cost(joined, true) == transfer);
+  assert(cost(right) == transfer + model.EstimateMoveCost(mat, right, nz, zn));
+  const auto original = cost(right);
+  const auto original_fallback = fallback();
+  al::ValueNode rhs_source{
+      "rhs", {64, 128}, DataType::FP8E4M3FN, Memory::Vec, al::LayoutSpec::RowMajorFlat()};
+  al::ValueNode rhs_target{"right", {128, 64}, rhs_source.dtype, Memory::Right, zn};
+  const auto rhs_price = [&](al::RhsTransposeRoute route) {
+    return al::detail::PriceRhsTranspose(model, rhs_source, rhs_target, route);
+  };
+  const auto view = rhs_price(al::RhsTransposeRoute::MatView);
+  const auto physical = rhs_price(al::RhsTransposeRoute::VecTranspose);
+  model.mte1_l1_to_l0_bytes_per_cycle = 1.0;
+  assert(cost(right) == original && cost(joined, true) == transfer);
+  model.vec_to_mat_bytes_per_cycle *= 2;
+  assert(cost(mat) == transfer / 2 && cost(joined, true) == transfer / 2);
+  assert(std::abs(cost(right) - original + transfer / 2) < 1e-9);
+  assert(std::abs(fallback() - original_fallback + transfer / 2) < 1e-9);
+  const auto repriced_view = rhs_price(al::RhsTransposeRoute::MatView);
+  const auto repriced_physical = rhs_price(al::RhsTransposeRoute::VecTranspose);
+  const double rhs_delta = rhs_source.ByteSize() / 129.7 / 2;
+  assert(repriced_view.private_vec_bytes == view.private_vec_bytes);
+  assert(repriced_physical.private_vec_bytes == physical.private_vec_bytes);
+  assert(std::abs(repriced_view.cycles - view.cycles + rhs_delta) < 1e-9);
+  assert(std::abs(repriced_physical.cycles - physical.cycles + rhs_delta) < 1e-9);
+  model.mte1_l0b_bytes_per_cycle = 1.0;
+  assert(cost(right) > original && cost(joined, true) == transfer / 2);
+}
+
+void TestNativeFifoDomainUnderRepricing(const ir::ProgramPtr& program, const backend::Backend& target,
+                                        bool allows_direct_producer) {
+  class RepricedA5 : public backend::Backend {
+   public:
+    RepricedA5(const backend::Backend& target, double extra_setup_cycles)
+        : Backend(target.GetSoC()), layout_(target.RequireExtension<backend::AscendLayoutSpec>()) {
+      layout_.pricing.vec_to_mat_analytical.register_setup_cycles += extra_setup_cycles;
+      RegisterExtension(&layout_);
+      RegisterExtension(&target.RequireExtension<backend::AscendTargetSpec>());
+      RegisterExtension(&target.RequireExtension<backend::AscendL0Spec>());
+      RegisterExtension(&target.RequireExtension<backend::AscendCrossCoreSpec>());
+    }
+    std::string GetTypeName() const override { return "ascend950"; }
+    std::string GetArchFamily() const override { return "ascend"; }
+
+   private:
+    backend::AscendLayoutSpec layout_;
+  };
+  constexpr double extra_setup = 5000;
+  const RepricedA5 normal(target, 0.0), slow(target, extra_setup);
+  al::LayoutCostModel model;
+  model.SetBackend(normal);
+  const auto baseline = al::ExtractLayoutInstance(program, model);
+  model.SetBackend(slow);
+  const auto repriced = al::ExtractLayoutInstance(program, model);
+
+  assert(baseline.value_order == repriced.value_order);
+  for (const auto& name : baseline.value_order) {
+    assert(baseline.values.at(name).admissible_layouts == repriced.values.at(name).admissible_layouts);
+  }
+  assert(baseline.operations.size() == repriced.operations.size());
+  const auto& registry = ir::OpRegistry::GetInstance();
+  const auto& producer = registry.GetOp("tile.col_expand_mul")->name_;
+  size_t direct_candidates = 0;
+  for (size_t i = 0; i < baseline.operations.size(); ++i) {
+    const auto& base = baseline.operations[i];
+    const auto& updated = repriced.operations[i];
+    assert(base.op_id == updated.op_id && base.inputs == updated.inputs && base.output == updated.output);
+    assert(base.configs.size() == updated.configs.size());
+    for (size_t j = 0; j < base.configs.size(); ++j) {
+      auto config = updated.configs[j];
+      const bool direct = base.op_name == producer && config.output_layout.IsVecToMatNz();
+      direct_candidates += direct;
+      assert(std::abs(config.op_cost_cycles - base.configs[j].op_cost_cycles - (direct ? extra_setup : 0.0)) <
+             1e-9);
+      config.op_cost_cycles = base.configs[j].op_cost_cycles;
+      assert(config == base.configs[j]);
+    }
+  }
+  // Ordinary support pruning runs first. The all-reader proof then admits
+  // both writer pitches, or leaves the domain flat if a reader needs it.
+  assert(direct_candidates == (allows_direct_producer ? 2U : 0U));
+}
 
 void TestFixedHandoffGraphUnderRepricing(const ir::ProgramPtr& program, const backend::Backend& target) {
   constexpr double fast_rate = 192;
@@ -1520,6 +1636,7 @@ void TestSharedNativeProducer(SharedNativeCase testcase) {
   // A flat reader rules out direct NZ stores. The flat column arithmetic
   // still runs the same row loop, regardless of who consumes the result.
   if (testcase == SharedNativeCase::Shared || testcase == SharedNativeCase::FlatReader) {
+    TestNativeFifoDomainUnderRepricing(program, *target, testcase == SharedNativeCase::Shared);
     const auto flat_cost = [](const al::LayoutProblemInstance& problem) {
       for (const auto& op : problem.operations) {
         if (op.op_name != "tile.col_expand_mul") continue;
@@ -1570,6 +1687,62 @@ void TestSharedNativeProducer(SharedNativeCase testcase) {
   const auto base = std::find_if(producer_op->configs.begin(), producer_op->configs.end(),
                                  [&](const auto& cfg) { return cfg.output_layout == flat; });
   assert(base != producer_op->configs.end());
+  {
+    // Each specialization must satisfy both readers, even though the proof
+    // refers to the same producer in the original callee.
+    std::vector<ir::VarPtr> params;
+    std::vector<ir::StmtPtr> calls;
+    for (size_t i = 0; i < 2; ++i) {
+      const auto data = std::make_shared<ir::Var>("x" + std::to_string(i), x->GetType(), span);
+      const auto row = std::make_shared<ir::Var>("s" + std::to_string(i), scale->GetType(), span);
+      params.insert(params.end(), {data, row});
+      const auto call = std::make_shared<ir::Call>(std::make_shared<ir::GlobalVar>(func->name_),
+                                                   std::vector<ir::ExprPtr>{data, row}, span);
+      calls.push_back(std::make_shared<ir::EvalStmt>(call, span));
+    }
+    const auto entry = std::make_shared<ir::Function>(
+        "entry", params, std::vector<ir::ParamDirection>(params.size(), ir::ParamDirection::In),
+        std::vector<ir::TypePtr>{}, std::make_shared<ir::SeqStmts>(calls, span), span,
+        ir::FunctionType::Orchestration);
+    const auto multi =
+        std::make_shared<ir::Program>(std::vector<ir::FunctionPtr>{entry, func}, "multi", span);
+    al::LayoutWritebackBindings sites;
+    auto forced = al::ExtractLayoutInstance(multi, model, {}, {}, &sites);
+    assert(sites.nz_register_producers.size() == 4);
+    std::array<std::vector<std::string>, 2> readers;
+    const std::array pitches{plain, padded};
+    for (size_t i = 0; i < pitches.size(); ++i) {
+      const auto& site = sites.sites.at(al::detail::TileLayoutPrefix(multi, func->name_, true, i));
+      for (size_t index = site.begin; index < site.end; ++index) {
+        auto& op = forced.operations[index];
+        if (!sites.nz_register_producers.count(op.op_id)) continue;
+        const auto selected = std::find_if(op.configs.begin(), op.configs.end(), [&](const auto& cfg) {
+          return cfg.direct_nz_write && cfg.PhysicalHandoffLayout() == pitches[i];
+        });
+        assert(selected != op.configs.end());
+        op.configs = {*selected};
+        readers[i].push_back(op.op_id);
+      }
+      assert(readers[i].size() == 2);
+    }
+    const auto result = al::SolveAutoLayout(forced);
+    std::unordered_map<std::string, al::VecToMatWrittenSite> written_sites;
+    sites.written_vec_to_mat_sites = &written_sites;
+    const auto rewritten =
+        al::detail::ApplySolvedLayout(forced, std::move(sites), result.WritebackAssignment());
+    assert(rewritten->functions_.size() == 5);  // Entry, two variants and two private helpers.
+    std::array<ir::ExprPtr, 2> backing;
+    for (size_t i = 0; i < pitches.size(); ++i) {
+      for (const auto& id : readers[i]) {
+        const auto& site = written_sites.at(id);
+        const auto& input = site.handoff->args_.at(site.source_argument);
+        assert(al::EffectiveTileLayout(ir::As<ir::TileType>(input->GetType())) == pitches[i]);
+        assert(!backing[i] || backing[i] == input);
+        backing[i] = input;
+      }
+    }
+    assert(backing[0] != backing[1]);
+  }
   const auto force = [&](al::LayoutProblemInstance& problem, bool direct, const al::LayoutSpec& pitch,
                          bool second_direct, const al::LayoutSpec& second_pitch) {
     int readers = 0;
@@ -1601,8 +1774,7 @@ void TestSharedNativeProducer(SharedNativeCase testcase) {
       const double copy_cycles = instance.EstimateConversionCost(instance.values.at(source), flat, pitch);
       const auto& tile = pitch == padded ? group->padded_type : group->nz_type;
       const double writer_cycles =
-          direct ? al::EstimateNzTileProducerCost(
-                       model, std::get<al::NativeTileRecipe>(group->recipe).tile_producer, *tile)
+          direct ? al::EstimateNzTileProducerCost(model, std::get<al::NativeTileRecipe>(group->recipe), *tile)
                  : base->op_cost_cycles;
       assert(written_producer.op_cost_cycles == writer_cycles);
       assert(solved.breakdown.per_op_costs.at(producer_id) == writer_cycles);
@@ -1614,8 +1786,8 @@ void TestSharedNativeProducer(SharedNativeCase testcase) {
         if (bindings.nz_register_producers.count(op.op_id)) {
           const auto transfer = al::detail::EstimateVecToMatTransfer(model, instance.values.at(source),
                                                                      instance.values.at(op.output), false);
-          assert(charged == transfer.TotalCycles());
-          transfer_cycles += transfer.TotalCycles();
+          assert(charged == transfer);
+          transfer_cycles += transfer;
         } else {
           other_cycles += charged;
         }
@@ -1647,6 +1819,17 @@ void TestSharedNativeProducer(SharedNativeCase testcase) {
       assert(al::EffectiveTileLayout(ir::As<ir::TileType>(forwarded[0]->GetType())) == pitch);
       if (direct && pitch == padded) {
         const auto& reader_id = bindings.nz_register_producers.begin()->first;
+        // A partial reader choice also constrains its missing producer and the other reader.
+        al::LayoutAssignment partial;
+        partial.op_configs.emplace(reader_id, assignment.op_configs.at(reader_id));
+        ir::PassContext context({}, ir::VerificationLevel::Basic, ir::DiagnosticPhase::PrePipeline, {},
+                                ir::MemoryPlanner::PyPTO, false, ir::kDefaultRuntimeKind, true, false, false,
+                                ir::AutoSyncStrategy::Event, target);
+        context.EnterContext();
+        const auto completed = al::ApplyLayoutAssignment(program, partial);
+        context.ExitContext();
+        ir::assert_structural_equal(completed, written);
+
         const auto must_reject = [&](const al::LayoutAssignment& invalid, al::LayoutWritebackBindings plans,
                                      std::string_view diagnostic) {
           try {
@@ -1895,9 +2078,14 @@ void TestNativeTileRecipeRoutes(NativeTileCase testcase,
   assert(caps.has_value());
   assert(caps->requires_whole_tile_read_coverage);
   const auto& recipe = std::get<al::NativeTileRecipe>(caps->plan->recipe);
-  assert(recipe.tile_producer->op_->name_ == (cast  ? "tile.cast"
-                                              : add ? "tile.col_expand_add"
-                                                    : "tile.col_expand_mul"));
+  using Operation = al::NativeTileRecipe::Operation;
+  const auto expected = cast
+                            ? (cast_case.mode == 1 ? Operation::CastNearestEven : Operation::CastAwayFromZero)
+                            : (add ? Operation::AddZero : Operation::Multiply);
+  assert(recipe.operation == expected && recipe.input_dtype == (cast ? DataType::FP32 : dtype));
+  assert(ir::IsOp(recipe.tile_producer, cast  ? "tile.cast"
+                                        : add ? "tile.col_expand_add"
+                                              : "tile.col_expand_mul"));
   assert(caps->implementations.size() == 2U);
   assert(caps->FindImplementation(al::LayoutSpec::FractalNZ()) != nullptr);
   assert(caps->FindImplementation(al::LayoutSpec::FractalNZRowPlusOne()) != nullptr);
@@ -2289,7 +2477,7 @@ void TestSplitFifoDiscoveryAcrossStatements(SplitFifoIntervening kind,
       assert(handoff != instance.operations.end() && handoff->configs.size() == 4);
       const auto& input = instance.values.at(handoff->inputs.front());
       const auto& output = instance.values.at(handoff->output);
-      const auto transfer = al::detail::EstimateVecToMatTransfer(model, input, output, true).TotalCycles();
+      const auto transfer = al::detail::EstimateVecToMatTransfer(model, input, output, true);
       for (const auto& cfg : handoff->configs) {
         const auto physical = cfg.PhysicalHandoffLayout();
         const bool direct = cfg.direct_nz_write.has_value();
@@ -3163,11 +3351,21 @@ enum class MxRightMatStage { None, Plain, Pinned, PartiallyPinned, Shared, Inter
 void TestMxRightSpecialization(const ir::FunctionPtr& kernel, const al::LayoutCostModel& model) {
   using Route = al::RhsTransposeRoute;
   const auto span = ir::Span::unknown();
-  const auto bank =
-      std::make_shared<ir::TensorType>(std::vector<int64_t>{32, 128}, DataType::BF16, std::nullopt);
+  auto body_stmts = ir::As<ir::SeqStmts>(kernel->body_)->stmts_;
+  const auto result = ir::As<ir::AssignStmt>(body_stmts.back())->var_;
+  const auto result_type = ir::As<ir::TileType>(result->GetType());
+  const auto bank = std::make_shared<ir::TensorType>(result_type->shape_, result_type->dtype_, std::nullopt);
+  const auto output = std::make_shared<ir::Var>("bank", bank, span);
   auto callee = ir::MutableCopy(kernel);
-  callee->params_.push_back(std::make_shared<ir::Var>("bank", bank, span));
-  callee->param_directions_.push_back(ir::ParamDirection::In);
+  callee->params_.push_back(output);
+  callee->param_directions_.push_back(ir::ParamDirection::Out);
+  const auto zero = ir::MakeIndexConst(0, span);
+  const auto offsets = std::make_shared<ir::MakeTuple>(std::vector<ir::ExprPtr>{zero, zero}, span);
+  const auto store = ir::OpRegistry::GetInstance().Create("tile.store", {result, offsets, output}, {}, span);
+  // Reuse the same expression at two locations; the second modeled store has a synthetic result.
+  body_stmts.push_back(std::make_shared<ir::EvalStmt>(store, span));
+  body_stmts.push_back(std::make_shared<ir::EvalStmt>(store, span));
+  callee->body_ = std::make_shared<ir::SeqStmts>(std::move(body_stmts), span);
   std::vector<ir::VarPtr> params;
   for (const auto& param : kernel->params_) {
     params.push_back(std::make_shared<ir::Var>(param->name_hint_, param->GetType(), span));
@@ -3179,21 +3377,26 @@ void TestMxRightSpecialization(const ir::FunctionPtr& kernel, const al::LayoutCo
     auto call = std::make_shared<ir::Call>(std::make_shared<ir::GlobalVar>(kernel->name_), args, span);
     calls.push_back(std::make_shared<ir::EvalStmt>(call, span));
   }
-  const auto entry = std::make_shared<ir::Function>(
-      "entry", params, std::vector<ir::ParamDirection>(params.size(), ir::ParamDirection::In),
-      std::vector<ir::TypePtr>{}, std::make_shared<ir::SeqStmts>(calls, span), span,
-      ir::FunctionType::Orchestration);
+  auto directions = kernel->param_directions_;
+  directions.insert(directions.end(), 2, ir::ParamDirection::Out);
+  const auto entry = std::make_shared<ir::Function>("entry", params, directions, std::vector<ir::TypePtr>{},
+                                                    std::make_shared<ir::SeqStmts>(calls, span), span,
+                                                    ir::FunctionType::Orchestration);
   const auto program = std::make_shared<ir::Program>(std::vector<ir::FunctionPtr>{entry, callee}, "mx", span);
   al::LayoutWritebackBindings bindings;
+  std::unordered_map<std::string, al::VecToMatWrittenSite> emissions;
+  bindings.written_vec_to_mat_sites = &emissions;
   const auto instance = al::ExtractLayoutInstance(program, model, {}, {}, &bindings);
   assert(bindings.rhs_transposes.size() == 2);
   for (auto first : {Route::VecTranspose, Route::MatView}) {
     for (auto second : {Route::VecTranspose, Route::MatView}) {
       auto forced = instance;
       const std::array routes{first, second};
+      std::array<std::string, 2> op_ids;
       size_t site = 0;
       for (auto& op : forced.operations) {
         if (!bindings.rhs_transposes.count(op.op_id)) continue;
+        op_ids.at(site) = op.op_id;
         const auto route = routes.at(site++);
         const auto match = std::find_if(op.configs.begin(), op.configs.end(),
                                         [&](const auto& cfg) { return cfg.rhs_transpose == route; });
@@ -3202,6 +3405,7 @@ void TestMxRightSpecialization(const ir::FunctionPtr& kernel, const al::LayoutCo
       }
       assert(site == 2);
       const auto assignment = al::SolveAutoLayout(forced).WritebackAssignment();
+      emissions.clear();
       const auto written = al::detail::ApplySolvedLayout(forced, bindings, assignment);
       assert(written->functions_.size() == (first == second ? 2U : 3U));
       const auto body = ir::As<ir::SeqStmts>(written->GetFunction("entry")->body_);
@@ -3212,6 +3416,24 @@ void TestMxRightSpecialization(const ir::FunctionPtr& kernel, const al::LayoutCo
         const auto pack = ir::As<ir::Call>(ir::As<ir::AssignStmt>(seq->stmts_.front())->value_);
         assert(pack->args_.front() == fn->params_.front());
         assert(ir::IsOp(pack, routes[i] == Route::MatView ? "tile.move" : "tile.reinterpret_view"));
+        size_t stores = 0;
+        for (const auto& stmt : seq->stmts_) {
+          if (const auto effect = ir::As<ir::EvalStmt>(stmt)) {
+            const auto call = ir::As<ir::Call>(effect->expr_);
+            assert(ir::IsOp(call, "tile.store") && call->args_[2] == fn->params_.back());
+            ++stores;
+          }
+        }
+        assert(stores == 2);
+        if (routes[i] == Route::MatView) {
+          const auto& emitted = emissions.at(op_ids[i]);
+          assert(emitted.mat_move == pack);
+          const auto view = ir::As<ir::AssignStmt>(seq->stmts_[1]);
+          const auto handoff = ir::As<ir::AssignStmt>(seq->stmts_[2]);
+          assert(emitted.transpose_view == view->value_ && emitted.handoff == handoff->value_);
+        } else {
+          assert(emissions.count(op_ids[i]) == 0);
+        }
       }
     }
   }
@@ -3413,6 +3635,14 @@ void TestMxRightTranspose(int64_t n, int64_t k, MxRightTransposeCase testcase,
     assert(backend::CheckMxRightTransposeView(backend::GetAscend950LayoutSpec(),
                                               *ir::As<ir::TileType>(payload->GetType()), DataType::INT8,
                                               *ir::As<ir::TileType>(right->GetType()), *mispaired) ==
+           backend::RhsTransposeSupport::IncompatibleMxConsumer);
+    auto accumulating = ir::MutableCopy(mx);
+    accumulating->op_ = registry.GetOp("tile.matmul_mx_acc");
+    accumulating->args_.insert(accumulating->args_.begin(),
+                               std::make_shared<ir::Var>("previous_acc", mx->GetType(), span));
+    assert(backend::CheckMxRightTransposeView(backend::GetAscend950LayoutSpec(),
+                                              *ir::As<ir::TileType>(payload->GetType()), DataType::INT8,
+                                              *ir::As<ir::TileType>(right->GetType()), *accumulating) ==
            backend::RhsTransposeSupport::IncompatibleMxConsumer);
   }
   if (testcase == Case::SharedData || staging == Stage::Shared) {
@@ -3698,6 +3928,7 @@ void TestStandaloneMixedExpansion() {
 
 int main() {
   TestStandaloneMixedExpansion();
+  TestHandoffTransferPricing();
   TestFp8MxLeftMoveLayouts();
   for (int64_t n : {32, 64, 96, 128, 160}) TestMxRightTranspose(n, 128, MxRightTransposeCase::Supported);
   TestMxRightTranspose(64, 64, MxRightTransposeCase::Supported);

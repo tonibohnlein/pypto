@@ -21,6 +21,7 @@ from pypto.backend import BackendType
 from pypto.ir import InputLayoutPolicy, OptimizationStrategy
 from pypto.pypto_core.passes import AutoSyncStrategy, MemoryPlanner
 from pypto.runtime import _ring_config
+from pypto.runtime.jit_cache import run_config_compile_identity
 from pypto.runtime.runner import (
     CompileOptions,
     DfxOptions,
@@ -62,6 +63,22 @@ def test_run_config_forwards_input_layout_policy():
     assert config.compile_kwargs() == options.as_compile_kwargs()
     assert "input_layout_policy" not in RunConfig().compile_kwargs()
     assert "input_layout_policy" not in CompileOptions().as_compile_kwargs()
+
+
+def test_run_config_input_layout_policy_identity_uses_independent_name_sets():
+    def key(policy, world_size=2):
+        config = RunConfig(strategy=OptimizationStrategy.AutoLayout, input_layout_policy=policy)
+        return run_config_compile_identity(config, layout_host_world_size=world_size)
+
+    policy = InputLayoutPolicy(("w", "k"), ("b", "w"))
+    reordered = InputLayoutPolicy(("k", "w", "w"), ("w", "b", "b"))
+    assert key(policy) == key(reordered)
+    assert reordered.nz_inputs == ("k", "w", "w")
+    assert reordered.reusable_tensors == ("w", "b", "b")
+    assert key(policy) != key(InputLayoutPolicy(("b", "w"), ("w", "k")))
+    assert key(policy) != key(dataclasses.replace(policy, expected_uses=4))
+    assert key(policy) != key(dataclasses.replace(policy, steady_state=True))
+    assert key(policy) != key(policy, world_size=4)
 
 
 class TestRunConfigPlatformResolution:

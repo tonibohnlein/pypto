@@ -559,41 +559,39 @@ bool IsDenseProducerInput(const VarPtr& input, const References& refs, const Pac
           (view.stride.size() == 2 && IsConstValue(view.stride[0], cols) && IsConstValue(view.stride[1], 1)));
 }
 
-const char* NativeRegisterOpcode(const CallPtr& producer) {
-  if (IsOp(producer, "tile.cast")) return "reg.convert";
-  if (IsOp(producer, "tile.col_expand_mul")) return "reg.mul";
-  if (IsOp(producer, "tile.col_expand_add")) return "reg.add";
-  return nullptr;
-}
-
-const char* NativeRegisterCastRounding(const CallPtr& cast) {
-  if (GetEmittedSaturationMode(cast) != static_cast<int>(SaturationMode::kOff)) return nullptr;
+std::optional<NativeTileRecipe::Operation> GetNativeRegisterOperation(const CallPtr& producer) {
+  using Operation = NativeTileRecipe::Operation;
+  if (IsOp(producer, "tile.col_expand_mul")) return Operation::Multiply;
+  if (IsOp(producer, "tile.col_expand_add")) return Operation::AddZero;
+  if (!IsOp(producer, "tile.cast") || producer->args_.size() != 1 ||
+      GetEmittedSaturationMode(producer) != static_cast<int>(SaturationMode::kOff))
+    return std::nullopt;
   // Match PTO-ISA's tile TCVT dispatch for the supported FP32 narrowing.
   constexpr int kRint = 1;
   constexpr int kRound = 2;
-  switch (cast->GetKwarg<int>("mode", -1)) {
+  switch (producer->GetKwarg<int>("mode", -1)) {
     case kRint:
-      return "R";
+      return Operation::CastNearestEven;
     case kRound:
-      return "A";
+      return Operation::CastAwayFromZero;
     default:
-      return nullptr;
+      return std::nullopt;
   }
 }
 
 std::shared_ptr<const NzRegisterProducerPlan> TileProducerPlan(
     const backend::AscendLayoutSpec& target, const VarPtr& result, const CallPtr& producer,
-    const References& refs, const PackedFifoSources& fresh,
+    NativeTileRecipe::Operation operation, const References& refs, const PackedFifoSources& fresh,
     const std::unordered_set<const Var*>& dominating_loads) {
-  if (!NativeRegisterOpcode(producer)) return nullptr;
   const auto boxed = PlainNzDestination(target, result, result);
   if (!boxed) return nullptr;
   const auto rows = As<ConstInt>(boxed->shape_[0])->value_;
   const auto cols = As<ConstInt>(boxed->shape_[1])->value_;
-  if (IsOp(producer, "tile.cast")) {
-    if (producer->args_.size() != 1 || !NativeRegisterCastRounding(producer) ||
-        !IsDenseProducerInput(AsVarLike(producer->args_[0]), refs, fresh, dominating_loads, DataType::FP32,
-                              rows, cols))
+  NativeTileRecipe recipe{producer, operation, boxed->dtype_};
+  if (recipe.IsCast()) {
+    recipe.input_dtype = DataType::FP32;
+    if (!IsDenseProducerInput(AsVarLike(producer->args_[0]), refs, fresh, dominating_loads,
+                              recipe.input_dtype, rows, cols))
       return nullptr;
   } else {
     if (producer->args_.size() != 2 ||
@@ -609,7 +607,7 @@ std::shared_ptr<const NzRegisterProducerPlan> TileProducerPlan(
       std::make_shared<TileType>(boxed->shape_, boxed->dtype_, std::nullopt, padded_view, MemorySpace::Vec);
   // Authored VF store timings do not account for replacing a native tile instruction.
   return std::make_shared<NzRegisterProducerPlan>(
-      NzRegisterProducerPlan{result, boxed, padded, 0, NativeTileRecipe{producer}});
+      NzRegisterProducerPlan{result, boxed, padded, 0, std::move(recipe)});
 }
 
 // Match native tile definitions or an outlined VF with a private, full-write
@@ -714,12 +712,13 @@ class TileProducerHandoffs : public IRVisitor {
         dominating_loads_.insert(assigned->var_.get());
         block_loads.push_back(assigned->var_.get());
       }
-      if (assigned && NativeRegisterOpcode(handoff) &&
-          std::all_of(handoff->args_.begin(), handoff->args_.end(), [&](const auto& arg) {
+      if (const auto operation = assigned ? GetNativeRegisterOperation(handoff) : std::nullopt;
+          operation && std::all_of(handoff->args_.begin(), handoff->args_.end(), [&](const auto& arg) {
             const auto var = AsVarLike(arg);
             return definition(var) || dominating_loads_.count(var.get()) != 0;
           })) {
-        if (auto plan = TileProducerPlan(target_, assigned->var_, handoff, refs_, fresh, dominating_loads_)) {
+        if (auto plan = TileProducerPlan(target_, assigned->var_, handoff, *operation, refs_, fresh,
+                                         dominating_loads_)) {
           native_writes.emplace(assigned->var_.get(), NativeWrite{std::move(plan), effect_epoch, {}});
         }
       }
@@ -1297,10 +1296,10 @@ struct NativeNzTileGeometry {
   DataType input_dtype;
 };
 
-NativeNzTileGeometry GetNativeNzTileGeometry(const CallPtr& producer, const TileType& dest) {
+NativeNzTileGeometry GetNativeNzTileGeometry(const NativeTileRecipe& recipe, const TileType& dest) {
   const auto rows = As<ConstInt>(dest.shape_[0])->value_;
   const auto cols = As<ConstInt>(dest.shape_[1])->value_;
-  const auto input_dtype = As<TileType>(producer->args_.front()->GetType())->dtype_;
+  const auto input_dtype = recipe.input_dtype;
   const auto panel = backend::NativeVecToMatPanelColumns(dest.dtype_);
   INTERNAL_CHECK(panel) << "Native NZ producer must have a supported output type";
   // A5 vector registers carry 256 bytes. The input width also determines
@@ -1311,9 +1310,9 @@ NativeNzTileGeometry GetNativeNzTileGeometry(const CallPtr& producer, const Tile
 }
 }  // namespace
 
-double EstimateNzTileProducerCost(const LayoutCostModel& model, const CallPtr& producer,
+double EstimateNzTileProducerCost(const LayoutCostModel& model, const NativeTileRecipe& recipe,
                                   const TileType& dest) {
-  const auto geometry = GetNativeNzTileGeometry(producer, dest);
+  const auto geometry = GetNativeNzTileGeometry(recipe, dest);
   const auto& rates = model.VecToMatAnalyticalCosts();
   const auto full = geometry.cols / geometry.lanes;
   const auto chunks = full + (geometry.tail != 0);
@@ -1321,7 +1320,7 @@ double EstimateNzTileProducerCost(const LayoutCostModel& model, const CallPtr& p
                                                                   geometry.pitch != geometry.rows);
   // Each chunk executes its load, arithmetic or conversion, and one
   // store. A partial chunk uses a masked gather in place of a full load.
-  const bool cast = IsOp(producer, "tile.cast");
+  const bool cast = recipe.IsCast();
   const double chunks_cycles =
       cast ? rates.register_cast_chunk_cycles + (chunks - 1) * rates.register_cast_extra_chunk_cycles
            : chunks * rates.register_chunk_cycles;
@@ -1355,19 +1354,15 @@ double EstimateOutlinedVecToMatStores(const LayoutCostModel& model, const NzRegi
   return stores + addressing * model.VecToMatAnalyticalCosts().unstaggered_panel_cycles;
 }
 
-FunctionPtr BuildNzTileProducer(const std::string& name, const CallPtr& producer,
+FunctionPtr BuildNzTileProducer(const std::string& name, const NativeTileRecipe& recipe,
                                 const std::vector<VarPtr>& inputs, const TileTypePtr& dest,
                                 const Span& span) {
-  const auto geometry = GetNativeNzTileGeometry(producer, *dest);
+  const auto geometry = GetNativeNzTileGeometry(recipe, *dest);
   const auto& [rows, cols, panel_cols, lanes, tail, pitch, input_dtype] = geometry;
   const auto& src = inputs.front();
-  const auto* register_op = NativeRegisterOpcode(producer);
-  INTERNAL_CHECK(register_op) << "Native tile has no NZ register implementation";
-  const bool cast = IsOp(producer, "tile.cast");
-  const auto* rounding = cast ? NativeRegisterCastRounding(producer) : nullptr;
-  INTERNAL_CHECK_SPAN(!cast || rounding, span)
-      << "Native NZ cast requires a supported rounding and saturation";
-  const bool add = IsOp(producer, "tile.col_expand_add");
+  using Operation = NativeTileRecipe::Operation;
+  const bool cast = recipe.IsCast();
+  const bool add = recipe.operation == Operation::AddZero;
   auto dst = std::make_shared<Var>("dest", dest, span);
   auto row = std::make_shared<Var>("row", std::make_shared<ScalarType>(DataType::INDEX), span);
   const auto& ops = OpRegistry::GetInstance();
@@ -1412,8 +1407,9 @@ FunctionPtr BuildNzTileProducer(const std::string& name, const CallPtr& producer
     auto v = load(src, in, partial);
     VarPtr w;
     if (cast) {
+      const char* rounding = recipe.operation == Operation::CastNearestEven ? "R" : "A";
       w = bind("converted",
-               ops.Create(register_op, {v},
+               ops.Create("reg.convert", {v},
                           {{"dtype", dest->dtype_}, {"rounding", std::string(rounding)}, {"saturate", false}},
                           span));
     } else {
@@ -1422,9 +1418,9 @@ FunctionPtr BuildNzTileProducer(const std::string& name, const CallPtr& producer
       // the same active lanes, with one complete 32-byte block per panel.
       if (add) {
         args.push_back(active);
-        w = bind("sum", ops.Create(register_op, args, {{"pmode", std::string("zero")}}, span));
+        w = bind("sum", ops.Create("reg.add", args, {{"pmode", std::string("zero")}}, span));
       } else {
-        w = bind("product", ops.Create(register_op, args, span));
+        w = bind("product", ops.Create("reg.mul", args, span));
       }
     }
     bind("stored", ops.Create("reg.store", {dst, out, w, active}, {{"block_stride", pitch}}, span));

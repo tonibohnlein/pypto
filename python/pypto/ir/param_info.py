@@ -23,7 +23,7 @@ names, so nothing else has to know they moved.
 """
 
 import ctypes
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any, TypeGuard, TypeVar, cast
 
@@ -218,14 +218,24 @@ def block_nz_shape(shape: Sequence[int], dtype: torch.dtype | DataType, c0: int 
     return [batch, cols // c0, rows // _NZ_FRACTAL_ROWS, _NZ_FRACTAL_ROWS, c0]
 
 
+def iter_public_parameter_slots(
+    params: Sequence[_ParamInfo], lowered: Sequence[_ParamInfo]
+) -> Iterator[tuple[_ParamInfo, _ParamInfo]]:
+    """Pair caller slots with lowered slots, allowing compiler-added scalar contexts."""
+    if len(lowered) < len(params) or any(p.shape is not None for p in lowered[len(params) :]):
+        raise ValueError("Incompatible lowered parameter count for entry inputs")
+    for param, physical in zip(params, lowered[: len(params)], strict=True):
+        if (
+            param.name != physical.name
+            or param.dtype != physical.dtype
+            or (param.shape is None) != (physical.shape is None)
+        ):
+            raise ValueError(f"Incompatible lowered metadata for {param.name!r}")
+        yield param, physical
+
+
 def validate_entry_parameter(param: _ParamInfo, lowered: _ParamInfo) -> None:
-    """Check slot identity and NZ geometry before inspecting or packing a weight."""
-    if (
-        param.name != lowered.name
-        or param.dtype != lowered.dtype
-        or (param.shape is None) != (lowered.shape is None)
-    ):
-        raise ValueError(f"Incompatible lowered metadata for {param.name!r}")
+    """Check NZ geometry before inspecting or packing a weight."""
     if (
         param.direction != ParamDirection.In
         or lowered.direction != ParamDirection.In

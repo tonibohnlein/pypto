@@ -15,6 +15,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdint>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -53,6 +54,7 @@
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/reserve_buffer_utils.h"
+#include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/type.h"
 #include "src/ir/transforms/auto_layout/extraction_internal.h"
 #include "src/ir/transforms/auto_layout/input_use.h"
@@ -286,6 +288,39 @@ void TestVecLoopClassification() {
          narrow->input_dtype == DataType::FP32 && narrow->output_dtype == DataType::BF16);
   assert(!backend::ClassifyVecLoop(
       reg.Create("tile.cast", {fp32}, {{"target_type", DataType::BF16}, {"mode", 2}}, span)));
+
+  const auto full = backend::GetVecLoopGeometry(*binary, 8, 256);
+  const auto tail = backend::GetVecLoopGeometry(*binary, 3, 144);
+  const auto unaligned = backend::GetVecLoopGeometry(*binary, 128, 129);
+  assert(full && full->admits_static_views && full->flat_repeats == 16);
+  assert(tail && !tail->admits_static_views);
+  assert(unaligned && !unaligned->admits_static_views);
+  assert(!backend::GetVecLoopGeometry(*binary, 65536, 128));
+  auto rates = *backend::GetAscend950LayoutSpec().pricing.vec_loop;
+  assert(rates.Plan(*binary, *full, true).use_static_views);
+  assert(!rates.Plan(*binary, *full, false).use_static_views);
+  assert(!rates.Plan(*binary, *tail, true).use_static_views);
+  rates.flat_setup += 100;
+  assert(!rates.Plan(*binary, *full, true).use_static_views && full->admits_static_views);
+}
+
+void TestStaticNzBackingPlane() {
+  using ir::tensor_view_semantics::GetStaticNzBackingPlane;
+  const auto make_shape = [](std::initializer_list<int64_t> extents) {
+    std::vector<ir::ExprPtr> shape;
+    for (auto extent : extents) shape.push_back(ir::MakeIndexConst(extent));
+    return shape;
+  };
+  assert((GetStaticNzBackingPlane(make_shape({2, 3, 32, 64}), 16, false) ==
+          std::pair<int64_t, int64_t>{24, 512}));
+  assert((GetStaticNzBackingPlane(make_shape({6, 4, 2, 16, 16}), 16, true) ==
+          std::pair<int64_t, int64_t>{24, 512}));
+  constexpr int64_t overflow = int64_t{1} << 62;
+  assert(!GetStaticNzBackingPlane(make_shape({overflow, 4, 32, 64}), 16, false));
+  assert(!GetStaticNzBackingPlane(make_shape({overflow, 32, 64}), 16, false));
+  assert(!GetStaticNzBackingPlane(make_shape({overflow, 16}), 16, false));
+  assert(!GetStaticNzBackingPlane(make_shape({1, 1, overflow, 16, 16}), 16, true));
+  assert(!GetStaticNzBackingPlane(make_shape({1, 1, 2, 16, 8}), 16, true));
 }
 
 void TestFlatNzPointwiseEligibility() {
@@ -1437,6 +1472,21 @@ void TestGenericVecOutputLayoutAssignment() {
       assert(emitted->op_ == call->op_ && emitted->args_.front() != input);
       assert(al::EffectiveTileLayout(ir::As<ir::TileType>(emitted->args_.front()->GetType())) == row);
       assert(al::EffectiveTileLayout(ir::As<ir::TileType>(stmt->var_->GetType())) == row);
+
+      auto illegal = op.configs.front();
+      illegal.input_layouts.front() = al::LayoutSpec::FractalNZ();
+      for (const auto& [id, message] :
+           {std::pair{op.op_id, std::string("for 'result' at tile.abs")},
+            std::pair{std::string("unknown"), std::string("unknown operation")}}) {
+        al::LayoutAssignment invalid;
+        invalid.op_configs.emplace(id, illegal);
+        try {
+          al::ApplyLayoutAssignment(program, invalid);
+          assert(false && "invalid explicit operation configuration silently accepted");
+        } catch (const pypto::ValueError& error) {
+          assert(std::string(error.what()).find(message) != std::string::npos);
+        }
+      }
     }
 
     const auto& producer = op.configs.front();
@@ -2436,6 +2486,7 @@ int main() {
   TestOptInLoweringSchedule();
   TestScopedHandoffForce();
   TestVecLoopClassification();
+  TestStaticNzBackingPlane();
   TestFlatNzPointwiseEligibility();
   TestInputUseConstraints();
   TestPricedCoreWithPrivateAdapters();

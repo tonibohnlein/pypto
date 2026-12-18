@@ -501,7 +501,7 @@ static std::string MakeTileStoreCodegenPTO(AscendPtoTarget pto_target, const Cal
     ir::ValidateAccNzStoreShape(*tile_type, tile_view, tensor_type->dtype_, facts, op, c0);
     codegen.RequireFixpipeMoveShape(tile, op->span_);
     auto physical_cols = As<ir::ConstInt>(tile_type->shape_[1]);
-    CHECK_SPAN(physical_cols->value_ <= max_columns, op->span_)
+    CHECK_SPAN(ir::SupportsAccNzStoreWidth(physical_cols->value_, max_columns), op->span_)
         << "NZ tile.store requires each emitted Acc tile to have columns <= " << max_columns << ". "
         << "Use a matmul with a single direct store for automatic N tiling, tile the output columns "
         << "explicitly, or store to pl.ND.";

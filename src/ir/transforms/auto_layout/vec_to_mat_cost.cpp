@@ -12,9 +12,7 @@
 #include "src/ir/transforms/auto_layout/vec_to_mat_cost.h"
 
 #include <algorithm>
-#include <cstddef>
 #include <cstdint>
-#include <optional>
 #include <vector>
 
 #include "pypto/backend/ascend/vec_to_mat_boundary.h"
@@ -24,51 +22,57 @@
 namespace pypto::ir::auto_layout::detail {
 namespace {
 
-VecToMatCost PriceUnsplitTransfer(const LayoutCostModel& model, const ValueNode& source,
-                                  const ValueNode& target, const std::vector<int64_t>& post_move_shape) {
+struct UnsplitTransferCost {
+  double transfer_cycles;
+  double post_move_cycles;
+};
+
+double PriceHandoffPayload(const LayoutCostModel& model, const ValueNode& payload) {
+  return static_cast<double>(payload.ByteSize()) / model.vec_to_mat_bytes_per_cycle;
+}
+
+UnsplitTransferCost PriceUnsplitTransfer(const LayoutCostModel& model, const ValueNode& source,
+                                         const ValueNode& target,
+                                         const std::vector<int64_t>& post_move_shape) {
   const auto plain = LayoutSpec::FractalNZ();
   ValueNode slot;
   slot.shape = source.shape;
   slot.dtype = target.dtype;
   slot.memory_space = MemorySpace::Mat;
-  VecToMatCost cost;
-  cost.transfer_cycles = model.EstimateMoveCost(source, slot, plain, plain);
-  if (target.memory_space != MemorySpace::Mat) {
-    slot.shape = post_move_shape;
-    cost.post_move_cycles = model.EstimateMoveCost(slot, target, plain, target.current_layout);
-  }
-  return cost;
+  const auto transfer = PriceHandoffPayload(model, slot);
+  if (target.memory_space == MemorySpace::Mat) return {transfer, 0.0};
+  slot.shape = post_move_shape;
+  return {transfer, model.EstimateMoveCost(slot, target, plain, target.current_layout)};
 }
 
 }  // namespace
 
-VecToMatCost EstimateVecToMatTransfer(const LayoutCostModel& model, const ValueNode& source,
-                                      const ValueNode& target, bool split) {
+double EstimateVecToMatTransfer(const LayoutCostModel& model, const ValueNode& source,
+                                const ValueNode& target, bool split) {
   if (split) {
     auto lane = target;
     lane.shape = source.shape;
-    VecToMatCost cost;
-    cost.transfer_cycles =
-        model.EstimateMoveCost(source, lane, LayoutSpec::FractalNZ(), target.current_layout);
-    return cost;
+    return PriceHandoffPayload(model, lane);
   }
   // Flat transport is admitted only when ND and NZ describe the same
   // complete 32-byte panel. Both descriptors issue the same payload burst.
-  return PriceUnsplitTransfer(model, source, target, target.shape);
+  const auto cost = PriceUnsplitTransfer(model, source, target, target.shape);
+  return cost.transfer_cycles + cost.post_move_cycles;
 }
 
-FallbackHandoffCost PriceFallbackHandoff(const LayoutCostModel& model, const ValueNode& source,
-                                         const ValueNode& target, FallbackHandoffKind kind) {
-  const auto plain = LayoutSpec::FractalNZ();
+bool NeedsFallbackHandoffRepack(const ValueNode& source, const ValueNode& target, FallbackHandoffKind kind) {
   const auto panel = backend::NativeVecToMatPanelColumns(source.dtype);
-  const bool repack =
-      source.current_layout == LayoutSpec::RowMajorFlat() &&
-      (kind == FallbackHandoffKind::Move || !panel || source.shape[1] != *panel || target.shape[1] != *panel);
+  return source.current_layout == LayoutSpec::RowMajorFlat() &&
+         (kind == FallbackHandoffKind::Move || !panel || source.shape[1] != *panel ||
+          target.shape[1] != *panel);
+}
+
+double EstimateFallbackHandoffCost(const LayoutCostModel& model, const ValueNode& source,
+                                   const ValueNode& target, bool repack) {
   const auto transfer = PriceUnsplitTransfer(model, source, target, source.shape);
   double cycles = transfer.transfer_cycles;
-  if (repack) cycles += model.EstimateVecToMatPackCost(source, plain);
-  cycles += transfer.post_move_cycles;
-  return {cycles, repack ? static_cast<uint64_t>(source.PhysicalVecByteSize(plain)) : 0};
+  if (repack) cycles += model.EstimateVecToMatPackCost(source, LayoutSpec::FractalNZ());
+  return cycles + transfer.post_move_cycles;
 }
 
 RhsTransposeCost PriceRhsTranspose(const LayoutCostModel& model, const ValueNode& source,
@@ -83,8 +87,8 @@ RhsTransposeCost PriceRhsTranspose(const LayoutCostModel& model, const ValueNode
   auto flat = source;
   flat.shape = slot.shape;
   const auto packed = flat.PhysicalVecByteSize(nz);
-  const double fifo = 2.0 * flat.ByteSize() / model.onchip_relayout_bytes_per_cycle +
-                      model.EstimateMoveCost(flat, slot, nz, nz);
+  const double fifo =
+      2.0 * flat.ByteSize() / model.onchip_relayout_bytes_per_cycle + PriceHandoffPayload(model, slot);
   slot.shape = right.shape;
   const double load =
       model.EstimateMoveCost(slot, right, physical ? nz : LayoutSpec::FractalZN(), right.current_layout);

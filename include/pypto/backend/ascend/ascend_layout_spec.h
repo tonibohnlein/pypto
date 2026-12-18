@@ -168,6 +168,17 @@ struct VecLoopPlan {
   bool use_static_views;
 };
 
+/// Checked physical rectangle for a native vector loop.
+struct VecLoopGeometry {
+  int64_t rows;
+  int64_t chunks_per_row;
+  int64_t flat_repeats;
+  bool admits_static_views;
+};
+
+[[nodiscard]] std::optional<VecLoopGeometry> GetVecLoopGeometry(const VecLoopOp& op, int64_t rows,
+                                                                int64_t cols);
+
 /// Rates for Vector loops, expressed in cycles per 256-byte register chunk.
 struct VecLoopCosts {
   double setup;
@@ -176,10 +187,9 @@ struct VecLoopCosts {
   double narrow_cast_chunk_cycles;
   double flat_setup;
 
-  /// Select the traversal of a dense physical rectangle. A multirow flat
-  /// traversal requires full, immutable descriptors for *all* participants.
-  [[nodiscard]] std::optional<VecLoopPlan> Plan(const VecLoopOp& op, int64_t rows, int64_t cols,
-                                                bool allow_static_views) const;
+  /// Rank legal traversals after rectangle and descriptor checks.
+  [[nodiscard]] VecLoopPlan Plan(const VecLoopOp& op, const VecLoopGeometry& geometry,
+                                 bool full_width_descriptors) const;
 };
 
 struct AscendLayoutPricing {

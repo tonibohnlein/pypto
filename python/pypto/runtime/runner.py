@@ -1408,13 +1408,16 @@ def _prepare_directory_args(
         _input_requires_packing,
         _prepare_weight_tensor,
     )
+    from pypto.ir.param_info import iter_public_parameter_slots  # noqa: PLC0415
 
     if not (work_dir / _COMPILED_META_FILENAME).exists():
         return args, args
     metadata = ArtifactMetadata.read(work_dir)
     changed = [
         (slot, param)
-        for slot, (param, lowered) in enumerate(zip(metadata.parameters, metadata.lowered_parameters))
+        for slot, (param, lowered) in enumerate(
+            iter_public_parameter_slots(metadata.parameters, metadata.lowered_parameters)
+        )
         if _input_requires_packing(param, lowered, args[slot] if slot < len(args) else None)
     ]
     if not changed:

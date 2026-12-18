@@ -246,8 +246,8 @@ static bool TryEmitFlatBinary(const std::string& name, const CallPtr& op, codege
   const auto rows = ir::GetConstantDimension(dst->shape_[0]);
   const auto cols = ir::GetConstantDimension(dst->shape_[1]);
   if (!rows || !cols) return false;
-  const auto plan = spec->pricing.vec_loop->Plan(*traversal, *rows, *cols, true);
-  if (!plan || !plan->use_static_views) return false;
+  const auto geometry = GetVecLoopGeometry(*traversal, *rows, *cols);
+  if (!geometry || !geometry->admits_static_views) return false;
 
   const auto bytes = static_cast<uint64_t>(*rows * *cols * dst->dtype_.GetBit() / 8);
   std::array<ir::TileTypePtr, 3> tiles;
@@ -262,6 +262,7 @@ static bool TryEmitFlatBinary(const std::string& name, const CallPtr& op, codege
     const auto view = ir::tile_view_semantics::GetEffectiveTileView(*tile);
     if (view.blayout != ir::TileLayout::row_major || view.slayout != ir::TileLayout::none_box) return false;
     const auto ref = ir::GetDefinedMemRef(tile);
+    if (!ref) return false;
     const auto offset = As<ir::ConstInt>(ref->byte_offset_);
     if (!offset || offset->value_ < 0 || offset->value_ % 32 != 0 || ref->size_ < bytes) return false;
     offsets[i] = offset->value_;
@@ -273,6 +274,7 @@ static bool TryEmitFlatBinary(const std::string& name, const CallPtr& op, codege
     const auto distance = std::max(offsets[i], offsets[2]) - std::min(offsets[i], offsets[2]);
     if (distance && static_cast<uint64_t>(distance) < bytes) return false;
   }
+  if (!spec->pricing.vec_loop->Plan(*traversal, *geometry, true).use_static_views) return false;
 
   // Validate the entire triple before emitting anything and keep repeated
   // operands (including the result of an in-place call) on one handle.

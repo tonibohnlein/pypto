@@ -37,6 +37,23 @@
 
 namespace pypto::ir {
 
+inline bool IsAccNzStorePhysicalExtent(int64_t extent, bool rows) {
+  return extent > 0 && extent % 16 == 0 && (!rows || extent <= std::numeric_limits<uint16_t>::max());
+}
+
+inline bool SupportsAccNzStoreWidth(int64_t columns, std::optional<int> max_columns) {
+  return columns > 0 && (!max_columns || columns <= *max_columns);
+}
+
+inline bool IsAccNzStoreLayout(const TileView& view) {
+  return view.blayout == TileLayout::col_major && view.slayout == TileLayout::row_major &&
+         view.fractal == tile_view_semantics::kAccFractal;
+}
+
+inline bool SupportsAccNzChannelSplit(DataType source, DataType destination) {
+  return source == DataType::FP32 && destination == DataType::FP32;
+}
+
 // FIXPIPE encodes the valid rectangle in mSize/nSize. It reads L0C at the
 // physical row pitch, or ceil(validRows/16)*16 for a compact accumulator.
 inline void ValidateAccNzStoreShape(const TileType& source, const TileView& view, DataType gm_dtype,
@@ -45,15 +62,10 @@ inline void ValidateAccNzStoreShape(const TileType& source, const TileView& view
   const auto& span = store->span_;
   CHECK_SPAN(source.shape_.size() == 2 && view.valid_shape.size() == 2, span)
       << "NZ tile.store requires a two-dimensional Acc tile.";
-  CHECK_SPAN(view.blayout == TileLayout::col_major && view.slayout == TileLayout::row_major &&
-                 view.fractal == tile_view_semantics::kAccFractal,
-             span)
-      << "NZ tile.store requires the ordinary NZ-boxed Acc layout.";
+  CHECK_SPAN(IsAccNzStoreLayout(view), span) << "NZ tile.store requires the ordinary NZ-boxed Acc layout.";
   for (std::size_t axis = 0; axis < 2; ++axis) {
     const auto physical = As<ConstInt>(source.shape_[axis]);
-    CHECK_SPAN(physical && physical->value_ > 0 && physical->value_ % 16 == 0 &&
-                   (axis != 0 || physical->value_ <= std::numeric_limits<uint16_t>::max()),
-               span)
+    CHECK_SPAN(physical && IsAccNzStorePhysicalExtent(physical->value_, axis == 0), span)
         << "NZ tile.store requires static positive physical Acc extents in multiples of 16, and rows <= "
         << std::numeric_limits<uint16_t>::max() << ".";
     const auto& extent = view.valid_shape[axis];
@@ -103,7 +115,7 @@ inline int ValidateAccNzStoreMode(const CallPtr& call, const TileTypePtr& source
       << "NZ tile.store requires an Acc source for FIXPIPE writeback";
   const auto c0 = destination->tensor_view_ ? destination->tensor_view_->c0 : std::nullopt;
   if (tensor_view_semantics::NzC0Elems(destination->dtype_, c0) == 8) {
-    CHECK_SPAN(source->dtype_ == DataType::FP32 && destination->dtype_ == DataType::FP32, call->span_)
+    CHECK_SPAN(SupportsAccNzChannelSplit(source->dtype_, destination->dtype_), call->span_)
         << "NZ FIXPIPE C0=8 requires FP32-to-FP32 Channel Split; INT32 GM uses c0=16";
   }
   const bool vector = static_cast<bool>(GetFixpipeScaleOperand(call));

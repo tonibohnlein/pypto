@@ -40,7 +40,15 @@ struct DenseRegisterStore {
 
 /// Native tile op (e.g. tile.cast or tile.col_expand_mul) replaced by a synthesized VF helper.
 struct NativeTileRecipe {
+  // The cast variants both use saturation OFF. Add uses a zeroing predicate;
+  // multiply and convert are unmasked, with only active lanes stored.
+  enum class Operation { CastNearestEven, CastAwayFromZero, Multiply, AddZero };
   CallPtr tile_producer;
+  Operation operation;
+  DataType input_dtype;
+  [[nodiscard]] bool IsCast() const {
+    return operation == Operation::CastNearestEven || operation == Operation::CastAwayFromZero;
+  }
 };
 
 /// Existing 2-D VF with reg.store block-stride rewrite already applied for plain NZ.
@@ -144,11 +152,11 @@ class NzRegisterProducerPlans {
 FunctionPtr MaterializeNzRegisterProducer(const NzRegisterProducerPlan& plan, bool padded);
 
 /// Generate the proven native operation with block-strided stores into the FIFO backing.
-FunctionPtr BuildNzTileProducer(const std::string& name, const CallPtr& producer,
+FunctionPtr BuildNzTileProducer(const std::string& name, const NativeTileRecipe& recipe,
                                 const std::vector<VarPtr>& inputs, const TileTypePtr& dest, const Span& span);
 
 /// Price the instructions emitted by BuildNzTileProducer for a proven destination.
-[[nodiscard]] double EstimateNzTileProducerCost(const LayoutCostModel& model, const CallPtr& producer,
+[[nodiscard]] double EstimateNzTileProducerCost(const LayoutCostModel& model, const NativeTileRecipe& recipe,
                                                 const TileType& dest);
 
 /// Price the stores owned by an exclusive outlined writer whose arithmetic

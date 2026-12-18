@@ -92,6 +92,7 @@ from .param_info import (  # noqa: F401  -- re-export
     _to_torch_dtype,
     bind_complete_args,
     collect_output_values,
+    iter_public_parameter_slots,
     validate_entry_parameter,
 )
 from .param_info import (
@@ -643,13 +644,7 @@ class _RuntimeFacade:
     def _entry_parameters(self) -> Iterator[tuple[_ParamInfo, _ParamInfo]]:
         """Pair public slots with their lowered storage for input inspection and packing."""
         params, _, _ = self._get_metadata()
-        lowered = self._lowered_param_infos
-        # MaterializeDistTensorCtx can append scalar contexts to PROGRAM
-        # signatures. They have no caller slot. Never drop a tensor or match
-        # a missing public argument to a different position.
-        if len(lowered) < len(params) or any(p.shape is not None for p in lowered[len(params) :]):
-            raise ValueError("Incompatible lowered parameter count for entry inputs")
-        for param, physical in zip(params, lowered[: len(params)], strict=True):
+        for param, physical in iter_public_parameter_slots(params, self._lowered_param_infos):
             validate_entry_parameter(param, physical)
             yield param, physical
 
@@ -681,8 +676,12 @@ class _RuntimeFacade:
         """Prepare immutable weights ahead of the benchmark dispatch loop."""
         params, outputs, returns = self._get_metadata()
         lowered = self._lowered_param_infos
-        if not any(getattr(arg, "_pypto_prepared_input", None) is not None for arg in args) and not any(
-            _input_requires_packing(before, after) for before, after in zip(params, lowered)
+        requires_packing = any(
+            _input_requires_packing(before, after)
+            for before, after in iter_public_parameter_slots(params, lowered)
+        )
+        if not requires_packing and not any(
+            getattr(arg, "_pypto_prepared_input", None) is not None for arg in args
         ):
             return args
         # Benchmark dispatches reuse the same argument list. The coerced list
@@ -787,7 +786,7 @@ class _RuntimeFacade:
         params, _, _ = self._get_metadata()
         if any(
             _input_requires_packing(before, after)
-            for before, after in zip(params, self._lowered_param_infos, strict=True)
+            for before, after in iter_public_parameter_slots(params, self._lowered_param_infos)
         ):
             raise ValueError("Raw CHIP export cannot bind relaid-out inputs; call the compiled program")
         return SimplerCallable(self.chip_callable, self.runtime_name)
