@@ -45,6 +45,9 @@ using BackendOpSupportFunc = std::function<OpSupportResult(const std::shared_ptr
 struct OpAliasRule {
   /// Absent indices defer to the IR operator's default inplace and argument rules.
   std::optional<std::vector<size_t>> forbidden_output_alias_args = std::nullopt;
+  /// Additional inputs that this overload can overwrite at the same physical base on final use.
+  /// This permits reuse without declaring the call free of other memory effects. No-alias rules win.
+  std::vector<size_t> exact_output_alias_args = {};
 };
 
 using BackendOpAliasRuleFunc = std::function<OpAliasRule(const std::shared_ptr<const ir::Call>&)>;

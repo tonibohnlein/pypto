@@ -54,7 +54,10 @@ const AscendTargetSpec& GetAscend910TargetSpec() {
        /*launch_spec_core_count_method=*/"set_block_num",
        /*requires_level3_tmp_scratch=*/true,
        /*honors_high_precision_algorithm=*/false,
-       /*supports_packed_fp4_incore=*/false},
+       /*supports_packed_fp4_incore=*/false,
+       /*has_dense_tcolexpand_and_mask_tgather_contract=*/true,
+       /*has_dense_vec_write_contract=*/true,
+       /*has_staged_tile_transfer_contract=*/true},
       {
           /*uses_l2_bypass_alias_offset=*/true,
           /*requires_runtime_subblock_bridge=*/true,
@@ -86,7 +89,10 @@ const AscendTargetSpec& GetAscend950TargetSpec() {
        /*launch_spec_core_count_method=*/"set_block_num",
        /*requires_level3_tmp_scratch=*/false,
        /*honors_high_precision_algorithm=*/true,
-       /*supports_packed_fp4_incore=*/true},
+       /*supports_packed_fp4_incore=*/true,
+       /*has_dense_tcolexpand_and_mask_tgather_contract=*/false,
+       /*has_dense_vec_write_contract=*/false,
+       /*has_staged_tile_transfer_contract=*/false},
       {
           /*uses_l2_bypass_alias_offset=*/false,
           /*requires_runtime_subblock_bridge=*/false,

@@ -21,6 +21,11 @@ add_test(
     COMMAND pypto_dsa_reuse_penalty_solver_test
 )
 
+add_executable(pypto_physical_access_test physical_access_test.cpp)
+target_include_directories(pypto_physical_access_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_compile_options(pypto_physical_access_test PRIVATE -UNDEBUG)
+add_test(NAME pypto_physical_access_test COMMAND pypto_physical_access_test)
+
 add_executable(pypto_structural_comparison_arena_test structural_comparison_arena_test.cpp)
 target_include_directories(pypto_structural_comparison_arena_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 # Keep assert-based checks enabled in release builds as well.
