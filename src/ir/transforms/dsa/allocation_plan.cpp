@@ -26,6 +26,7 @@
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/memory_space.h"
+#include "pypto/ir/transforms/dsa/dsa_reuse_penalty_solver.h"
 #include "pypto/ir/transforms/utils/allocation_constraint_analysis.h"
 #include "pypto/ir/transforms/utils/lifetime_analysis.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
@@ -34,6 +35,23 @@
 namespace pypto {
 namespace ir {
 namespace dsa_adapter {
+
+namespace {
+
+dsa::Interval EffectiveLifetime(const LifetimeInterval& lifetime, bool read_before_write) {
+  INTERNAL_CHECK(lifetime.def_point >= 0 && lifetime.last_use_point >= lifetime.def_point)
+      << "Invalid allocation lifetime [" << lifetime.def_point << ", " << lifetime.last_use_point << "]";
+
+  // Reads happen at 2*p and writes at 2*p+1. Inputs remain live through the
+  // write by default. Only an explicitly supported in-place candidate may end
+  // at the intervening boundary, guarded by a same-base-or-disjoint relation.
+  const int64_t begin = 2 * static_cast<int64_t>(lifetime.def_point) + 1;
+  const int64_t final_read_end =
+      2 * static_cast<int64_t>(lifetime.last_use_point) + (read_before_write ? 1 : 2);
+  return {begin, std::max(begin + 1, final_read_end)};
+}
+
+}  // namespace
 
 AllocationPlan BuildDsaAllocationPlan(const FunctionPtr& func) {
   LifetimeAnalysisResult analysis = AnalyzeAllocationLifetimes(func);
@@ -221,10 +239,81 @@ AllocationPlan BuildDsaAllocationPlan(const FunctionPtr& func) {
     }
   }
 
+  // In-place capability is optional, not mandatory aliasing. At a producer /
+  // final-consumer boundary, shorten the input lifetime only when the op
+  // registry explicitly permits in-place execution. The accompanying
+  // geometric constraint permits a shared base (including safe narrowing) or
+  // disjoint ranges, but never staggered overlap. Explicit no-alias rules win.
+  std::set<std::pair<size_t, size_t>> same_base_or_disjoint_pairs;
+  for (size_t output = 0; output < intervals.size(); ++output) {
+    const auto candidates = constraints.same_base_or_disjoint_alias.find(intervals[output].variable.get());
+    if (candidates == constraints.same_base_or_disjoint_alias.end()) continue;
+    std::map<size_t, bool> base_aligned_inputs;
+    for (const VarPtr& operand : candidates->second) {
+      const auto memref = GetTypeMemRef(operand->GetType());
+      if (!memref.has_value() || !memref.value()) continue;
+      const auto input = base_to_index.find(memref.value()->base_.get());
+      if (input == base_to_index.end() || input->second == output) continue;
+      const auto carrier = GetTypeMemRef(intervals[input->second].variable->GetType());
+      const bool base_aligned = carrier.has_value() && carrier.value() &&
+                                CompareBaseAddress(memref.value(), carrier.value()) == AddressRelation::kSame;
+      // The solver relates allocation bases, not individual view starts. A
+      // shifted or unproved view cannot use same-base in-place reuse: equal
+      // root addresses would still stagger the operation's input and output.
+      // Check every operand of this root before accepting it; another operand
+      // at offset zero must not override a shifted view read by the same op.
+      const auto [entry, inserted] = base_aligned_inputs.emplace(input->second, base_aligned);
+      if (!inserted) entry->second = entry->second && base_aligned;
+    }
+    for (const auto& [input, base_aligned] : base_aligned_inputs) {
+      if (!base_aligned || intervals[input].memory_space != intervals[output].memory_space ||
+          intervals[input].last_use_point != intervals[output].def_point) {
+        continue;
+      }
+      size_t first = input;
+      size_t second = output;
+      if (second < first) std::swap(first, second);
+      if (separation_reasons.count({first, second}) != 0) continue;
+      same_base_or_disjoint_pairs.emplace(first, second);
+      plan.read_before_write_inputs.insert(input);
+    }
+  }
+
+  // Shortening an input's execution lifetime exposes the same write boundary
+  // to every result born there. Only registry-supported candidate results may
+  // use it; all sibling results remain hard-separated from that input.
+  using BirthKey = std::pair<MemorySpace, int>;
+  std::map<BirthKey, std::vector<size_t>> births;
+  for (size_t index = 0; index < intervals.size(); ++index) {
+    births[{intervals[index].memory_space, intervals[index].def_point}].push_back(index);
+  }
+  for (size_t input : plan.read_before_write_inputs) {
+    const auto born = births.find({intervals[input].memory_space, intervals[input].last_use_point});
+    INTERNAL_CHECK(born != births.end()) << "Missing DSA birth bucket for in-place boundary";
+    for (size_t output : born->second) {
+      if (output == input) continue;
+      size_t first = input;
+      size_t second = output;
+      if (second < first) std::swap(first, second);
+      if (same_base_or_disjoint_pairs.count({first, second}) == 0) {
+        add_separation(first, second, AllocationSeparationReason::SemanticNoAlias);
+      }
+    }
+  }
+
   plan.separations.reserve(separation_reasons.size());
   for (const auto& [indices, reasons] : separation_reasons) {
     plan.separations.push_back({indices.first, indices.second,
                                 std::vector<AllocationSeparationReason>(reasons.begin(), reasons.end())});
+  }
+  plan.same_base_or_disjoint.reserve(same_base_or_disjoint_pairs.size());
+  for (const auto& [first, second] : same_base_or_disjoint_pairs) {
+    plan.same_base_or_disjoint.push_back({first, second});
+  }
+  plan.effective_lifetimes.reserve(intervals.size());
+  for (size_t index = 0; index < intervals.size(); ++index) {
+    plan.effective_lifetimes.push_back(
+        EffectiveLifetime(intervals[index], plan.read_before_write_inputs.count(index) != 0));
   }
   return plan;
 }

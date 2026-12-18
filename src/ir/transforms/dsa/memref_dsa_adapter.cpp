@@ -31,12 +31,14 @@
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
+#include "pypto/ir/transforms/dsa/dsa_allocation_decision.h"
 #include "pypto/ir/transforms/dsa/dsa_reuse_penalty_solver.h"
 #include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
 #include "pypto/ir/transforms/utils/lifetime_analysis.h"
 #include "pypto/ir/transforms/utils/memref_collectors.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/type.h"
+#include "src/ir/transforms/dsa/reuse_penalty_policy.h"
 
 namespace pypto {
 namespace ir {
@@ -54,24 +56,13 @@ uint64_t SaturatingAdd(uint64_t first, uint64_t second) {
                                                                : first + second;
 }
 
-dsa::Interval ConvertLifetime(const LifetimeInterval& lifetime) {
-  INTERNAL_CHECK(lifetime.def_point >= 0 && lifetime.last_use_point >= lifetime.def_point)
-      << "Invalid allocation lifetime [" << lifetime.def_point << ", " << lifetime.last_use_point << "]";
-
-  // Reads happen at 2*p and writes at 2*p+1. Thus an input whose final read is
-  // at statement p may share storage with an output written by that statement.
-  const int64_t begin = 2 * static_cast<int64_t>(lifetime.def_point) + 1;
-  const int64_t final_read_end = 2 * static_cast<int64_t>(lifetime.last_use_point) + 1;
-  return {begin, std::max(begin + 1, final_read_end)};
-}
-
 }  // namespace
 
 PreparedProblem BuildProblem(const FunctionPtr& func, const AllocationPlan& allocation_plan,
                              const MemoryAllocatorPolicy& policy,
                              const std::unordered_map<MemorySpace, uint64_t>& reserved_end_by_space,
-                             const std::unordered_map<MemorySpace, uint64_t>& pool_caps,
-                             const backend::Backend* backend) {
+                             const backend::Backend* backend, const ReuseRecognition& recognition,
+                             DsaAllocationDecision* decision) {
   INTERNAL_CHECK(func != nullptr) << "DSA-RP cannot analyze a null function";
 
   const auto mx_bases = memref_collectors::CollectMxFp8Bases(func->body_);
@@ -98,9 +89,10 @@ PreparedProblem BuildProblem(const FunctionPtr& func, const AllocationPlan& allo
     const uint64_t alignment =
         std::max<uint64_t>(mx_bases.count(memref->base_.get()) ? kMxFp8OperandAlignment : 1,
                            policy.AlignAddress(1, lifetime.memory_space));
-    prepared.strict_problem.buffers.push_back(
-        {id, lifetime.size, alignment, ToPoolId(lifetime.memory_space), ConvertLifetime(lifetime)});
+    prepared.strict_problem.buffers.push_back({id, lifetime.size, alignment, ToPoolId(lifetime.memory_space),
+                                               allocation_plan.effective_lifetimes[index]});
     buffer_by_interval[index] = id;
+    if (decision) decision->buffer_origins.push_back({id, index, lifetime.variable->name_hint_});
 
     const auto inserted = prepared.buffer_id_by_base.emplace(memref->base_.get(), id);
     INTERNAL_CHECK_SPAN(inserted.second, lifetime.variable->span_)
@@ -119,9 +111,8 @@ PreparedProblem BuildProblem(const FunctionPtr& func, const AllocationPlan& allo
   }
 
   for (auto& [space, pool] : pools) {
-    const auto configured = pool_caps.find(space);
-    pool.capacity = configured != pool_caps.end() && configured->second > 0 ? configured->second
-                                                                            : fallback_capacity[space];
+    const uint64_t capacity = backend ? backend->GetMemSize(space) : 0;
+    pool.capacity = capacity > 0 ? capacity : fallback_capacity[space];
     prepared.strict_problem.pools.push_back(std::move(pool));
   }
 
@@ -149,6 +140,7 @@ PreparedProblem BuildProblem(const FunctionPtr& func, const AllocationPlan& allo
   }
   for (const auto& [pair, reasons] : hard_reasons) {
     prepared.strict_problem.separations.push_back({pair.first, pair.second});
+    if (decision) decision->strict_separation_reasons.emplace_back(reasons.begin(), reasons.end());
     const dsa::Buffer& first = prepared.strict_problem.buffers[pair.first];
     const dsa::Buffer& second = prepared.strict_problem.buffers[pair.second];
     // A pipeline relation between co-live buffers is redundant with ordinary
@@ -160,37 +152,93 @@ PreparedProblem BuildProblem(const FunctionPtr& func, const AllocationPlan& allo
     }
   }
 
-  std::map<BufferPair, uint64_t> penalty_weights;
-  const std::vector<RecognizedReusePenalty> recognized =
-      backend != nullptr ? RecognizeReusePenalties(func, allocation_plan, *backend)
-                         : std::vector<RecognizedReusePenalty>{};
-  for (const RecognizedReusePenalty& penalty : recognized) {
+  std::set<BufferPair> same_base_or_disjoint;
+  for (const AllocationSameBaseOrDisjoint& relation : allocation_plan.same_base_or_disjoint) {
+    INTERNAL_CHECK(relation.first < buffer_by_interval.size() && relation.second < buffer_by_interval.size())
+        << "DSA-RP same-base-or-disjoint relation references an out-of-range interval";
+    const auto& first_id = buffer_by_interval[relation.first];
+    const auto& second_id = buffer_by_interval[relation.second];
+    if (!first_id.has_value() || !second_id.has_value()) continue;
+    const BufferPair pair = CanonicalPair(first_id.value(), second_id.value());
+    if (prepared.strict_problem.buffers[pair.first].pool !=
+        prepared.strict_problem.buffers[pair.second].pool) {
+      continue;
+    }
+    same_base_or_disjoint.insert(pair);
+  }
+  for (const BufferPair& pair : same_base_or_disjoint) {
+    prepared.strict_problem.same_base_or_disjoint.push_back({pair.first, pair.second});
+  }
+
+  // The recognizer already returns one relation per unordered pair, sorted and
+  // normalized, and interval -> buffer is injective, so distinct interval
+  // pairs cannot collide into one buffer pair. Accumulating them through a map
+  // would merge nothing and re-derive an order we were handed.
+  prepared.strict_problem.reuse_penalties.reserve(recognition.penalties.size());
+  for (const RecognizedReusePenalty& penalty : recognition.penalties) {
     INTERNAL_CHECK(penalty.first_interval < buffer_by_interval.size() &&
                    penalty.second_interval < buffer_by_interval.size())
         << "DSA-RP recognizer returned an out-of-range interval";
     const std::optional<dsa::BufferId> first_buffer = buffer_by_interval[penalty.first_interval];
     const std::optional<dsa::BufferId> second_buffer = buffer_by_interval[penalty.second_interval];
-    if (!first_buffer.has_value() || !second_buffer.has_value()) {
+    if (!first_buffer.has_value() || !second_buffer.has_value() || penalty.cost == 0) {
       continue;
     }
     const BufferPair pair = CanonicalPair(*first_buffer, *second_buffer);
-    if (prepared.strict_problem.buffers[pair.first].pool !=
-        prepared.strict_problem.buffers[pair.second].pool) {
-      continue;
+    const auto& first = prepared.strict_problem.buffers[pair.first];
+    const auto& second = prepared.strict_problem.buffers[pair.second];
+    if (first.pool != second.pool || first.lifetime.Overlaps(second.lifetime)) continue;
+    auto windows = penalty.windows;
+    if (pair.first != *first_buffer) {
+      for (auto& window : windows) std::swap(window.first, window.second);
     }
-    penalty_weights[pair] = SaturatingAdd(penalty_weights[pair], penalty.cost);
-  }
-  for (const auto& [pair, weight] : penalty_weights) {
-    if (weight != 0) {
-      prepared.strict_problem.reuse_penalties.push_back({pair.first, pair.second, weight});
-    }
+    prepared.strict_problem.reuse_penalties.push_back(
+        {pair.first, pair.second, penalty.cost, std::move(windows)});
   }
 
+  // Demotable pairs were emitted in canonical buffer-pair order above.
+  for (const auto& witness : recognition.pipeline_turnovers) {
+    const auto& terminal = buffer_by_interval.at(witness.terminal_interval);
+    const auto& initial = buffer_by_interval.at(witness.initial_interval);
+    if (!terminal || !initial) continue;
+    const auto pair = CanonicalPair(*terminal, *initial);
+    const auto allowed = std::lower_bound(prepared.pipeline_pairs.begin(), prepared.pipeline_pairs.end(),
+                                          pair, [](const dsa::Separation& edge, BufferPair key) {
+                                            return BufferPair{edge.first, edge.second} < key;
+                                          });
+    if (allowed == prepared.pipeline_pairs.end() || std::make_pair(allowed->first, allowed->second) != pair) {
+      continue;
+    }
+    prepared.guarded_scratch_pairs.insert(pair);
+    if (decision) decision->pipeline_turnovers.push_back(witness);
+  }
+
+  // Only rank co-live, independently allocated streams. Reservations and
+  // hard pipeline constraints remain part of the ordinary placement model.
+  if (recognition.transfer_boundary || !recognition.drain_refills.empty()) {
+    dsa::AddressPreference preference;
+    preference.boundary = recognition.transfer_boundary;
+    for (const auto& [a, b, last, next] : recognition.concurrent_transfers) {
+      const auto& left = buffer_by_interval.at(last);
+      const auto& right = buffer_by_interval.at(next);
+      if (!buffer_by_interval.at(a) || !buffer_by_interval.at(b) || !left || !right || left == right)
+        continue;
+      preference.opposite_sides.push_back(
+          {*buffer_by_interval[a], *buffer_by_interval[b], dsa::Separation{*left, *right}});
+    }
+    for (const auto& [a, b] : recognition.drain_refills) {
+      if (buffer_by_interval.at(a) && buffer_by_interval.at(b))
+        preference.avoid_overlap.push_back({*buffer_by_interval[a], *buffer_by_interval[b]});
+    }
+    if (!preference.opposite_sides.empty() || !preference.avoid_overlap.empty())
+      prepared.strict_problem.address_preference = std::move(preference);
+  }
   return prepared;
 }
 
-dsa::DsaProblem RelaxPipelineIntent(const PreparedProblem& prepared) {
-  return dsa::RelaxSeparationsToPenalties(prepared.strict_problem, prepared.pipeline_pairs, 1);
+dsa::DsaProblem RelaxPipelineIntent(const PreparedProblem& prepared, DsaAllocationDecision* decision) {
+  return reuse_access::PricePipelineRelaxation(prepared.strict_problem, prepared.pipeline_pairs,
+                                               prepared.guarded_scratch_pairs, decision);
 }
 
 std::vector<std::pair<const MemRef*, MemRefPtr>> BuildMemRefReplacements(

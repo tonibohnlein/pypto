@@ -556,7 +556,7 @@ def test_allocated_memory_addr_verifier_errors_when_vec_exceeds_safe_cap():
             set_backend_type(prior_type)
 
 
-def _overflowing_mat_program(buffer_name):
+def _overflowing_mat_program(buffer_name, reserve_size=524288):
     """AIC function reserving 512KB under ``buffer_name`` plus one 8192-byte Mat
     tile above it — Mat high-water 532480 > the 524288 limit.
 
@@ -579,7 +579,7 @@ def _overflowing_mat_program(buffer_name):
             input_a: pl.Tensor[[64, 64], pl.BF16],
             out_0: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
         ) -> pl.Tensor[[64, 64], pl.FP32]:
-            _ = pl.reserve_buffer(name=buffer_name, size=524288)
+            _ = pl.reserve_buffer(name=buffer_name, size=reserve_size)
             tile_a: pl.Tile[[64, 64], pl.BF16] = pl.load(
                 input_a, [0, 0], [64, 64], target_memory=pl.MemorySpace.Mat
             )
@@ -596,7 +596,7 @@ def _overflowing_mat_program(buffer_name):
     return Before
 
 
-def _overflow_message(program):
+def _overflow_message(program, planner=passes.MemoryPlanner.PYPTO):
     """Run init_mem_ref + allocate_memory_addr and return the capacity diagnostic.
 
     A reserve-buffer overflow is caught by AllocateMemoryAddresses' own in-pass
@@ -609,7 +609,9 @@ def _overflow_message(program):
     program = passes.init_mem_ref()(program)
     pipeline = passes.PassPipeline()
     pipeline.add_pass(passes.allocate_memory_addr())
-    with passes.PassContext([passes.VerificationInstrument(passes.VerificationMode.AFTER)]):
+    with passes.PassContext(
+        [passes.VerificationInstrument(passes.VerificationMode.AFTER)], memory_planner=planner
+    ):
         with pytest.raises(ValueError) as exc:
             pipeline.run(program)
     return str(exc.value)
@@ -631,6 +633,15 @@ def test_overflow_diagnostic_attributes_the_cross_core_pipe_ring(ascend_backend)
     # summed sizes, and the floor is what this overflow was charged.
     assert "The first 524288 bytes of that space are reserved by system.reserve_buffer" in message
     assert "cross-core pipe ring" in message
+    assert "pl.cross_core_slot(slot_num=N)" in message
+
+
+def test_dsa_rp_reports_overflowing_reserve_as_capacity_error(ascend_backend):
+    """An oversized reserved prefix retains the same diagnostic as ordinary pool overflow."""
+    program = _overflowing_mat_program("kernel_v2c_slot_buffer", reserve_size=1048576)
+    message = _overflow_message(program, planner=passes.MemoryPlanner.DSA_RP)
+    assert "Mat buffer usage (1056768 bytes) exceeds platform limit (524288 bytes)" in message
+    assert "The first 1048576 bytes of that space are reserved by system.reserve_buffer" in message
     assert "pl.cross_core_slot(slot_num=N)" in message
 
 

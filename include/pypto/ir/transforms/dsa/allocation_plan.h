@@ -15,10 +15,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <set>
 #include <vector>
 
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
+#include "pypto/ir/transforms/dsa/dsa_reuse_penalty_solver.h"
 #include "pypto/ir/transforms/utils/lifetime_analysis.h"
 
 namespace pypto {
@@ -38,12 +40,25 @@ struct AllocationSeparation {
   std::vector<AllocationSeparationReason> reasons;
 };
 
+struct AllocationSameBaseOrDisjoint {
+  size_t first;
+  size_t second;
+};
+
 /**
  * @brief Compiler-derived inputs to DSA placement and reuse-hazard recognition.
  */
 struct AllocationPlan {
   std::vector<LifetimeInterval> intervals;
+  /// Half-open read/write intervals in the same index order as intervals.
+  /// Computed once after in-place permissions are known.
+  std::vector<dsa::Interval> effective_lifetimes;
   std::vector<AllocationSeparation> separations;
+  std::vector<AllocationSameBaseOrDisjoint> same_base_or_disjoint;
+  /// Inputs whose final read may share an operation boundary with an
+  /// explicitly in-place-safe result. Every such candidate is additionally
+  /// constrained to same-base aliasing or disjoint ranges.
+  std::set<size_t> read_before_write_inputs;
   /// Full byte extent of each author-declared allocation. This can exceed any
   /// member MemRef when the declaration contains multiple runtime-selected
   /// slots.

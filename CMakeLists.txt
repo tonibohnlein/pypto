@@ -201,6 +201,20 @@ set(PYPTO_SOURCES
     src/ir/transforms/dsa/allocation_plan.cpp
     src/ir/transforms/dsa/dsa_reuse_penalty_solver.cpp
     src/ir/transforms/dsa/memref_dsa_adapter.cpp
+    src/ir/transforms/dsa/dynamic_store_reuse.cpp
+    src/ir/transforms/dsa/caller_gm_disjointness.cpp
+    src/ir/transforms/dsa/reuse_access_contracts.cpp
+    src/ir/transforms/dsa/reuse_footprint.cpp
+    src/ir/transforms/dsa/reuse_access_analysis.cpp
+    src/ir/transforms/dsa/reuse_execution_paths.cpp
+    src/ir/transforms/dsa/reuse_directional.cpp
+    src/ir/transforms/dsa/reuse_accumulator.cpp
+    src/ir/transforms/dsa/reuse_frontier.cpp
+    src/ir/transforms/dsa/reuse_handoff.cpp
+    src/ir/transforms/dsa/reuse_candidates.cpp
+    src/ir/transforms/dsa/reuse_pair_diagnostics.cpp
+    src/ir/transforms/dsa/reuse_loop_diagnostics.cpp
+    src/ir/transforms/dsa/reuse_penalty_policy.cpp
     src/ir/transforms/dsa/reuse_penalty_recognizer.cpp
     src/ir/transforms/allocate_memory_addr_pass.cpp
     src/ir/transforms/block_mx_scale_tensor_views_pass.cpp
@@ -467,6 +481,7 @@ set(PYPTO_SOURCES
     src/backend/ascend/ascend_sync_resources.cpp
     src/backend/ascend/ascend_capabilities.cpp
     src/backend/ascend/ascend_target_spec.cpp
+    src/backend/ascend/ascend_tile_access.cpp
     src/backend/ascend/ascend_urma_spec.cpp
     src/backend/ascend/isa_macro_resources.cpp
     src/backend/ascend/isa_macro_resources_validation.cpp

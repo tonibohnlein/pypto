@@ -13,6 +13,7 @@
 #include <any>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -23,6 +24,8 @@
 #include <utility>
 #include <vector>
 
+#include "dsa/caller_gm_disjointness.h"
+#include "dsa/reuse_recognition.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/core/any_cast.h"
@@ -43,8 +46,10 @@
 #include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
+#include "pypto/ir/transforms/dsa/dsa_allocation_decision.h"
 #include "pypto/ir/transforms/dsa/dsa_reuse_penalty_solver.h"
 #include "pypto/ir/transforms/dsa/memref_dsa_adapter.h"
+#include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/passes.h"
@@ -52,7 +57,6 @@
 #include "pypto/ir/transforms/utils/buffer_ir_selection.h"
 #include "pypto/ir/transforms/utils/core_affinity.h"
 #include "pypto/ir/transforms/utils/cross_core_pipe.h"
-#include "pypto/ir/transforms/utils/lifetime_analysis.h"
 #include "pypto/ir/transforms/utils/memory_footprint.h"
 #include "pypto/ir/transforms/utils/memref_collectors.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
@@ -532,38 +536,138 @@ std::vector<std::pair<const MemRef*, MemRefPtr>> AllocateMemoryAddresses(
   return memref_pairs;
 }
 
+std::string ObviousDsaCapacityOverflow(const dsa::DsaProblem& problem,
+                                       const ReserveBufferResolution& reserve_resolution,
+                                       const std::string& func_name) {
+  for (const dsa::Pool& pool : problem.pools) {
+    uint64_t reserved_end = 0;
+    for (const dsa::AddressRange& range : pool.reserved_ranges) {
+      reserved_end = std::max(reserved_end, range.end);
+    }
+
+    uint64_t minimum_end = reserved_end;
+    for (const dsa::Buffer& buffer : problem.buffers) {
+      if (buffer.pool != pool.id) continue;
+      const uint64_t alignment = std::max<uint64_t>(1, buffer.alignment);
+      const uint64_t remainder = reserved_end % alignment;
+      const uint64_t padding = remainder == 0 ? 0 : alignment - remainder;
+      if (reserved_end > std::numeric_limits<uint64_t>::max() - padding ||
+          reserved_end + padding > std::numeric_limits<uint64_t>::max() - buffer.size) {
+        minimum_end = std::numeric_limits<uint64_t>::max();
+        break;
+      }
+      minimum_end = std::max(minimum_end, reserved_end + padding + buffer.size);
+    }
+
+    // One buffer at a time only proves the pool must hold the largest of them.
+    // Buffers that are live at the same instant must also be pairwise
+    // disjoint, so the pool must additionally hold their combined size at the
+    // busiest instant. That peak is a proof of infeasibility, and finding it
+    // here keeps a genuinely oversized kernel out of the bounded search, which
+    // would otherwise exhaust its budget and report an inconclusive result for
+    // a capacity problem the user can act on.
+    std::vector<std::pair<int64_t, int64_t>> events;
+    for (const dsa::Buffer& buffer : problem.buffers) {
+      if (buffer.pool != pool.id || buffer.lifetime.end <= buffer.lifetime.begin) continue;
+      events.emplace_back(buffer.lifetime.begin, static_cast<int64_t>(buffer.size));
+      events.emplace_back(buffer.lifetime.end, -static_cast<int64_t>(buffer.size));
+    }
+    // A lifetime is half-open, so a buffer ending where another begins is not
+    // co-live: releases must be applied before acquisitions at one position.
+    std::sort(events.begin(), events.end());
+    int64_t live = 0;
+    int64_t peak_live = 0;
+    for (const auto& [position, delta] : events) {
+      static_cast<void>(position);
+      live += delta;
+      peak_live = std::max(peak_live, live);
+    }
+    const auto peak = static_cast<uint64_t>(peak_live);
+    if (reserved_end <= std::numeric_limits<uint64_t>::max() - peak) {
+      minimum_end = std::max(minimum_end, reserved_end + peak);
+    }
+
+    if (minimum_end <= pool.capacity) continue;
+
+    const auto space = static_cast<MemorySpace>(pool.id);
+    std::ostringstream message;
+    message << MemorySpaceToString(space) << " buffer usage (" << minimum_end
+            << " bytes) exceeds platform limit (" << pool.capacity << " bytes)"
+            << ReservedBytesNote(reserve_resolution, space, func_name);
+    return message.str();
+  }
+  return "";
+}
+
 std::vector<std::pair<const MemRef*, MemRefPtr>> PlanWithDsaRP(
     const FunctionPtr& func, const MemoryAllocatorPolicy& policy,
-    const ReservedEndBySpace& reserved_end_by_space, const std::vector<MemRefWithSpace>& memrefs,
-    const RelativeMemRefOffsets& relative_offsets) {
+    const ReserveBufferResolution& reserve_resolution, const std::vector<MemRefWithSpace>& memrefs,
+    const RelativeMemRefOffsets& relative_offsets, dsa_adapter::CallerGmDisjointness& caller,
+    dsa_adapter::DsaAllocationDecision* decision) {
   const dsa_adapter::AllocationPlan allocation_plan = dsa_adapter::BuildDsaAllocationPlan(func);
   if (allocation_plan.intervals.empty()) return {};
 
-  std::unordered_map<MemorySpace, uint64_t> pool_caps;
   const backend::Backend* active_backend =
       backend::BackendConfig::IsConfigured() ? backend::GetBackend() : nullptr;
-  if (active_backend != nullptr) {
-    for (const LifetimeInterval& lifetime : allocation_plan.intervals) {
-      if (pool_caps.count(lifetime.memory_space) != 0) continue;
-      const uint64_t capacity = active_backend->GetMemSize(lifetime.memory_space);
-      if (capacity > 0) pool_caps[lifetime.memory_space] = capacity;
+  dsa_adapter::ReuseRecognition recognition;
+  if (active_backend) {
+    recognition = dsa_adapter::RecognizeWithCaller(func, allocation_plan, *active_backend,
+                                                   dsa_adapter::ReuseEnumeration::IndexedSweep, caller,
+                                                   decision ? &decision->recognition_work : nullptr);
+  }
+  const dsa_adapter::PreparedProblem prepared =
+      dsa_adapter::BuildProblem(func, allocation_plan, policy, reserve_resolution.reserved_end_by_space,
+                                active_backend, recognition, decision);
+  if (decision) {
+    decision->recognized_penalties = std::move(recognition.penalties);
+    decision->interval_names.reserve(allocation_plan.intervals.size());
+    for (const auto& interval : allocation_plan.intervals) {
+      decision->interval_names.push_back(interval.variable->name_hint_);
+    }
+    decision->strict_problem = prepared.strict_problem;
+    decision->eligible_pipeline_pairs = prepared.pipeline_pairs;
+  }
+  if (prepared.strict_problem.buffers.empty()) return {};
+
+  // Reject capacity failures that are provable without searching before they
+  // reach the solver. In particular, a reserve_buffer prefix may itself exceed
+  // the pool capacity, which is an invalid DSA problem but a user-facing
+  // allocation error. Keeping this check at the compiler boundary also
+  // preserves the reserve-buffer attribution in the diagnostic.
+  const std::string obvious_overflow =
+      ObviousDsaCapacityOverflow(prepared.strict_problem, reserve_resolution, func->name_);
+  if (decision && !obvious_overflow.empty()) {
+    decision->capacity_error = obvious_overflow;
+    return {};
+  }
+  CHECK_SPAN(obvious_overflow.empty(), func->span_) << obvious_overflow;
+
+  const dsa::CanonicalGreedySolver solver;
+  const dsa::DsaProblem* solved_problem = &prepared.strict_problem;
+  std::optional<dsa::DsaProblem> relaxed_problem;
+  dsa::DsaResult result = solver.Solve(*solved_problem);
+  if (decision) decision->strict_result = result;
+  const bool strict_search_failed =
+      result.status == dsa::SolveStatus::kNoFit || result.status == dsa::SolveStatus::kSearchExhausted;
+  if (strict_search_failed && !prepared.pipeline_pairs.empty()) {
+    relaxed_problem = dsa_adapter::RelaxPipelineIntent(prepared, decision);
+    solved_problem = &*relaxed_problem;
+    result = solver.Solve(*solved_problem);
+    if (decision) {
+      decision->relaxed_problem = *relaxed_problem;
+      decision->relaxed_result = result;
     }
   }
 
-  const dsa_adapter::PreparedProblem prepared = dsa_adapter::BuildProblem(
-      func, allocation_plan, policy, reserved_end_by_space, pool_caps, active_backend);
-  if (prepared.strict_problem.buffers.empty()) return {};
-
-  const dsa::CanonicalGreedySolver solver;
-  dsa::DsaProblem solved_problem = prepared.strict_problem;
-  dsa::DsaResult result = solver.Solve(solved_problem);
-  if (result.status == dsa::SolveStatus::kNoFit && !prepared.pipeline_pairs.empty()) {
-    solved_problem = dsa_adapter::RelaxPipelineIntent(prepared);
-    result = solver.Solve(solved_problem);
-  }
-
+  // The observer returns unsuccessful attempts as data. Feasible results go through the
+  // same independent validation and MemRef address computation as production.
+  if (decision && result.status != dsa::SolveStatus::kFeasible) return {};
   INTERNAL_CHECK_SPAN(result.status != dsa::SolveStatus::kInvalidProblem, func->span_)
       << "DSA-RP constructed or produced invalid state for '" << func->name_ << "'"
+      << (result.diagnostics.empty() ? std::string() : ": " + result.diagnostics.front());
+  CHECK_SPAN(result.status != dsa::SolveStatus::kSearchExhausted, func->span_)
+      << "DSA-RP placement search reached its bounded work limit for '" << func->name_
+      << "'; this does not prove that the on-chip memory capacity is insufficient"
       << (result.diagnostics.empty() ? std::string() : ": " + result.diagnostics.front());
   CHECK_SPAN(result.status == dsa::SolveStatus::kFeasible, func->span_)
       << "DSA-RP could not find a placement for '" << func->name_ << "' within the on-chip memory capacities"
@@ -575,14 +679,18 @@ std::vector<std::pair<const MemRef*, MemRefPtr>> PlanWithDsaRP(
   // validates its own incumbent. This keeps writeback independent of solver
   // bookkeeping and catches future solver implementations that violate the
   // shared solution contract.
-  const std::vector<std::string> validation = dsa::ValidateSolution(solved_problem, *result.solution);
+  const std::vector<std::string> validation = dsa::ValidateSolution(*solved_problem, *result.solution);
   INTERNAL_CHECK_SPAN(validation.empty(), func->span_)
       << "Independent validation rejected DSA-RP placement for '" << func->name_
       << "': " << validation.front();
 
   const size_t active_pipeline_pairs =
       dsa::CountOverlappingPairs(prepared.strict_problem, *result.solution, prepared.pipeline_pairs);
-  if (active_pipeline_pairs != 0) {
+  if (decision) {
+    decision->penalty_contributions =
+        dsa::EvaluateReusePenaltyContributions(*solved_problem, *result.solution);
+    decision->active_pipeline_pairs = active_pipeline_pairs;
+  } else if (active_pipeline_pairs != 0) {
     std::ostringstream message;
     message << "DSA-RP's bounded strict search did not retain all software-pipeline buffer "
                "separations for '"
@@ -603,16 +711,25 @@ std::vector<std::pair<const MemRef*, MemRefPtr>> PlanWithDsaRP(
  * This pass assigns real addresses and updates both variable MemRef references
  * and the alloc statement arguments in place.
  */
-FunctionPtr TransformAllocateMemoryAddr(const FunctionPtr& func) {
+FunctionPtr TransformAllocateMemoryAddr(const FunctionPtr& func, dsa_adapter::CallerGmDisjointness& caller,
+                                        dsa_adapter::DsaAllocationDecision* decision = nullptr) {
   BufferIRFunctionScope buffer_scope(func);
   // Only InCore-variant functions use reserve_buffer / tile memory allocation.
   // Spmd, Group, Orchestration, and Opaque functions do not have on-chip tile buffers.
   if (!IsInCoreType(func->func_type_)) {
+    if (decision) decision->skip_reason = dsa_adapter::AllocationDecisionSkipReason::NotInCore;
     return func;
   }
 
   const auto planner = GetFunctionMemoryPlanner(func);
-  if (planner == MemoryPlanner::PtoAS) return func;
+  if (planner == MemoryPlanner::PtoAS || (decision && planner != MemoryPlanner::DsaRP)) {
+    if (decision) {
+      decision->skip_reason = planner == MemoryPlanner::PtoAS
+                                  ? dsa_adapter::AllocationDecisionSkipReason::PtoAsDelegation
+                                  : dsa_adapter::AllocationDecisionSkipReason::OtherPlanner;
+    }
+    return func;
+  }
 
   // Obtain the allocation policy from the backend (or fall back to the default).
   auto policy = backend::BackendConfig::IsConfigured() ? backend::GetBackend()->CreateMemoryAllocatorPolicy()
@@ -630,7 +747,8 @@ FunctionPtr TransformAllocateMemoryAddr(const FunctionPtr& func) {
   std::vector<std::pair<const MemRef*, MemRefPtr>> memref_pairs;
   if (planner == MemoryPlanner::DsaRP) {
     memref_pairs =
-        PlanWithDsaRP(func, *policy, reserve_resolution.reserved_end_by_space, memrefs, relative_offsets);
+        PlanWithDsaRP(func, *policy, reserve_resolution, memrefs, relative_offsets, caller, decision);
+    if (decision) return func;
   } else {
     // Multi-slot compiler pools also reserve more than a single member window;
     // their full capacity survives reuse without acquiring pinned ownership.
@@ -684,10 +802,32 @@ FunctionPtr TransformAllocateMemoryAddr(const FunctionPtr& func) {
 
 }  // namespace
 
+namespace dsa_adapter {
+DsaAllocationDecision GetDsaAllocationDecisionForTesting(const FunctionPtr& func, const ProgramPtr& program) {
+  CHECK(func) << "DSA-RP decision inspection requires a function";
+  CHECK(!program || program->GetFunction(func->name_) == func)
+      << "DSA-RP decision inspection requires the original function from the supplied program";
+  CallerGmDisjointness caller(program);
+  DsaAllocationDecision decision;
+  TransformAllocateMemoryAddr(func, caller, &decision);
+  return decision;
+}
+}  // namespace dsa_adapter
+
 // Factory function
 namespace pass {
 Pass AllocateMemoryAddr() {
-  return CreateFunctionPass(TransformAllocateMemoryAddr, "AllocateMemoryAddr", kAllocateMemoryAddrProperties);
+  return CreateProgramPass(
+      [](const ProgramPtr& program) -> ProgramPtr {
+        dsa_adapter::CallerGmDisjointness caller(program);
+        std::vector<FunctionPtr> functions;
+        functions.reserve(program->functions_.size());
+        for (const auto& entry : program->functions_) {
+          functions.push_back(TransformAllocateMemoryAddr(entry.second, caller));
+        }
+        return std::make_shared<const Program>(functions, program->name_, program->span_);
+      },
+      "AllocateMemoryAddr", kAllocateMemoryAddrProperties);
 }
 }  // namespace pass
 

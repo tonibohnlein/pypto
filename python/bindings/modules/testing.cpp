@@ -18,15 +18,19 @@
  */
 
 #include <nanobind/nanobind.h>
-#include <nanobind/stl/optional.h>
+#include <nanobind/stl/map.h>         // IWYU pragma: keep (nanobind type caster)
+#include <nanobind/stl/optional.h>    // IWYU pragma: keep (nanobind type caster)
+#include <nanobind/stl/pair.h>        // IWYU pragma: keep (nanobind type caster)
 #include <nanobind/stl/shared_ptr.h>  // NOLINT(misc-include-cleaner) -- registers shared_ptr casters
 #include <nanobind/stl/string.h>      // NOLINT(misc-include-cleaner) -- registers std::string casters
-#include <nanobind/stl/tuple.h>
-#include <nanobind/stl/vector.h>
+#include <nanobind/stl/tuple.h>       // IWYU pragma: keep (nanobind type caster)
+#include <nanobind/stl/vector.h>      // IWYU pragma: keep (nanobind type caster)
 
 #include <any>
 #include <cassert>
 #include <cstddef>
+#include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -34,6 +38,7 @@
 #include <vector>
 
 #include "../module.h"
+#include "modules/dsa_testing.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/core/error.h"
@@ -42,10 +47,12 @@
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/op_registry.h"
+#include "pypto/ir/program.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
 #include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
 #include "pypto/ir/transforms/utils/core_affinity.h"
+#include "pypto/ir/transforms/utils/lifetime_analysis.h"
 #include "pypto/ir/type.h"
 
 namespace nb = nanobind;
@@ -212,6 +219,25 @@ void ValidateOpTypeRegistrationForTesting(ir::OpIRStage stage, bool internal_onl
   INTERNAL_UNREACHABLE << "Error::RethrowWithMessage returned for kind '" << kind << "'";
 }
 
+// Inspect target correctness constraints directly. The reuse recognizer can
+// legitimately omit an operation-boundary pair even on an unaffected target,
+// so absence of a soft edge is not a test for a hard hazard separation.
+std::vector<std::tuple<std::string, std::string>> GetDsaTargetHazardPairsForTesting(
+    const ir::FunctionPtr& func) {
+  const auto plan = ir::dsa_adapter::BuildDsaAllocationPlan(func);
+  std::vector<std::tuple<std::string, std::string>> result;
+  for (const auto& separation : plan.separations) {
+    for (const auto reason : separation.reasons) {
+      if (reason == ir::dsa_adapter::AllocationSeparationReason::TargetHazard) {
+        result.emplace_back(plan.intervals.at(separation.first).variable->name_hint_,
+                            plan.intervals.at(separation.second).variable->name_hint_);
+        break;
+      }
+    }
+  }
+  return result;
+}
+
 /**
  * @brief Return DSA-RP recognizer output without running placement.
  *
@@ -219,23 +245,351 @@ void ValidateOpTypeRegistrationForTesting(ir::OpIRStage stage, bool internal_onl
  * consume the same recognizer through MemRefDsaAdapter, while unit tests need
  * to distinguish edge construction from solver tie-breaking.
  */
-nb::list RecognizeDsaReusePenaltiesForTesting(const ir::FunctionPtr& func) {
-  const ir::dsa_adapter::AllocationPlan plan = ir::dsa_adapter::BuildDsaAllocationPlan(func);
-  const auto penalties =
-      ir::dsa_adapter::RecognizeReusePenalties(func, plan, *backend::BackendConfig::GetBackend());
-
+nb::list ReusePenaltyEdges(const ir::dsa_adapter::AllocationPlan& plan,
+                           const std::vector<ir::dsa_adapter::RecognizedReusePenalty>& penalties) {
   nb::list result;
   for (const auto& penalty : penalties) {
     INTERNAL_CHECK(penalty.first_interval < plan.intervals.size());
     INTERNAL_CHECK(penalty.second_interval < plan.intervals.size());
-    nb::dict edge;
-    edge["first_interval"] = penalty.first_interval;
-    edge["second_interval"] = penalty.second_interval;
-    edge["first_name"] = plan.intervals[penalty.first_interval].variable->name_hint_;
-    edge["second_name"] = plan.intervals[penalty.second_interval].variable->name_hint_;
-    edge["cost"] = penalty.cost;
-    result.append(std::move(edge));
+    result.append(SerializeDsaReusePenaltyEdge(penalty,
+                                               plan.intervals[penalty.first_interval].variable->name_hint_,
+                                               plan.intervals[penalty.second_interval].variable->name_hint_));
   }
+  return result;
+}
+
+ir::dsa_adapter::ReuseEnumeration ReuseEnumerationForTesting(bool reference) {
+  return reference ? ir::dsa_adapter::ReuseEnumeration::ReferenceAllPairs
+                   : ir::dsa_adapter::ReuseEnumeration::IndexedSweep;
+}
+
+nb::list RecognizeDsaReusePenaltiesForTesting(const ir::FunctionPtr& func, bool reference_enumeration,
+                                              const ir::ProgramPtr& program) {
+  const auto plan = ir::dsa_adapter::BuildDsaAllocationPlan(func);
+  return ReusePenaltyEdges(plan, ir::dsa_adapter::RecognizeReusePenalties(
+                                     func, plan, *backend::BackendConfig::GetBackend(),
+                                     ReuseEnumerationForTesting(reference_enumeration), program));
+}
+
+nb::list ReuseWitnesses(const std::vector<ir::dsa_adapter::ReuseHandoffWitness>& witnesses) {
+  nb::list records;
+  for (const auto& witness : witnesses) {
+    nb::dict item;
+    item["old_access"] = witness.old_access;
+    item["new_access"] = witness.new_access;
+    item["crossed_loop"] = witness.crossed_loop;
+    item["reason"] = witness.reason;
+    item["local_intersection"] = witness.local_intersection;
+    item["indexed_order"] = witness.indexed_order;
+    item["value_dependency"] = witness.value_dependency;
+    item["gm_alias"] = witness.gm_alias;
+    item["gm_disjoint_parameters"] = witness.gm_disjoint_parameters;
+    nb::list shadow_windows;
+    for (const auto& window : witness.shadow_windows) {
+      shadow_windows.append(
+          nb::make_tuple(window.first.begin, window.first.end, window.second.begin, window.second.end));
+    }
+    item["shadow_windows"] = std::move(shadow_windows);
+    item["issue_blocking_node"] = witness.issue_blocking_node;
+    item["issue_blocking_interval"] = witness.issue_blocking_interval;
+    item["completion"] = witness.completion;
+    item["gm_base"] = witness.gm_base;
+    item["explicit_store_rule"] = witness.explicit_store_rule;
+    item["execution_path"] = witness.execution_path;
+    item["first_definition"] = witness.first_definition;
+    item["last_access"] = witness.last_access;
+    item["directional_policy"] = witness.directional_policy;
+    item["old_byte_offset"] = witness.old_byte_offset;
+    item["old_byte_size"] = witness.old_byte_size;
+    item["new_byte_offset"] = witness.new_byte_offset;
+    item["new_byte_size"] = witness.new_byte_size;
+    records.append(std::move(item));
+  }
+  return records;
+}
+
+nb::dict ReuseDirection(const ir::dsa_adapter::ReuseDirectionExplanation& direction) {
+  nb::dict item;
+  item["old_interval"] = direction.old_interval;
+  item["new_interval"] = direction.new_interval;
+  item["loop_carried"] = direction.loop_carried;
+  item["reason"] = direction.reason;
+  item["witnesses"] = ReuseWitnesses(direction.witnesses);
+  item["witnesses_truncated"] = direction.witnesses_truncated;
+  return item;
+}
+
+nb::list ReuseDirections(const std::vector<ir::dsa_adapter::ReuseDirectionExplanation>& directions) {
+  nb::list records;
+  for (const auto& direction : directions) records.append(ReuseDirection(direction));
+  return records;
+}
+
+nb::object ReuseByteRowsForTesting(const std::optional<ir::dsa_adapter::ReuseByteRows>& rows) {
+  if (!rows) return nb::none();
+  nb::dict result;
+  result["offset"] = rows->offset;
+  result["rows"] = rows->rows;
+  result["pitch"] = rows->pitch;
+  result["width"] = rows->width;
+  return result;
+}
+
+nb::object ReusePhysicalFootprintForTesting(
+    const std::optional<ir::dsa_adapter::ReusePhysicalFootprint>& footprint) {
+  if (!footprint) return nb::none();
+  nb::dict result;
+  result["logical_valid_rows"] = ReuseByteRowsForTesting(footprint->logical_valid_rows);
+  result["must"] = ReuseByteRowsForTesting(footprint->must);
+  result["may"] = ReuseByteRowsForTesting(footprint->may);
+  result["reason"] = footprint->reason;
+  return result;
+}
+
+nb::dict ReuseOperandForTesting(const ir::dsa_adapter::ReuseOperandAccess& access) {
+  nb::dict item;
+  item["interval"] = access.interval;
+  item["statement"] = access.statement;
+  item["span"] = access.span.to_string();
+  item["op"] = access.op;
+  item["position"] = access.position;
+  item["index"] = access.index;
+  item["expression"] = access.expression;
+  item["phase"] = access.phase;
+  item["view"] = access.view;
+  item["base"] = access.base;
+  item["effect"] = access.effect;
+  item["operand_role"] = access.operand_role;
+  item["legacy_reason"] = access.legacy_reason;
+  item["issue_pipe"] = access.issue_pipe;
+  item["resource"] = access.resource;
+  item["footprint"] = access.footprint;
+  item["byte_offset"] = access.byte_offset;
+  item["byte_size"] = access.byte_size;
+  item["memref_byte_offset"] = access.memref_byte_offset;
+  item["memref_byte_size"] = access.memref_byte_size;
+  item["first_write_coverage"] = access.first_write_coverage;
+  item["accumulator_mode"] = access.accumulator_mode;
+  item["accumulator_first_generation"] = access.accumulator_first_generation;
+  item["accumulator_later_generations"] = access.accumulator_later_generations;
+  item["local_source_completion"] = access.local_source_completion;
+  item["dtype"] = access.dtype;
+  item["shape"] = access.shape;
+  item["valid_shape"] = access.valid_shape;
+  nb::list branches;
+  for (const auto& [id, alternative] : access.branches) branches.append(nb::make_tuple(id, alternative));
+  item["branches"] = std::move(branches);
+  item["loops"] = access.loops;
+  item["store_proof"] = access.store_proof;
+  item["row_pitch_bytes"] = access.row_pitch_bytes;
+  item["partition_shape"] = access.partition_shape;
+  item["physical_footprint"] = ReusePhysicalFootprintForTesting(access.physical_footprint);
+  return item;
+}
+
+nb::dict RenderPair(const ir::dsa_adapter::ReusePairDetails& explanation, const nb::list& edges) {
+  nb::list accesses;
+  for (const auto& access : explanation.accesses) {
+    accesses.append(ReuseOperandForTesting(access));
+  }
+  nb::dict result;
+  result["target"] = explanation.target;
+  result[ir::kAttrBufferIrSelected] = explanation.buffer_ir_selected;
+  result["visited_by_enumerator"] = explanation.visited_by_enumerator;
+  result["enumeration_reason"] = explanation.enumeration_reason;
+  result["pair_gate"] = explanation.pair_gate;
+  result["edge_origin"] = explanation.edge_origin;
+  nb::list activations;
+  for (const auto& event : explanation.activations) {
+    nb::dict entry;
+    entry["old_access"] = event.old_access;
+    entry["new_access"] = event.new_access;
+    entry["iteration"] = event.iteration;
+    entry["crossed_loop"] = event.crossed_loop;
+    entry["window_group"] = event.window_group;
+    entry["window"] = nb::none();
+    if (const auto& window = event.window) {
+      entry["window"] =
+          nb::make_tuple(window->first.begin, window->first.end, window->second.begin, window->second.end);
+    }
+    activations.append(std::move(entry));
+  }
+  result["activations"] = std::move(activations);
+  result["dynamic_store_decisions"] = nb::cast(explanation.dynamic_store_decisions);
+  result["separations"] = AllocationSeparationReasons(explanation.separations);
+  result["production_edges"] = edges;
+  result["accesses"] = std::move(accesses);
+  result["legacy_directions"] = ReuseDirections(explanation.legacy_directions);
+  result["explicit_store_directions"] = ReuseDirections(explanation.explicit_store_directions);
+  if (explanation.operand_role_direction) {
+    result["operand_role_direction"] = ReuseDirection(*explanation.operand_role_direction);
+  } else {
+    result["operand_role_direction"] = nb::none();
+  }
+  result["gm_dependencies"] = ReuseWitnesses(explanation.gm_dependencies);
+  result["accumulator_handoffs"] = ReuseWitnesses(explanation.accumulator_handoffs);
+  result["index_dependency_status"] = explanation.index_dependency_status;
+  nb::list index_dependencies;
+  for (const auto& dependency : explanation.index_dependencies) {
+    nb::dict item;
+    item["writer_access"] = dependency.writer_access;
+    item["source_read_access"] = dependency.source_read_access;
+    item["consumer_interval"] = dependency.consumer_interval;
+    item["consumer_statement"] = dependency.consumer_statement;
+    item["consumer_expression"] = dependency.consumer_expression;
+    item["consumer_operand"] = 1;
+    item["cast_container_statement"] = dependency.cast_container_statement;
+    item["cast_container_expression"] = dependency.cast_container_expression;
+    item["scope"] = dependency.scope;
+    item["payload_freshness"] = dependency.payload_freshness;
+    index_dependencies.append(std::move(item));
+  }
+  result["index_dependencies"] = std::move(index_dependencies);
+  result["directional_proofs"] = ReuseDirections(explanation.directional_proofs);
+  return result;
+}
+
+nb::dict ExplainDsaReusePenaltiesForTesting(const ir::FunctionPtr& func, size_t first_interval,
+                                            size_t second_interval, bool reference_enumeration,
+                                            const ir::ProgramPtr& program) {
+  const auto plan = ir::dsa_adapter::BuildDsaAllocationPlan(func);
+  const auto explanation = ir::dsa_adapter::ExplainReusePenalties(
+      func, plan, *backend::BackendConfig::GetBackend(), first_interval, second_interval,
+      ReuseEnumerationForTesting(reference_enumeration), program);
+  return RenderPair(explanation, ReusePenaltyEdges(plan, explanation.production_edges));
+}
+
+nb::list ExplainBatchForTesting(const ir::FunctionPtr& func,
+                                const std::vector<std::pair<size_t, size_t>>& pairs,
+                                bool reference_enumeration, const ir::ProgramPtr& program) {
+  const auto plan = ir::dsa_adapter::BuildDsaAllocationPlan(func);
+  const auto batch =
+      ir::dsa_adapter::ExplainReusePenaltiesBatch(func, plan, *backend::BackendConfig::GetBackend(), pairs,
+                                                  ReuseEnumerationForTesting(reference_enumeration), program);
+  const auto edges = ReusePenaltyEdges(plan, batch.production_edges);
+  nb::list result;
+  for (const auto& details : batch.details) result.append(RenderPair(details, edges));
+  return result;
+}
+
+nb::dict LoopPlacementForTesting(const ir::FunctionPtr& func, const nb::dict& supplied_offsets) {
+  ir::dsa_adapter::LoopPlacementExplanation explanation;
+  if (supplied_offsets.size() > ir::dsa_adapter::kLoopPlacementRootLimit) {
+    explanation.reason = "vec_root_limit";
+  } else {
+    std::map<size_t, uint64_t> offsets;
+    for (const auto& [key, value] : supplied_offsets) {
+      size_t id;
+      uint64_t offset;
+      if (!nb::try_cast(key, id, false) || !nb::try_cast(value, offset, false)) {
+        explanation.validation = "invalid";
+        explanation.reason = "invalid_placement_input";
+        explanation.validation_errors.emplace_back(
+            "interval IDs and byte bases must be nonnegative integers");
+        break;
+      }
+      offsets.emplace(id, offset);
+    }
+    if (explanation.reason.empty()) {
+      explanation =
+          ir::dsa_adapter::ExplainLoopPlacement(func, offsets, *backend::BackendConfig::GetBackend());
+    }
+  }
+  nb::dict result;
+  result["validation"] = explanation.validation;
+  result["validation_errors"] = explanation.validation_errors;
+  result["peak_vec_bytes"] = explanation.peak_vec_bytes;
+  result["complete"] = explanation.complete;
+  result["reason"] = explanation.reason;
+  result["loop"] = nb::none();
+  if (explanation.loop) {
+    const auto& loop = *explanation.loop;
+    nb::dict item;
+    item["id"] = loop.id;
+    item["span"] = loop.span;
+    item["induction"] = loop.induction;
+    item["start"] = loop.start;
+    item["stop"] = loop.stop;
+    item["step"] = loop.step;
+    item["trip_count"] = loop.trip_count;
+    item["forward_condition"] = loop.forward_condition;
+    item["carried_condition"] = loop.carried_condition;
+    item["carried_status"] = loop.carried_status;
+    result["loop"] = std::move(item);
+  }
+  nb::list accesses;
+  for (const auto& access : explanation.accesses) {
+    nb::dict item = ReuseOperandForTesting(access.operand);
+    item["root_base"] = access.root_base;
+    item["translated_must"] = access.translated_must;
+    item["translated_may"] = access.translated_may;
+    accesses.append(std::move(item));
+  }
+  nb::list witnesses;
+  for (const auto& witness : explanation.witnesses) {
+    nb::dict item;
+    item["store_access"] = witness.store_access;
+    item["write_access"] = witness.write_access;
+    item["phase"] = witness.phase;
+    item["execution_condition"] = witness.execution_condition;
+    item["overlap"] = witness.overlap;
+    item["raw_must"] = witness.raw_must;
+    item["raw_may"] = witness.raw_may;
+    item["first_must"] = witness.first_must;
+    item["first_may"] = witness.first_may;
+    item["first_overwrite"] = witness.first_overwrite;
+    item["completion"] = witness.completion;
+    item["reason"] = witness.reason;
+    witnesses.append(std::move(item));
+  }
+  result["accesses"] = std::move(accesses);
+  result["witnesses"] = std::move(witnesses);
+  result["local_data_flow"] = explanation.local_data_flow;
+  return result;
+}
+
+/**
+ * @brief Return the DSA allocation plan's lifetimes and hard relations.
+ *
+ * Placement tests can otherwise only observe final addresses, which cannot
+ * distinguish "the model forbade this overlap" from "the search happened to
+ * avoid it".
+ */
+nb::dict GetDsaAllocationPlanForTesting(const ir::FunctionPtr& func) {
+  const ir::dsa_adapter::AllocationPlan plan = ir::dsa_adapter::BuildDsaAllocationPlan(func);
+
+  const auto name_of = [&](size_t index) {
+    INTERNAL_CHECK(index < plan.intervals.size()) << "Internal error: allocation index out of range";
+    return plan.intervals[index].variable->name_hint_;
+  };
+
+  nb::list intervals;
+  for (size_t index = 0; index < plan.intervals.size(); ++index) {
+    const ir::LifetimeInterval& interval = plan.intervals[index];
+    nb::dict record;
+    record["name"] = interval.variable->name_hint_;
+    record["size"] = interval.size;
+    record["def_point"] = interval.def_point;
+    record["last_use_point"] = interval.last_use_point;
+    record["read_before_write_input"] = plan.read_before_write_inputs.count(index) != 0;
+    intervals.append(std::move(record));
+  }
+
+  nb::list separations;
+  for (const ir::dsa_adapter::AllocationSeparation& separation : plan.separations) {
+    separations.append(nb::make_tuple(name_of(separation.first), name_of(separation.second),
+                                      AllocationSeparationReasons(separation.reasons)));
+  }
+
+  nb::list same_base_or_disjoint;
+  for (const ir::dsa_adapter::AllocationSameBaseOrDisjoint& relation : plan.same_base_or_disjoint) {
+    same_base_or_disjoint.append(nb::make_tuple(name_of(relation.first), name_of(relation.second)));
+  }
+
+  nb::dict result;
+  result["intervals"] = std::move(intervals);
+  result["separations"] = std::move(separations);
+  result["same_base_or_disjoint"] = std::move(same_base_or_disjoint);
   return result;
 }
 
@@ -375,8 +729,30 @@ void BindTesting(nb::module_& m) {
               nb::arg("replacement"),
               "Raise `kind` and rethrow it via Error::RethrowWithMessage for testing");
 
+  testing.def("get_dsa_target_hazard_pairs", &GetDsaTargetHazardPairsForTesting, nb::arg("function"),
+              "Return hard target-hazard allocation pairs without running placement");
   testing.def("recognize_dsa_reuse_penalties", &RecognizeDsaReusePenaltiesForTesting, nb::arg("function"),
-              "Return recognized DSA-RP edges without running placement");
+              nb::arg("reference_enumeration") = false, nb::arg("program") = nullptr,
+              "Return recognized DSA-RP edges without running placement. Set "
+              "reference_enumeration to compare the compiler's indexed sweep against the "
+              "all-pairs specification of the same promotion policy.");
+
+  testing.def(
+      "explain_dsa_reuse_penalties", &ExplainDsaReusePenaltiesForTesting, nb::arg("function"),
+      nb::arg("first_interval"), nb::arg("second_interval"), nb::arg("reference_enumeration") = false,
+      nb::arg("program") = nb::none(),
+      "Explain one pair using the same pre-allocation recognizer and interval IDs as the allocation plan.");
+
+  testing.def("explain_dsa_reuse_penalties_batch", &ExplainBatchForTesting, nb::arg("function"),
+              nb::arg("pairs"), nb::arg("reference_enumeration") = false, nb::arg("program") = nb::none(),
+              "Explain requested pairs in order with a shared function-wide production edge list.");
+
+  testing.def("explain_dsa_loop_placement", &LoopPlacementForTesting, nb::arg("function"), nb::arg("offsets"),
+              "Validate strict Vec bases and explain potential store overwrites over one loop boundary.");
+
+  testing.def("get_dsa_allocation_plan", &GetDsaAllocationPlanForTesting, nb::arg("function"),
+              "Return DSA allocation lifetimes, hard separations, and in-place relations");
+  BindDsaAllocationTesting(testing);
 
   testing.def("try_infer_pipe", &TryInferPipeForTesting, nb::arg("call"),
               "Return the exact backend pipe for a Call, or None");
