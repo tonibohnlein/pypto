@@ -35,11 +35,17 @@ namespace dsa {
  * compatible buffers occupy overlapping byte ranges.
  *
  * For R configured orders, the constructive search runs in
- * O(R * n^2 log n): each buffer considers O(n) canonical boundary offsets,
- * while hard-range feasibility and soft-overlap scoring are indexed. The
+ * O(R * (n^3 + W * (n + log(n + W)))) in the worst case for W paired windows:
+ * each buffer considers O(n) ordinary boundary offsets and a constant number
+ * per incident window. First-fit hard-range and same-base-or-disjoint checks
+ * can scan O(n) neighbors per candidate. Soft-overlap scoring uses a boundary
+ * sweep, but does not remove those feasibility scans. The
  * input hard/soft relation graph can itself contain O(n^2) edges. This is a
  * storage-allocation algorithm over tens to low hundreds of buffers, not a
- * nested traversal over PyPTO IR.
+ * nested traversal over PyPTO IR. If every constructive order fails, a
+ * feasibility-only exact fallback enumerates aligned offsets under a fixed
+ * node budget. The budget keeps the exceptional search bounded; exhaustion is
+ * reported separately from proven infeasibility.
  */
 
 using BufferId = uint32_t;
@@ -78,17 +84,55 @@ struct Separation {
   BufferId second = 0;
 };
 
+/**
+ * @brief Allow two buffers to use the same base address or disjoint ranges.
+ *
+ * This represents an operation-supported in-place choice. Same-base reuse can
+ * have unequal extents, as for a safe narrowing cast. Staggered overlap is
+ * forbidden because it can overwrite an unread part of an operand.
+ */
+struct SameBaseOrDisjoint {
+  BufferId first = 0;
+  BufferId second = 0;
+};
+
+/// One pair of half-open byte ranges in the two allocation coordinate systems.
+struct PairedReuseWindow {
+  AddressRange first;
+  AddressRange second;
+};
+
 struct ReusePenalty {
   BufferId first = 0;
   BufferId second = 0;
   uint64_t weight = 0;
+  /// Empty uses both whole allocations. Otherwise this record charges its
+  /// weight once if any of the paired windows overlaps after translation.
+  std::vector<PairedReuseWindow> windows{};
+};
+
+/// Relative addresses of concurrently used buffers. These preferences can
+/// rank disjoint layouts, including pairs with overlapping lifetimes. They
+/// never change the set of feasible solutions.
+struct AddressPreference {
+  uint64_t boundary = 0;
+  struct Split {
+    BufferId first;
+    BufferId second;
+    // Only this split loses credit when its downstream stages collide.
+    std::optional<Separation> consumers{};
+  };
+  std::vector<Split> opposite_sides;
+  std::vector<Separation> avoid_overlap;
 };
 
 struct DsaProblem {
   std::vector<Pool> pools;
   std::vector<Buffer> buffers;
   std::vector<Separation> separations;
+  std::vector<SameBaseOrDisjoint> same_base_or_disjoint;
   std::vector<ReusePenalty> reuse_penalties;
+  std::optional<AddressPreference> address_preference{};
 };
 
 struct DsaSolution {
@@ -102,16 +146,21 @@ struct DsaSolution {
 
 struct ObjectiveValue {
   uint64_t reuse_cost = 0;
+  // Diagnostic high-water marks. Capacity is enforced independently per pool.
   uint64_t total_peak = 0;
   uint64_t max_peak = 0;
   std::map<PoolId, uint64_t> peak_by_pool;
+  uint64_t separated_bytes = 0;
+  size_t address_overlaps = 0;
 };
 
 enum class SolveStatus {
   kFeasible,
-  // The bounded constructive search found no capacity-fitting placement. This
-  // is not a mathematical infeasibility proof.
+  // Complete exact fallback proved that no capacity-fitting placement exists.
   kNoFit,
+  // The constructive search failed and the exact fallback reached its fixed
+  // work budget before proving feasibility or infeasibility.
+  kSearchExhausted,
   kInvalidProblem,
 };
 
@@ -121,6 +170,9 @@ struct SolverStatistics {
   size_t selected_order = 0;
   bool first_fit_seed_feasible = false;
   bool selected_first_fit_seed = false;
+  uint64_t exact_candidates_evaluated = 0;
+  bool exact_fallback_used = false;
+  bool exact_search_complete = false;
 };
 
 struct DsaResult {
@@ -134,20 +186,28 @@ struct DsaResult {
 struct CanonicalGreedyOptions {
   uint64_t seed = 0;
   size_t random_restarts = 4;
+  uint64_t exact_search_candidate_budget = 100000;
 };
 
 /**
  * @brief Deterministic canonical greedy solver for the PyPTO DSA-RP model.
  *
- * For each buffer, the solver tests offset zero, every reserved-range end, and
- * the aligned tops of placed hard or soft neighbors. It rejects candidates
+ * For each buffer, the solver tests offset zero, every reserved-range end, the
+ * aligned tops of placed hard or whole-buffer soft neighbors, and the aligned
+ * endpoints of translated window-overlap domains. It rejects candidates
  * that violate hard constraints or capacity, then chooses the minimum
  * incremental reuse cost and lowest offset. It evaluates size-, birth-, and
- * incident-weight orders plus deterministic seeded restarts.
+ * incident-weight orders plus deterministic seeded restarts. An optional
+ * address preference adds one guided size order. The objective ranks separation
+ * of corresponding bytes after reuse cost, then minimizes specified overlaps.
+ * Equal scores retain the incumbent regardless of pool usage.
  *
  * A capacity-fitting penalty-blind first-fit result is retained as an
  * incumbent. Consequently, canonical greedy never discards a placement known
  * to fit merely because one of its locally greedy orders gets stuck.
+ * If no incumbent exists, a deterministic, feasibility-only backtracking pass
+ * explores every aligned address up to a fixed candidate budget. It either
+ * returns a witness, proves no fit, or reports search exhaustion explicitly.
  */
 class CanonicalGreedySolver {
  public:
@@ -175,9 +235,13 @@ class CanonicalGreedySolver {
                                                         const DsaSolution& solution);
 
 /**
- * @brief Recompute activated reuse cost and per-pool peaks from geometry.
+ * @brief Recompute activated reuse cost, address preferences and per-pool peaks from geometry.
  */
 [[nodiscard]] ObjectiveValue EvaluateObjective(const DsaProblem& problem, const DsaSolution& solution);
+
+/// Return the weight charged by each reuse penalty, in problem order.
+[[nodiscard]] std::vector<uint64_t> EvaluateReusePenaltyContributions(const DsaProblem& problem,
+                                                                      const DsaSolution& solution);
 
 /**
  * @brief Replace selected hard separations with weighted soft penalties.
