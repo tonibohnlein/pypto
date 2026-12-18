@@ -41,6 +41,16 @@ All planners use the existing multi-buffer representation for the two slots.
 Compiler-created pools retain their full allocation capacity and slot identities,
 and participate in lifetime reuse as whole allocations.
 
+### Private Mat results of a conditional
+
+On the DSA-RP Tile path, two mutually exclusive producers can write directly
+to the same Mat window. This avoids an unsupported Mat-to-Mat copy when a
+loop selects between two branch-local loads. The result must already name
+the first producer's window. Both producers must have private, equal-sized
+single slots at offset zero. Pinned storage, aliases, repeated yields and
+operations that inherit or update an input block this rewrite. Buffer IR
+and the other planners retain their existing handling of Mat results.
+
 ### Conditional reset storage
 
 A Vec selection with one Tile result and two compatible producers can use one
@@ -306,15 +316,33 @@ physical address for ptoas `PlanMemory`. See
   must agree on the full static tile descriptor. The destination must be
   disjoint from the gather inputs, with its other handles defined in the then
   arm. Explicit storage bindings and manual pipe synchronization keep the copy.
-  A compiler-owned result initially inherits the then arm's window. If the
+- On the functional `PYPTO` and `DSA_RP` paths, each compiler-owned Vec
+  result of a conditional initially inherits its then-arm window. Check
+  each position after repairing inner joins, since those
+  repairs can separate formerly identical windows. This applies to
+  ordinary tile producers and sliced input windows as well as gathers. If the
   then value is read independently after the join, the result uses separate
   storage, including when the incoming tile has a declared allocation. The
-  incoming tile retains its binding. This check follows the inherited storage
-  through nested conditionals and forwarding loops. When a loop updates the
+  incoming tile retains its binding. Siblings that inherit overlapping
+  windows must also agree on the source bytes for their intersection.
+  For example, when one arm yields `(a, a)` and the other yields `(a, b)`,
+  the first result keeps `a` and the second gets separate storage even
+  if no later instruction reads `a` directly. When several positions require
+  fresh storage, results with the same descriptor and the same value in
+  each arm share one destination and one transfer per arm. Group these
+  pairs after inner repairs, regardless of tuple order. Keep a forwarded
+  value in place first, otherwise prefer the group with the most results.
+  Equal addresses
+  alone do not prove equal values. If a later loop needs independent updates
+  to overlapping join results, isolate the carries before retargeting the
+  loop producers. Copy protected results before
+  any sibling transfer can overwrite a source. Each use of a result keeps its
+  destination live, even when that destination was defined before the branch.
+  Views, nested conditionals and forwarding loops follow the repaired storage. When a loop updates the
   join result and an older handle is still read afterward, the pass isolates
   the loop input before assigning a destination to the loop body producer.
-  With automatic synchronization, a compatible private gather allocation can
-  serve as the result, with a copy in the then arm. With manual synchronization,
+  With automatic synchronization, a compatible private gather allocation
+  yielded only once can serve as the result, with a copy in the then arm. With manual synchronization,
   both arms copy into a fresh result.
 - On the legacy `PTOAS` path, if both branches yield the same tile byte window
   (allocation, offset, size, slot count, and slot index), and both yields and the
@@ -374,4 +402,4 @@ simultaneously overlapping destination windows must be resolved before final
 Buffer lowering. Unselected kernels and explicit Off mode retain their previous Tile behavior.
 
 The default Buffer rollout selects complete supported kernels before storage
-legalization; see [whole-kernel selection](59-lower_tile_to_buffer.md#default-whole-kernel-selection).
+legalization; see [whole-kernel selection](58-lower_tile_to_buffer.md#default-whole-kernel-selection).

@@ -146,11 +146,11 @@ FunctionPtr TransformMemoryReuse(const FunctionPtr& func) {
 
   // Step 3.75: Coalesce peeled loop-carried accumulator if-phis so YieldFixupMutator
   // does not reconcile them with an illegal Acc->Acc tile.move.  See
-  // TopDownRetargeter::CoalesceAccumulatorIfPhis.  Must run after all ForStmt-carry
+  // TopDownRetargeter::CoalesceIfPhis.  Must run after all ForStmt-carry
   // coalescing (Steps 0/3/3.5) so the accumulator branch is on its final buffer, and
   // before YieldFixupMutator (Step 4) so it observes one buffer per phi.  A no-op when
   // no accumulator if-phi exists (e.g. non-pipelined kernels).
-  new_body = memory_reuse::CoalesceAccumulatorIfPhis(new_body);
+  new_body = memory_reuse::CoalesceIfPhis(new_body);
 
   // Step 3.9 / 4.5: Reconcile bare-Var SSA identity copies whose buffers diverged
   // from the value they rename.  No-op when no mismatch exists.

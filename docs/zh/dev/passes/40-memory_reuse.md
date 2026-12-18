@@ -66,7 +66,7 @@ program_optimized = reuse_pass(program)
 4. **复用后重新对齐控制流的 MemRef。** 步骤 3 更新由 `AssignStmt` 定义的生产者和初始值。在传统 Tile 路径中，`AlignLoopCarriesToInitMutator` 在进入循环体之前，将每个循环的 `iter_arg` 和 `return_var` 对齐到其 `initValue` 的 MemRef。这样内层循环就能使用更新后的外层累加器，避免步骤 7 插入非法的 Acc 到 Acc 的 `tile.move`（[#1352](https://github.com/hw-native-sys/pypto/issues/1352)）。
 
    传统 Tile 和 Buffer IR 两条路径都会在遍历完 `if` 的两个分支后检查 Acc 结果。若两侧产出的值具有相同的内存分配、字节偏移、大小和流水线槽位，结果就继承该 MemRef。即使循环展开后出现连续的条件语句，后续的 `matmul_acc` 或循环初始值也能使用复用后的缓冲区（[#3877](https://github.com/hw-native-sys/pypto/issues/3877)）。两个分支的存储位置不一致时，仍交由步骤 5 处理。
-5. **累加器 if-phi 合并**（`TopDownRetargeter::CoalesceAccumulatorIfPhis`）：`LowerPipelineLoops` 会把 stage-2 的 K 循环剥离成 `if`-phi，其活跃分支是就地累加的 `matmul_acc`（位于累加器缓冲区），而失效的 `if k==0` 分支是位于*不同* Acc 缓冲区上的全新 `matmul` seed。若不处理，步骤 7 会尝试用 `acc→acc tile.move` 协调二者 —— 产生第二个同时存活的 L0C 缓冲区（溢出），且 ptoas 也会拒绝（不存在合法的 Acc→Acc `tmov`）。本步骤通过 `reuses_input` 的 producer 识别就地累加分支，并把*另一*分支的 seed 重定向到累加器缓冲区，使两个分支共享同一缓冲区、不再产生 move（符合 `mad_acc` 共享 `%dst` 的语义）。仅作用于 `Acc`；重定向是**强制的**（被拒绝的重定向会触发 `INTERNAL_CHECK`，绝不退化为 move —— 因为不存在合法的 Acc→Acc move）。它会跳过*全局* dead-at-assign 活跃性检查（否则会因 if 之后合法的 phi 消费者而误判拒绝），但仅在验证分支互斥真正所需的两个前提之后：(a) seed 的 producer 是词法上位于该分支**内部**的 `Call`（经由分支透传的 if 前值会无条件执行，从而破坏 sibling 就地分支所读取的累加器），以及 (b) **限定分支范围** 的 `IsTargetDeadAtAssign`（在所属 `if` 处停止）确认分支内 seed 之后没有对累加器缓冲区的尾部读取。任一前提不满足时，该 phi 保持未合并，步骤 7 会明确失败，而不会生成不受支持的 Acc→Acc IR
+5. **累加器 if-phi 合并**（`TopDownRetargeter::CoalesceIfPhis`）：`LowerPipelineLoops` 会把 stage-2 的 K 循环剥离成 `if`-phi，其活跃分支是就地累加的 `matmul_acc`（位于累加器缓冲区），而失效的 `if k==0` 分支是位于*不同* Acc 缓冲区上的全新 `matmul` seed。若不处理，步骤 7 会尝试用 `acc→acc tile.move` 协调二者 —— 产生第二个同时存活的 L0C 缓冲区（溢出），且 ptoas 也会拒绝（不存在合法的 Acc→Acc `tmov`）。本步骤通过 `reuses_input` 的 producer 识别就地累加分支，并把*另一*分支的 seed 重定向到累加器缓冲区，使两个分支共享同一缓冲区、不再产生 move（符合 `mad_acc` 共享 `%dst` 的语义）。仅作用于 `Acc`；重定向是**强制的**（被拒绝的重定向会触发 `INTERNAL_CHECK`，绝不退化为 move —— 因为不存在合法的 Acc→Acc move）。它会跳过*全局* dead-at-assign 活跃性检查（否则会因 if 之后合法的 phi 消费者而误判拒绝），但仅在验证分支互斥真正所需的两个前提之后：(a) seed 的 producer 是词法上位于该分支**内部**的 `Call`（经由分支透传的 if 前值会无条件执行，从而破坏 sibling 就地分支所读取的累加器），以及 (b) **限定分支范围** 的 `IsTargetDeadAtAssign`（在所属 `if` 处停止）确认分支内 seed 之后没有对累加器缓冲区的尾部读取。任一前提不满足时，该 phi 保持未合并，步骤 7 会明确失败，而不会生成不受支持的 Acc→Acc IR
 
    **长期演进方向。** 本步骤修复的是*手写剥离*式 split-K 写法。`tile.matmul_acc(acc, lhs, rhs, init_cond=(k == 0))` 用同一块 buffer 表达同一个归约，无需任何修复；[`AutoTileMatmulL0`](20-auto_tile_matmul_l0.md) 现在直接生成该形式（对没有 `init_cond` 操作数的 bias K-loop 则采用 head-peel），因此已不再有编译器生成的 IR 走到本步骤。保留它是为了作者源码中的剥离写法 —— 仅 pypto-lib 就有 95 处 —— 要移除它必须先完成这些源码的迁移。新代码请优先使用 `init_cond`；但不要期待本步骤会在近期消失
 6. **语义别名缓冲区归一化**（`NormalizeIdentityCopyBuffersMutator`，在步骤 7
@@ -131,7 +131,6 @@ program_optimized = reuse_pass(program)
   | ---- | ---- | ----------------------- |
   | `tile.recip`、`tile.rsqrt` | `not_inplace_safe` | 高精度路径在写输出时读取输入**和** tmp scratch |
   | `tile.row_sum` / `row_max` / `row_min` | `not_inplace_safe` | `TROW*` 在写规约输出 `[M, 1]` 时读取整行输入 + tmp scratch |
-  | `tile.col_sum`（A5，二叉树规约） | 输出与 `tmp`（操作数 1）的字节范围必须分离 | `TCOLSUM` 分组处理各列，每组复用临时缓冲区中的相同行。如果 `dst` 与 `tmp` 重叠，后续分组会覆盖先前写好的列和。 |
   | `tile.mrgsort_format1` | `not_inplace_safe` | 归并排序 intrinsic 要求 `src != dst` |
   | `tile.move` | `not_inplace_safe` | `TMOV` 要求源和目标地址不同；baked-address PTO codegen 会拒绝残留的同地址 move，而不是静默把它当成 no-op |
   | `tile.rem`、`tile.rems`、`tile.fmod`、`tile.fmods` | `not_inplace_safe` | remainder 内核在仍需读取原始被除数时，会先向 `dst` 写入中间商或余数；若 `dst` 与该输入复用，最终符号修正或减法会读取已被覆盖的数据。此外，A2/A3 的 `tile.rem` / `tile.rems` codegen 会拒绝 scratch `tmp` MemRef 与任一仍存活的 tile source（被除数，以及 `tile.rem` 的除数）重叠，包括重叠 subview；A5 不消费该 scratch 操作数 |
@@ -368,7 +367,7 @@ Pass MemoryReuse();
 - `AnalyzeAllocationLifetimes` 构建 MemRef 共享组和生命周期区间
 - `IdentifyReuseOpportunities` 查找复用候选，在已知容量溢出时重试对齐子区间放置，并记录每个成员的 placement offset
 - `ApplyMemRefSharing` 通过 `MemRefSharingMutator` 更新 MemRef 指针
-- `TopDownRetargeter::CoalesceAccumulatorIfPhis` 通过把失效分支的 seed 重定向到就地累加器缓冲区，合并被剥离的循环携带累加器 `if`-phi，使 `YieldFixupMutator` 不再产生非法的 `acc→acc tile.move`（见算法步骤 5）
+- `TopDownRetargeter::CoalesceIfPhis` 通过把失效分支的 seed 重定向到就地累加器缓冲区，合并被剥离的循环携带累加器 `if`-phi，使 `YieldFixupMutator` 不再产生非法的 `acc→acc tile.move`（见算法步骤 5）
 - `YieldFixupMutator` 修复 ForStmt/IfStmt 在复用后的 yield/return_var MemRef 不一致（合法时插入 `tile.move`；拒绝残留的 Acc→Acc 不一致）
 - `NormalizeIdentityCopyBuffersMutator` 在重定向后维护裸 SSA 别名、注册的写回结果别名及首输入 buffer 别名；`ReanchorAliasingOutput` 让下游调用链跟随当前输入窗口（见算法步骤 6）
 - `UsedMemRefCollector` 收集共享后仍被引用的 MemRef 指针
