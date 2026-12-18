@@ -63,7 +63,8 @@ HandoffClassification ClassifyHandoff(const AccessAnalysis& analysis, const Acce
 
 // Conditional evidence establishes issue ordering if the required loop
 // visits occur. A caller that needs concrete execution must require Witnessed.
-enum class VisitStatus { Witnessed, ConditionalOnEntry, Unknown, Impossible, Completed };
+// Blocked excludes a positive issue witness but does not prove completion.
+enum class VisitStatus { Witnessed, ConditionalOnEntry, Unknown, Impossible, Completed, Blocked };
 constexpr bool HasVisitEvidence(VisitStatus result) {
   return result == VisitStatus::Witnessed || result == VisitStatus::ConditionalOnEntry;
 }
@@ -126,8 +127,6 @@ struct DrainOverlapVisit {
 std::vector<DrainOverlapVisit> DrainOverlapVisits(const AccessAnalysis& analysis, const AccessEndpoint& drain,
                                                   const AccessEndpoint& first, const AccessEndpoint& second,
                                                   const AccessEndpoint* refill = nullptr);
-bool HasCompletingFence(const AccessEndpoint& old, const AccessEndpoint& next, const AccessAnalysis& analysis,
-                        const ExecutionChoice& before, const ExecutionChoice& after, bool carried);
 
 using IterationPair = std::pair<std::optional<int64_t>, std::optional<int64_t>>;
 // Concrete adjacent visits under one already-resolved set of loop bounds.
@@ -156,6 +155,57 @@ std::vector<HandoffScenario> HandoffScenarios(const DirectionalAccess& old, cons
                                               bool carried, const AccessAnalysis& analysis,
                                               const CountedLoop** crossed, const char** reason,
                                               bool include_bypass = false);
+
+// Queries borrow the function-local analysis and its lazy caches. Rebuild the
+// analysis after changes to the preallocation function, plan, target or caller
+// program, even when the changed caller leaves this function untouched.
+bool ExceedsScopedFenceLimit(const AccessAnalysis& analysis);
+bool HasExactVisitMasks(const AccessAnalysis& analysis, const AccessEndpoint& endpoint);
+uint16_t ExecutionBits(const AccessEndpoint& endpoint, size_t visit, uint16_t assignments,
+                       const AccessAnalysis& analysis, bool possible);
+bool HasUnfencedCommonVisit(const AccessAnalysis& analysis, const AccessEndpoint& load,
+                            const AccessEndpoint& read);
+bool PredecessorLoadCompleted(const AccessAnalysis& analysis, const AccessEndpoint& store,
+                              size_t earlier_node, bool common_visit, size_t load_node);
+VisitMasks OutstandingVisits(const AccessEndpoint& store, const AccessEndpoint& write,
+                             const AccessAnalysis& analysis, size_t visits, uint16_t assignments,
+                             bool carried, ReuseRecognitionWork* work);
+
+// Reuse the store's scoped fence lookup across terminal fragment probes.
+class StoreCompletionOnVisit {
+ public:
+  StoreCompletionOnVisit(const AccessAnalysis& analysis, const DirectionalAccess& store);
+  bool Before(const DirectionalAccess& other, size_t visit, uint16_t assignment,
+              ReuseRecognitionWork* work) const;
+
+ private:
+  const AccessAnalysis& analysis_;
+  const DirectionalAccess& store_;
+  const FenceIntervals* fences_;
+  size_t begin_;
+};
+
+enum class CompletionState { Complete, PotentiallyOutstanding, Unknown, NotApplicable };
+
+struct ReadCompletion {
+  const char* reason;
+  CompletionState state;
+};
+
+const char* CoversCompletion(const DirectionalAccess& old, const DirectionalAccess& next,
+                             const AccessAnalysis& analysis, const ExecutionChoice& before,
+                             const ExecutionChoice& after, bool carried);
+size_t DirectionalVisits(const AccessEndpoint& endpoint, const AccessAnalysis& analysis);
+bool HasUnresolvedFence(const DirectionalAccess& old, const DirectionalAccess& next,
+                        const HandoffScenario& scenario, bool carried, const AccessAnalysis& analysis);
+ReadCompletion StoreReadCompletion(const DirectionalAccess& old, const DirectionalAccess& next,
+                                   const AccessAnalysis& analysis, bool carried,
+                                   const HandoffScenario& scenario = {});
+
+// The caller proved a forward visit in one common execution prefix. Syncs
+// outside that visit are irrelevant to whether this read is still pending.
+ReadCompletion ForwardStoreReadCompletion(const DirectionalAccess& old, const DirectionalAccess& next,
+                                          const AccessAnalysis& analysis, const ExecutionChoice& first);
 
 }  // namespace pypto::ir::dsa_adapter::reuse_access
 #endif  // SRC_IR_TRANSFORMS_DSA_REUSE_EXECUTION_PATHS_H_

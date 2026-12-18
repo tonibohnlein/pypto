@@ -320,6 +320,9 @@ class ForbidAliasCollector : public IRVisitor {
     if (auto call = As<Call>(op->value_); call && call->op_) {
       const auto& reg = OpRegistry::GetInstance();
       if (reg.IsRegistered(call->op_->name_)) {
+        if (!views_ && IsOp(call, "tile.set_validshape") && !call->args_.empty()) {
+          RecordValidityView(op->var_, AsVarLike(call->args_[0]));
+        }
         const auto& entry = reg.GetEntry(call->op_->name_);
         std::vector<VarPtr> forbidden_inputs;
         std::set<size_t> forbidden_indices;
@@ -388,12 +391,7 @@ class ForbidAliasCollector : public IRVisitor {
             for (size_t i : rule->exact_output_alias_args) {
               if (i >= call->args_.size()) continue;
               const auto input = AsVarLike(call->args_[i]);
-              if (!input || As<IterArg>(input)) continue;
-              // A subview can start at byte zero and still inherit a wider
-              // parent's pitch. The backend checked the operand descriptor,
-              // so only apply its permission to the owning allocation.
-              const auto owner = member_to_rep_.find(input.get());
-              if (owner == member_to_rep_.end() || owner->second == input.get()) allow_exact_alias(i);
+              if (IsExactOwnerView(input)) allow_exact_alias(i);
             }
           }
         }
@@ -421,6 +419,34 @@ class ForbidAliasCollector : public IRVisitor {
   AllocationSameBaseOrDisjointMap TakeSameBaseOrDisjoint() { return std::move(same_base_or_disjoint_); }
 
  private:
+  // Byte zero alone does not exclude a subview with a wider parent pitch.
+  // Only propagate backend permissions along proved validity-only chains.
+  bool IsExactOwnerView(const VarPtr& input) const {
+    if (!input || As<IterArg>(input)) return false;
+    const auto owner = member_to_rep_.find(input.get());
+    return owner == member_to_rep_.end() || owner->second == input.get() ||
+           validity_views_.count(input.get());
+  }
+
+  void RecordValidityView(const VarPtr& output, const VarPtr& input) {
+    if (!IsExactOwnerView(input)) return;
+    const auto src = GetTileTypeWithMemRef(input->GetType());
+    const auto dst = GetTileTypeWithMemRef(output->GetType());
+    if (!memory_reuse::SameKnownTileMemorySpace(src, dst) || src->dtype_ != dst->dtype_ ||
+        !AreExprVectorsEqual(src->shape_, dst->shape_) ||
+        !memory_reuse::SamePhysicalWindow(GetDefinedMemRef(src), GetDefinedMemRef(dst)))
+      return;
+    const auto a = tile_view_semantics::GetEffectiveTileView(*src);
+    const auto b = tile_view_semantics::GetEffectiveTileView(*dst);
+    if (a.blayout == b.blayout && a.slayout == b.slayout && a.fractal == b.fractal &&
+        a.compact == b.compact && a.pad == b.pad && !a.start_offset && !b.start_offset && a.stride.empty() &&
+        b.stride.empty()) {
+      validity_views_.insert(output.get());
+    }
+  }
+
+  std::unordered_set<const Var*> validity_views_;
+
   void RecordForOutput(const VarPtr& output, const std::vector<VarPtr>& inputs,
                        std::map<const Var*, std::vector<VarPtr>>& by_output,
                        std::map<const Var*, std::vector<VarPtr>>& by_tuple) {

@@ -13,9 +13,7 @@
 
 #include <cstddef>
 #include <map>
-#include <optional>
 #include <string>
-#include <vector>
 
 #include "pypto/backend/common/backend.h"
 #include "pypto/ir/function.h"
@@ -46,18 +44,6 @@ struct RecognitionTrace {
   std::map<std::string, size_t> dynamic_stores;
   AccessFrontiers models;
 };
-
-struct MatTransferOverlap {
-  size_t reader_interval;
-  size_t load_interval;
-  Site read;
-  Site load;
-  ByteSpan read_bytes;
-  ByteSpan load_bytes;
-};
-
-std::optional<MatTransferOverlap> ExplainMatTransferOverlap(const AllocationPlan& plan,
-                                                            const AccessAnalysis& analysis, PairKey pair);
 
 ReuseRecognition RecognizeFromAccesses(const FunctionPtr& func, const backend::Backend& backend,
                                        const AllocationPlan& allocation_plan, const AccessAnalysis& analysis,

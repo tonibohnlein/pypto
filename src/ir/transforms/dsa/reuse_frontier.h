@@ -33,6 +33,11 @@ struct AllocationFrontier {
   /// A minimal access is not a write, so axiom A3's initialization guarantee
   /// is unproven and the allocation must not be reused as a penalty target.
   bool conservative_initial_anchor = false;
+  // Inclusive completion region bounds from recorded whole or directional
+  // endpoints. Region zero precedes the first unconditional fence.
+  bool has_region = false;
+  size_t first_region = 0;
+  size_t last_region = 0;
   WholeRootCapabilities capabilities;
   bool exact_initial_writes = true;
   // Partial footprints qualify one direction independently of whole-root completeness.

@@ -418,9 +418,11 @@ bool BindLoopSuffix(const AccessAnalysis& analysis, const std::vector<size_t>& p
   return true;
 }
 
-bool HasCompletingFence(const AccessEndpoint& old, const AccessEndpoint& next, const AccessAnalysis& analysis,
-                        const ExecutionChoice& before, const ExecutionChoice& after, bool carried) {
-  const auto& fences = analysis.AllPipeFences();
+static bool HasCompletingFence(const AccessEndpoint& old, const AccessEndpoint& next,
+                               const AccessAnalysis& analysis, const ExecutionChoice& before,
+                               const ExecutionChoice& after, bool carried) {
+  if (!carried && analysis.HasUnconditionalFenceBetween(old.node, next.node)) return true;
+  const auto& fences = analysis.ScopedFences();
   if (fences.size() > kDirectionalAccessLimit) return false;
   for (const auto& fence : fences) {
     if (fence.loop_stack != old.loop_stack) continue;
@@ -725,7 +727,7 @@ std::vector<ExecutionChoice> BooleanChoices(const std::vector<const Var*>& param
 // An omitted statement has unknown execution, never an empty execution set.
 void AccessAnalysis::BuildExecutionMasks(ReuseRecognitionWork* work) {
   if (summaries_.size() < 2 || HasEarlyExit() || ExceedsDirectionalControlDepth()) return;
-  if (guards_.empty() && all_pipe_fences_.empty()) {
+  if (guards_.empty() && scoped_fences_.empty()) {
     // A Boolean bound alone can rule out a second visit.
     if (boolean_parameters_.empty() ||
         std::none_of(loops_.begin(), loops_.end(), [](const auto& item) { return !item.second.trip_count; }))
@@ -777,8 +779,8 @@ void AccessAnalysis::BuildExecutionMasks(ReuseRecognitionWork* work) {
   // Only proved executions of a fence can certify completion. At most
   // 32*33/2 range extensions, each covering at most eight visits.
   bool complete = true;
-  if (all_pipe_fences_.size() <= kDirectionalAccessLimit) {
-    for (const auto& fence : all_pipe_fences_) {
+  if (scoped_fences_.size() <= kDirectionalAccessLimit) {
+    for (const auto& fence : scoped_fences_) {
       if (!add(fence)) {
         complete = false;
         break;
@@ -996,10 +998,11 @@ static HandoffStatus EvaluateHandoff(const AccessEndpoint& old, const AccessEndp
                                      IterationRelation relation, const AccessAnalysis& analysis,
                                      HandoffEvidence evidence) {
   const bool carried = relation != IterationRelation::Forward;
+  if (!carried && analysis.HasUnconditionalFenceBetween(old.node, next.node)) return HandoffStatus::Completed;
   const auto* entry = analysis.LoopEntryAt(old.loop_stack);
-  if (!entry && old.branch_path.empty() && next.branch_path.empty() && analysis.AllPipeFences().empty())
+  if (!entry && old.branch_path.empty() && next.branch_path.empty() && analysis.ScopedFences().empty())
     return HandoffStatus::Possible;
-  if (evidence == HandoffEvidence::Positive && analysis.AllPipeFences().size() > kDirectionalAccessLimit)
+  if (evidence == HandoffEvidence::Positive && ExceedsScopedFenceLimit(analysis))
     return HandoffStatus::Unknown;
   if (old.loop_stack != next.loop_stack || (carried && old.loop_stack.size() != 1)) {
     return HandoffStatus::Unknown;
@@ -1066,9 +1069,9 @@ static HandoffStatus EvaluateHandoff(const AccessEndpoint& old, const AccessEndp
 
 // The execution index handles fences in one loop stack. A fallback
 // witness cannot bypass an intervening fence without an indexed proof.
-static bool HasForwardFence(const AccessEndpoint& old, const AccessEndpoint& next,
-                            const AccessAnalysis& analysis, bool exclude_indexed) {
-  const auto& fences = analysis.AllPipeFences();
+static bool HasPotentialForwardFence(const AccessEndpoint& old, const AccessEndpoint& next,
+                                     const AccessAnalysis& analysis, bool exclude_indexed) {
+  const auto& fences = analysis.ScopedFences();
   return std::any_of(fences.begin(), fences.end(), [&](const AccessEndpoint& fence) {
     if (fence.global_order <= old.global_order || next.global_order <= fence.global_order) return false;
     if (exclude_indexed && old.loop_stack == next.loop_stack && old.loop_stack == fence.loop_stack)
@@ -1083,7 +1086,7 @@ static bool HasForwardFence(const AccessEndpoint& old, const AccessEndpoint& nex
 // and may fences block unless they are false on that assignment.
 static VisitStatus FindDynamicForwardVisit(const AccessAnalysis& analysis, const AccessEndpoint& old,
                                            const AccessEndpoint& next) {
-  if (analysis.AllPipeFences().size() > kDirectionalAccessLimit) return VisitStatus::Unknown;
+  if (ExceedsScopedFenceLimit(analysis)) return VisitStatus::Unknown;
   if (const auto* entry = analysis.LoopEntryAt(old.loop_stack)) {
     if (!entry->may) return VisitStatus::Impossible;
     const auto* a = analysis.ExecutionAt(old.node);
@@ -1101,7 +1104,8 @@ static VisitStatus FindDynamicForwardVisit(const AccessAnalysis& analysis, const
   }
   // The supplemental sample is keyed by the complete scope and shared arm.
   // Two independently satisfiable sibling guards do not prove a joint visit.
-  if (old.branch_path != next.branch_path || HasForwardFence(old, next, analysis, /*exclude_indexed=*/false))
+  if (old.branch_path != next.branch_path ||
+      HasPotentialForwardFence(old, next, analysis, /*exclude_indexed=*/false))
     return VisitStatus::Unknown;
   if (old.branch_path.empty()) return VisitStatus::ConditionalOnEntry;
   return analysis.HasStructuralExecution(old) ? VisitStatus::Witnessed : VisitStatus::Unknown;
@@ -1138,9 +1142,11 @@ static std::optional<VisitStatus> ForwardIssueBlocker(const AccessAnalysis& anal
                                                       const AccessEndpoint& terminal,
                                                       const AccessEndpoint& initial) {
   if (terminal.global_order >= initial.global_order) return VisitStatus::Impossible;
-  if (analysis.HasSyncBetween(terminal.global_order, initial.global_order) ||
+  if (analysis.HasUnconditionalFenceBetween(terminal.node, initial.node) ||
       CompletionOrdered(analysis.Order(), terminal, initial))
     return VisitStatus::Completed;
+  // An unmodelled sync blocks an issue witness without proving completion.
+  if (analysis.HasSyncBetween(terminal.global_order, initial.global_order)) return VisitStatus::Blocked;
   return std::nullopt;
 }
 
@@ -1157,7 +1163,8 @@ VisitStatus FindVisit(const AccessAnalysis& analysis, const Site& terminal, cons
       return VisitStatus::Impossible;
   } else {
     if (const auto blocker = ForwardIssueBlocker(analysis, *old, *next)) return *blocker;
-    if (HasForwardFence(*old, *next, analysis, /*exclude_indexed=*/true)) return VisitStatus::Completed;
+    if (HasPotentialForwardFence(*old, *next, analysis, /*exclude_indexed=*/true))
+      return VisitStatus::Blocked;
   }
   if (UnreachableHandoff(*old, *next, analysis)) return VisitStatus::Impossible;
   if (!carried && old->loop_stack == next->loop_stack && HasDynamicLoop(*old, analysis))
@@ -1181,10 +1188,9 @@ VisitStatus FindVisit(const AccessAnalysis& analysis, const Site& terminal, cons
     case HandoffStatus::Impossible:
       return VisitStatus::Impossible;
     case HandoffStatus::Unknown:
-      if (!carried && analysis.AllPipeFences().size() <= kDirectionalAccessLimit &&
-          old->branch_path == next->branch_path && analysis.HasStructuralExecution(*old) &&
-          analysis.HasStructuralExecution(*next) &&
-          !HasForwardFence(*old, *next, analysis, /*exclude_indexed=*/false))
+      if (!carried && !ExceedsScopedFenceLimit(analysis) && old->branch_path == next->branch_path &&
+          analysis.HasStructuralExecution(*old) && analysis.HasStructuralExecution(*next) &&
+          !HasPotentialForwardFence(*old, *next, analysis, /*exclude_indexed=*/false))
         return VisitStatus::ConditionalOnEntry;
       return VisitStatus::Unknown;
   }
@@ -1208,7 +1214,7 @@ std::optional<int64_t> EvaluateSample(const ExprPtr& value, const ExecutionChoic
 bool SampledFenceFree(const AccessAnalysis& analysis, const AccessEndpoint& access,
                       const ExecutionChoice& choice, const LoopBindings& indices, StructuralGuardProbe& probe,
                       size_t& budget, size_t begin, size_t end) {
-  for (const auto& fence : analysis.AllPipeFences()) {
+  for (const auto& fence : analysis.ScopedFences()) {
     if (fence.node <= begin || fence.node >= end) continue;
     const auto [common, unmatched] = std::mismatch(access.loop_stack.begin(), access.loop_stack.end(),
                                                    fence.loop_stack.begin(), fence.loop_stack.end());
@@ -1412,8 +1418,7 @@ VisitStatus FindSampledNextVisit(const AccessAnalysis& analysis, const AccessEnd
                                  const AccessEndpoint& initial, size_t carrying_loop, size_t& budget) {
   const auto& loops = terminal.loop_stack;
   const auto owner = std::find(loops.begin(), loops.end(), carrying_loop);
-  if (analysis.AllPipeFences().size() > kDirectionalAccessLimit || owner == loops.end())
-    return VisitStatus::Unknown;
+  if (ExceedsScopedFenceLimit(analysis) || owner == loops.end()) return VisitStatus::Unknown;
   const std::vector<size_t> prefix(loops.begin(), owner + 1);
   if (!IsLoopPrefix(prefix, initial.loop_stack)) return VisitStatus::Unknown;
   std::set<const Var*> bound;
@@ -1522,6 +1527,225 @@ std::vector<DrainOverlapVisit> DrainOverlapVisits(const AccessAnalysis& analysis
     visits.push_back({joint, drain_must, drain_may, both, either});
   }
   return visits;
+}
+
+const char* CoversCompletion(const DirectionalAccess& old, const DirectionalAccess& next,
+                             const AccessAnalysis& analysis, const ExecutionChoice& before,
+                             const ExecutionChoice& after, bool carried) {
+  if (old.pipe && old.pipe == next.pipe) return "proved_same_pipe";
+  if (HasCompletingFence(old.endpoint, next.endpoint, analysis, before, after, carried)) {
+    return "proved_all_pipe_fence";
+  }
+  return nullptr;
+}
+
+size_t DirectionalVisits(const AccessEndpoint& endpoint, const AccessAnalysis& analysis) {
+  if (const auto* execution = analysis.ExecutionAt(endpoint.node)) return execution->visits;
+  if (endpoint.loop_stack.size() == 1) {
+    const auto count = analysis.Loops().at(endpoint.loop_stack.front()).trip_count;
+    if (count && *count <= kLoopIterationLimit) return *count;
+  }
+  return 1;
+}
+
+uint16_t ExecutionBits(const AccessEndpoint& endpoint, size_t visit, uint16_t assignments,
+                       const AccessAnalysis& analysis, bool possible) {
+  if (const auto* execution = analysis.ExecutionAt(endpoint.node)) {
+    return (possible ? execution->may : execution->must)[visit];
+  }
+  // The index is omitted for unguarded functions. An absent conditional
+  // entry supplies no proof of execution or bypass.
+  return possible || endpoint.branch_path.empty() ? assignments : 0;
+}
+
+namespace {
+size_t FencesAfter(const FenceIntervals& fences, size_t node) {
+  return std::upper_bound(fences.nodes.begin(), fences.nodes.end(), node) - fences.nodes.begin();
+}
+
+size_t FencesBefore(const FenceIntervals& fences, size_t node) {
+  return std::lower_bound(fences.nodes.begin(), fences.nodes.end(), node) - fences.nodes.begin();
+}
+
+}  // namespace
+
+bool HasUnresolvedFence(const DirectionalAccess& old, const DirectionalAccess& next,
+                        const HandoffScenario& scenario, bool carried, const AccessAnalysis& analysis) {
+  for (const auto& fence : analysis.ScopedFences()) {
+    const bool follows_old = old.endpoint.node < fence.node;
+    const bool precedes_next = fence.node < next.endpoint.node;
+    if (carried ? !follows_old && !precedes_next : !follows_old || !precedes_next) continue;
+    // An intervening barrier in a different loop may also complete the old
+    // local access. Nested-loop fencing needs a separate execution model.
+    if (fence.loop_stack != old.endpoint.loop_stack) {
+      // A fence outside the crossed loop cannot intervene between two visits.
+      if (carried && old.endpoint.loop_stack.size() == 1 &&
+          (fence.loop_stack.empty() || fence.loop_stack.front() != old.endpoint.loop_stack.front())) {
+        continue;
+      }
+      return true;
+    }
+    if ((follows_old && !Executes(fence, scenario.before, analysis)) ||
+        (precedes_next && !Executes(fence, scenario.after, analysis))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+namespace {
+// A fence in a different iteration domain cannot be mapped to either
+// visit's mask. Retain the conservative range exclusion for such fences.
+bool HasForeignFence(const AccessEndpoint& old, const AccessEndpoint& next, bool carried,
+                     const AccessAnalysis& analysis, const FenceIntervals* scope,
+                     ReuseRecognitionWork* work) {
+  const auto& fences = analysis.ScopedFences();
+  if ((scope ? scope->nodes.size() : 0) == fences.size()) return false;
+  for (const auto& fence : fences) {
+    if (work) ++work->directional_fence_queries;
+    if (fence.loop_stack == old.loop_stack) continue;
+    const bool follows = old.node < fence.node;
+    const bool precedes = fence.node < next.node;
+    if (!carried && follows && precedes) return true;
+    if (carried && (follows || precedes) && !fence.loop_stack.empty() &&
+        fence.loop_stack.front() == old.loop_stack.front()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+VisitMasks OutstandingVisits(const AccessEndpoint& store, const AccessEndpoint& write,
+                             const AccessAnalysis& analysis, size_t visits, uint16_t assignments,
+                             bool carried, ReuseRecognitionWork* work) {
+  VisitMasks result{};
+  if (!carried && analysis.HasUnconditionalFenceBetween(store.node, write.node)) return result;
+  const auto* scope = analysis.FencesIn(store.loop_stack);
+  if (HasForeignFence(store, write, carried, analysis, scope, work)) return result;
+  const size_t left = scope ? FencesAfter(*scope, store.node) : 0;
+  const size_t right = scope ? FencesBefore(*scope, write.node) : 0;
+  for (size_t visit = 0; visit < visits; ++visit) {
+    const size_t after = carried && visits > 1 ? visit + 1 : visit;
+    if (after == visits) break;
+    if (work) ++work->directional_visit_pairs;
+    auto active = ExecutionBits(store, visit, assignments, analysis, false) &
+                  ExecutionBits(write, after, assignments, analysis, false);
+    if (scope) {
+      // Positive evidence needs a proved bypass of every in-range fence.
+      // The must-only range used by whole-root exclusion would miss unknowns.
+      if (work) ++work->directional_fence_queries;
+      const auto& may = scope->possible_ranges;
+      if (carried) {
+        active &= ~(may[left].back()[visit] | may.front()[right][after]);
+      } else if (left < right) {
+        active &= ~may[left][right][visit];
+      }
+    }
+    result[visit] = static_cast<uint16_t>(active);
+  }
+  return result;
+}
+
+// Both accumulator and Vec stores read asynchronously. Evaluate the actual
+// issuing pipes and intervening fences independently of the bytes they touch.
+ReadCompletion StoreReadCompletion(const DirectionalAccess& old, const DirectionalAccess& next,
+                                   const AccessAnalysis& analysis, bool carried,
+                                   const HandoffScenario& scenario) {
+  if (const auto* reason = CoversCompletion(old, next, analysis, scenario.before, scenario.after, carried)) {
+    return {reason, CompletionState::Complete};
+  }
+  if (analysis.HasUnmodelledSync()) return {"unmodelled_sync", CompletionState::Unknown};
+  if (ExceedsScopedFenceLimit(analysis)) {
+    return {"fence_analysis_limit", CompletionState::Unknown};
+  }
+  if (HasUnresolvedFence(old, next, scenario, carried, analysis)) {
+    return {"unknown_fence_guard", CompletionState::Unknown};
+  }
+  return {"potentially_outstanding", CompletionState::PotentiallyOutstanding};
+}
+
+ReadCompletion ForwardStoreReadCompletion(const DirectionalAccess& old, const DirectionalAccess& next,
+                                          const AccessAnalysis& analysis, const ExecutionChoice& first) {
+  if (CompletionOrdered(analysis.Order(), old.endpoint, next.endpoint)) {
+    return {"proved_ordered_completion", CompletionState::Complete};
+  }
+  if (analysis.HasUnconditionalFenceBetween(old.endpoint.node, next.endpoint.node))
+    return {"proved_all_pipe_fence", CompletionState::Complete};
+  if (analysis.HasSyncBetween(old.endpoint.global_order, next.endpoint.global_order)) {
+    return {"unmodelled_sync", CompletionState::Unknown};
+  }
+  if (analysis.HasAllPipeFenceBetween(old.endpoint.global_order, next.endpoint.global_order)) {
+    if (ExceedsScopedFenceLimit(analysis)) {
+      return {"fence_analysis_limit", CompletionState::Unknown};
+    }
+    if (const auto* reason = CoversCompletion(old, next, analysis, first, first, false)) {
+      return {reason, CompletionState::Complete};
+    }
+    if (HasUnresolvedFence(old, next, {first, first}, false, analysis)) {
+      return {"unknown_fence_guard", CompletionState::Unknown};
+    }
+  }
+  return {"potentially_outstanding", CompletionState::PotentiallyOutstanding};
+}
+
+bool HasUnfencedCommonVisit(const AccessAnalysis& analysis, const AccessEndpoint& load,
+                            const AccessEndpoint& read) {
+  if (analysis.HasUnconditionalFenceBetween(load.node, read.node)) return false;
+  const auto* incoming = analysis.ExecutionAt(load.node);
+  const auto* outgoing = analysis.ExecutionAt(read.node);
+  const auto* fences = analysis.FencesIn(load.loop_stack);
+  if (!incoming || !outgoing) {
+    return !fences && load.branch_path.empty() && read.branch_path.empty();
+  }
+  if (incoming->visits != outgoing->visits) return false;
+  const size_t left = incoming->preceding_fences, right = outgoing->preceding_fences;
+  for (size_t visit = 0; visit < incoming->visits; ++visit) {
+    const auto completed = fences && left < right ? fences->possible_ranges[left][right][visit] : 0;
+    if (incoming->must[visit] & outgoing->must[visit] & ~completed) return true;
+  }
+  return false;
+}
+bool PredecessorLoadCompleted(const AccessAnalysis& analysis, const AccessEndpoint& store,
+                              size_t earlier_node, bool common_visit, size_t load_node) {
+  if (analysis.HasUnconditionalFenceBetween(load_node, earlier_node)) return true;
+  if (ExceedsScopedFenceLimit(analysis)) return false;
+  const auto& fences = analysis.ScopedFences();
+  return std::any_of(fences.begin(), fences.end(), [&](const auto& fence) {
+    if (load_node >= fence.node || fence.node >= earlier_node) return false;
+    if (!common_visit) return fence.branch_path.empty() && fence.loop_stack.empty();
+    return fence.loop_stack.size() <= store.loop_stack.size() &&
+           std::equal(fence.loop_stack.begin(), fence.loop_stack.end(), store.loop_stack.begin()) &&
+           std::includes(store.branch_path.begin(), store.branch_path.end(), fence.branch_path.begin(),
+                         fence.branch_path.end());
+  });
+}
+
+bool ExceedsScopedFenceLimit(const AccessAnalysis& analysis) {
+  return analysis.ScopedFences().size() > kDirectionalAccessLimit;
+}
+
+bool HasExactVisitMasks(const AccessAnalysis& analysis, const AccessEndpoint& endpoint) {
+  const auto* execution = analysis.ExecutionAt(endpoint.node);
+  return execution && execution->must == execution->may;
+}
+
+StoreCompletionOnVisit::StoreCompletionOnVisit(const AccessAnalysis& analysis, const DirectionalAccess& store)
+    : analysis_(analysis),
+      store_(store),
+      fences_(analysis.FencesIn(store.endpoint.loop_stack)),
+      begin_(fences_ ? FencesAfter(*fences_, store.endpoint.node) : 0) {}
+
+bool StoreCompletionOnVisit::Before(const DirectionalAccess& other, size_t visit, uint16_t assignment,
+                                    ReuseRecognitionWork* work) const {
+  if (store_.pipe == other.pipe || CompletionOrdered(analysis_.Order(), store_.endpoint, other.endpoint))
+    return true;
+  if (analysis_.HasUnconditionalFenceBetween(store_.endpoint.node, other.endpoint.node)) return true;
+  if (!fences_) return false;
+  if (work) ++work->directional_fence_queries;
+  const size_t end = FencesBefore(*fences_, other.endpoint.node);
+  return begin_ < end && (fences_->ranges[begin_][end][visit] & assignment) != 0;
 }
 
 }  // namespace pypto::ir::dsa_adapter::reuse_access

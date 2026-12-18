@@ -102,11 +102,11 @@ and a conservative half-open lifetime. The problem has:
 - a hard arena-capacity bound. Capacity and correctness are never traded for a
   lower reuse cost.
 
-On A2/A3 the scalar-column FP32 overload of `tile.row_expand_add` also permits its result
-to reuse the matrix operand's base on its final read. The target checks arity and dense
-matrix geometry. Allocation checks that the matrix owns its storage, since a window
-can begin at offset zero yet retain a wider parent pitch. The column stays disjoint.
-The packed-column and explicit-scratch forms have separate native memory behavior.
+On A2/A3, scalar-column FP32 `tile.row_expand_add` may reuse the dense matrix on
+its final read. The column stays disjoint. Packed columns and explicit scratch use other contracts.
+`tile.fillpad` may reuse a matching dense Vec tile with aligned rows and 8-, 16- or 32-bit elements.
+Tile IR preserves these permissions through `tile.set_validshape` chains with identical physical
+descriptors and byte windows. A slice at offset zero can still have a wider parent pitch.
 
 `tile.sel` declares its value reads, result write, and scratch write explicitly.
 DSA-RP may reuse a final-use value operand's base for the result, but the mask
@@ -207,12 +207,11 @@ skipped or unresolved execution, and a larger iteration space remain unknown.
 A partial tile can initialize its product while other bytes
 of the allocation remain live, so this evidence cannot establish a whole-root write.
 
-`testing.explain_dsa_reuse_penalties` reports one interval pair before placement.
-It includes the production edges, which rule emitted the requested edge,
-operand roles and footprints, and any proved GM value dependence. For the
-operand-role rule it also includes the forward witness when available. Local
-asynchronous completion is reported separately from GM dependence and indexed
-order.
+`testing.explain_dsa_reuse_penalties` reports production edges, the emitting rule, operand roles and footprints,
+proved GM dependencies, and any forward operand-role witness for one pre-placement pair.
+It reports local asynchronous completion separately from GM dependence and indexed order.
+Disjoint completion regions require recorded bounds on both roots. Directional endpoints can supply
+bounds even when whole-root modeling is incomplete.
 
 For an accumulator handoff, the optional `program` argument supplies caller storage evidence.
 `gm_disjoint_parameters` lists (FIX destination, MAD input load source) parameter indices proved
@@ -831,9 +830,10 @@ Pass AllocateMemoryAddr();
   A descriptor can affect the ordering graph without reading payload bytes.
   Store handoffs share the allocation index, execution analysis, caller
   provenance and physical byte-window proofs.
-- `testing.explain_dsa_reuse_penalties_batch` collects requested roots and runs
-  recognition once per batch. Results preserve request order and pair-local
-  operand indices. All entries share the function's production edge list.
+- `testing.explain_dsa_reuse_penalties_batch` collects requested roots and runs recognition once.
+  Results retain request order and pair-local operand indices and share the production edge list.
+  The access walk records detailed MAT reads and GM-write evidence once for all pair explanations.
+  Production MAT discovery submits candidates in order through the shared reuse penalty policy.
 - `BuildFrontiers` checks candidate predecessors and successors pairwise. A direct consumer
   can establish order for another alias even when the original writer cannot.
   Dropping intermediate predecessors would lose this proof. Whole-allocation
@@ -855,13 +855,13 @@ Pass AllocateMemoryAddr();
   guards and fences use the same Boolean assignment. A backedge needs two
   possible visits, which may be nonadjacent. A fence in an intervening
   iteration also completes the transfer, even if neither endpoint runs then.
-  The control index caches definite and possible execution masks per statement
-  for up to four referenced Boolean parameters and eight visits. It summarizes
-  intervals of at most 32 all-pipe fences. The index admits at most 65,536
-  scenarios and 524,288 guard nodes per function. Supplemental guard
-  witnesses use the remaining budget after frontier queries, at most 32,768 units per
-  dynamic scope and 24 per expression. The MAT refill search allows 262,144 units per
-  function and 32,768 per scope, with up to 4,096 per trial and 384 per
+  The control index caches definite and possible masks for up to four referenced Boolean parameters,
+  eight visits and 32 guarded or nested ALL fences. Unconditional top-level ALL fences divide forward
+  accesses into regions without splitting loop backedges. The sweep skips closed roots whose last
+  region precedes the incoming root's first region. The index admits up to 65,536 scenarios and
+  524,288 guard nodes per function. Supplemental witnesses use the remaining budget after frontier
+  queries, at most 32,768 units per dynamic scope and 24 per expression. The MAT refill search allows
+  262,144 units per function and 32,768 per scope, with up to 4,096 per trial and 384 per
   expression. Searches skip further tensor samples if no Boolean assignment reads
   a tensor in the current trial. The run search skips transitions above 64 pairs. A bounded
   integer tensor read, integer parameter or block index can provide a positive example for

@@ -314,7 +314,8 @@ AccessFrontiers BuildFrontiers(const AllocationPlan& allocation_plan, const Acce
       continue;
     }
     const size_t whole = summary.unsupported_accesses ? 0 : summary.accesses.size();
-    const size_t directional = directional_blocker ? 0 : analysis.DirectionalAccesses(index).size();
+    const auto& accesses = analysis.DirectionalAccesses(index);
+    const size_t directional = directional_blocker ? 0 : accesses.size();
     if (work && directional > kDirectionalAccessLimit) ++work->bounded_analysis_fallbacks;
     const auto domain = directional ? DirectionalDomain(analysis, index) : VisitDomain::Unsupported;
     const bool carried_directional = domain == VisitDomain::Adjacent;
@@ -335,10 +336,26 @@ AccessFrontiers BuildFrontiers(const AllocationPlan& allocation_plan, const Acce
     // CompletionOrdered is a sufficient proof, not a transitive relation.
     // A nonminimal predecessor can be the only direct proof for an alias.
     auto frontier = BuildFrontier(summary, order, work);
+    // Use statement order for both inventories. Lifetime points belong to
+    // a different index and cannot be compared to fence positions.
+    size_t first = std::numeric_limits<size_t>::max(), last = 0;
+    auto include = [&](const AccessEndpoint& site) {
+      const auto region = analysis.CompletionRegion(site.node);
+      first = std::min(first, region);
+      last = std::max(last, region);
+    };
+    for (const auto& site : summary.accesses) include(site);
+    for (const auto& access : accesses) include(access.endpoint);
+    // A truncated prefix can omit a later access across a fence. Only a
+    // complete inventory can justify reporting ordered completion.
+    frontier.has_region =
+        frontier.complete || (!accesses.empty() && accesses.size() <= kDirectionalAccessLimit &&
+                              !analysis.ExceedsDirectionalControlDepth());
+    frontier.first_region = std::min(first, last);
+    frontier.last_region = last;
     frontier.capabilities = summary.capabilities;
     if (qualify) QualifyEndpoints(frontier, analysis, allocation_plan, index);
     if (domain != VisitDomain::Unsupported && directional > 0 && assignments != 0) {
-      const auto& accesses = analysis.DirectionalAccesses(index);
       const auto visits = DirectionalVisits(accesses.front().endpoint, analysis);
       if (!carried_directional || carried_budget.Reserve(directional)) {
         if (directional_budget.ReserveCache(directional, visits, assignments)) {

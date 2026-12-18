@@ -26,6 +26,23 @@
 
 namespace pypto::ir::dsa_adapter::reuse_access {
 
+class AccessAnalysis;
+struct AccessEndpoint;
+struct CountedLoop;
+
+struct PrefetchSource {
+  const Var* value = nullptr;
+  const Var* storage = nullptr;
+};
+
+// Qualify the source before applying the caller's GM interference rule and
+// walking its address definitions. Both phases use the same execution scope.
+PrefetchSource ResolvePrefetchSource(const AccessAnalysis& analysis, const CountedLoop* loop,
+                                     const CallPtr& load);
+bool HasIndependentPrefetchAddress(const AccessAnalysis& analysis, const CountedLoop* loop,
+                                   const CallPtr& load, const AccessEndpoint& incoming,
+                                   const AccessEndpoint& outgoing, const Var* source);
+
 // One budget is shared across operands, indices, guards and write-index scans.
 // The caller supplies the visit domain and the available definitions. This
 // walk proves SSA issue dependence; GM aliasing and asynchronous completion

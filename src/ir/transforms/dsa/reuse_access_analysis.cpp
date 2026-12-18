@@ -262,6 +262,11 @@ class AccessAnalysis::Builder final : public IRVisitor {
   bool TracksMatExplanation() const {
     return recorder_ && !recorder_->selected.empty() && facts_.track_matrix_operands_;
   }
+  MatTransferDetails* RecordedMatTransfer(size_t interval) const {
+    if (!recorder_) return nullptr;
+    const auto found = recorder_->mat_transfers.find(interval);
+    return found == recorder_->mat_transfers.end() ? nullptr : &found->second;
+  }
   void CheckDirectionalControlDepth() {
     facts_.exceeds_directional_control_depth_ |=
         branch_path_.size() + loop_stack_.size() > kDirectionalControlDepthLimit;
@@ -920,7 +925,7 @@ class AccessAnalysis::Builder final : public IRVisitor {
 
   void RecordMatIssueEffect(const Var* destination) {
     if (facts_.track_matrix_operands_ && !facts_.exceeds_directional_control_depth_ &&
-        facts_.mat_issue_effects_.size() <= kLoopPlacementAccessLimit && !node_stack_.empty()) {
+        facts_.mat_issue_effects_.size() <= kMatDiscoveryLimit && !node_stack_.empty()) {
       facts_.mat_issue_effects_.emplace_back(MakeEndpoint(AccessKind::Write, std::nullopt), destination);
     }
   }
@@ -936,8 +941,8 @@ class AccessAnalysis::Builder final : public IRVisitor {
       if (storage) facts_.mat_gm_written_roots_.insert(storage);
     }
     if (TracksMatExplanation() && !node_stack_.empty() &&
-        facts_.mat_gm_writes_.size() <= kDirectionalAccessLimit) {
-      facts_.mat_gm_writes_.push_back(MakeEndpoint(AccessKind::Write, std::nullopt));
+        recorder_->mat_gm_writes.size() <= kDirectionalAccessLimit) {
+      recorder_->mat_gm_writes.push_back(MakeEndpoint(AccessKind::Write, std::nullopt));
     }
     if (!include_production || !facts_.use_directional_policy_) return;
     for (auto id : loop_stack_) {
@@ -999,10 +1004,7 @@ class AccessAnalysis::Builder final : public IRVisitor {
         if (facts_.track_matrix_operands_ && plan_.intervals[*interval].memory_space == MemorySpace::Mat) {
           facts_.mat_refill_transfers_[*interval].incomplete = true;
         }
-        if (auto details = facts_.mat_transfer_details_.find(*interval);
-            details != facts_.mat_transfer_details_.end()) {
-          details->second.incomplete = true;
-        }
+        if (auto* details = RecordedMatTransfer(*interval)) details->incomplete = true;
         if (work_) ++work_->access_occurrences;
         if (TracksAccessFacts()) {
           RecordOperand({*interval, var, position, index}, MakeEndpoint(AccessKind::Read, std::nullopt),
@@ -1183,17 +1185,18 @@ class AccessAnalysis::Builder final : public IRVisitor {
       transfers.emplace(write.interval,
                         StagedTransfer{source.get(), load.GetSite(), std::nullopt, std::move(tags)});
       if (recorder_ && recorder_->selected.count(write.interval)) {
-        facts_.mat_transfer_details_[write.interval].load_bytes = WholeMatBytes(write);
+        recorder_->mat_transfers[write.interval].load_bytes = WholeMatBytes(write);
       }
     }
     if (transfers.empty() || reads.empty()) return;
-    if ((!route || route->resource != AccessResource::L1ToL0) && facts_.mat_transfer_details_.empty()) return;
+    const bool to_l0 = route && route->resource == AccessResource::L1ToL0;
+    if (!to_l0 && (!recorder_ || recorder_->mat_transfers.empty())) return;
     for (const auto& read : reads) {
       auto it = transfers.find(read.interval);
       if (it == transfers.end()) continue;
-      auto details = facts_.mat_transfer_details_.find(read.interval);
-      if (!route || route->resource != AccessResource::L1ToL0) {
-        if (details != facts_.mat_transfer_details_.end()) details->second.incomplete = true;
+      auto* details = RecordedMatTransfer(read.interval);
+      if (!to_l0) {
+        if (details) details->incomplete = true;
         continue;
       }
       const auto destination = writes.front().interval;
@@ -1205,8 +1208,8 @@ class AccessAnalysis::Builder final : public IRVisitor {
       auto use = MakeEndpoint(AccessKind::Read, route);
       facts_.operations_.try_emplace(use.node, use);
       auto& transfer = it->second;
-      if (details != facts_.mat_transfer_details_.end()) {
-        auto& inventory = details->second;
+      if (details) {
+        auto& inventory = *details;
         if (inventory.reads.size() >= kDirectionalAccessLimit) {
           inventory.incomplete = true;
         } else {
@@ -1255,10 +1258,13 @@ class AccessAnalysis::Builder final : public IRVisitor {
       if (!facts_.exceeds_directional_control_depth_) {
         for (auto id : loop_stack_) facts_.loops_.at(id).has_all_pipe_fence = true;
       }
-      // Keep one overflow sentinel so diagnostics can distinguish too many fences.
-      if (!facts_.exceeds_directional_control_depth_ &&
-          facts_.all_pipe_fences_.size() <= kDirectionalAccessLimit) {
-        facts_.all_pipe_fences_.push_back(MakeEndpoint(AccessKind::Read, std::nullopt));
+      // Only fences whose execution depends on a path or visit need masks.
+      // Keep one overflow sentinel for that bounded index.
+      if (loop_stack_.empty() && branch_path_.empty() && !call->HasAttr(kPipelineMembershipAttr)) {
+        facts_.unconditional_fences_.push_back(node_stack_.back());
+      } else if (!facts_.exceeds_directional_control_depth_ &&
+                 facts_.scoped_fences_.size() <= kDirectionalAccessLimit) {
+        facts_.scoped_fences_.push_back(MakeEndpoint(AccessKind::Read, std::nullopt));
       }
     } else if (TracksAccessFacts() && IsManualSync(call)) {
       facts_.manual_sync_.push_back(global_order_);
@@ -1602,6 +1608,16 @@ bool AccessAnalysis::HasSyncBetween(size_t earlier, size_t later) const {
   return it != manual_sync_.end() && *it < later;
 }
 
+size_t AccessAnalysis::CompletionRegion(size_t node) const {
+  return std::lower_bound(unconditional_fences_.begin(), unconditional_fences_.end(), node) -
+         unconditional_fences_.begin();
+}
+
+bool AccessAnalysis::HasUnconditionalFenceBetween(size_t earlier_node, size_t later_node) const {
+  const auto it = std::upper_bound(unconditional_fences_.begin(), unconditional_fences_.end(), earlier_node);
+  return it != unconditional_fences_.end() && *it < later_node;
+}
+
 bool AccessAnalysis::HasAllPipeFenceBetween(size_t earlier, size_t later) const {
   const auto it = std::upper_bound(all_pipe_fence_orders_.begin(), all_pipe_fence_orders_.end(), earlier);
   return it != all_pipe_fence_orders_.end() && *it < later;
@@ -1680,7 +1696,7 @@ const char* AccessAnalysis::DirectionalPolicyBlocker() const {
   if (exceeds_directional_control_depth_) return "control_depth_limit";
   if (HasUnmodelledSync()) return "unmodelled_sync";
   if (HasEarlyExit()) return "unknown_early_exit";
-  if (all_pipe_fences_.size() > kDirectionalAccessLimit) return "fence_analysis_limit";
+  if (scoped_fences_.size() > kDirectionalAccessLimit) return "fence_analysis_limit";
   return nullptr;
 }
 

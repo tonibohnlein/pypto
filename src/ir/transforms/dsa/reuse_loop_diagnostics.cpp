@@ -193,9 +193,9 @@ bool ExceedsLoopAccessLimit(const ForStmt& loop) {
       count += ArgEffectReads(effect);
       count += ArgEffectWrites(effect);
       if (ArgEffectWrites(effect) && SameAllocation(result, var)) result_is_write_argument = true;
-      if (count > kLoopPlacementAccessLimit) return true;
+      if (count > kLoopPlacementRecorderLimit) return true;
     }
-    if (uses_vec(result) && !result_is_write_argument && ++count > kLoopPlacementAccessLimit) return true;
+    if (uses_vec(result) && !result_is_write_argument && ++count > kLoopPlacementRecorderLimit) return true;
   }
   return false;
 }
@@ -510,7 +510,7 @@ LoopPlacementExplanation ExplainLoopPlacement(const FunctionPtr& func,
     return report;
   }
   if (analysis.HasUnmodelledSync()) reuse_access::MarkIncomplete(report, "unmodelled_sync");
-  if (analysis.AllPipeFences().size() > reuse_access::kDirectionalAccessLimit) {
+  if (reuse_access::ExceedsScopedFenceLimit(analysis)) {
     reuse_access::MarkIncomplete(report, "fence_analysis_limit");
     return report;
   }

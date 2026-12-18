@@ -193,16 +193,6 @@ const char* DirectionalValueDependency(const AccessEndpoint& old, const AccessEn
   return "unknown_value_dependency";
 }
 
-const char* CoversCompletion(const DirectionalAccess& old, const DirectionalAccess& next,
-                             const AccessAnalysis& analysis, const ExecutionChoice& before,
-                             const ExecutionChoice& after, bool carried) {
-  if (old.pipe && old.pipe == next.pipe) return "proved_same_pipe";
-  if (HasCompletingFence(old.endpoint, next.endpoint, analysis, before, after, carried)) {
-    return "proved_all_pipe_fence";
-  }
-  return nullptr;
-}
-
 bool ConsumesLocalWrite(const DirectionalAccess& old, const DirectionalAccess& next,
                         const AccessAnalysis& analysis) {
   if (old.endpoint.access_kind != AccessKind::Write || next.endpoint.access_kind != AccessKind::Read) {
@@ -333,8 +323,7 @@ std::vector<ByteSpan> UniversallyFirstBytes(const DirectionalAccess& next,
                                             const AccessAnalysis& analysis, const char** reason) {
   // A first write covering every other access path has no bypass to
   // check. Require a fully evaluated guard, just as in the scenario walk.
-  const auto* execution = analysis.ExecutionAt(next.endpoint.node);
-  if (execution && execution->must == execution->may && next.bytes && next.pure_write &&
+  if (HasExactVisitMasks(analysis, next.endpoint) && next.bytes && next.pure_write &&
       &next == &accesses.front() &&
       std::all_of(accesses.begin(), accesses.end(), [&](const DirectionalAccess& other) {
         return CoversControlPath(next.endpoint, other.endpoint);
@@ -413,39 +402,11 @@ VisitDomain DirectionalDomain(const AccessAnalysis& analysis, size_t interval) {
   return VisitDomain::Single;
 }
 
-size_t DirectionalVisits(const AccessEndpoint& endpoint, const AccessAnalysis& analysis) {
-  if (const auto* execution = analysis.ExecutionAt(endpoint.node)) return execution->visits;
-  if (endpoint.loop_stack.size() == 1) {
-    const auto count = analysis.Loops().at(endpoint.loop_stack.front()).trip_count;
-    if (count && *count <= kLoopIterationLimit) return *count;
-  }
-  return 1;
-}
-
 namespace {
-uint16_t ExecutionBits(const AccessEndpoint& endpoint, size_t visit, uint16_t assignments,
-                       const AccessAnalysis& analysis, bool possible) {
-  if (const auto* execution = analysis.ExecutionAt(endpoint.node)) {
-    return (possible ? execution->may : execution->must)[visit];
-  }
-  // The index is omitted for unguarded functions. An absent conditional
-  // entry supplies no proof of execution or bypass.
-  return possible || endpoint.branch_path.empty() ? assignments : 0;
-}
-
-size_t FencesAfter(const FenceIntervals& fences, size_t node) {
-  return std::upper_bound(fences.nodes.begin(), fences.nodes.end(), node) - fences.nodes.begin();
-}
-
-size_t FencesBefore(const FenceIntervals& fences, size_t node) {
-  return std::lower_bound(fences.nodes.begin(), fences.nodes.end(), node) - fences.nodes.begin();
-}
-
 std::vector<DirectionalRoles::TerminalFragment> BuildTerminalFragments(
     const DirectionalAccess& store, const std::vector<DirectionalAccess>& accesses,
     const AccessAnalysis& analysis, size_t visits, uint16_t assignments, ReuseRecognitionWork* work) {
-  const auto* fences = analysis.FencesIn(store.endpoint.loop_stack);
-  const size_t begin = fences ? FencesAfter(*fences, store.endpoint.node) : 0;
+  const StoreCompletionOnVisit completion(analysis, store);
   std::map<std::pair<uint64_t, uint64_t>, VisitMasks> states;
   for (size_t visit = 0; visit < visits; ++visit) {
     const auto executing = ExecutionBits(store.endpoint, visit, assignments, analysis, false);
@@ -458,13 +419,7 @@ std::vector<DirectionalRoles::TerminalFragment> BuildTerminalFragments(
         return std::nullopt;
       };
       const auto completed = [&](const DirectionalAccess& other) {
-        if (store.pipe == other.pipe || CompletionOrdered(analysis.Order(), store.endpoint, other.endpoint)) {
-          return true;
-        }
-        if (!fences) return false;
-        if (work) ++work->directional_fence_queries;
-        const size_t end = FencesBefore(*fences, other.endpoint.node);
-        return begin < end && (fences->ranges[begin][end][visit] & bit) != 0;
+        return completion.Before(other, visit, static_cast<uint16_t>(bit), work);
       };
       const char* reason = nullptr;
       for (const auto span : QualifyBytes(store, accesses, false, active, completed, &reason, work)) {
@@ -556,30 +511,6 @@ DirectionalRoles BuildDirectionalRoles(const AllocationPlan& plan, size_t interv
   return roles;
 }
 
-bool HasUnresolvedFence(const DirectionalAccess& old, const DirectionalAccess& next,
-                        const HandoffScenario& scenario, bool carried, const AccessAnalysis& analysis) {
-  for (const auto& fence : analysis.AllPipeFences()) {
-    const bool follows_old = old.endpoint.node < fence.node;
-    const bool precedes_next = fence.node < next.endpoint.node;
-    if (carried ? !follows_old && !precedes_next : !follows_old || !precedes_next) continue;
-    // An intervening barrier in a different loop may also complete the old
-    // local access. Nested-loop fencing needs a separate execution model.
-    if (fence.loop_stack != old.endpoint.loop_stack) {
-      // A fence outside the crossed loop cannot intervene between two visits.
-      if (carried && old.endpoint.loop_stack.size() == 1 &&
-          (fence.loop_stack.empty() || fence.loop_stack.front() != old.endpoint.loop_stack.front())) {
-        continue;
-      }
-      return true;
-    }
-    if ((follows_old && !Executes(fence, scenario.before, analysis)) ||
-        (precedes_next && !Executes(fence, scenario.after, analysis))) {
-      return true;
-    }
-  }
-  return false;
-}
-
 // The old root can be touched again before the write on the successor
 // visit, or the new root after the store on the predecessor visit. In
 // either case the proposed two-site handoff would skip an intervening access.
@@ -602,59 +533,8 @@ bool HasInterveningLoopAccess(ByteSpan bytes, const std::vector<DirectionalAcces
 namespace {
 using WindowKey = std::array<uint64_t, 4>;
 
-// A fence in a different iteration domain cannot be mapped to either
-// visit's mask. Retain the conservative range exclusion for such fences.
-bool HasForeignFence(const AccessEndpoint& old, const AccessEndpoint& next, bool carried,
-                     const AccessAnalysis& analysis, const FenceIntervals* scope,
-                     ReuseRecognitionWork* work) {
-  const auto& fences = analysis.AllPipeFences();
-  if ((scope ? scope->nodes.size() : 0) == fences.size()) return false;
-  for (const auto& fence : fences) {
-    if (work) ++work->directional_fence_queries;
-    if (fence.loop_stack == old.loop_stack) continue;
-    const bool follows = old.node < fence.node;
-    const bool precedes = fence.node < next.node;
-    if (!carried && follows && precedes) return true;
-    if (carried && (follows || precedes) && !fence.loop_stack.empty() &&
-        fence.loop_stack.front() == old.loop_stack.front()) {
-      return true;
-    }
-  }
-  return false;
-}
-
 size_t NextVisit(size_t visit, size_t visits, bool carried) {
   return carried && visits > 1 ? visit + 1 : visit;
-}
-
-VisitMasks OutstandingVisits(const DirectionalAccess& store, const DirectionalAccess& write,
-                             const DirectionalRoles& old, const AccessAnalysis& analysis, bool carried,
-                             ReuseRecognitionWork* work) {
-  VisitMasks result{};
-  const auto* scope = analysis.FencesIn(store.endpoint.loop_stack);
-  if (HasForeignFence(store.endpoint, write.endpoint, carried, analysis, scope, work)) return result;
-  const size_t left = scope ? FencesAfter(*scope, store.endpoint.node) : 0;
-  const size_t right = scope ? FencesBefore(*scope, write.endpoint.node) : 0;
-  for (size_t visit = 0; visit < old.visits; ++visit) {
-    const size_t after = NextVisit(visit, old.visits, carried);
-    if (after == old.visits) break;
-    if (work) ++work->directional_visit_pairs;
-    auto active = ExecutionBits(store.endpoint, visit, old.assignment_mask, analysis, false) &
-                  ExecutionBits(write.endpoint, after, old.assignment_mask, analysis, false);
-    if (scope) {
-      // Positive evidence needs a proved bypass of every in-range fence.
-      // The must-only range used by whole-root exclusion would miss unknowns.
-      if (work) ++work->directional_fence_queries;
-      const auto& may = scope->possible_ranges;
-      if (carried) {
-        active &= ~(may[left].back()[visit] | may.front()[right][after]);
-      } else if (left < right) {
-        active &= ~may[left][right][visit];
-      }
-    }
-    result[visit] = static_cast<uint16_t>(active);
-  }
-  return result;
 }
 
 VisitMasks InterveningVisits(ByteSpan bytes, const std::vector<DirectionalAccess>& accesses,
@@ -722,7 +602,8 @@ void CollectDirectionalEvents(const AllocationPlan& plan, const AccessAnalysis& 
       // below checks the adjacency and matching guards of the concrete event.
       const auto prefilter = carried ? IterationRelation::LaterVisit : relation;
       if (ClassifyHandoff(analysis, store.endpoint, write->endpoint, prefilter).blocker) continue;
-      auto active = OutstandingVisits(store, *write, old, analysis, carried, work);
+      auto active = OutstandingVisits(store.endpoint, write->endpoint, analysis, old.visits,
+                                      old.assignment_mask, carried, work);
       if (!AnyVisit(active)) continue;
       if (carried) {
         const auto suffix =
@@ -834,46 +715,6 @@ std::optional<PairHandoff> DirectionalPenalty(const AllocationPlan& plan, const 
   }
   if (handoff.alternatives.empty()) return std::nullopt;
   return handoff;
-}
-
-// Both accumulator and Vec stores read asynchronously. Evaluate the actual
-// issuing pipes and intervening fences independently of the bytes they touch.
-ReadCompletion StoreReadCompletion(const DirectionalAccess& old, const DirectionalAccess& next,
-                                   const AccessAnalysis& analysis, bool carried,
-                                   const HandoffScenario& scenario) {
-  if (const auto* reason = CoversCompletion(old, next, analysis, scenario.before, scenario.after, carried)) {
-    return {reason, CompletionState::Complete};
-  }
-  if (analysis.HasUnmodelledSync()) return {"unmodelled_sync", CompletionState::Unknown};
-  if (analysis.AllPipeFences().size() > kDirectionalAccessLimit) {
-    return {"fence_analysis_limit", CompletionState::Unknown};
-  }
-  if (HasUnresolvedFence(old, next, scenario, carried, analysis)) {
-    return {"unknown_fence_guard", CompletionState::Unknown};
-  }
-  return {"potentially_outstanding", CompletionState::PotentiallyOutstanding};
-}
-
-ReadCompletion ForwardStoreReadCompletion(const DirectionalAccess& old, const DirectionalAccess& next,
-                                          const AccessAnalysis& analysis, const ExecutionChoice& first) {
-  if (CompletionOrdered(analysis.Order(), old.endpoint, next.endpoint)) {
-    return {"proved_ordered_completion", CompletionState::Complete};
-  }
-  if (analysis.HasSyncBetween(old.endpoint.global_order, next.endpoint.global_order)) {
-    return {"unmodelled_sync", CompletionState::Unknown};
-  }
-  if (analysis.HasAllPipeFenceBetween(old.endpoint.global_order, next.endpoint.global_order)) {
-    if (analysis.AllPipeFences().size() > kDirectionalAccessLimit) {
-      return {"fence_analysis_limit", CompletionState::Unknown};
-    }
-    if (const auto* reason = CoversCompletion(old, next, analysis, first, first, false)) {
-      return {reason, CompletionState::Complete};
-    }
-    if (HasUnresolvedFence(old, next, {first, first}, false, analysis)) {
-      return {"unknown_fence_guard", CompletionState::Unknown};
-    }
-  }
-  return {"potentially_outstanding", CompletionState::PotentiallyOutstanding};
 }
 
 }  // namespace pypto::ir::dsa_adapter::reuse_access

@@ -48,21 +48,11 @@ struct DirectionalRoles {
   std::vector<const DirectionalAccess*> extended_writes;
 };
 
-enum class CompletionState { Complete, PotentiallyOutstanding, Unknown, NotApplicable };
-
-struct ReadCompletion {
-  const char* reason;
-  CompletionState state;
-};
-
 const char* DescribeStoreReload(const RecordedOperation& old, const RecordedOperation& next);
 bool LoadIndexRequiresResult(const AccessEndpoint& old, const AccessEndpoint& next,
                              const AccessAnalysis& analysis);
 const char* DirectionalValueDependency(const AccessEndpoint& old, const AccessEndpoint& next,
                                        const AccessAnalysis& analysis, const CountedLoop* carried);
-const char* CoversCompletion(const DirectionalAccess& old, const DirectionalAccess& next,
-                             const AccessAnalysis& analysis, const ExecutionChoice& before,
-                             const ExecutionChoice& after, bool carried);
 bool ConsumesLocalWrite(const DirectionalAccess& old, const DirectionalAccess& next,
                         const AccessAnalysis& analysis);
 std::vector<ByteSpan> QualifiedBytes(const DirectionalAccess& anchor,
@@ -85,21 +75,9 @@ const char* InitialOverwriteBlocker(const DirectionalAccess& access, VisitDomain
                                     const AccessAnalysis& analysis);
 const char* OverwriteIssueBlocker(size_t old_interval, const DirectionalAccess& terminal,
                                   const DirectionalAccess& initial, const AccessAnalysis& analysis);
-size_t DirectionalVisits(const AccessEndpoint& endpoint, const AccessAnalysis& analysis);
-bool HasUnresolvedFence(const DirectionalAccess& old, const DirectionalAccess& next,
-                        const HandoffScenario& scenario, bool carried, const AccessAnalysis& analysis);
 bool HasInterveningLoopAccess(ByteSpan bytes, const std::vector<DirectionalAccess>& accesses,
                               const AccessEndpoint& boundary, const ExecutionChoice& choice,
                               const AccessAnalysis& analysis, bool prefix);
-ReadCompletion StoreReadCompletion(const DirectionalAccess& old, const DirectionalAccess& next,
-                                   const AccessAnalysis& analysis, bool carried,
-                                   const HandoffScenario& scenario = {});
-
-// The caller proved a forward visit in one common execution prefix. Syncs
-// outside that visit are irrelevant to whether this read is still pending.
-ReadCompletion ForwardStoreReadCompletion(const DirectionalAccess& old, const DirectionalAccess& next,
-                                          const AccessAnalysis& analysis, const ExecutionChoice& first);
-
 // When the pair revisits a loop body, either lifetime direction can hand off.
 std::optional<PairHandoff> DirectionalPenalty(const AllocationPlan& plan, const AccessAnalysis& analysis,
                                               const DirectionalRoles& earlier, const DirectionalRoles& later,

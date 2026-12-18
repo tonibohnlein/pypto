@@ -116,20 +116,6 @@ struct StagedTransfer {
   size_t last_consumer = 0;
 };
 
-struct MatTransferRead {
-  Site site;
-  size_t consumer;
-  std::optional<ByteSpan> bytes;
-};
-
-// Explanation-only transfer inventory. An incomplete list cannot establish
-// correspondence between all live consumer allocations.
-struct MatTransferDetails {
-  std::optional<ByteSpan> load_bytes;
-  std::vector<MatTransferRead> reads;
-  bool incomplete = false;
-};
-
 // A single MAT definition and last statically described MTE1 read. A
 // transfer with unknown bytes can still delimit the next refill on its side.
 struct MatRefillTransfer {
@@ -166,7 +152,7 @@ struct CountedLoop {
   std::vector<std::pair<const Var*, std::vector<BranchChoice>>> gm_writes{};
 };
 
-constexpr size_t kLoopPlacementAccessLimit = 64;
+constexpr size_t kLoopPlacementRecorderLimit = 64;
 constexpr size_t kLoopIterationLimit = 8;
 
 // Bits select Boolean assignments. Each entry describes one visit of the
@@ -188,11 +174,26 @@ struct LoopEntryMasks {
 };
 
 // ranges[i][j] covers exactly the all-pipe fences in [i, j) in this loop
-// stack. At most 32 fences per function, shared by every pair query.
+// stack. The function-wide cap of 32 applies only to guarded or nested ALL
+// fences. Unconditional top-level ALL fences define completion regions separately.
 struct FenceIntervals {
   std::vector<size_t> nodes;
   std::vector<std::vector<VisitMasks>> ranges;
   std::vector<std::vector<VisitMasks>> possible_ranges;
+};
+
+struct MatTransferRead {
+  Site site;
+  size_t consumer;
+  std::optional<ByteSpan> bytes;
+};
+
+// Explanation-only transfer inventory. An incomplete list cannot establish
+// correspondence between all live consumer allocations.
+struct MatTransferDetails {
+  std::optional<ByteSpan> load_bytes;
+  std::vector<MatTransferRead> reads;
+  bool incomplete = false;
 };
 
 // Optional evidence sink. Its record IDs index the caller's selected operands,
@@ -202,6 +203,9 @@ struct AccessRecorder {
 
   std::vector<ReuseOperandAccess>& accesses;
   std::vector<RecordedOperation> operations;
+  // Owned by the inspection batch. The production access index does not use either inventory.
+  std::map<size_t, MatTransferDetails> mat_transfers;
+  std::vector<AccessEndpoint> mat_gm_writes;
   const ForStmt* loop = nullptr;
   std::optional<size_t> loop_id;
   std::unordered_set<size_t> selected;
@@ -211,7 +215,7 @@ struct AccessRecorder {
   bool Includes(size_t interval, const std::vector<size_t>& loop_stack) {
     if (!selected.empty()) return selected.count(interval) != 0;
     if (!loop_id || loop_stack.empty() || loop_stack.back() != *loop_id) return false;
-    if (accesses.size() == kLoopPlacementAccessLimit) {
+    if (accesses.size() == kLoopPlacementRecorderLimit) {
       overflow = true;
       return false;
     }
@@ -234,15 +238,13 @@ class AccessAnalysis {
   const auto& StagedTransfers() const { return staged_transfers_; }
   const auto& MatIssueEffects() const { return mat_issue_effects_; }
   const auto& MatRefillTransfers() const { return mat_refill_transfers_; }
-  const auto& MatTransfersForExplanation() const { return mat_transfer_details_; }
-  const auto& MatGmWritesForExplanation() const { return mat_gm_writes_; }
   const OrderIndex& Order() const { return order_; }
   const std::map<size_t, AccessResource>& AdditionalNodes() const { return additional_nodes_; }
   const std::vector<DirectionalAccess>& DirectionalAccesses(size_t interval) const;
   const std::map<size_t, AccumulatorAccesses>& AccumulatorRoots() const { return accumulator_accesses_; }
   const std::map<size_t, CountedLoop>& Loops() const { return loops_; }
   const std::map<size_t, ExprPtr>& Guards() const { return guards_; }
-  const std::vector<AccessEndpoint>& AllPipeFences() const { return all_pipe_fences_; }
+  const std::vector<AccessEndpoint>& ScopedFences() const { return scoped_fences_; }
   ExprPtr DefinitionOf(const VarPtr& value) const { return footprints_.Views().DefinitionOf(value); }
   const std::vector<const Var*>& BooleanParameters() const { return boolean_parameters_; }
   const FootprintAnalysis& Footprints() const { return footprints_; }
@@ -274,6 +276,10 @@ class AccessAnalysis {
   bool HasRepeatingLoop() const { return has_repeating_loop_; }
   bool HasEarlyExit() const { return early_exit_count_ != 0; }
   bool HasUnmodelledSync() const { return !manual_sync_.empty(); }
+  // Top-level ALL barriers separate forward issues even when the guarded
+  // fence index exhausts its budget. A loop backedge stays in one region.
+  size_t CompletionRegion(size_t node) const;
+  bool HasUnconditionalFenceBetween(size_t earlier_node, size_t later_node) const;
   bool HasSyncBetween(size_t earlier, size_t later) const;
   bool HasAllPipeFenceBetween(size_t earlier, size_t later) const;
   bool HasMatGmWriteBetween(size_t earlier, size_t later) const;
@@ -335,10 +341,8 @@ class AccessAnalysis {
   std::unordered_set<const Var*> mat_gm_written_roots_;
   std::unordered_map<const Var*, const Var*> read_only_tensor_parameters_;
   std::unordered_map<const Var*, ScalarJoin> scalar_joins_;
-  std::map<size_t, MatTransferDetails> mat_transfer_details_;
   // Null destinations denote synchronization or unresolved GM effects.
   std::vector<std::pair<AccessEndpoint, const Var*>> mat_issue_effects_;
-  std::vector<AccessEndpoint> mat_gm_writes_;
   bool track_matrix_operands_ = false;
   FootprintAnalysis footprints_;
   const backend::Backend& backend_;
@@ -367,9 +371,11 @@ class AccessAnalysis {
   std::map<std::pair<BranchChoice, std::vector<size_t>>, bool> structural_guards_;
   int64_t structural_block_count_ = 0;
   std::map<std::vector<size_t>, FenceIntervals> fence_intervals_;
-  std::vector<AccessEndpoint> all_pipe_fences_;
+  std::vector<AccessEndpoint> scoped_fences_;
   // Keep interval membership even when the detailed fence index overflows.
   std::vector<size_t> all_pipe_fence_orders_;
+  // Statement nodes in traversal order. The issue index above uses expression order.
+  std::vector<size_t> unconditional_fences_;
   std::vector<const Var*> boolean_parameters_;
   std::unordered_set<const Var*> scalar_parameters_;
   std::unordered_set<const Var*> parameters_;

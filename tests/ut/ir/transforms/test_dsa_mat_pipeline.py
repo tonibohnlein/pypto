@@ -15,6 +15,7 @@ import pypto.language as pl
 import pytest
 from pypto import ir, passes, testing
 from pypto.backend import BackendType
+from pypto.pypto_core import ir as core_ir
 from pypto.tools.dsa_pricing import collect_pricing_events
 
 
@@ -180,6 +181,47 @@ def test_mat_diagnostic_uses_all_actual_reads_without_pricing(ascend_backend, mo
         assert old["expression"] > new["expression"]
         assert trace["pair_gate"] == "overlapping_lifetimes"
         assert trace["edge_origin"] == "none" and not trace["activations"]
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910], indirect=True)
+def test_mat_diagnostic_batch_is_stable_across_request_order_and_replay(ascend_backend):
+    program = _mat_overlap_fixture("intermediate")
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        manager = ir.PassManager(ir.OptimizationStrategy.Default)
+        for name, step in zip(manager.pass_names, manager.passes, strict=True):
+            if name == "AllocateMemoryAddr":
+                break
+            program = step(program)
+
+        kernel = program.get_function("kernel")
+        assert kernel is not None
+        intervals = testing.get_dsa_allocation_plan(kernel)["intervals"]
+        names = {item["name"].split("__ssa")[0]: i for i, item in enumerate(intervals)}
+        pair = (names["older"], names["newer"])
+        other = (names["weights"], names["older"])
+        reversed_pair = (pair[1], pair[0])
+        reversed_other = (other[1], other[0])
+
+        before = core_ir.serialize(program)
+        decision = testing.get_dsa_allocation_decision(kernel, program=program)
+        single = testing.explain_dsa_reuse_penalties(kernel, *pair, program=program)
+        batch = testing.explain_dsa_reuse_penalties_batch(
+            kernel, [pair, other, reversed_pair], program=program
+        )
+        assert any(p["reason"] == "mat_transfer_overlap" for p in single["directional_proofs"])
+        assert batch[0] == batch[2] == single
+        assert all(result["production_edges"] == decision["production_edges"] for result in batch)
+        assert core_ir.serialize(program) == before
+
+        restored = core_ir.deserialize(before)
+        assert isinstance(restored, ir.Program)
+        replay = restored.get_function("kernel")
+        assert replay is not None
+        reverse = testing.explain_dsa_reuse_penalties_batch(
+            replay, [reversed_other, reversed_pair, pair], program=restored
+        )
+        assert reverse == [batch[1], batch[0], batch[2]]
+        assert testing.get_dsa_allocation_decision(replay, program=restored) == decision
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910], indirect=True)
@@ -900,6 +942,67 @@ def test_cross_operand_mat_refill(ascend_backend, mode, expected):
                 return
             program = step(program)
     pytest.fail("missing allocator")
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910], indirect=True)
+@pytest.mark.parametrize(
+    ("readers", "fills", "predicate", "direct", "inferred", "fallbacks"),
+    [
+        (8, 8, "p", 64, "mat_transfer_refill", 0),
+        (5, 13, "p", 1, "mat_stream_overlap", 1),
+        (5, 13, "(limit == 32) and (i == 3)", 0, "none", 1),
+    ],
+)
+def test_combined_mat_transition_cap_preserves_later_winners(
+    ascend_backend, readers, fills, predicate, direct, inferred, fallbacks
+):
+    body = [
+        *(f"a{j} = pl.load(x,[0,0],[32,16],target_memory=pl.Mem.Mat)" for j in range(readers)),
+        *(f"ar{j} = pl.tile.move(a{j},target_memory=pl.Mem.Right)" for j in range(readers)),
+        *(f"b{j} = pl.load(y,[0,0],[16,16],[7,16],target_memory=pl.Mem.Mat)" for j in range(fills)),
+        *(f"bl{j} = pl.tile.move(b{j},target_memory=pl.Mem.Left)" for j in range(fills)),
+    ]
+    text = "\n".join(body)
+    function = pl.parse(f"""@pl.function(type=pl.FunctionType.AIC)
+def kernel(x: pl.Tensor[[32,16],pl.FP16], y: pl.Tensor[[16,16],pl.FP16],
+           limit: pl.Scalar[pl.INDEX], p: pl.Scalar[pl.BOOL]):
+    for i in pl.range(limit):
+        if {predicate}:
+{indent(text, "            ")}
+""")
+    assert isinstance(function, ir.Function)
+    program = ir.Program([function], "kernel", function.span)
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        manager = ir.PassManager(ir.OptimizationStrategy.Default)
+        for name, step in zip(manager.pass_names, manager.passes, strict=True):
+            if name == "AllocateMemoryAddr":
+                break
+            program = step(program)
+        kernel = program.get_function("kernel")
+        assert kernel is not None
+        intervals = testing.get_dsa_allocation_plan(kernel)["intervals"]
+        names = {item["name"].split("__ssa")[0]: idx for idx, item in enumerate(intervals)}
+        a, b = names["a0"], names["b0"]
+        decision = testing.get_dsa_allocation_decision(kernel, program=program)
+        proof = testing.explain_dsa_reuse_penalties(kernel, a, b, program=program)
+        reverse = testing.explain_dsa_reuse_penalties(
+            kernel, b, a, reference_enumeration=True, program=program
+        )
+    assert proof["production_edges"] == reverse["production_edges"] == decision["production_edges"]
+    assert proof["edge_origin"] == reverse["edge_origin"] == inferred
+    assert proof["activations"] == reverse["activations"]
+    placement = decision["placement"]
+    assert placement["recognition_work"]["bounded_analysis_fallbacks"] == fallbacks
+    penalties = placement["penalties"]
+    assert sum(edge["strict_origin"] == "mat_transfer_refill" for edge in penalties) == direct
+    # The 65-pair transition is skipped as a unit. The admitted carried
+    # refill still seeds one inferred pair; a one-visit guard cannot seed it.
+    if inferred != "none":
+        (winner,) = [
+            edge for edge in penalties if {edge["first_interval"], edge["second_interval"]} == {a, b}
+        ]
+        assert winner["strict_origin"] == inferred and winner["strict_weight"] == winner["weight"] == 1
+        assert bool(winner["windows"]) == (inferred == "mat_transfer_refill")
 
 
 if __name__ == "__main__":

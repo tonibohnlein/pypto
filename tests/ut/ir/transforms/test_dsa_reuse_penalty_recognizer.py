@@ -9,6 +9,7 @@
 
 import gzip
 from pathlib import Path
+from textwrap import indent
 from typing import TYPE_CHECKING
 
 import pypto.language as pl
@@ -332,6 +333,93 @@ def test_dsa_rp_inplace_reuse_respects_operand_view_starts(
         assert not _overlap(ranges["source"], ranges["result"])
 
 
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+@pytest.mark.parametrize(
+    "variant",
+    ["owner", "chain", "dynamic", "live", "sibling", "prefix", "shifted", "int8_aligned", "int8_unaligned"],
+)
+def test_fillpad_exact_alias_scope(ascend_backend, planner, variant):
+    """Only final-use, physically identical descriptors can use the native in-place form."""
+    window = variant in ("prefix", "shifted")
+    int8 = variant.startswith("int8_")
+    result_cols = 64 if variant == "int8_aligned" else 48
+    cols = 96 if window else result_cols
+    dtype = "pl.INT8" if int8 else "pl.FP16" if variant in ("chain", "prefix", "shifted") else "pl.FP32"
+    offset = 16 if variant == "shifted" else 0
+    base = f"pl.tile.slice(source, [7,48], [0,{offset}])" if window else "pl.tile.set_validshape(source,7,47)"
+    extent = "width" if variant == "dynamic" else "43"
+    operand = "source" if variant == "owner" else "valid"
+    live = variant in ("live", "sibling")
+    later = "source" if variant == "live" else "view"
+    program = pl.parse_program(f"""
+@pl.program
+class Case:
+    @pl.function(type=pl.FunctionType.AIV)
+    def main(self, a: pl.Tensor[[7,{cols}],{dtype}], width: pl.Scalar[pl.INDEX],
+             out: pl.Tensor[[7,{result_cols}],{dtype}]) -> pl.Tensor[[7,{result_cols}],{dtype}]:
+        source = pl.load(a,[0,0],[7,{cols}],target_memory=pl.Mem.Vec)
+        view = {base}
+        valid = pl.tile.set_validshape(view,7,{extent})
+        result = pl.tile.fillpad({operand},pad_value=pl.PadValue.min)
+        {"final = pl.add(result," + later + ")" if live else ""}
+        return pl.store({"final" if live else "result"},[0,0],out)
+""")
+    with passes.PassContext([], memory_planner=planner, enable_buffer_ir=False):
+        initialized = passes.init_mem_ref()(program)
+        function = initialized.get_function("main")
+        assert function is not None
+        plan = testing.get_dsa_allocation_plan(function)
+        if planner == passes.MemoryPlanner.PYPTO:
+            initialized = passes.memory_reuse()(passes.materialize_semantic_aliases()(initialized))
+        ranges = _tile_ranges(passes.allocate_memory_addr()(initialized))
+    # Both INT8 variants use a dense owner. Only 64 bytes per row is an
+    # integral number of the native 32-byte blocks.
+    exact = ascend_backend == BackendType.Ascend910 and not (window or live or variant == "int8_unaligned")
+    assert any(set(pair) == {"source", "result"} for pair in plan["same_base_or_disjoint"]) == exact
+    if live or (planner == passes.MemoryPlanner.DSA_RP and not exact):
+        assert not _overlap(ranges["source"], ranges["result"])
+    elif exact:
+        assert ranges["source"] == ranges["result"]
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910], indirect=True)
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+@pytest.mark.parametrize("control", ["branch", "loop"])
+def test_fillpad_declines_live_owner_through_control_flow(ascend_backend, planner, control):
+    if control == "branch":
+        fill = """if flag:
+    selected = pl.yield_(source)
+else:
+    second = pl.tile.set_validshape(source, 7, 48)
+    selected = pl.yield_(second)
+view = pl.tile.set_validshape(selected, 7, 43)
+result = pl.tile.fillpad(view, pad_value=pl.PadValue.min)
+pl.store(result, [0,0], out)"""
+    else:
+        fill = """for i, (running,) in pl.range(2, init_values=(source,)):
+    view = pl.tile.set_validshape(running, 7, 43)
+    result = pl.tile.fillpad(view, pad_value=pl.PadValue.min)
+    pl.store(result, [0,0], out)
+    carried = pl.yield_(running)"""
+    function = _parse_function(f"""\
+@pl.function(type=pl.FunctionType.AIV)
+def main(x: pl.Tensor[[7,48],pl.FP32], out: pl.Out[pl.Tensor[[14,48],pl.FP32]], flag: pl.Scalar[pl.BOOL]):
+    source = pl.load(x, [0,0], [7,48], target_memory=pl.Mem.Vec)
+{indent(fill, "    ")}
+    return pl.store(source, [7,0], out)
+""")
+    program = ir.Program([function], "main", function.span)
+    with passes.PassContext([], memory_planner=planner, enable_buffer_ir=False):
+        initialized = passes.materialize_semantic_aliases()(passes.init_mem_ref()(program))
+        if planner == passes.MemoryPlanner.PYPTO:
+            initialized = passes.memory_reuse()(initialized)
+        ranges = _tile_ranges(passes.allocate_memory_addr()(initialized))
+    # The source survives the fillpad even when its operand comes through a
+    # branch result or a loop carry. The output cannot reuse the source range.
+    assert not _overlap(ranges["source"], ranges["result"])
+
+
 def test_row_expand_add_matrix_reuse_under_capacity_pressure(ascend_backend):
     """Two 96-KiB matrix buffers would exceed the 184-KiB A2/A3 Vec capacity."""
 
@@ -356,13 +444,13 @@ def test_row_expand_add_matrix_reuse_under_capacity_pressure(ascend_backend):
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
 @pytest.mark.parametrize(
-    "variant", ["dense", "fp16", "scratch", "packed", "later_read", "origin_window", "shifted"]
+    "variant", ["dense", "validity", "fp16", "scratch", "packed", "later_read", "origin_window", "shifted"]
 )
 def test_row_expand_add_exact_alias_scope(ascend_backend, variant):
     """Matrix overwrite requires a final read of native, matching matrix storage."""
     dtype = "pl.FP16" if variant == "fp16" else "pl.FP32"
     cols = 8 if variant == "packed" else 1
-    matrix = ""
+    matrix = "matrix = pl.tile.set_validshape(source, 64, 64)" if variant == "validity" else ""
     if variant in ("origin_window", "shifted"):
         offset = 0 if variant == "origin_window" else 8
         matrix = f"matrix = pl.tile.slice(source, [64, 64], [0, {offset}])"
@@ -393,7 +481,7 @@ class Case:
         plan = testing.get_dsa_allocation_plan(function)
         ranges = _tile_ranges(passes.allocate_memory_addr()(initialized))
     reusable = {name for pair in plan["same_base_or_disjoint"] if "result" in pair for name in pair}
-    expected = ascend_backend == BackendType.Ascend910 and variant == "dense"
+    expected = ascend_backend == BackendType.Ascend910 and variant in ("dense", "validity")
     assert bool(reusable & {"source", "matrix"}) == expected
     assert not _overlap(ranges["column"], ranges["result"])
     if variant == "scratch":
@@ -1647,7 +1735,18 @@ def main(inp: pl.Tensor[[8, 32], pl.FP32], stop: pl.Scalar[pl.BOOL], predicate: 
 
 
 @pytest.mark.parametrize(
-    "mode", ["all", "optional", "unknown_guard", "unmodeled", "sync_set", "sync_wait", "overflow"]
+    "mode",
+    [
+        "all",
+        "optional",
+        "unknown_guard",
+        "unmodeled",
+        "sync_set",
+        "sync_wait",
+        "overflow",
+        "guarded_overflow",
+        "after",
+    ],
 )
 def test_dsa_rp_proves_completion_only_when_fence_executes(ascend_backend, mode):
     barrier = "    pl.system.barrier(pipe=pl.PipeType.ALL)"
@@ -1659,6 +1758,8 @@ def test_dsa_rp_proves_completion_only_when_fence_executes(ascend_backend, mode)
         "sync_set": "    pl.system.sync_set(4, pipe=pl.PipeType.MTE3, ffts_mode=2)",
         "sync_wait": "    pl.system.sync_wait(4, pipe=pl.PipeType.MTE3)",
         "overflow": "\n".join([barrier] * 33),
+        "guarded_overflow": "    if predicate:\n" + "\n".join(["    " + barrier] * 33),
+        "after": "",
     }[mode]
     text = f"""\
 @pl.function(type=pl.FunctionType.AIV)
@@ -1675,18 +1776,21 @@ def main(
     partial = pl.tile.set_validshape(following, 8, 6)
     _followed = pl.store(partial, [0, 0], dst)
 """
+    if mode == "after":
+        text += (barrier + "\n") * 33
     function = _parse_function(text)
     proof, _ = _explain_pair(ir.Program([function], "main", function.span), "prior", "following")
     witness = _directional_witness(proof, 0, "tile.store", "tile.full")
-    assert witness["completion"] == ("proved_all_pipe_fence" if mode == "all" else "unknown_async_release")
-    assert witness["reason"] == ("ordered_completion" if mode == "all" else "candidate")
-    assert (proof["edge_origin"] == "directional_whole") == (mode == "optional")
+    completed = mode in ("all", "overflow")
+    assert witness["completion"] == ("proved_all_pipe_fence" if completed else "unknown_async_release")
+    assert witness["reason"] == ("ordered_completion" if completed else "candidate")
+    assert (proof["edge_origin"] == "directional_whole") == (mode in ("optional", "after"))
     if mode in {"unmodeled", "sync_set", "sync_wait"}:
         assert witness["directional_policy"] == "unmodelled_sync"
 
     if mode == "unknown_guard":
         assert witness["directional_policy"] == "unresolved_fence"
-    if mode == "overflow":
+    if mode == "guarded_overflow":
         assert witness["directional_policy"] == "fence_analysis_limit"
 
 
@@ -3494,6 +3598,14 @@ def main(dst: pl.Out[pl.Tensor[[{rows}, {cols}], pl.FP32]]):
 """)
     assert isinstance(function, ir.Function)
     return ir.Program([function], "main", function.span)
+
+
+def test_dsa_loop_placement_records_exactly_64_accesses(ascend_backend):
+    # One fill and 63 reads fit the recorder independently of MAT limits.
+    _, function, ids = _loop_placement_input(_many_loop_accesses(1, 1, repeats=63))
+    report = testing.explain_dsa_loop_placement(function, dict.fromkeys(ids.values(), 0))
+    assert report["validation"] == "valid"
+    assert len(report["accesses"]) == 64
 
 
 @pytest.mark.parametrize(

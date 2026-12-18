@@ -42,6 +42,8 @@ enum class MemoryClass : uint8_t {
 constexpr size_t kNoAccessRecord = std::numeric_limits<size_t>::max();
 
 constexpr size_t kDirectionalAccessLimit = 32;
+// Bound production MAT issue effects, carried roots and combined transitions.
+constexpr size_t kMatDiscoveryLimit = 64;
 constexpr size_t kDirectionalControlDepthLimit = 16;
 
 struct AccessRoute {

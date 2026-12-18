@@ -628,6 +628,33 @@ static int64_t GetA2A3RemainderScratchColumns(const std::shared_ptr<const ir::Ti
   return required;
 }
 
+// A2/A3 TFillPad.hpp (TFILLPAD_INPLACE_IMPL) preserves the valid input
+// and pads in place at equal physical dimensions. Valid extents may change
+// at runtime. Both descriptors must advance by the same dense, aligned row.
+static OpAliasRule FillPadAliasRule(const CallPtr& call) {
+  if (call->args_.size() != 1) return {};
+  const auto src = As<ir::TileType>(call->args_[0]->GetType());
+  const auto dst = As<ir::TileType>(call->GetType());
+  if (!src || !dst || src->dtype_ != dst->dtype_ || src->shape_.size() != 2 ||
+      !ir::AreExprVectorsEqual(src->shape_, dst->shape_) ||
+      !ir::AreExprVectorsEqual(ir::GetValidShape(dst), dst->shape_))
+    return {};
+  const auto dense = [](const ir::TileTypePtr& tile) {
+    const auto view = ir::tile_view_semantics::GetEffectiveTileView(*tile);
+    return tile->GetMemorySpace() == ir::MemorySpace::Vec && view.blayout == ir::TileLayout::row_major &&
+           view.slayout == ir::TileLayout::none_box && view.compact == ir::CompactMode::null &&
+           view.stride.empty() && !view.start_offset;
+  };
+  constexpr int64_t kBlockBits = 32 * 8;  // PTO-ISA BLOCK_BYTE_SIZE in bits.
+  const auto bits = src->dtype_.GetBit();
+  const auto rows = ir::GetConstantDimension(src->shape_[0]);
+  const auto cols = ir::GetConstantDimension(src->shape_[1]);
+  if (!dense(src) || !dense(dst) || (bits != 8 && bits != 16 && bits != 32) || !rows || *rows <= 0 || !cols ||
+      *cols <= 0 || *cols % (kBlockBits / bits) != 0)
+    return {};
+  return OpAliasRule{std::nullopt, {0}};
+}
+
 // A2/A3 expands the scalar column into private scratch. Each vector add may
 // overwrite its matrix input at exactly the same address. The scalar-column
 // recipe checks both matrix descriptors (including pitch) and excludes the
@@ -1173,6 +1200,9 @@ void RegisterElementwiseOps(Backend& backend, AscendPtoTarget pto_target,
     reg_entry.f_codegen([pto_op, arity, i32_operand_idx](const CallPtr& op, codegen::CodegenBase& codegen) {
       return MakeNaryCodegenPTO(pto_op, arity, op, codegen, i32_operand_idx);
     });
+    if (pto_target == AscendPtoTarget::kA2A3 && std::string_view(entry.op_name) == "tile.fillpad") {
+      reg_entry.f_alias_rule(FillPadAliasRule);
+    }
     if (std::string_view(entry.op_name) == "tile.gather") {
       reg_entry.f_check_support([&backend](const CallPtr& call) {
         for (const auto& arg : call->args_) {

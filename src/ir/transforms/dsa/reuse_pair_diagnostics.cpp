@@ -47,6 +47,8 @@
 #include "src/ir/transforms/dsa/reuse_frontier.h"
 #include "src/ir/transforms/dsa/reuse_handoff.h"
 #include "src/ir/transforms/dsa/reuse_index_dependency.h"
+#include "src/ir/transforms/dsa/reuse_issue_dependency.h"
+#include "src/ir/transforms/dsa/reuse_mat_transfers.h"
 #include "src/ir/transforms/dsa/reuse_recognition.h"
 #include "src/ir/transforms/dsa/reuse_witness.h"
 
@@ -603,8 +605,137 @@ void RecordIndexDependency(size_t incoming, const AccessAnalysis& analysis, Pair
   }
 }
 
+struct MatTransferOverlap {
+  size_t reader_interval;
+  size_t load_interval;
+  Site read;
+  Site load;
+  ByteSpan read_bytes;
+  ByteSpan load_bytes;
+};
+
+bool HasIndependentMatDiagnosticGm(const AccessRecorder& batch, const AccessEndpoint& incoming,
+                                   const AccessEndpoint& outgoing) {
+  // Earlier compatible GM writes can delay a load even when the source
+  // is a different formal. A shared loop may also carry an earlier write.
+  const auto& writes = batch.mat_gm_writes;
+  return writes.size() <= kDirectionalAccessLimit &&
+         std::none_of(writes.begin(), writes.end(), [&](const auto& write) {
+           const bool carried = !incoming.loop_stack.empty() && !write.loop_stack.empty() &&
+                                incoming.loop_stack.front() == write.loop_stack.front();
+           const auto depth = carried ? std::optional<size_t>(1) : std::nullopt;
+           return (carried || write.global_order < outgoing.global_order) &&
+                  ControlPathsCompatible(incoming.branch_path, write.branch_path, depth) &&
+                  ControlPathsCompatible(outgoing.branch_path, write.branch_path, depth);
+         });
+}
+
+bool HasReachingL0Consumers(const AccessAnalysis& analysis, const MatTransferRead& read,
+                            const AccessEndpoint& production) {
+  const auto& summary = analysis.Summaries()[read.consumer];
+  if (summary.unsupported_accesses || summary.accesses.size() > kDirectionalAccessLimit) return false;
+  bool producer = false;
+  bool consumer = false;
+  for (const auto& access : summary.accesses) {
+    if (access.global_order < read.site.expression) continue;
+    if (access.global_order == read.site.expression) {
+      if (producer || access.access_kind != AccessKind::Write || !access.whole_matrix_operand) return false;
+      producer = true;
+      continue;
+    }
+    if (access.access_kind == AccessKind::Write) break;
+    if (!access.whole_matrix_operand || access.route.resource != AccessResource::MatrixCompute ||
+        !CoversControlPath(production, access)) {
+      return false;
+    }
+    consumer |= analysis.HasStructuralExecution(access);
+  }
+  return producer && consumer;
+}
+
+std::optional<MatTransferOverlap> ExplainMatTransferOverlap(const AllocationPlan& plan,
+                                                            const AccessAnalysis& analysis,
+                                                            const AccessRecorder& batch, PairKey pair) {
+  if (plan.intervals[pair.first].memory_space != MemorySpace::Mat ||
+      plan.intervals[pair.second].memory_space != MemorySpace::Mat || analysis.HasEarlyExit() ||
+      analysis.HasUnmodelledSync() || analysis.ExceedsDirectionalControlDepth()) {
+    return std::nullopt;
+  }
+  const auto& transfers = analysis.StagedTransfers();
+  const auto a = transfers.find(pair.first), b = transfers.find(pair.second);
+  if (a == transfers.end() || b == transfers.end() || !a->second.source || !b->second.source) return {};
+  if (a->second.load.expression > b->second.load.expression) std::swap(pair.first, pair.second);
+  const auto& prior = transfers.at(pair.first);
+  const auto& next = transfers.at(pair.second);
+  const auto* load = analysis.OperationAt(prior.load);
+  const auto* incoming = analysis.OperationAt(next.load);
+  if (!load || !incoming || load->loop_stack != incoming->loop_stack ||
+      !analysis.HasStructuralExecution(*load) || !analysis.HasStructuralExecution(*incoming)) {
+    return {};
+  }
+  for (size_t id : load->loop_stack) {
+    const auto& enclosing = analysis.Loops().at(id);
+    if (!enclosing.statement || enclosing.statement->kind_ != ForKind::Sequential ||
+        !enclosing.trip_count.value_or(0)) {
+      return {};
+    }
+  }
+  const auto* loop = load->loop_stack.empty() ? nullptr : &analysis.Loops().at(load->loop_stack.back());
+  const auto& details = batch.mat_transfers;
+  const auto old_reads = details.find(pair.first), new_reads = details.find(pair.second);
+  if (old_reads == details.end() || new_reads == details.end()) return {};
+  const auto complete = [&](size_t id, const MatTransferDetails& stream, const AccessEndpoint& producer) {
+    return !analysis.TileEscapes(id) && stream.load_bytes && !stream.incomplete && !stream.reads.empty() &&
+           std::all_of(stream.reads.begin(), stream.reads.end(), [&](const auto& read) {
+             const auto* op = analysis.OperationAt(read.site);
+             return read.bytes && op && producer.global_order < op->global_order &&
+                    CoversControlPath(producer, *op) && HasReachingL0Consumers(analysis, read, *op);
+           });
+  };
+  if (!complete(pair.first, old_reads->second, *load) ||
+      !complete(pair.second, new_reads->second, *incoming)) {
+    return {};
+  }
+  // The actual read sequence is collected in issue order. Only sites after
+  // the incoming load in this scope can be exposed. A shared consumer root
+  // anywhere in either stream makes the independent correspondence ambiguous.
+  const auto& previous = old_reads->second.reads;
+  const auto& following = new_reads->second.reads;
+  for (const auto& read : previous) {
+    if (std::any_of(following.begin(), following.end(),
+                    [&](const auto& peer) { return read.consumer == peer.consumer; })) {
+      return {};
+    }
+  }
+  const auto start =
+      std::upper_bound(previous.begin(), previous.end(), next.load.expression,
+                       [](size_t order, const auto& read) { return order < read.site.expression; });
+  const auto call = GetStatementCall(incoming->statement).first;
+  if (!call) return {};
+  // The source is shared by the read alternatives. Qualify it lazily,
+  // after a read supplies a concrete issue opportunity.
+  std::optional<PrefetchSource> source;
+  for (auto it = start; it != previous.end(); ++it) {
+    const auto* read = analysis.OperationAt(it->site);
+    if (!HasMatIssueOpportunity(plan, analysis, pair.first, pair.second, it->site) ||
+        !HasUnfencedCommonVisit(analysis, *incoming, *read))
+      continue;
+    if (!source) source = ResolvePrefetchSource(analysis, loop, call);
+    if (!source->storage) return {};
+    if (HasIndependentMatDiagnosticGm(batch, *incoming, *read) &&
+        HasIndependentPrefetchAddress(analysis, loop, call, *incoming, *read, source->value)) {
+      auto load_site = next.load;
+      load_site.position = OperandPosition::Result;
+      return MatTransferOverlap{pair.first, pair.second, it->site,
+                                load_site,  *it->bytes,  *new_reads->second.load_bytes};
+    }
+  }
+  return {};
+}
+
 void ExplainRequestedPair(const AllocationPlan& plan, const AccessAnalysis& analysis,
-                          const AccessFrontiers& models, PairRecorder& recorder) {
+                          const AccessFrontiers& models, const AccessRecorder& batch,
+                          PairRecorder& recorder) {
   const auto& augmented = models.augmented_order ? *models.augmented_order : analysis.Order();
   auto& explanation = recorder.explanation;
   RecordAccumulatorGenerations(recorder.inventory, analysis);
@@ -616,11 +747,16 @@ void ExplainRequestedPair(const AllocationPlan& plan, const AccessAnalysis& anal
   } else if (const char* blocker = LifetimePairBlocker(plan, requested)) {
     explanation.pair_gate = blocker;
   }
+  const auto& first = models.roots[requested.first];
+  const auto& second = models.roots[requested.second];
   if (explanation.visited_by_enumerator) {
     explanation.enumeration_reason = "visited";
   } else if (explanation.pair_gate != "eligible" && explanation.pair_gate != "hard_separation") {
     explanation.enumeration_reason = explanation.pair_gate;
-  } else if (!models.roots[requested.first].complete || !models.roots[requested.second].complete) {
+  } else if (first.has_region && second.has_region &&
+             (first.last_region < second.first_region || second.last_region < first.first_region)) {
+    explanation.enumeration_reason = "ordered_completion";
+  } else if (!first.complete || !second.complete) {
     explanation.enumeration_reason = "incomplete_accesses";
   } else {
     explanation.enumeration_reason = "no_cross_resource_frontiers";
@@ -631,7 +767,7 @@ void ExplainRequestedPair(const AllocationPlan& plan, const AccessAnalysis& anal
       plan.intervals[ordered.second].memory_space == MemorySpace::Vec) {
     RecordIndexDependency(ordered.second, analysis, recorder);
   }
-  if (const auto overlap = ExplainMatTransferOverlap(plan, analysis, requested)) {
+  if (const auto overlap = ExplainMatTransferOverlap(plan, analysis, batch, requested)) {
     ReuseHandoffWitness witness{};
     witness.old_access = FindOperandBySite(explanation.accesses, overlap->read);
     witness.new_access = FindOperandBySite(explanation.accesses, overlap->load);
@@ -759,7 +895,7 @@ ReuseExplanationBatch ExplainReusePenaltiesBatch(const FunctionPtr& func,
                                       iteration, event.crossed_loop, event.window, event.window_group});
       }
     }
-    reuse_access::ExplainRequestedPair(allocation_plan, analysis, trace.models, recorder);
+    reuse_access::ExplainRequestedPair(allocation_plan, analysis, trace.models, inventory, recorder);
   }
   return batch;
 }

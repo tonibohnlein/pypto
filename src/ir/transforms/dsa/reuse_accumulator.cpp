@@ -180,16 +180,7 @@ MadIssueEvidence AnalyzeMadIssue(const AccumulatorAccess& store, const Accumulat
       return !producer || !CoversControlPath(*producer, mad);
     }
     bool PredecessorLoadCompleted(size_t load_node) const {
-      const auto& fences = analysis.AllPipeFences();
-      if (fences.size() > kDirectionalAccessLimit) return false;
-      return std::any_of(fences.begin(), fences.end(), [&](const auto& fence) {
-        if (load_node >= fence.node || fence.node >= earlier_node) return false;
-        if (!common_visit) return fence.branch_path.empty() && fence.loop_stack.empty();
-        return fence.loop_stack.size() <= store.loop_stack.size() &&
-               std::equal(fence.loop_stack.begin(), fence.loop_stack.end(), store.loop_stack.begin()) &&
-               std::includes(store.branch_path.begin(), store.branch_path.end(), fence.branch_path.begin(),
-                             fence.branch_path.end());
-      });
+      return reuse_access::PredecessorLoadCompleted(analysis, store, earlier_node, common_visit, load_node);
     }
     std::optional<bool> Stable(const VarPtr& var, size_t& budget) const {
       if (analysis.IssueWritesOverflow()) {

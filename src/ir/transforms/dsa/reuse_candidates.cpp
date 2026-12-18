@@ -132,34 +132,43 @@ void EnumerateIndexedSweep(const AllocationPlan& plan, const AccessFrontiers& mo
 
     // Allocations whose lifetime has ended, bucketed by the resources they
     // expose on each side of a handoff.
-    std::array<std::vector<size_t>, kResourceCount> terminal_bucket;
-    std::array<std::vector<size_t>, kResourceCount> initial_bucket;
+    // Index by the last region touched, so an unconditional ALL closes
+    // earlier buckets before pair deduplication. No top-level fence can
+    // intervene between visits to the same loop.
+    using Bucket = std::map<size_t, std::vector<size_t>>;
+    std::array<Bucket, kResourceCount> terminal_bucket;
+    std::array<Bucket, kResourceCount> initial_bucket;
     // Supplemental candidates share the sweep, but only pair with terminal
     // stores in the visit scope used to reserve their endpoint work.
-    std::map<std::vector<size_t>, std::vector<size_t>> extension_terminal_bucket;
+    std::map<std::vector<size_t>, Bucket> extension_terminal_bucket;
     size_t end_cursor = 0;
     for (size_t current : by_definition) {
       const int current_definition = plan.intervals[current].def_point;
       while (end_cursor < by_end.size() &&
              plan.intervals[by_end[end_cursor]].last_use_point <= current_definition) {
         const size_t closed = by_end[end_cursor++];
+        const auto region = models.roots[closed].last_region;
         VisitIndexedResources(models, closed, true,
-                              [&](size_t resource) { terminal_bucket[resource].push_back(closed); });
+                              [&](size_t resource) { terminal_bucket[resource][region].push_back(closed); });
         VisitIndexedResources(models, closed, false,
-                              [&](size_t resource) { initial_bucket[resource].push_back(closed); });
+                              [&](size_t resource) { initial_bucket[resource][region].push_back(closed); });
         const auto& terminal = models.roots[closed].directional;
         if (terminal.domain == VisitDomain::Single && !terminal.stores.empty()) {
-          extension_terminal_bucket[terminal.stores.front().access->endpoint.loop_stack].push_back(closed);
+          extension_terminal_bucket[terminal.stores.front().access->endpoint.loop_stack][region].push_back(
+              closed);
         }
       }
 
+      auto visit = [&](const Bucket& bucket, auto consider) {
+        for (auto it = bucket.lower_bound(models.roots[current].first_region); it != bucket.end(); ++it) {
+          for (size_t prior : it->second) (search.*consider)(prior, current);
+        }
+      };
       // Forward handoff: a closed allocation hands its bytes to `current`.
       VisitIndexedResources(models, current, false, [&](size_t initial_resource) {
         for (size_t resource = 0; resource < kResourceCount; ++resource) {
           if (resource == initial_resource) continue;
-          for (size_t prior : terminal_bucket[resource]) {
-            search.Consider(prior, current);
-          }
+          visit(terminal_bucket[resource], &PairSearch::Consider);
         }
       });
       // Loop-carried handoff: `current` hands its bytes back to a closed
@@ -167,16 +176,14 @@ void EnumerateIndexedSweep(const AllocationPlan& plan, const AccessFrontiers& mo
       VisitIndexedResources(models, current, true, [&](size_t terminal_resource) {
         for (size_t resource = 0; resource < kResourceCount; ++resource) {
           if (resource == terminal_resource) continue;
-          for (size_t next : initial_bucket[resource]) {
-            search.Consider(next, current);
-          }
+          visit(initial_bucket[resource], &PairSearch::Consider);
         }
       });
       const auto& extensions = models.roots[current].directional.extended_writes;
       if (!extensions.empty()) {
         const auto it = extension_terminal_bucket.find(extensions.front()->endpoint.loop_stack);
         if (it != extension_terminal_bucket.end()) {
-          for (size_t old : it->second) search.ConsiderExtension(old, current);
+          visit(it->second, &PairSearch::ConsiderExtension);
         }
       }
     }

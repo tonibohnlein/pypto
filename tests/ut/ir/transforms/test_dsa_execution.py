@@ -879,6 +879,68 @@ def test_loop_store_matches_executed_visits(trips: int, fence_index: int, descen
     assert bool(proof["activations"]) == _outstanding_at_write(trace)
 
 
+@pytest.mark.parametrize("trips", [0, 1])
+def test_store_cannot_handoff_to_a_nonexistent_successor_visit(trips: int):
+    # Keep the original loop through InitMemRef so recognition sees the
+    # zero-trip body before an optimization can remove it.
+    function = pl.parse(f"""@pl.function(type=pl.FunctionType.AIV)
+def main(a: pl.Tensor[[8,32],pl.FP32], b: pl.Tensor[[8,32],pl.FP32]):
+    for i in pl.range({trips}):
+        first = pl.tile.full([8,32],dtype=pl.FP32,value=0.0)
+        used = pl.add(first,first)
+        ax = pl.store(used,[0,0],a)
+        second = pl.tile.full([8,32],dtype=pl.FP32,value=1.0)
+        bx = pl.store(second,[0,0],b)
+""")
+    assert isinstance(function, ir.Function)
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        program = passes.init_mem_ref()(ir.Program([function], "main", function.span))
+        lowered = next(iter(program.functions.values()))
+        intervals = testing.get_dsa_allocation_plan(lowered)["intervals"]
+        names = {item["name"].split("__ssa")[0]: i for i, item in enumerate(intervals)}
+        proof = testing.explain_dsa_reuse_penalties(lowered, names["first"], names["second"], program=program)
+        reference = testing.recognize_dsa_reuse_penalties(
+            lowered, reference_enumeration=True, program=program
+        )
+    trace = ["overwrite", "store"] * trips
+    assert proof["production_edges"] == reference
+    assert bool(proof["activations"]) == _outstanding_at_write(trace)
+
+
+@pytest.mark.parametrize("scoped", [31, 32, 33])
+@pytest.mark.parametrize("between", [False, True])
+def test_scope_fence_budget_excludes_unconditional_regions(scoped: int, between: bool):
+    barrier = "pl.system.barrier(pipe=pl.PipeType.ALL)"
+    # The 128 top-level fences surround the actual handoff. An additional
+    # top-level fence between its endpoints still completes it at overflow.
+    flood = (barrier + "\n") * 64
+    guarded = "if p:\n" + indent((barrier + "\n") * scoped, "    ")
+    direct = barrier + "\n" if between else ""
+    fn = pl.parse(f"""@pl.function(type=pl.FunctionType.AIV)
+def main(scratch: pl.Tensor[[8,32],pl.FP32], dst: pl.Tensor[[8,6],pl.INT32], p: pl.Scalar[pl.BOOL]):
+{indent(flood, "    ")}    prior = pl.tile.full([8,32],dtype=pl.FP32,value=0.0)
+    stored = pl.store(prior,[0,0],scratch)
+{indent(guarded + direct, "    ")}    following = pl.tile.full([8,8],dtype=pl.INT32,value=0)
+    partial = pl.tile.set_validshape(following,8,6)
+    followed = pl.store(partial,[0,0],dst)
+{indent(flood, "    ")}""")
+    assert isinstance(fn, ir.Function)
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        program = passes.init_mem_ref()(ir.Program([fn], "main", fn.span))
+        lowered = next(iter(program.functions.values()))
+        proof = testing.explain_dsa_reuse_penalties(lowered, 0, 1, program=program)
+        reference = testing.recognize_dsa_reuse_penalties(
+            lowered, reference_enumeration=True, program=program
+        )
+    traces = [
+        ["fence"] * 64 + ["store"] + ["fence"] * (scoped * p + between) + ["overwrite"] + ["fence"] * 64
+        for p in (False, True)
+    ]
+    assert proof["production_edges"] == reference
+    # The capped analysis can decline a concrete bypass at 33 scoped sites.
+    assert bool(proof["activations"]) == (scoped <= 32 and any(map(_outstanding_at_write, traces)))
+
+
 @pytest.mark.parametrize("shared", [False, True])
 def test_descriptor_does_not_hide_a_payload_view(shared: bool):
     payload = (
@@ -1824,6 +1886,149 @@ def test_vec_refill_outer_entry_shares_the_window_assignment(stop):
         ("incoming", "payload"),
     )
     assert (proof["edge_origin"] == "vector_read_refill") is (stop == "limit+1")
+
+
+@pytest.mark.parametrize(
+    ("count", "spacing", "extra"),
+    [(8, 0, 0), (31, 1, 0), (32, 1, 0), (32, 1, 1), (64, 2, 1), (128, 1, 0)],
+)
+def test_unconditional_fences_close_candidate_buckets(count: int, spacing: int, extra: int):
+    barrier = "    pl.system.barrier(pipe=pl.PipeType.ALL)"
+    body, dest = [], "out"
+    for i in range(count):
+        body.append(f"    a{i} = pl.load(x,[{i},0],[1,32],target_memory=pl.Mem.Vec)")
+        body.append(f"    o{i} = pl.store(a{i},[{i},0],{dest})")
+        dest = f"o{i}"
+        if spacing and (i + 1) % spacing == 0:
+            body.append(barrier)
+    body.extend([barrier] * extra)
+    body.append(f"    return {dest}")
+    fn = pl.parse(
+        f"""@pl.function(type=pl.FunctionType.AIV)
+def main(x: pl.Tensor[[{count},32],pl.FP32], out: pl.Out[pl.Tensor[[{count},32],pl.FP32]]):
+"""
+        + "\n".join(body)
+        + "\n"
+    )
+    assert isinstance(fn, ir.Function)
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        program, lowered = _before_allocation(fn)
+        decision = testing.get_dsa_allocation_decision(lowered, program)
+        reference = testing.recognize_dsa_reuse_penalties(
+            lowered, reference_enumeration=True, program=program
+        )
+        proof = testing.explain_dsa_reuse_penalties(lowered, 0, count - 1, program=program)
+    assert proof["production_edges"] == decision["production_edges"] == reference
+    expected = count * ((spacing or count) - 1) // 2
+    assert len(reference) == expected
+    work = decision["placement"]["recognition_work"]
+    assert work["candidate_pairs"] == expected
+    assert work["fence_probes"] == 0
+    if spacing:
+        assert not proof["visited_by_enumerator"]
+        assert proof["enumeration_reason"] == "ordered_completion"
+
+
+@pytest.mark.parametrize(
+    ("count", "position", "reason"),
+    [
+        (127, "none", "visited"),
+        (127, "before", "visited"),
+        (127, "between", "ordered_completion"),
+        (128, "none", "incomplete_accesses"),
+        (128, "before", "incomplete_accesses"),
+        (128, "between", "incomplete_accesses"),
+    ],
+)
+@pytest.mark.parametrize("large_first", [True, False])
+def test_pair_completion_requires_both_region_bounds(
+    count: int, position: str, reason: str, large_first: bool
+):
+    barrier = "pl.system.barrier(pipe=pl.PipeType.ALL)"
+    load = "pl.load(x,[0,0],[1,32],target_memory=pl.Mem.Vec)"
+    body = [barrier] if position == "before" else []
+    dest = "out"
+    row = 0
+    for name in ("a", "b"):
+        if name == "b" and position == "between":
+            body.append(barrier)
+        body.append(f"{name} = {load}")
+        # The load also consumes an access entry. At 128 stores the root
+        # misses frontier reservation, on either side of the queried pair.
+        stores = count if (name == "a") == large_first else 1
+        for _ in range(stores):
+            body.append(f"o{row} = pl.store({name},[{row},0],{dest})")
+            dest = f"o{row}"
+            row += 1
+    body.append(f"return {dest}")
+    proof, offsets, _ = _analyze(
+        f"x: pl.Tensor[[1,32],pl.FP32], out: pl.Out[pl.Tensor[[{row},32],pl.FP32]]",
+        "\n".join(body),
+        ("a", "b"),
+    )
+    assert proof["pair_gate"] == "eligible"
+    assert proof["enumeration_reason"] == reason
+    assert len(proof["production_edges"]) == (1 if reason == "visited" else 0)
+    assert offsets == ((0, 128) if reason == "visited" else (0, 0))
+
+
+@pytest.mark.parametrize("stores", [31, 32, 33])
+def test_truncated_directional_inventory_cannot_prove_completion(stores: int):
+    body = ["a = pl.load(x,[0,0],[1,32],[1,24],target_memory=pl.Mem.Vec)"]
+    dest = "out"
+    for row in range(stores):
+        body.append(f"o{row} = pl.store(a,[{row},0],{dest})")
+        dest = f"o{row}"
+    # The load and 32 stores fill even the directional overflow sentinel.
+    # The whole-root summary cannot classify the read after the fence.
+    body.extend(
+        [
+            "pl.system.barrier(pipe=pl.PipeType.ALL)",
+            "late = pl.tile.fillpad(a,pad_value=pl.PadValue.min)",
+            "b = pl.load(x,[0,0],[1,32],target_memory=pl.Mem.Vec)",
+            "r = pl.add(b,late)",
+            f"return pl.store(r,[{stores},0],{dest})",
+        ]
+    )
+    proof, _, _ = _analyze(
+        f"x: pl.Tensor[[1,32],pl.FP32], out: pl.Out[pl.Tensor[[{stores + 1},32],pl.FP32]]",
+        "\n".join(body),
+        ("a", "b"),
+    )
+    assert proof["enumeration_reason"] == "incomplete_accesses"
+    assert not proof["production_edges"]
+
+
+def test_directional_endpoints_supply_region_bounds_for_incomplete_root():
+    proof, offsets, _ = _analyze(
+        "x: pl.Tensor[[2,32],pl.FP32], out: pl.Out[pl.Tensor[[2,32],pl.FP32]]",
+        """a = pl.load(x,[0,0],[2,32],target_memory=pl.Mem.Vec)
+part = pl.tile.slice(a,[1,32],[0,0])
+o = pl.store(part,[0,0],out)
+pl.system.barrier(pipe=pl.PipeType.ALL)
+b = pl.load(x,[1,0],[1,32],target_memory=pl.Mem.Vec)
+return pl.store(b,[1,0],o)""",
+        ("a", "b"),
+    )
+    # The partial store leaves the whole-root frontier incomplete.
+    assert proof["pair_gate"] == "eligible"
+    assert proof["enumeration_reason"] == "ordered_completion"
+    assert not proof["production_edges"]
+    assert offsets == (0, 0)
+
+
+def test_unconditional_fence_preserves_handoffs_for_spanning_root():
+    proof, _, _ = _analyze(
+        "x: pl.Tensor[[2,32],pl.FP32], out: pl.Out[pl.Tensor[[2,32],pl.FP32]]",
+        """a = pl.load(x,[0,0],[1,32],target_memory=pl.Mem.Vec)
+pl.system.barrier(pipe=pl.PipeType.ALL)
+o = pl.store(a,[0,0],out)
+b = pl.load(x,[1,0],[1,32],target_memory=pl.Mem.Vec)
+return pl.store(b,[1,0],o)""",
+        ("a", "b"),
+    )
+    assert proof["visited_by_enumerator"]
+    assert proof["edge_origin"] != "none"
 
 
 if __name__ == "__main__":
