@@ -62,6 +62,8 @@ import pypto.language.distributed as pld
 import pytest
 from pypto import ir, passes
 
+_TILE_EXTRACT = ir.get_op("tile.extract").name
+
 
 def _run_pass(program: ir.Program) -> ir.Program:
     return passes.canonicalize_tile_slice()(program)
@@ -1455,8 +1457,8 @@ class Program:
             kernel = after.get_function("kernel")
             parent, _, loop, _ = kernel.body.stmts
             write, extract, product, _ = loop.body.stmts.stmts
-            assert write.value.op.name == "tile.assemble"
-            assert extract.value.op.name == "tile.extract"
+            assert write.value.op.name == ir.get_op("tile.assemble").name
+            assert extract.value.op.name == _TILE_EXTRACT
             base, row, col, _ = extract.value.args
             assert base.same_as(parent.var) and row.value == 2
             assert isinstance(col, ir.Add) and col.left.value == 1 and col.right.same_as(loop.loop_var)
@@ -1481,7 +1483,7 @@ class Program:
         after = _run_pass(Program)
         kernel = after.get_function("kernel")
         _, outer, extract, squared, doubled, _, _ = kernel.body.stmts
-        assert extract.value.op.name == "tile.extract" and extract.value.args[0].same_as(outer.var)
+        assert extract.value.op.name == _TILE_EXTRACT and extract.value.args[0].same_as(outer.var)
         assert all(arg.same_as(extract.var) for arg in (*squared.value.args, *doubled.value.args))
 
 

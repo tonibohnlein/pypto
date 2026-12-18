@@ -1032,9 +1032,15 @@ void RegisterCrossCoreOps(Backend& backend, AscendPtoTarget pto_target,
   reg("tile.tpop_from_aiv", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
     return MakeTpopCodegenPTO("aiv", op, codegen);
   });
-  reg("tile.tpush_to_aic", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
-    return MakeTpushCodegenPTO("aic", op, codegen);
-  });
+  if (ShouldRegister(exclude_ops, "tile.tpush_to_aic")) {
+    auto entry = backend.RegisterOp("tile.tpush_to_aic");
+    entry.f_codegen([](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
+      return MakeTpushCodegenPTO("aic", op, codegen);
+    });
+    if (pto_target == AscendPtoTarget::kA5) {
+      entry.f_infer_pipe([](const ir::CallPtr&) { return ir::PipeType::MTE3; });
+    }
+  }
   reg("tile.tpop_from_aic", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
     return MakeTpopCodegenPTO("aic", op, codegen);
   });

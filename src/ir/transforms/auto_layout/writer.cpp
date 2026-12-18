@@ -2573,14 +2573,17 @@ class LayoutAssignmentWriter : public IRMutator {
       setup.push_back(std::make_shared<AssignStmt>(var, value, call->span_));
       return var;
     };
+    const auto output = As<TileType>(call->GetType());
+    const auto output_space = output ? output->GetMemorySpace() : std::nullopt;
+    const bool implicit_mat_view =
+        config.mat_view_pack && config.mat_view_pack->destination != MemorySpace::Mat;
     if (config.mat_view_pack) {
       const auto input = As<TileType>(source->GetType());
-      const auto output = As<TileType>(call->GetType());
       const auto shape = input ? detail::StaticShape(input->shape_) : std::nullopt;
       INTERNAL_CHECK_SPAN(IsOp(call, "tile.move") && input && output && shape && shape->size() == 2 &&
                               input->GetMemorySpace() == MemorySpace::Vec &&
                               EffectiveTileLayout(input) == LayoutSpec::ColMajorFlat() &&
-                              output->GetMemorySpace() == MemorySpace::Mat,
+                              output_space == config.mat_view_pack->destination,
                           call->span_)
           << "Mat-view pack requires a DN Vec-to-Mat move";
       // Charge the transposed physical buffer, whose row count controls the
@@ -2607,7 +2610,9 @@ class LayoutAssignmentWriter : public IRMutator {
     }
     // A transpose view swaps the shape of both physical FIFO peers. Other
     // routes retain the original destination descriptor and backing.
-    auto rebuilt = CreateOpCallWithAttrs(call->op_->name_, args, call->kwargs_, attrs, call->span_);
+    auto kwargs = implicit_mat_view ? ReplaceOrInsertKwarg(call->kwargs_, "target_memory", MemorySpace::Mat)
+                                    : call->kwargs_;
+    auto rebuilt = CreateOpCallWithAttrs(call->op_->name_, args, kwargs, attrs, call->span_);
     auto written =
         config.mat_view_pack ? rebuilt : WithCallType(rebuilt, RemapTypeViaVisitor(call->GetType()));
     if (bindings_.written_vec_to_mat_sites) {
@@ -2618,8 +2623,25 @@ class LayoutAssignmentWriter : public IRMutator {
       auto mat = bind(written, "_mat");
       auto view = CreateOpCallWithAttrs(kOpTileTransposeView, {mat}, {}, {}, call->span_);
       const auto result = As<TileType>(view->GetType());
-      INTERNAL_CHECK_SPAN(result && EffectiveTileLayout(result) == config.output_layout, call->span_)
+      INTERNAL_CHECK_SPAN(result && EffectiveTileLayout(result) == LayoutSpec::FractalZN() &&
+                              (implicit_mat_view || EffectiveTileLayout(result) == config.output_layout),
+                          call->span_)
           << "Mat-view pack did not produce the selected ZN result";
+      if (implicit_mat_view) {
+        auto move = CreateOpCallWithAttrs(kOpTileMove, {bind(view, "_view")}, call->kwargs_, call->attrs_,
+                                          call->span_);
+        const auto lowered = As<TileType>(move->GetType());
+        INTERNAL_CHECK_SPAN(
+            lowered && lowered->GetMemorySpace() == output_space &&
+                EffectiveTileLayout(lowered) == config.output_layout && lowered->dtype_ == output->dtype_ &&
+                tile_view_semantics::ShapeExprListsEquivalent(lowered->shape_, output->shape_) &&
+                tile_view_semantics::ShapeExprListsEquivalent(
+                    tile_view_semantics::GetEffectiveTileView(*lowered).valid_shape,
+                    tile_view_semantics::GetEffectiveTileView(*output).valid_shape),
+            call->span_)
+            << "Mat-view pack changed the operand descriptor";
+        return WithCallType(move, RemapTypeViaVisitor(call->GetType()));
+      }
       return view;
     }
     return written;

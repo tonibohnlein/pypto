@@ -1464,7 +1464,7 @@ void TestVecToMatHandoffValidation() {
   view_pack.required_source_input = 0;
   view_pack.private_vec_bytes = 8192;
   for (const auto& pitch : {plain, padded}) {
-    view_pack.mat_view_pack = pitch;
+    view_pack.mat_view_pack = al::MatFifoViewPack{pitch};
     view_pack.ValidateVecToMatHandoff();
     Require(view_pack.PhysicalHandoffLayout() == pitch, "The Mat-view pack retains its selected NZ pitch");
   }
@@ -1476,7 +1476,7 @@ void TestVecToMatHandoffValidation() {
   config.vec_to_mat_source.reset();
   must_reject(config, "source slot");
   config = view_pack;
-  config.mat_view_pack = flat;
+  config.mat_view_pack->pitch = flat;
   must_reject(config, "Invalid Mat-view pack NZ pitch");
   config = view_pack;
   config.input_layouts.front() = flat;
@@ -1487,6 +1487,16 @@ void TestVecToMatHandoffValidation() {
   config = view_pack;
   config.output_layout = plain;
   must_reject(config, "requires a ZN result");
+  config.mat_view_pack->destination = MemorySpace::Left;
+  config.ValidateVecToMatHandoff();
+  config.output_layout = al::LayoutSpec::FractalZN();
+  must_reject(config, "requires an NZ result");
+  config.mat_view_pack->destination = MemorySpace::Right;
+  config.ValidateVecToMatHandoff();
+  config.output_layout = plain;
+  must_reject(config, "requires a ZN result");
+  config.mat_view_pack->destination = MemorySpace::Vec;
+  must_reject(config, "requires a Mat, Left, or Right destination");
   config = view_pack;
   config.private_vec_bytes = 0;
   must_reject(config, "requires a private Vec allocation charge");

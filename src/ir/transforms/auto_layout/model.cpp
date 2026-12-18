@@ -281,8 +281,8 @@ LayoutSpec OperatorConfig::PhysicalHandoffLayout() const {
   INTERNAL_CHECK(!mat_view_pack || !direct_nz_write)
       << "Mat-view pack and direct NZ write are mutually exclusive for " << op_id;
   if (mat_view_pack) {
-    INTERNAL_CHECK(mat_view_pack->IsVecToMatNz()) << "Invalid Mat-view pack NZ pitch for " << op_id;
-    return *mat_view_pack;
+    INTERNAL_CHECK(mat_view_pack->pitch.IsVecToMatNz()) << "Invalid Mat-view pack NZ pitch for " << op_id;
+    return mat_view_pack->pitch;
   }
   if (!direct_nz_write) return ExecutionInputLayout(*vec_to_mat_source);
   if (*direct_nz_write == NzWritePitch::Plain) return LayoutSpec::FractalNZ();
@@ -303,8 +303,12 @@ void OperatorConfig::ValidateVecToMatHandoff() const {
     INTERNAL_CHECK(input_layouts.size() == 1 && input_layouts.front() == dn &&
                    required_source_input == vec_to_mat_source && RequiredSourceLayout() == dn)
         << "Mat-view pack requires a single DN source for " << op_id;
-    INTERNAL_CHECK(output_layout == LayoutSpec::FractalZN())
-        << "Mat-view pack requires a ZN result for " << op_id;
+    const auto destination = mat_view_pack->destination;
+    const bool left = destination == MemorySpace::Left;
+    INTERNAL_CHECK(left || destination == MemorySpace::Mat || destination == MemorySpace::Right)
+        << "Mat-view pack requires a Mat, Left, or Right destination for " << op_id;
+    INTERNAL_CHECK(output_layout == (left ? LayoutSpec::FractalNZ() : LayoutSpec::FractalZN()))
+        << "Mat-view pack requires " << (left ? "an NZ result" : "a ZN result") << " for " << op_id;
     INTERNAL_CHECK(private_vec_bytes > 0)
         << "Mat-view pack requires a private Vec allocation charge for " << op_id;
     INTERNAL_CHECK(local_vec_conversions.empty())

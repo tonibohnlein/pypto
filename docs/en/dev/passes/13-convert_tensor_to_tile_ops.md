@@ -81,6 +81,16 @@ The pass operates in three program-level phases:
 
 For each `FunctionType::InCore` function:
 
+Before collecting consumer demand, the converter can remove a
+`tensor.fillpad` and full `tensor.set_validshape` on a slice whose valid
+region covers its entire window. The proof checks how much of the parent's
+valid region the slice covers, independently of the slice's requested
+validity. The slice and padded value must each have one use, the final
+value must only feed read-only Mat operands, and the replacement must
+preserve the tensor view type. The existing consumer-demand analysis can
+then select a direct Mat load. Partial or unproven extents retain their
+padding.
+
 1. **Pre-scan consumer memory demand** (`ConsumerSpaceCollector`): Collect, for every variable, the memory space its downstream consumers need, driven by the `input_reqs` declared in `OpConversionRegistry`. A `tensor.slice` feeding `tensor.matmul` is the motivating case — it needs a Mat `tile.load` (natural, plus a zero-copy `tile.transpose_view` when transposed) rather than landing in Vec and being moved out again — but the mechanism is general, not matmul-specific.
 
 2. **Analyze writes and share read-only loads**: Before conversion, trace writes through GM aliases and control flow using operator argument effects. A parameter used by a default tile-input converter may share an entry `tile.load` only when it is not written in the function. Writes to local values derived from a parameter also conservatively disable sharing for that parameter. Calls with opaque effects disable entry-load sharing. The loaded tile lives in a separate operand cache; the GM parameter retains its identity and type. Load space follows consumer demand, or remains unset for `InferTileMemorySpace` to determine.

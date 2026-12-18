@@ -70,6 +70,12 @@ program_tiled = convert_pass(program)
 
 对每个 `FunctionType::InCore` 函数：
 
+在收集消费者的存储需求前，如果切片的有效区域覆盖整个窗口，转换器可以消除该切片
+上的 `tensor.fillpad` 和将有效形状设为完整窗口的 `tensor.set_validshape`。证明基于
+切片窗口覆盖的父张量有效区域，独立于切片请求的有效形状。切片和填充结果都只能
+有一次使用，最终值只能流向只读 Mat 操作数，替换后须保留张量视图类型。现有的
+消费者需求分析随后可以选择直接加载到 Mat。部分有效或无法证明完全有效时保留填充。
+
 1. **预扫描消费端内存需求**（`ConsumerSpaceCollector`）：由 `OpConversionRegistry` 中声明的 `input_reqs` 驱动，为每个变量收集其下游消费者所需的 memory space。典型场景是 `tensor.slice` 喂给 `tensor.matmul`——它需要生成 Mat 空间的 `tile.load`（自然 load，转置时再叠加零拷贝 `tile.transpose_view`），而不是先落到 Vec 再搬出去——但该机制是通用的，并非 matmul 专用。
 
 2. **分析写入并共享只读加载**：转换前，根据算子参数效应，跨 GM 别名和控制流追踪写入。使用默认 tile 输入转换的参数，仅在函数中不会被写入时，才可共享入口 `tile.load`。对参数派生的局部值执行写入，也会保守地禁用该参数的加载共享。含有不透明副作用的调用会禁用入口加载共享。加载出的 tile 保存在独立的操作数缓存中，GM 参数保留原有身份和类型。加载空间遵循消费端需求；没有需求时保持未设置，由 `InferTileMemorySpace` 决定。

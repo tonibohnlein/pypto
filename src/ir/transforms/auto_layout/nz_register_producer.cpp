@@ -566,6 +566,21 @@ const char* NativeRegisterOpcode(const CallPtr& producer) {
   return nullptr;
 }
 
+const char* NativeRegisterCastRounding(const CallPtr& cast) {
+  if (GetEmittedSaturationMode(cast) != static_cast<int>(SaturationMode::kOff)) return nullptr;
+  // Match PTO-ISA's tile TCVT dispatch for the supported FP32 narrowing.
+  constexpr int kRint = 1;
+  constexpr int kRound = 2;
+  switch (cast->GetKwarg<int>("mode", -1)) {
+    case kRint:
+      return "R";
+    case kRound:
+      return "A";
+    default:
+      return nullptr;
+  }
+}
+
 std::shared_ptr<const NzRegisterProducerPlan> TileProducerPlan(
     const backend::AscendLayoutSpec& target, const VarPtr& result, const CallPtr& producer,
     const References& refs, const PackedFifoSources& fresh,
@@ -576,9 +591,7 @@ std::shared_ptr<const NzRegisterProducerPlan> TileProducerPlan(
   const auto rows = As<ConstInt>(boxed->shape_[0])->value_;
   const auto cols = As<ConstInt>(boxed->shape_[1])->value_;
   if (IsOp(producer, "tile.cast")) {
-    constexpr int kRint = 1;
-    if (producer->args_.size() != 1 || producer->GetKwarg<int>("mode", -1) != kRint ||
-        GetEmittedSaturationMode(producer) != static_cast<int>(SaturationMode::kOff) ||
+    if (producer->args_.size() != 1 || !NativeRegisterCastRounding(producer) ||
         !IsDenseProducerInput(AsVarLike(producer->args_[0]), refs, fresh, dominating_loads, DataType::FP32,
                               rows, cols))
       return nullptr;
@@ -1351,6 +1364,9 @@ FunctionPtr BuildNzTileProducer(const std::string& name, const CallPtr& producer
   const auto* register_op = NativeRegisterOpcode(producer);
   INTERNAL_CHECK(register_op) << "Native tile has no NZ register implementation";
   const bool cast = IsOp(producer, "tile.cast");
+  const auto* rounding = cast ? NativeRegisterCastRounding(producer) : nullptr;
+  INTERNAL_CHECK_SPAN(!cast || rounding, span)
+      << "Native NZ cast requires a supported rounding and saturation";
   const bool add = IsOp(producer, "tile.col_expand_add");
   auto dst = std::make_shared<Var>("dest", dest, span);
   auto row = std::make_shared<Var>("row", std::make_shared<ScalarType>(DataType::INDEX), span);
@@ -1396,10 +1412,10 @@ FunctionPtr BuildNzTileProducer(const std::string& name, const CallPtr& producer
     auto v = load(src, in, partial);
     VarPtr w;
     if (cast) {
-      w = bind(
-          "converted",
-          ops.Create(register_op, {v},
-                     {{"dtype", dest->dtype_}, {"rounding", std::string("R")}, {"saturate", false}}, span));
+      w = bind("converted",
+               ops.Create(register_op, {v},
+                          {{"dtype", dest->dtype_}, {"rounding", std::string(rounding)}, {"saturate", false}},
+                          span));
     } else {
       std::vector<ExprPtr> args{v, scales[col / lanes]};
       // TCOLEXPANDADD uses zeroing VADD for both FP16 and BF16. The tail gather and NZ store use

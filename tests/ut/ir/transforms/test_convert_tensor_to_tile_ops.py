@@ -42,6 +42,102 @@ from pypto.pypto_core.ir import MemorySpace, PadValue
 _SHARED_ROWS = pl.dynamic("shared_rows")
 _UNRELATED_ROWS = pl.dynamic("unrelated_rows")
 
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+def test_matmul_loads_full_slice_directly_but_keeps_dynamic_padding(ascend_backend):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            activation: pl.Tensor[[16, 64], pl.BF16],
+            weight: pl.Tensor[[32, 64], pl.BF16],
+            rows: pl.Scalar[pl.INDEX],
+            output: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
+        ) -> pl.Tensor[[16, 32], pl.FP32]:
+            a = pl.tensor.slice(activation, [16, 64], [0, 0], [rows, 64])
+            a_padded = pl.tensor.fillpad(a, pl.PadValue.zero)
+            a_full = pl.tensor.set_validshape(a_padded, 16, 64)
+            w = pl.tensor.slice(weight, [32, 64], [0, 0], [32, 64])
+            w_padded = pl.tensor.fillpad(w, pl.PadValue.zero)
+            w_full = pl.tensor.set_validshape(w_padded, 32, 64)
+            result = pl.tensor.matmul(a_full, w_full, b_trans=True, out_dtype=pl.FP32)
+            stored = pl.tensor.assemble(output, result, [0, 0])
+            return stored
+
+    lowered = ir.PassManager.get_strategy(ir.OptimizationStrategy.Default).run_passes(Before)
+    calls = [
+        call
+        for func in lowered.functions.values()
+        for call in _find_calls_to(func, "tile.load")
+        if isinstance(call.args[0], ir.Var)
+    ]
+    (activation_load,) = [call for call in calls if call.args[0].name_hint.startswith("activation")]
+    (weight_load,) = [call for call in calls if call.args[0].name_hint.startswith("weight")]
+    assert activation_load.type.memory_space == MemorySpace.Vec
+    assert weight_load.type.memory_space == MemorySpace.Mat
+    fillpads = [call for func in lowered.functions.values() for call in _find_calls_to(func, "tile.fillpad")]
+    assert len(fillpads) == 1
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+def test_keep_padding_when_slice_parent_has_invalid_elements(ascend_backend):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            activation: pl.Tensor[[16, 64], pl.BF16],
+            weight: pl.Tensor[
+                [48, 64], pl.BF16, pl.TensorView(layout=pl.TensorLayout.ND, valid_shape=[24, 64])
+            ],
+            output: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
+        ) -> pl.Tensor[[16, 32], pl.FP32]:
+            w = pl.tensor.slice(weight, [32, 64], [0, 0], [32, 64])
+            padded = pl.tensor.fillpad(w, pl.PadValue.zero)
+            full = pl.tensor.set_validshape(padded, 32, 64)
+            result = pl.tensor.matmul(activation, full, b_trans=True, out_dtype=pl.FP32)
+            stored = pl.tensor.assemble(output, result, [0, 0])
+            return stored
+
+    after = passes.convert_tensor_to_tile_ops()(Before)
+    kernel = after.get_function("kernel")
+    assert kernel is not None
+    (weight_load,) = [
+        call
+        for call in _find_calls_to(kernel, "tile.load")
+        if isinstance(call.args[0], ir.Var) and call.args[0].name_hint == "weight"
+    ]
+    assert weight_load.type.memory_space == MemorySpace.Vec
+    assert weight_load.args[3].elements[0].value == 24
+    assert len(_find_calls_to(kernel, "tile.fillpad")) == 1
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+def test_keep_full_padding_copy_when_slice_is_written_again(ascend_backend):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            activation: pl.Tensor[[16, 64], pl.BF16],
+            weight: pl.Tensor[[32, 64], pl.BF16],
+            output: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
+        ) -> pl.Tensor[[16, 32], pl.FP32]:
+            w = pl.tensor.slice(weight, [32, 64], [0, 0], [32, 64])
+            padded = pl.tensor.fillpad(w, pl.PadValue.zero)
+            full = pl.tensor.set_validshape(padded, 32, 64)
+            pl.tensor.write(w, [0, 0], pl.const(3.0, pl.BF16))
+            result = pl.tensor.matmul(activation, full, b_trans=True, out_dtype=pl.FP32)
+            stored = pl.tensor.assemble(output, result, [0, 0])
+            return stored
+
+    after = passes.convert_tensor_to_tile_ops()(Before)
+    kernel = after.get_function("kernel")
+    assert kernel is not None
+    (fillpad,) = _find_calls_to(kernel, "tile.fillpad")
+    (write,) = _find_calls_to(kernel, "tile.write")
+    assert ir.structural_equal(fillpad.args[0], write.args[0])
+    assert len(_find_calls_to(kernel, "tile.set_validshape")) == 1
+
+
 InSpec = tuple[str, list[int], DataType]  # (param name, shape, dtype)
 ExtraSpec = tuple[str, ir.Type]  # (param name, ir type) — non-tensor (e.g. Scalar) extra params
 TensorBody = Callable[..., ir.Expr]  # (ib, in_vars[, extras]) -> final tensor var

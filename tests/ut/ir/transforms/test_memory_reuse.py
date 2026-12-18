@@ -7974,6 +7974,101 @@ class TestPipelineStageSeparation:
         )
 
 
+class TestAsyncHandoffReuse:
+    @pytest.mark.parametrize(
+        ("ascend_backend", "rows", "separate"),
+        [
+            (BackendType.Ascend950, 8, True),
+            (BackendType.Ascend950, 128, False),  # Two 128 KiB tiles cannot fit.
+            (BackendType.Ascend910, 8, False),
+        ],
+        indirect=["ascend_backend"],
+    )
+    def test_push_view_followed_by_independent_load(self, ascend_backend, rows, separate):
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.AIV)
+            def kernel(
+                self,
+                src: pl.Tensor[[rows + 1, 256], pl.FP32],
+                dst: pl.Out[pl.Tensor[[rows, 256], pl.FP32]],
+            ):
+                for _ in pl.range(2):
+                    payload = pl.tile.full([rows, 256], pl.FP32, 1.0)
+                    view = pl.tile.reshape(payload, [rows * 2, 128])
+                    pl.tile.tpush_to_aic(view, split=0)
+                    lane = pl.tile.get_subblock_idx()
+                    loaded = pl.tile.load(src, [lane, 0], [rows, 256], target_memory=pl.Mem.Vec)
+                    result = pl.tile.adds(loaded, 1.0)
+                    pl.tile.store(result, [0, 0], dst)
+
+        after = passes.allocate_memory_addr()(_run_pipeline(Before))
+        refs = _collect_named_tile_memrefs(after, {"payload", "view", "loaded", "result"})
+        assert _same_base_address(refs["payload"], refs["view"])
+        assert _same_base_address(refs["loaded"], refs["result"])
+        assert _same_base_address(refs["payload"], refs["loaded"]) == (not separate)
+        if separate:
+            ranges = _collect_allocated_tile_ranges(after)
+            payload_start, payload_size = ranges["payload"]
+            load_start, load_size = ranges["loaded"]
+            assert payload_start + payload_size <= load_start or load_start + load_size <= payload_start
+
+    @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+    def test_push_followed_by_larger_vector_writer(self, ascend_backend):
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.AIV)
+            def kernel(self, dst: pl.Out[pl.Tensor[[16, 64], pl.FP32]]):
+                first = pl.tile.full([8, 64], pl.FP32, 1.0)
+                pl.tile.tpush_to_aic(first, split=0)
+                second = pl.tile.full([16, 64], pl.FP32, 2.0)
+                pl.tile.tpush_to_aic(second, split=0)
+                following = pl.tile.full([16, 64], pl.FP32, 3.0)
+                pl.tile.store(following, [0, 0], dst)
+
+        after = _run_pipeline(Before)
+        refs = _collect_named_tile_memrefs(after, {"first", "second", "following"})
+        assert not _same_base_address(refs["first"], refs["second"])
+        assert not _same_base_address(refs["second"], refs["following"])
+
+    @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+    def test_push_sources_share_storage_away_from_independent_writers(self, ascend_backend):
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.AIV)
+            def kernel(self, dst: pl.Out[pl.Tensor[[8, 64], pl.FP32]]):
+                first = pl.tile.full([8, 64], pl.FP32, 1.0)
+                pl.tile.tpush_to_aic(first, split=0)
+                writer0 = pl.tile.full([8, 64], pl.FP32, 2.0)
+                pl.tile.store(writer0, [0, 0], dst)
+                second = pl.tile.full([8, 64], pl.FP32, 3.0)
+                pl.tile.tpush_to_aic(second, split=0)
+                writer1 = pl.tile.full([8, 64], pl.FP32, 4.0)
+                pl.tile.store(writer1, [0, 0], dst)
+
+        after = _run_pipeline(Before)
+        refs = _collect_named_tile_memrefs(after, {"first", "second", "writer0", "writer1"})
+        assert _same_base_address(refs["first"], refs["second"])
+        assert _same_base_address(refs["writer0"], refs["writer1"])
+        assert not _same_base_address(refs["first"], refs["writer0"])
+
+    @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+    def test_reuse_across_loop_boundary(self, ascend_backend):
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.AIV)
+            def kernel(self, dst: pl.Out[pl.Tensor[[8, 64], pl.FP32]]):
+                for _ in pl.range(2):
+                    payload = pl.tile.full([8, 64], pl.FP32, 1.0)
+                    pl.tile.tpush_to_aic(payload, split=0)
+                following = pl.tile.full([8, 64], pl.FP32, 2.0)
+                pl.tile.store(following, [0, 0], dst)
+
+        after = _run_pipeline(Before)
+        refs = _collect_named_tile_memrefs(after, {"payload", "following"})
+        assert _same_base_address(refs["payload"], refs["following"])
+
+
 class TestCapacityGatedReuse:
     """Capacity-gated reuse (now the unconditional default, #1475 L0b fix) keeps
     cross-stage pipeline operands in separate L0 buffers when the space can afford

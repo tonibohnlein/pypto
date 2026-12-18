@@ -774,8 +774,14 @@ class PanelTraversal:
 @pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
 @pytest.mark.parametrize("right", [False, True])
 @pytest.mark.parametrize("pinned", [False, True])
-def test_fifo_transpose_uses_mat_view_only_for_flexible_slot(tmp_path, ascend_backend, right, pinned):
-    layout = ", blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major" if pinned else ""
+@pytest.mark.parametrize("implicit", [False, True])
+def test_fifo_transpose_uses_mat_view_only_for_flexible_slot(
+    tmp_path, ascend_backend, right, pinned, implicit
+):
+    operand_space = "Right" if right else "Left"
+    target_space = operand_space if implicit else "Mat"
+    blayout, slayout = ("row_major", "col_major") if implicit and right else ("col_major", "row_major")
+    layout = f", blayout=pl.TileLayout.{blayout}, slayout=pl.TileLayout.{slayout}" if pinned else ""
     other, output = ("16, 64", "16, 32") if right else ("32, 16", "64, 16")
     operands = "b, m" if right else "m, b"
     program = pl.parse_program(f"""
@@ -786,7 +792,7 @@ class FifoTranspose:
                y: pl.Out[pl.Tensor[[{output}], pl.FP32]]):
         a = pl.load(x, [0, 0], [32, 64], target_memory=pl.Mem.Vec)
         v = pl.tile.transpose(a, 0, 1)
-        m = pl.move(v, pl.Mem.Mat{layout})
+        m = pl.move(v, pl.Mem.{target_space}{layout})
         b = pl.load(w, [0, 0], [{other}], target_memory=pl.Mem.Mat)
         y = pl.store(pl.matmul({operands}), [0, 0], y)
 """)

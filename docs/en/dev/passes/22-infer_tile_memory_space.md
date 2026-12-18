@@ -332,8 +332,24 @@ For example, a write that fills only 64 columns of a 128-column slot cannot
 authorize a repack of the entire tile. A full write may still feed an
 ordinary repack when the writer has no direct register recipe.
 
+For a full, dense tile in an automatic unsplit FIFO, AutoLayout can pack
+the row-major view of a DN Vec source as NZ and read the Mat receive
+through a ZN transpose view. This choice is available for an explicit Mat
+transfer whose readers all accept the view, and for an ordinary Vec move
+whose Left or Right result already uses an implicit Mat FIFO. In the
+implicit case, selecting the view materializes it before the original
+Left or Right operand load. The destination type and valid shape are
+preserved. Authored layout descriptors, explicit pipes or split modes,
+manual synchronization, and pending pipeline lowering exclude this choice.
+
 Direct register writes materialize the selected plain NZ or RowPlusOne pitch
 in the producer. Shared readers must agree on a pitch, and the allocation
 must fit the live Vec footprint. Code generation checks the actual source,
 slot, valid window, and synchronization before emitting a transfer. A
 synthesized repack cannot bypass authored static pipeline flags.
+
+An eligible FP32-to-FP16 or FP32-to-BF16 cast can write either NZ pitch
+directly with saturation off. The register conversion uses mode `R` for
+`rint` and mode `A` for `round`, matching the corresponding tile
+conversion. Both modes use the same direct-writer instruction count.
+Other modes and saturating casts retain the ordinary tile conversion path.

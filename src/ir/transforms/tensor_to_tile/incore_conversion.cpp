@@ -37,6 +37,7 @@
 #include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/op_conversion_registry.h"
+#include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/auto_name_utils.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
@@ -76,6 +77,125 @@ CallPtr MarkCompilerMatBridge(const CallPtr& call, MemorySpace space) {
   marked->attrs_.emplace_back(kCompilerTensorToTileMatBridgeAttr, true);
   return marked;
 }
+
+// Prove the slice covers its entire logical window. In particular, an
+// explicit request for full validity does not prove coverage by a partial
+// parent. Recompute the available extent without relying on that request.
+bool HasFullSliceCoverage(const CallPtr& call, const TensorTypePtr& result) {
+  if (!IsOp(call, "tensor.slice") || call->args_.size() < 3 || !result || result->shape_.size() != 2 ||
+      GetKwargOr<PadValue>(call->kwargs_, "pad_value", PadValue::null) != PadValue::null ||
+      !ValidExtentsEqual(GetEffectiveTensorValidShape(*result), result->shape_)) {
+    return false;
+  }
+  const auto parent = As<TensorType>(call->args_[0]->GetType());
+  const auto window = As<MakeTuple>(call->args_[1]);
+  const auto offsets = As<MakeTuple>(call->args_[2]);
+  if (!parent || !window || !offsets || parent->shape_.size() != result->shape_.size() ||
+      offsets->elements_.size() != result->shape_.size() ||
+      !PhysicalShapesEqual(window->elements_, result->shape_)) {
+    return false;
+  }
+  const auto available =
+      InferTensorSliceFullValidShape(*parent, window->elements_, offsets->elements_, {},
+                                     GetKwargOr<bool>(call->kwargs_, "clamp", false), call->span_);
+  return ValidExtentsEqual(available, result->shape_);
+}
+
+class FullSlicePaddingUses : public var_collectors::VarDefUseCollector {
+ public:
+  explicit FullSlicePaddingUses(const OpConversionRegistry& registry) : registry_(registry) {}
+
+  size_t Count(const VarPtr& var) const {
+    auto it = uses_.find(var.get());
+    return it == uses_.end() ? 0 : it->second;
+  }
+
+  bool OnlyMatReads(const VarPtr& var) const {
+    auto it = mat_reads_.find(var.get());
+    return it != mat_reads_.end() && it->second == Count(var);
+  }
+
+ protected:
+  using VarDefUseCollector::VisitExpr_;
+
+  void VisitExpr_(const VarPtr& var) override { ++uses_[var.get()]; }
+  void VisitExpr_(const IterArgPtr& var) override { ++uses_[var.get()]; }
+
+  void VisitExpr_(const CallPtr& call) override {
+    const auto* conversion = registry_.Lookup(call->op_->name_);
+    const auto* op = LookupOpEntry(call->op_);
+    if (conversion && op) {
+      for (const auto& [index, requirement] : conversion->input_reqs) {
+        if (index >= call->args_.size() || requirement.demanded_space.Get() != MemorySpace::Mat ||
+            op->GetArgEffect(index, call->kwargs_) != ArgEffect::Read ||
+            ResultAliasedArgIndex(call) == index) {
+          continue;
+        }
+        if (const auto var = AsVarLike(call->args_[index])) ++mat_reads_[var.get()];
+      }
+    }
+    IRVisitor::VisitExpr_(call);
+  }
+
+ private:
+  const OpConversionRegistry& registry_;
+  std::unordered_map<const Var*, size_t> uses_;
+  std::unordered_map<const Var*, size_t> mat_reads_;
+};
+
+// Keep the slice at its original program point. Two SSA identities replace
+// the redundant calls so consumer demand can propagate to the existing load
+// conversion without changing any tensor view types.
+class ElideFullSlicePadding : public IRMutator {
+ public:
+  explicit ElideFullSlicePadding(const FullSlicePaddingUses& uses) : uses_(uses) {}
+
+ protected:
+  StmtPtr VisitStmt_(const SeqStmtsPtr& seq) override {
+    std::unordered_map<const Var*, size_t> definitions;
+    std::vector<StmtPtr> stmts;
+    stmts.reserve(seq->stmts_.size());
+    auto find_definition = [&](const VarPtr& var) -> AssignStmtPtr {
+      if (!var) return nullptr;
+      auto it = definitions.find(var.get());
+      return it == definitions.end() ? nullptr : As<AssignStmt>(stmts[it->second]);
+    };
+    bool changed = false;
+    for (const auto& stmt : seq->stmts_) {
+      auto updated = VisitStmt(stmt);
+      const auto assign = As<AssignStmt>(updated);
+      const auto call = assign ? As<Call>(assign->value_) : nullptr;
+      if (IsOp(call, "tensor.set_validshape") && call->args_.size() == 3 && call->attrs_.empty() &&
+          uses_.OnlyMatReads(assign->var_)) {
+        const auto fill = find_definition(AsVarLike(call->args_[0]));
+        const auto fill_call = fill ? As<Call>(fill->value_) : nullptr;
+        if (IsOp(fill_call, "tensor.fillpad") && fill_call->args_.size() == 1 && fill_call->attrs_.empty() &&
+            uses_.Count(fill->var_) == 1) {
+          const auto slice = find_definition(AsVarLike(fill_call->args_[0]));
+          const auto slice_type = slice ? As<TensorType>(slice->var_->GetType()) : nullptr;
+          if (slice_type && uses_.Count(slice->var_) == 1 &&
+              structural_equal(slice_type, fill->var_->GetType()) &&
+              structural_equal(slice_type, assign->var_->GetType()) &&
+              ValidExtentsEqual({call->args_[1], call->args_[2]}, slice_type->shape_) &&
+              HasFullSliceCoverage(As<Call>(slice->value_), slice_type)) {
+            stmts[definitions.at(fill->var_.get())] =
+                std::make_shared<AssignStmt>(fill->var_, slice->var_, fill->span_);
+            updated = std::make_shared<AssignStmt>(assign->var_, fill->var_, assign->span_);
+          }
+        }
+      }
+      if (IsOp(call, "tensor.slice") || IsOp(call, "tensor.fillpad")) {
+        definitions.emplace(assign->var_.get(), stmts.size());
+      }
+      changed |= updated != stmt;
+      stmts.push_back(std::move(updated));
+    }
+    return changed ? std::make_shared<SeqStmts>(std::move(stmts), seq->span_) : seq;
+  }
+
+ private:
+  const FullSlicePaddingUses& uses_;
+};
 
 /// Physical extent a cube tile must allocate on the matmul's M axis.
 ///
@@ -2542,6 +2662,9 @@ IncoreTransformResult TransformIncoreFunction(const FunctionPtr& func) {
   const auto& span = func->span_;
 
   auto canonical_body = CanonicalizeScalarUpdates(func);
+  FullSlicePaddingUses padding_uses(conv_registry);
+  padding_uses.VisitStmt(canonical_body);
+  canonical_body = ElideFullSlicePadding(padding_uses).VisitStmt(canonical_body);
   // Save every logical return before lowering can change its storage identity.
   // In particular, tensor.create is otherwise promoted to tile.create, which
   // would turn an existing GM store destination into a tile and require a

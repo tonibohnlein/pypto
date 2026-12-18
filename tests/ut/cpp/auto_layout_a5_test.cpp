@@ -1715,6 +1715,13 @@ struct NativeTilePricingCase {
   bool register_selected;
 };
 
+struct NativeTileCastCase {
+  DataType dtype = DataType::BF16;
+  int mode = 1;
+  int saturation_mode = 0;
+  const char* rounding = "R";
+};
+
 void AssertColExpandAddHelper(const ir::ProgramPtr& program, DataType dtype, bool padded) {
   ir::FunctionPtr helper;
   for (const auto& [_, func] : program->functions_) {
@@ -1790,18 +1797,21 @@ void AssertColExpandAddHelper(const ir::ProgramPtr& program, DataType dtype, boo
 }
 
 void TestNativeTileRecipeRoutes(NativeTileCase testcase,
-                                std::optional<NativeTilePricingCase> pricing = std::nullopt) {
+                                std::optional<NativeTilePricingCase> pricing = std::nullopt,
+                                NativeTileCastCase cast_case = {}) {
   const bool cast = testcase == NativeTileCase::Cast;
   const bool single_panel = testcase == NativeTileCase::MultiplySinglePanel;
   const bool add = !cast && !single_panel && testcase != NativeTileCase::Multiply;
-  const bool supported =
-      testcase != NativeTileCase::AddPartialPanel && testcase != NativeTileCase::AddPartialValidity;
+  const bool supported = testcase != NativeTileCase::AddPartialPanel &&
+                         testcase != NativeTileCase::AddPartialValidity && (!cast || cast_case.rounding);
   const int64_t width = pricing                                       ? pricing->width
                         : testcase == NativeTileCase::AddPartialPanel ? 136
                         : add                                         ? 144
                         : single_panel                                ? 16
                                                                       : 64;
-  const auto dtype = add && testcase != NativeTileCase::AddBF16 ? DataType::FP16 : DataType::BF16;
+  const auto dtype = cast                                         ? cast_case.dtype
+                     : add && testcase != NativeTileCase::AddBF16 ? DataType::FP16
+                                                                  : DataType::BF16;
   const auto span = ir::Span::unknown();
   const auto& registry = ir::OpRegistry::GetInstance();
   const auto* backend = pypto::backend::GetBackendInstance(pypto::backend::BackendType::Ascend950);
@@ -1842,15 +1852,16 @@ void TestNativeTileRecipeRoutes(NativeTileCase testcase,
     produced = bind("scaled", registry.Create(add ? "tile.col_expand_add" : "tile.col_expand_mul",
                                               {a_vec, scale_vec}, span));
   } else {
-    produced =
-        bind("casted",
-             registry.Create("tile.cast", {a_vec},
-                             {{"target_type", DataType::BF16}, {"mode", 1}, {"saturation_mode", 0}}, span));
+    produced = bind("casted", registry.Create("tile.cast", {a_vec},
+                                              {{"target_type", dtype},
+                                               {"mode", cast_case.mode},
+                                               {"saturation_mode", cast_case.saturation_mode}},
+                                              span));
   }
   const auto handoff_call = move(produced, ir::MemorySpace::Mat);
   const auto a_mat = bind("a_mat", handoff_call);
   std::vector<ir::TypePtr> return_types;
-  if (supported) {
+  if (supported || cast) {
     const auto a_left = bind("a_left", move(a_mat, ir::MemorySpace::Left));
     const auto b_mat = bind("b_mat", load(b, ir::MemorySpace::Mat));
     const auto b_right = bind("b_right", move(b_mat, ir::MemorySpace::Right));
@@ -1970,6 +1981,24 @@ void TestNativeTileRecipeRoutes(NativeTileCase testcase,
       const auto rewritten = al::detail::ApplySolvedLayout(forced, bindings, assignment);
       assert(rewritten->functions_.size() == (direct ? 2U : 1U));
       if (add && direct && !pricing) AssertColExpandAddHelper(rewritten, dtype, pitch == padded);
+      if (cast && direct) {
+        struct Conversions : ir::IRVisitor {
+          std::vector<ir::CallPtr> calls;
+          void VisitExpr_(const ir::CallPtr& call) override {
+            if (ir::IsOp(call, "reg.convert")) calls.push_back(call);
+            IRVisitor::VisitExpr_(call);
+          }
+        } conversions;
+        for (const auto& [_, func] : rewritten->functions_) {
+          if (func->func_type_ == ir::FunctionType::VF) conversions.VisitStmt(func->body_);
+        }
+        assert(!conversions.calls.empty());
+        for (const auto& call : conversions.calls) {
+          assert(call->GetKwarg<DataType>("dtype") == dtype);
+          assert(call->GetKwarg<std::string>("rounding") == cast_case.rounding);
+          assert(!call->GetKwarg<bool>("saturate"));
+        }
+      }
     }
     assert(count == costs.size());
     assert(std::abs(costs[0] - costs[1]) < 1e-9);  // Shared and private TMOV charge the same work once.
@@ -3743,6 +3772,14 @@ int main() {
   const std::array<NativeTilePricingCase, 4> cast_prices{
       {{48, 1513.0, false}, {64, 105.0, true}, {80, 1897.0, false}, {128, 489.0, false}}};
   for (const auto& pricing : cast_prices) TestNativeTileRecipeRoutes(NativeTileCase::Cast, pricing);
+  // ROUND uses the same direct writer price. Its ordinary cast has a separate
+  // traversal estimate and wins this unforced configuration.
+  const NativeTilePricingCase round_price{64, 105.0, false};
+  for (const auto dtype : {DataType::BF16, DataType::FP16}) {
+    TestNativeTileRecipeRoutes(NativeTileCase::Cast, round_price, {dtype, 2, 0, "A"});
+    TestNativeTileRecipeRoutes(NativeTileCase::Cast, std::nullopt, {dtype, 2, 1, nullptr});
+  }
+  TestNativeTileRecipeRoutes(NativeTileCase::Cast, std::nullopt, {DataType::BF16, 5, 0, nullptr});
   for (const auto testcase :
        {SharedNativeCase::Shared, SharedNativeCase::FlatReader, SharedNativeCase::AliasValidity,
         SharedNativeCase::SeparateBlock, SharedNativeCase::EffectBoundary, SharedNativeCase::Split}) {

@@ -59,6 +59,7 @@
 #include "pypto/ir/transforms/utils/declared_allocation.h"
 #include "pypto/ir/transforms/utils/implicit_vec_scratch.h"
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
+#include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/packed_fp4_cast.h"
@@ -3953,44 +3954,57 @@ class PostInferInstanceExtractor {
     std::vector<size_t> operands;
   };
 
-  void FinalizeMatFifoViews() {
+  static bool IsCanonicalMatOperand(const ValueNode& value) {
+    return (value.memory_space == MemorySpace::Left && value.current_layout == LayoutSpec::FractalNZ()) ||
+           (value.memory_space == MemorySpace::Right && value.current_layout == LayoutSpec::FractalZN());
+  }
+
+  bool AddMatFifoViewConfigs(OperationNode& op, const ValueNode& mat, const ValueNode* operand = nullptr) {
     const auto dn = LayoutSpec::ColMajorFlat();
+    const auto zn = LayoutSpec::FractalZN();
+    const auto& input = instance_.values.at(op.inputs.front());
+    if (!input.has_dense_vec_span || input.has_mutable_vec_backing || input.has_mutated_vec_validity ||
+        input.has_native_fifo_writer || input.shape != mat.shape || input.shape.size() != 2 ||
+        input.current_layout != LayoutSpec::RowMajorFlat() ||
+        std::find(input.admissible_layouts.begin(), input.admissible_layouts.end(), dn) ==
+            input.admissible_layouts.end()) {
+      return false;
+    }
+    auto physical = input;
+    std::swap(physical.shape[0], physical.shape[1]);
+    if (!IsNzCompatibleShape(physical.shape, physical.dtype)) return false;
+    const auto& output = operand ? *operand : mat;
+    // The implicit boundary price already includes one Mat-to-operand load.
+    // Its transpose bit changes the layout, with the same modeled cost.
+    const auto transfer = detail::EstimateVecToMatTransfer(model_, input, output, false).TotalCycles();
+    const auto before = op.configs.size();
+    for (const auto& pitch : {LayoutSpec::FractalNZ(), LayoutSpec::FractalNZRowPlusOne()}) {
+      // The original FIFO boundary proved payload and pitch support.
+      const auto storage = model_.GetVecConversionStorage(physical, LayoutSpec::RowMajorFlat(), pitch);
+      if (!storage) continue;
+      OperatorConfig cfg{op.op_id,
+                         op.op_name,
+                         {dn},
+                         operand ? operand->current_layout : zn,
+                         transfer + model_.EstimateVecToMatPackCost(physical, pitch),
+                         "Vec-to-Mat transpose view " + pitch.ShortName()};
+      cfg.vec_to_mat_source = 0;
+      cfg.required_source_input = 0;
+      cfg.mat_view_pack = MatFifoViewPack{pitch, output.memory_space};
+      cfg.private_vec_bytes = storage->destination_bytes + storage->scratch_bytes;
+      cfg.ValidateVecToMatHandoff();
+      op.configs.push_back(std::move(cfg));
+    }
+    return op.configs.size() != before;
+  }
+
+  void FinalizeMatFifoViews() {
     const auto zn = LayoutSpec::FractalZN();
     for (const auto& [var, fifo] : mat_fifo_readers_) {
       if (fifo.operands.empty() || fifo.operands.size() != tile_reads_.at(var)) continue;
       auto& op = instance_.operations[fifo.producer];
-      const auto& input = instance_.values.at(op.inputs.front());
       const auto& mat = instance_.values.at(op.output);
-      if (!input.has_dense_vec_span || input.has_mutable_vec_backing || input.has_mutated_vec_validity ||
-          input.has_native_fifo_writer || input.shape != mat.shape || input.shape.size() != 2 ||
-          input.current_layout != LayoutSpec::RowMajorFlat() ||
-          std::find(input.admissible_layouts.begin(), input.admissible_layouts.end(), dn) ==
-              input.admissible_layouts.end()) {
-        continue;
-      }
-      auto physical = input;
-      std::swap(physical.shape[0], physical.shape[1]);
-      if (!IsNzCompatibleShape(physical.shape, physical.dtype)) continue;
-      const auto transfer = detail::EstimateVecToMatTransfer(model_, input, mat, false).TotalCycles();
-      const auto before = op.configs.size();
-      for (const auto& pitch : {LayoutSpec::FractalNZ(), LayoutSpec::FractalNZRowPlusOne()}) {
-        // The original FIFO boundary proved payload and pitch support.
-        const auto storage = model_.GetVecConversionStorage(physical, LayoutSpec::RowMajorFlat(), pitch);
-        if (!storage) continue;
-        OperatorConfig cfg{op.op_id,
-                           op.op_name,
-                           {dn},
-                           zn,
-                           transfer + model_.EstimateVecToMatPackCost(physical, pitch),
-                           "Vec-to-Mat transpose view " + pitch.ShortName()};
-        cfg.vec_to_mat_source = 0;
-        cfg.required_source_input = 0;
-        cfg.mat_view_pack = pitch;
-        cfg.private_vec_bytes = storage->destination_bytes + storage->scratch_bytes;
-        cfg.ValidateVecToMatHandoff();
-        op.configs.push_back(std::move(cfg));
-      }
-      if (op.configs.size() == before) continue;
+      if (!AddMatFifoViewConfigs(op, mat)) continue;
       for (size_t index : fifo.operands) {
         auto& load = instance_.operations[index];
         const auto& dst = instance_.values.at(load.output);
@@ -4001,6 +4015,17 @@ class PostInferInstanceExtractor {
                                 model_.EstimateMoveCost(mat, dst, zn, dst.current_layout),
                                 "MTE1 from ZN Mat view"});
       }
+    }
+    for (size_t index : implicit_mat_fifo_moves_) {
+      auto& op = instance_.operations[index];
+      const auto& operand = instance_.values.at(op.output);
+      // ResolveVecToMatBoundary has already proved the ordinary implicit NZ
+      // Mat slot. Only model the ZN view here. Writeback materializes the slot
+      // and the view if the solver selects this recipe.
+      auto mat = operand;
+      mat.memory_space = MemorySpace::Mat;
+      mat.current_layout = LayoutSpec::FractalNZ();
+      AddMatFifoViewConfigs(op, mat, &operand);
     }
   }
 
@@ -4024,10 +4049,13 @@ class PostInferInstanceExtractor {
                                !GetDeclaredAlloc(op->var_->GetType()) && dst_node->has_dense_matrix_span;
     if (IsOp(rhs, "tile.move") && AddVecToMatConfigs(op_node, rhs, 0, src_arg, *dst_node)) {
       if (ordinary_move && !policy_.forced_vec_to_mat && !has_manual_flags_ && !has_explicit_pipe_or_split_ &&
-          !pending_pipeline_lowering_ && dst_node->memory_space == MemorySpace::Mat &&
-          dst_node->current_layout == LayoutSpec::FractalNZ() &&
-          IsNzCompatibleShape(dst_node->shape, dst_node->dtype)) {
-        mat_fifo_readers_.emplace(op->var_.get(), MatFifoReaders{instance_.operations.size(), {}});
+          !pending_pipeline_lowering_ && IsNzCompatibleShape(dst_node->shape, dst_node->dtype)) {
+        if (dst_node->memory_space == MemorySpace::Mat &&
+            dst_node->current_layout == LayoutSpec::FractalNZ()) {
+          mat_fifo_readers_.emplace(op->var_.get(), MatFifoReaders{instance_.operations.size(), {}});
+        } else if (IsCanonicalMatOperand(*dst_node) && !GetTypeMemRef(op->var_->GetType())) {
+          implicit_mat_fifo_moves_.push_back(instance_.operations.size());
+        }
       }
       AddOperation(std::move(op_node));
       return;
@@ -4054,11 +4082,7 @@ class PostInferInstanceExtractor {
       return;
     }
     if (ordinary_move && src_node->memory_space == MemorySpace::Mat && src_node->dtype == dst_node->dtype &&
-        src_node->shape == dst_node->shape &&
-        ((dst_node->memory_space == MemorySpace::Left &&
-          dst_node->current_layout == LayoutSpec::FractalNZ()) ||
-         (dst_node->memory_space == MemorySpace::Right &&
-          dst_node->current_layout == LayoutSpec::FractalZN()))) {
+        src_node->shape == dst_node->shape && IsCanonicalMatOperand(*dst_node)) {
       if (auto it = mat_fifo_readers_.find(src_arg.get()); it != mat_fifo_readers_.end()) {
         it->second.operands.push_back(instance_.operations.size());
       }
@@ -5577,6 +5601,7 @@ class PostInferInstanceExtractor {
   LayoutWritebackBindings* bindings_ = nullptr;
   std::vector<size_t> logical_transposes_;
   std::unordered_map<const Var*, MatFifoReaders> mat_fifo_readers_;
+  std::vector<size_t> implicit_mat_fifo_moves_;
   const Var* configurable_c2v_ = nullptr;
   bool has_manual_flags_ = false;
   bool has_explicit_pipe_or_split_ = false;

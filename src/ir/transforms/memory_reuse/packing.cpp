@@ -21,6 +21,7 @@
 #include <sstream>
 #include <string>
 #include <tuple>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -30,12 +31,14 @@
 #include "pypto/core/dtype.h"
 #include "pypto/core/error.h"
 #include "pypto/core/logging.h"
+#include "pypto/ir/core_affinity_kind.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/memref.h"
 #include "pypto/ir/op_registry.h"
+#include "pypto/ir/pipe.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/mutator.h"
@@ -108,6 +111,108 @@ struct PackedBuffer {
   bool contains_retired_scratch = false;
   bool all_retired_scratch_peers = true;
 };
+
+using HandoffConflicts = std::unordered_map<const Var*, std::unordered_set<const Var*>>;
+
+// Record adjacent UB accesses within each straight-line sequence. Crossing a
+// control-flow boundary would require path and loop-backedge analysis, so each
+// sequence starts with no outstanding handoff.
+class HandoffConflictCollector : public IRVisitor {
+ public:
+  explicit HandoffConflictCollector(const backend::Backend& backend) : backend_(backend) {}
+
+  HandoffConflicts Collect(const StmtPtr& body) {
+    VisitStmt(body);
+    return std::move(conflicts_);
+  }
+
+ protected:
+  void VisitStmt_(const SeqStmtsPtr& seq) override {
+    const Var* reader = nullptr;
+    std::optional<PipeType> reader_pipe;
+    for (const auto& stmt : seq->stmts_) {
+      const auto assign = As<AssignStmt>(stmt);
+      const auto eval = As<EvalStmt>(stmt);
+      if (!assign && !eval) {
+        reader = nullptr;
+        VisitStmt(stmt);
+        continue;
+      }
+      const auto call = As<Call>(assign ? assign->value_ : eval->expr_);
+      if (!call && assign) continue;  // Scalar expressions and SSA aliases.
+      const auto& registry = OpRegistry::GetInstance();
+      if (!call || !call->op_ || !registry.IsRegistered(call->op_->name_)) {
+        reader = nullptr;
+        continue;
+      }
+      const auto& entry = registry.GetEntry(call->op_->name_);
+      const auto evidence = entry.GetExecutionMemoryAccessEvidence();
+      if (evidence == ExecutionMemoryAccessEvidence::NoAccess) continue;
+
+      if (entry.GetCrossCoreRole() == core_affinity::CrossCoreRole::TPush) {
+        const auto source = call->args_.empty() ? nullptr : AsVarLike(call->args_.front());
+        reader = source && IsVec(source) ? TileMemRefBase(source) : nullptr;
+        reader_pipe = reader ? backend_.TryInferPipe(call) : std::nullopt;
+        continue;
+      }
+      if (!reader || !reader_pipe) continue;
+
+      const bool writes_vec = assign && IsVec(assign->var_);
+      if (assign && As<ScalarType>(assign->var_->GetType()) &&
+          std::none_of(call->args_.begin(), call->args_.end(), IsVec)) {
+        continue;
+      }
+      if (writes_vec && evidence == ExecutionMemoryAccessEvidence::Functional) {
+        const Var* writer = TileMemRefBase(assign->var_);
+        const bool reads_handoff =
+            std::any_of(call->args_.begin(), call->args_.end(), [&](const ExprPtr& arg) {
+              const auto var = AsVarLike(arg);
+              return var && TileMemRefBase(var) == reader;
+            });
+        const auto writer_pipe = backend_.TryInferPipe(call);
+        if (writer && writer != reader && !reads_handoff && writer_pipe && writer_pipe != reader_pipe) {
+          conflicts_[reader].insert(writer);
+        }
+      }
+      reader = nullptr;
+    }
+  }
+
+ private:
+  static bool IsVec(const ExprPtr& expr) {
+    const auto tile = expr ? As<TileType>(expr->GetType()) : nullptr;
+    return tile && tile->memory_space_ == MemorySpace::Vec;
+  }
+
+  const backend::Backend& backend_;
+  HandoffConflicts conflicts_;
+};
+
+std::unordered_set<const Var*> SelectHandoffSources(const std::vector<PackedBuffer>& buffers,
+                                                    const std::vector<LifetimeInterval>& lifetimes,
+                                                    const HandoffConflicts& conflicts) {
+  std::unordered_map<const Var*, const PackedBuffer*> placements;
+  for (const auto& buffer : buffers) {
+    for (const auto& member : buffer.members) {
+      if (member.byte_offset != 0) return {};  // Keep the existing subrange placement.
+      const auto& lifetime = lifetimes[member.interval_index];
+      placements.emplace(TileMemRefBase(lifetime.variable), &buffer);
+    }
+  }
+  std::unordered_set<const Var*> sources;
+  for (const auto& [reader, writers] : conflicts) {
+    const auto source = placements.find(reader);
+    if (source == placements.end()) continue;
+    for (const auto* writer : writers) {
+      const auto dest = placements.find(writer);
+      if (dest != placements.end() && dest->second == source->second) {
+        sources.insert(reader);
+        break;
+      }
+    }
+  }
+  return sources;
+}
 
 // Diagnostic provenance is indexed separately from the membership used by the
 // packer. Include every member of an allocation family, not just the first
@@ -598,6 +703,9 @@ ReuseMap IdentifyReuseOpportunities(
   // Allocator policy for the exact per-space footprint (Primitive A) — only when a backend is configured.
   const backend::Backend* pack_be = backend::BackendConfig::IsConfigured() ? backend::GetBackend() : nullptr;
   auto alloc_policy = pack_be ? pack_be->CreateMemoryAllocatorPolicy() : nullptr;
+  const auto handoff_conflicts = func && alloc_policy && by_space.count(MemorySpace::Vec)
+                                     ? HandoffConflictCollector(*pack_be).Collect(func->body_)
+                                     : HandoffConflicts{};
 
   const auto mx_bases = func ? memref_collectors::CollectMxFp8Bases(func->body_) : std::set<const Var*>{};
   for (auto& [space_binding, indices_binding] : by_space) {
@@ -671,9 +779,14 @@ ReuseMap IdentifyReuseOpportunities(
     // cannot share bytes with the candidate as address blockers and picks the
     // lowest aligned gap. Members stay sorted by offset, so one candidate scans
     // each arena once and the pack remains O(M^2).
-    auto pack = [&](bool allow_subranges) {
+    auto pack = [&](const std::vector<size_t>& candidates, bool allow_subranges,
+                    bool separate_handoff_conflicts = false) {
+      auto conflicts_with = [&](const Var* reader, const Var* writer) {
+        const auto conflicts = handoff_conflicts.find(reader);
+        return conflicts != handoff_conflicts.end() && conflicts->second.count(writer) != 0;
+      };
       std::vector<PackedBuffer> buffers;
-      for (size_t idx : indices) {
+      for (size_t idx : candidates) {
         const Var* base = TileMemRefBase(lifetimes[idx].variable);
         const bool retired_scratch =
             allow_retired_scratch_reuse && hazard.retirable_pipeline_scratch_bases.count(base) != 0;
@@ -713,9 +826,17 @@ ReuseMap IdentifyReuseOpportunities(
               !whole_root_subrange_eligible[buffer.members.front().interval_index]) {
             bool fits_at_zero = true;
             for (const PackedMember& member : buffer.members) {
-              if (!can_share(cand, lifetimes[member.interval_index])) {
+              const auto& resident = lifetimes[member.interval_index];
+              if (!can_share(cand, resident)) {
                 fits_at_zero = false;
                 break;
+              }
+              if (separate_handoff_conflicts) {
+                const Var* resident_base = TileMemRefBase(resident.variable);
+                if (conflicts_with(base, resident_base) || conflicts_with(resident_base, base)) {
+                  fits_at_zero = false;
+                  break;
+                }
               }
             }
             if (fits_at_zero) chosen_offset = 0;
@@ -765,7 +886,7 @@ ReuseMap IdentifyReuseOpportunities(
       return buffers;
     };
 
-    std::vector<PackedBuffer> buffers = pack(/*allow_subranges=*/false);
+    std::vector<PackedBuffer> buffers = pack(indices, /*allow_subranges=*/false);
 
     // Capacity relief uses the exact allocator footprint (SpaceFootprint, Primitive A). First retry with
     // subranges; while that still overflows, lower the largest-slot pipeline group's depth by one residue
@@ -795,7 +916,7 @@ ReuseMap IdentifyReuseOpportunities(
       };
       auto retry_with_subranges = [&]() {
         if (!subrange_space_safe || cap == 0 || footprint(buffers) <= cap) return;
-        auto subdivided = pack(/*allow_subranges=*/true);
+        auto subdivided = pack(indices, /*allow_subranges=*/true);
         if (footprint(subdivided) < footprint(buffers)) buffers = std::move(subdivided);
       };
       // Preserve the legacy layout whenever it fits. Only an actual overflow
@@ -811,7 +932,7 @@ ReuseMap IdentifyReuseOpportunities(
         // original packing and predicate before the existing shedding path.
         auto original = std::move(buffers);
         allow_retired_scratch_reuse = true;
-        buffers = pack(/*allow_subranges=*/false);
+        buffers = pack(indices, /*allow_subranges=*/false);
         retry_with_subranges();
         if (footprint(buffers) > cap) {
           buffers = std::move(original);
@@ -852,7 +973,7 @@ ReuseMap IdentifyReuseOpportunities(
           // legacy also overflows it is a genuine overflow legacy would hit too (AllocateMemoryAddr surfaces
           // it).
           force_legacy = true;
-          buffers = pack(/*allow_subranges=*/false);
+          buffers = pack(indices, /*allow_subranges=*/false);
           retry_with_subranges();
           force_legacy = false;
           force_legacy_spaces.insert(space);
@@ -897,8 +1018,47 @@ ReuseMap IdentifyReuseOpportunities(
           break;
         }
         group_depth[std::make_pair(space, *shed_group)] -= 1;
-        buffers = pack(/*allow_subranges=*/false);
+        buffers = pack(indices, /*allow_subranges=*/false);
         retry_with_subranges();
+      }
+      if (space == MemorySpace::Vec && !handoff_conflicts.empty() && cap != 0 &&
+          !allow_retired_scratch_reuse && force_legacy_spaces.count(space) == 0) {
+        const auto sources = SelectHandoffSources(buffers, lifetimes, handoff_conflicts);
+        std::vector<size_t> moved;
+        std::vector<bool> is_moved(lifetimes.size(), false);
+        for (size_t idx : indices) {
+          const auto& interval = lifetimes[idx];
+          const auto* base = TileMemRefBase(interval.variable);
+          if (sources.count(base) == 0 || is_pinned[idx] || is_written_workspace(interval) ||
+              is_looping_written_workspace(interval) || pipeline_membership.count(interval.variable.get()) ||
+              mx_bases.count(base)) {
+            continue;
+          }
+          const auto memref = GetTypeMemRef(interval.variable->GetType());
+          if (!memref || (*memref)->slot_count_ != 1 || (*memref)->slot_index_.has_value()) continue;
+          moved.push_back(idx);
+          is_moved[idx] = true;
+        }
+        if (!moved.empty()) {
+          // Keep the ordinary buffer memberships. Only the push sources need
+          // new placements and they retain the original largest-first order.
+          std::vector<PackedBuffer> preferred;
+          for (const auto& buffer : buffers) {
+            auto remaining = buffer;
+            remaining.members.erase(
+                std::remove_if(remaining.members.begin(), remaining.members.end(),
+                               [&](const PackedMember& member) { return is_moved[member.interval_index]; }),
+                remaining.members.end());
+            if (remaining.members.empty()) continue;
+            const size_t owner = remaining.members.front().interval_index;
+            remaining.capacity = lifetimes[owner].size;
+            remaining.buffer_root = buffer_roots[owner];
+            preferred.push_back(std::move(remaining));
+          }
+          auto pool = pack(moved, /*allow_subranges=*/false, /*separate_handoff_conflicts=*/true);
+          for (auto& buffer : pool) preferred.push_back(std::move(buffer));
+          if (footprint(preferred) <= cap) buffers = std::move(preferred);
+        }
       }
     }
 

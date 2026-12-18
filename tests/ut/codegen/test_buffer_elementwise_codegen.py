@@ -265,6 +265,30 @@ def test_native_toolchain_accepts_explicit_scalar_recipe_types(
     assert output.is_file()
 
 
+def _full_width_tile_aliases(text: str) -> dict[str, str]:
+    # The caller has checked that dynamic allocations are full and have no
+    # validity updates. Compare all other descriptor fields verbatim.
+    tile_type = r"(!pto\.tile_buf<[^>]+>)"
+    alloc = re.compile(rf"\s*(%[\w.$]+) = pto\.alloc_tile(?: .*?)? : {tile_type}\s*")
+    reshape = re.compile(rf"\s*(%[\w.$]+) = pto\.treshape (%[\w.$]+) : {tile_type} -> {tile_type}\s*")
+    descriptors: dict[str, str] = {}
+    aliases: dict[str, str] = {}
+    for line in text.splitlines():
+        if match := alloc.fullmatch(line):
+            name, descriptor = match.groups()
+            descriptors[name] = descriptor
+        elif match := reshape.fullmatch(line):
+            name, source, source_type, result_type = match.groups()
+            if (
+                descriptors.get(source) == source_type
+                and ", rows=16, cols=32, v_row=16, v_col=32, " in result_type
+                and source_type.replace("v_row=?, v_col=?", "v_row=16, v_col=32") == result_type
+            ):
+                descriptors[name] = result_type
+                aliases[name] = aliases.get(source, source)
+    return aliases
+
+
 @pytest.mark.parametrize("ascend_backend", _BACKENDS, indirect=True)
 @pytest.mark.parametrize("planner", _PLANNERS)
 @pytest.mark.parametrize("case", ["vector", "precision", "scalar_fp32", "scalar_index"])
@@ -330,21 +354,24 @@ def test_tile_and_buffer_share_native_operand_and_attribute_contracts(
             # and its destination must be the value consumed by multiplication.
             # Resolve identities independently in each artifact because planners
             # may assign different storage names to Tile and Buffer operations.
+            aliases = _full_width_tile_aliases(text)
             operands = {}
             for mnemonic in ("tadd", "tsub", "tmul"):
                 line = next(line for line in instructions if f"pto.{mnemonic} ins(" in line)
                 match = re.search(r"ins\(([^:]+) :.*\) outs\((%[\w.$]+) :", line)
                 assert match
+                inputs = [value.strip() for value in match.group(1).split(",")]
+                output = match.group(2)
                 operands[mnemonic] = (
-                    [value.strip() for value in match.group(1).split(",")],
-                    match.group(2),
+                    [aliases.get(value, value) for value in inputs],
+                    aliases.get(output, output),
                 )
             add_inputs, add_output = operands["tadd"]
             sub_inputs, sub_output = operands["tsub"]
             mul_inputs, _ = operands["tmul"]
             assert len({add_output, add_inputs[1], sub_output}) == 3
             assert sub_inputs == [add_output, add_inputs[1]]
-            assert sub_output == mul_inputs[0]
+            assert mul_inputs == [sub_output, add_inputs[1]]
         contracts.append(
             [
                 re.sub(r"%[\w.$]+", "%value", line).replace("v_row=?, v_col=?", "v_row=16, v_col=32")

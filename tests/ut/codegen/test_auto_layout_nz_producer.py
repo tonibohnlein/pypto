@@ -986,6 +986,13 @@ class Bf16CastToCube:
         ("BF16", 128, "register-nz", "rint", "off", True),
         ("FP16", 128, "register-nz", "rint", "off", False),
         ("FP16", 96, "register-row-plus-one", "rint", "off", False),
+        ("BF16", 128, "register-nz", "round", "off", False),
+        ("BF16", 112, "register-row-plus-one", "round", "off", False),
+        ("FP16", 128, "register-nz", "round", "off", False),
+        ("FP16", 96, "register-row-plus-one", "round", "off", False),
+        ("BF16", 64, None, "round", "off", False),
+        ("BF16", 128, "register-nz", "round", "on", False),
+        ("BF16", 128, "register-nz", "round", "off", True),
     ],
 )
 def test_tile_cast_fifo_producer(dtype, columns, route, mode, saturation, second_reader, direct_nz_probe):
@@ -1004,7 +1011,8 @@ class CastFifo:
         m = pl.move(y, pl.Mem.Mat)
         pl.store(pl.matmul(m,b), [0,0], out)
 """)
-    if second_reader or mode != "rint" or saturation != "off":
+    rounding = {"rint": "R", "round": "A"}.get(mode)
+    if second_reader or rounding is None or saturation != "off":
         with pytest.raises(subprocess.CalledProcessError) as failure:
             _lower_fifo_route(program, route, solver, directory)
         assert "unavailable" in failure.value.stderr
@@ -1022,6 +1030,7 @@ class CastFifo:
     assert "pto.tmatmul" in caller and "pto.tpop_from_aiv" in caller
     if route is None:
         assert not bundle.helpers and "pto.tcvt" in caller and "pto.tmov" in caller
+        assert f"round_mode {mode.upper()}" in caller
         return
     push = next(line for line in caller.splitlines() if "pto.tpush_to_aic" in line)
     padded = route == "register-row-plus-one"
@@ -1029,8 +1038,9 @@ class CastFifo:
     assert "pto.tcvt" not in caller
     assert not re.search(r"pto\.tmov ins\([^\n]+loc=vec[^\n]+outs\([^\n]+loc=vec", caller)
     (helper,) = bundle.helpers
+    assert f'rounding = "{rounding}", saturate = "NOSAT"' in helper.source
     vpto = _compile_native_register_source(helper.source, directory)
-    convert = next(line for line in vpto.splitlines() if 'rnd = "R", sat = "NOSAT"' in line)
+    convert = next(line for line in vpto.splitlines() if f'rnd = "{rounding}", sat = "NOSAT"' in line)
     result_dtype = "bf16" if dtype == "BF16" else "f16"
     assert f"-> !pto.vreg<128x{result_dtype}>" in convert
     assert "pto.vsstb" in vpto and "scf.for" in vpto

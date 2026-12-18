@@ -178,6 +178,15 @@ struct VecConversionStorage {
 enum class RhsTransposeRoute { None, VecTranspose, MatView };
 enum class NzWritePitch : uint8_t { Plain, RowPlusOne };
 
+struct MatFifoViewPack {
+  LayoutSpec pitch;
+  MemorySpace destination = MemorySpace::Mat;
+
+  bool operator==(const MatFifoViewPack& other) const {
+    return pitch == other.pitch && destination == other.destination;
+  }
+};
+
 /// One legal input/output layout configuration for an IR operation.
 struct OperatorConfig {
   std::string op_id;
@@ -216,8 +225,8 @@ struct OperatorConfig {
   // Defaults to the demanded input layout when required_source_input is set.
   std::optional<LayoutSpec> required_source_layout = std::nullopt;
   // A DN Vec input can pack its row-major transpose into an NZ FIFO.
-  // The Mat result is the ZN transpose view of the physical slot.
-  std::optional<LayoutSpec> mat_view_pack = std::nullopt;
+  // The ZN view is either the result or an intermediate for a Left/Right move.
+  std::optional<MatFifoViewPack> mat_view_pack = std::nullopt;
   [[nodiscard]] std::optional<LayoutSpec> RequiredSourceLayout() const;
   [[nodiscard]] bool HasSharedVecToMatPack() const {
     return vec_to_mat_source && required_source_input == vec_to_mat_source && !direct_nz_write &&
