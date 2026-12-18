@@ -166,9 +166,9 @@
 
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
+#include "pypto/backend/common/vec_operand_access.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
-#include "pypto/ir/cast_saturation.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
@@ -1017,38 +1017,6 @@ bool CanShareOperandExtracts(const CallPtr& call) {
   return true;
 }
 
-/// Native ND TCVT uses the source descriptor's row pitch. Packed or
-/// boxed conversions and A2/A3 scratch-backed casts have separate contracts.
-bool IsNativePitchedCast(const CallPtr& call, const backend::Backend* target) {
-  if (!IsOp(call, "tile.cast") || call->args_.size() != 1) return false;
-  const auto src = As<TileType>(call->args_[0]->GetType());
-  const auto dst = As<TileType>(call->GetType());
-  const auto flat_nd = [](const TileTypePtr& tile) {
-    if (!tile || tile->dtype_.IsPackedFp4() || tile->dtype_.GetBit() < 8) return false;
-    const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
-    return view.blayout == TileLayout::row_major && view.slayout == TileLayout::none_box &&
-           view.compact == CompactMode::null;
-  };
-  if (!flat_nd(src) || !flat_nd(dst)) return false;
-  const bool saturating = GetEmittedSaturationMode(call) == static_cast<int>(SaturationMode::kOn);
-  if (!target) return saturating || !op_predicates::IsA2A3ScratchCastPair(src->dtype_, dst->dtype_);
-  const auto scratch =
-      target->PlanOpScratch("tile.cast", {src->dtype_, std::nullopt, dst->dtype_, saturating, src});
-  return scratch && scratch->status == backend::OpScratchStatus::NotRequired;
-}
-
-/// These consumers use the physical row pitch carried by a native subview.
-/// For row expand only the matrix operand has that contract. The coefficient
-/// has its own packed/column descriptor requirements.
-bool AcceptsPitchedOperand(const CallPtr& call, size_t index, const backend::Backend* target) {
-  return IsOp(call, "tile.add") || IsOp(call, "tile.sub") || IsOp(call, "tile.mul") ||
-         IsOp(call, "tile.muls") || IsOp(call, "tile.neg") || IsOp(call, "tile.maximum") ||
-         IsOp(call, "tile.minimum") || IsOp(call, "tile.concat") ||
-         (index == 0 && (IsOp(call, "tile.row_expand_mul") || IsOp(call, "tile.store") ||
-                         IsNativePitchedCast(call, target))) ||
-         (index > 0 && (IsOp(call, "tile.select") || IsOp(call, "tile.sel")));
-}
-
 /// Pure value consumers can read an independent dense copy. An unknown
 /// effect or an address-sensitive operand has no such substitution contract.
 bool IsIdempotentValidShape(const CallPtr& call) {
@@ -1354,7 +1322,7 @@ class SliceStorageAnalysis : public IRVisitor {
       if (!view_only) RecordRead(call->args_[i]);
       if (!AsVarLike(call->args_[i])) continue;
       auto& uses = RecordUse(call->args_[i]);
-      const bool dense = copyable && !AcceptsPitchedOperand(call, i, target_);
+      const bool dense = copyable && !backend::SupportsPitchedVecRead(target_, call, i);
       uses.vec_operand |= !window_op;
       uses.col_expand |= col_expand;
       uses.dense_read |= dense;
@@ -2258,7 +2226,7 @@ class CanonicalizeMutator : public IRMutator {
         new_args[i] = copy->second;
         continue;
       }
-      const bool needs_dense = copyable && !AcceptsPitchedOperand(call, i, storage_.Target()) &&
+      const bool needs_dense = copyable && !backend::SupportsPitchedVecRead(storage_.Target(), call, i) &&
                                NeedsDenseEscape(operand, it->second);
       const bool unaligned = NeedsAlignedVecMaterialization(it->second);
       if (!unaligned && !needs_dense) continue;

@@ -495,6 +495,7 @@ set(PYPTO_SOURCES
     src/backend/common/buffer_axis_recipes.cpp
     src/backend/common/buffer_transpose_recipe.cpp
     src/backend/common/buffer_view_semantics.cpp
+    src/backend/common/vec_operand_access.cpp
     src/backend/ascend/pto_ops_common.cpp
     src/backend/ascend/pto_ops_shared.cpp
     src/backend/ascend/pto_ops_cast.cpp

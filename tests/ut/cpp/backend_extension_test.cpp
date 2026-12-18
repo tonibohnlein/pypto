@@ -47,8 +47,10 @@
 #include "pypto/backend/common/hardware_loop_capability.h"
 #include "pypto/backend/common/lowering_options.h"
 #include "pypto/backend/common/op_rules.h"
+#include "pypto/backend/common/vec_operand_access.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/error.h"
+#include "pypto/ir/cast_saturation.h"
 #include "pypto/ir/comm.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
@@ -278,6 +280,65 @@ ir::CallPtr Call(const std::string& op, std::vector<ir::ExprPtr> args, Kwargs kw
                  ir::TypePtr result = ir::GetUnknownType()) {
   return std::make_shared<ir::Call>(ir::OpRegistry::GetInstance().GetOp(op), std::move(args),
                                     std::move(kwargs), std::move(result), ir::Span::unknown());
+}
+
+void TestPitchedVecReads(const b::Backend& backend, bool is_910) {
+  using ir::MemorySpace;
+  const auto tile = Tile(DataType::FP32, MemorySpace::Vec);
+  const auto mask = Tile(DataType::UINT8, MemorySpace::Vec);
+  const auto tmp = Tile(DataType::UINT32, MemorySpace::Vec);
+  const auto row_expand = Call("tile.row_expand_mul", {tile, tile});
+  assert(b::SupportsPitchedVecRead(&backend, row_expand, 0));
+  assert(!b::SupportsPitchedVecRead(&backend, row_expand, 1));
+  const auto select = Call("tile.select", {mask, tile, tile});
+  const auto sel = Call("tile.sel", {mask, tile, tile, tmp});
+  for (const auto& call : {select, sel}) {
+    assert(!b::SupportsPitchedVecRead(&backend, call, 0));
+    assert(b::SupportsPitchedVecRead(&backend, call, 1));
+    assert(b::SupportsPitchedVecRead(&backend, call, 2));
+    assert(!b::SupportsPitchedVecRead(&backend, call, 3));
+  }
+  const auto offsets = std::make_shared<ir::MakeTuple>(std::vector<ir::ExprPtr>{}, ir::Span::unknown());
+  const auto tensor =
+      std::make_shared<ir::TensorType>(std::vector<int64_t>{16, 32}, DataType::FP32, std::nullopt);
+  const auto output = std::make_shared<ir::Var>("out", tensor, ir::Span::unknown());
+  const auto store = Call("tile.store", {tile, offsets, output});
+  assert(b::SupportsPitchedVecRead(&backend, store, 0));
+  assert(!b::SupportsPitchedVecRead(&backend, store, 2));
+  const auto opaque =
+      std::make_shared<ir::Call>(std::make_shared<ir::GlobalVar>("user_callee"),
+                                 std::vector<ir::ExprPtr>{tile}, tile->GetType(), ir::Span::unknown());
+  assert(!b::SupportsPitchedVecRead(&backend, opaque, 0));
+  assert(!b::SupportsPitchedVecRead(nullptr, nullptr, 0));
+
+  const auto cast = [&](const ir::VarPtr& src, DataType dtype, ir::SaturationMode mode) {
+    return Call("tile.cast", {src}, {{"target_type", dtype}, {"saturation_mode", static_cast<int>(mode)}},
+                Tile(dtype, MemorySpace::Vec)->GetType());
+  };
+  const auto native = cast(tile, DataType::BF16, ir::SaturationMode::kOff);
+  const auto narrow = cast(tile, DataType::INT16, ir::SaturationMode::kOff);
+  const auto saturating = cast(tile, DataType::INT16, ir::SaturationMode::kOn);
+  assert(b::SupportsPitchedVecRead(&backend, native, 0));
+  assert(b::SupportsPitchedVecRead(&backend, narrow, 0) == !is_910);
+  assert(b::SupportsPitchedVecRead(&backend, saturating, 0));
+  assert(b::SupportsPitchedVecRead(nullptr, native, 0));
+  assert(!b::SupportsPitchedVecRead(nullptr, narrow, 0));
+  assert(b::SupportsPitchedVecRead(nullptr, saturating, 0));
+
+  const auto packed =
+      cast(Tile(DataType::FP4E2M1X2, MemorySpace::Vec), DataType::BF16, ir::SaturationMode::kOff);
+  assert(!b::SupportsPitchedVecRead(&backend, packed, 0));
+  const auto explicit_tmp =
+      Call("tile.cast", {tile, tmp}, {{"target_type", DataType::BF16}}, native->GetType());
+  assert(!b::SupportsPitchedVecRead(&backend, explicit_tmp, 0));
+
+  TestBackend unproven;
+  assert(!b::SupportsPitchedVecRead(&unproven, native, 0));
+  unproven.RegisterOp("tile.cast")
+      .f_codegen([](const auto&, auto&) { return std::string{}; })
+      .f_plan_scratch(
+          [](const auto&) { return b::OpScratchPlan{b::OpScratchStatus::Unknown, std::nullopt, ""}; });
+  assert(!b::SupportsPitchedVecRead(&unproven, native, 0));
 }
 
 void ExpectSupport(const b::Backend& backend, const ir::CallPtr& call, bool supported) {
@@ -570,6 +631,7 @@ void TestBuiltInBackends() {
             b::OpSupportStatus::Unsupported) == is_910);
     assert(ir::VerifyBackendCapabilities(program, *backend).size() == (is_910 ? 2 : 0));
     TestStorageRules(*backend, is_910);
+    TestPitchedVecReads(*backend, is_910);
     TestL0Spec(*backend, is_910);
     TestLayoutCapabilities(*backend, is_910);
     TestCrossCore(*backend, is_910);

@@ -34,7 +34,9 @@ is read-only, the pass can share one extract. When native and dense reads are mi
 use extracts. A reshape whose result feeds a write or an address borrower keeps its storage identity
 so the corresponding lowering can enforce its view requirements. A reshape requiring a dense copy reports
 an error if a write to its original storage may be observed by a later use of the reshaped alias.
-Native ND casts can use the source pitch when the target requires no scratch tile.
+The backend supplies the pitched-read capability per operand. Native ND casts can use the
+source pitch when the target requires no scratch tile. The pass uses this capability along with
+its alignment and storage checks to decide where a copy is safe.
 
 Vec materializations place the `tile.extract` **at the slice's definition** whenever that is provably equivalent, so the copy stays where the author wrote the slice — in particular inside the same `pl.split_aiv` region — and a slice with several consumers is copied once. A slice is a view that reads its source when consumed, so a copy taken at the definition is equivalent only when nothing writes that storage in between; when a write may reach it, the extract is placed before each consumer instead (see [Where a Vec extract goes](#where-a-vec-extract-goes)).
 
