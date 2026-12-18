@@ -311,6 +311,7 @@ set(PYPTO_SOURCES
     src/ir/transforms/flatten_tile_nd_to_2d/verification.cpp
     src/ir/transforms/auto_layout/auto_layout_pass.cpp
     src/ir/transforms/auto_layout/extractor.cpp
+    src/ir/transforms/auto_layout/layout_support.cpp
     src/ir/transforms/auto_layout/model.cpp
     src/ir/transforms/auto_layout/nz_register_producer.cpp
     src/ir/transforms/auto_layout/solver.cpp

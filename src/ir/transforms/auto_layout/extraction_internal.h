@@ -92,6 +92,10 @@ struct LayoutPruningWork {
   size_t invalidated_layout_edges = 0;
 };
 
+/// Whether a candidate fits the current value domains or can convert its handoff input.
+bool IsConfigRepresentable(const LayoutProblemInstance& instance, const OperationNode& op,
+                           const OperatorConfig& config, const ValueNode& output);
+
 LayoutPruningWork PruneLayoutSupport(LayoutProblemInstance& instance,
                                      const std::unordered_set<std::string>& nz_ineligible = {},
                                      const std::unordered_set<std::string>& dn_ineligible = {},

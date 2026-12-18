@@ -136,6 +136,33 @@ void TestIndexedLayoutPruning() {
   assert(instance.operations.front().configs.front().notes == "prior catalog");
 }
 
+void TestLayoutPruningRetainsConvertibleHandoff() {
+  const auto flat = al::LayoutSpec::RowMajorFlat();
+  const auto plain = al::LayoutSpec::FractalNZ();
+  const auto packed = al::LayoutSpec::FractalNZRowPlusOne();
+  al::LayoutProblemInstance instance;
+  instance.cost_model.SetBackend(*backend::GetBackendInstance(backend::BackendType::Ascend950));
+  instance.AddValue({"source", {64, 64}, DataType::FP16, ir::MemorySpace::Vec, flat, {flat}});
+  instance.AddValue({"result", {64, 64}, DataType::FP16, ir::MemorySpace::Mat, plain, {plain}});
+  instance.values.at("source").vec_to_mat_repack_pitches.Add(ir::CompactMode::row_plus_one);
+
+  const al::OperatorConfig baseline{"move", "tile.move", {flat}, plain, 4, "baseline"};
+  al::OperatorConfig handoff{"move", "tile.move", {packed}, plain, 8, "padded handoff"};
+  handoff.vec_to_mat_source = 0;
+  auto unsupported_pitch = handoff;
+  unsupported_pitch.input_layouts = {plain};
+  unsupported_pitch.notes = "plain handoff";
+  instance.operations.push_back(
+      {"move", "tile.move", {"source"}, "result", 1, {baseline, unsupported_pitch, handoff}});
+
+  // The padded handoff uses a conversion even though its layout is absent
+  // from the value domain. The same operation cannot use the unproved pitch.
+  const auto work = al::detail::PruneLayoutSupport(instance);
+  assert(work.invalidations == 1);
+  assert(instance.values.at("source").admissible_layouts == std::vector{flat});
+  assert((instance.operations.front().configs == std::vector{baseline, handoff}));
+}
+
 void TestOptInLoweringSchedule() {
   const auto* target = backend::GetBackendInstance(backend::BackendType::Ascend950);
   auto names = [&](const backend::BackendLoweringOptions& options) {
@@ -2405,6 +2432,7 @@ void TestFloorDivisionAlignment() {
 
 int main() {
   TestIndexedLayoutPruning();
+  TestLayoutPruningRetainsConvertibleHandoff();
   TestOptInLoweringSchedule();
   TestScopedHandoffForce();
   TestVecLoopClassification();
