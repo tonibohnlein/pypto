@@ -1,0 +1,521 @@
+/*
+ * Copyright (c) PyPTO Contributors.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ * -----------------------------------------------------------------------------------------------------------
+ */
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <tuple>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "pypto/ir/kind_traits.h"
+#include "pypto/ir/op_registry.h"
+#include "pypto/ir/tile_view_semantics.h"
+#include "pypto/ir/transforms/utils/l0c_footprint.h"
+#include "pypto/ir/transforms/utils/transform_utils.h"
+#include "src/ir/transforms/auto_layout/instance.h"
+
+namespace pypto::ir::auto_layout {
+namespace {
+
+constexpr uint64_t Bit(uint16_t layout) { return uint64_t{1} << layout; }
+
+using CopyKey = std::tuple<ValueId, uint16_t, uint16_t>;
+
+CopyKey Key(const Conversion& copy) { return {copy.value, copy.source, copy.target}; }
+
+struct Route {
+  UseId use;
+  ValueId value;
+  std::optional<size_t> copy;
+};
+
+struct LifetimeOwners {
+  bool mandatory = false;
+  bool fixed_end = false;
+  std::vector<Exclusion> end;
+};
+
+bool SameOwner(const Exclusion& a, const Exclusion& b) {
+  if (const auto id = std::get_if<OpId>(&a)) {
+    const auto other = std::get_if<OpId>(&b);
+    return other && *id == *other;
+  }
+  const auto other = std::get_if<Conversion>(&b);
+  return other && Key(std::get<Conversion>(a)) == Key(*other);
+}
+
+void AddOwner(std::vector<Exclusion>& owners, const Exclusion& owner) {
+  if (std::none_of(owners.begin(), owners.end(),
+                   [&](const Exclusion& other) { return SameOwner(owner, other); })) {
+    owners.push_back(owner);
+  }
+}
+
+std::optional<uint64_t> FixedBytes(const LayoutTensor& tensor) {
+  if (const auto& memref = tensor.storage.memref) {
+    // An unresolved slotted declaration does not encode the stride or the
+    // full reservation. The member's byte count alone is insufficient.
+    if (memref->slot_count_ != 1 || !memref->size_) return std::nullopt;
+    const auto offset = transform_utils::EvalConstInt(memref->byte_offset_);
+    if (!offset || *offset < 0 || memref->size_ > UINT64_MAX - static_cast<uint64_t>(*offset))
+      return std::nullopt;
+    return static_cast<uint64_t>(*offset) + memref->size_;
+  }
+  const auto& type = tensor.descriptor;
+  const auto view = tile_view_semantics::GetEffectiveTileView(*type);
+  if (!type->memory_space_ || tensor.storage.window || !view.stride.empty() ||
+      (view.start_offset && transform_utils::EvalConstInt(view.start_offset) != 0)) {
+    return std::nullopt;
+  }
+  return utils::StaticPhysicalAllocationBytes(type, *type->memory_space_);
+}
+
+class Resolver {
+ public:
+  explicit Resolver(const LayoutInstance& instance)
+      : instance_(instance),
+        graph_(instance.Analysis()),
+        problem_(instance.Numeric()),
+        routes_(graph_.sites.size()),
+        site_ops_(graph_.sites.size()),
+        producer_(problem_.values.size()),
+        layouts_(problem_.values.size()),
+        demands_(problem_.values.size()),
+        copies_at_(graph_.sites.size()),
+        copy_for_binding_(instance_.Copies().size()),
+        site_events_(graph_.sites.size()),
+        op_events_(problem_.operations.size()),
+        copy_events_(instance_.Copies().size()),
+        domains_(graph_.regions.size()),
+        fixed_anchors_(graph_.regions.size()) {
+    plan_.region_events.resize(graph_.regions.size());
+    plan_.tensor_backings.resize(graph_.tensors.size());
+  }
+
+  SelectedPlan Run(const Assignment& selected) {
+    if (!Index(selected)) {
+      plan_.error = SolveError::InvalidAssignment;
+      return std::move(plan_);
+    }
+    IndexEvents();
+    AllocateTensors();
+    ResolveCopies();
+    ResolveReaders();
+    FinishLifetimes();
+    return std::move(plan_);
+  }
+
+ private:
+  const Choice& SelectedChoice(OpId op) const { return problem_.operations[op].choices[plan_.choices[op]]; }
+
+  const PricedRecipe& SelectedRecipe(OpId op) const {
+    return instance_.Sites()[op].choices[plan_.choices[op]];
+  }
+
+  bool Index(const Assignment& selected) {
+    if (!instance_.Baseline() || selected.size() != problem_.operations.size()) return false;
+    plan_.choices = selected;
+    for (ValueId value = 0; value < problem_.values.size(); ++value)
+      layouts_[value] = problem_.values[value].default_source;
+    for (OpId op = 0; op < selected.size(); ++op) {
+      const auto& operation = problem_.operations[op];
+      const auto& binding = instance_.Sites()[op];
+      if (selected[op] >= operation.choices.size() || producer_[operation.output] || site_ops_[binding.site])
+        return false;
+      site_ops_[binding.site] = op;
+      producer_[operation.output] = op;
+      layouts_[operation.output] = SelectedChoice(op).output_layout;
+    }
+    for (size_t copy = 0; copy < instance_.Copies().size(); ++copy) {
+      const auto& binding = instance_.Copies()[copy];
+      if (layouts_[binding.conversion.value] == binding.conversion.source) {
+        copies_.emplace(Key(binding.conversion), copy);
+      }
+    }
+    for (OpId op = 0; op < selected.size(); ++op) {
+      const auto& binding = instance_.Sites()[op];
+      const auto& inputs = SelectedChoice(op).inputs;
+      if (inputs.size() != binding.ports.size()) return false;
+      for (size_t i = 0; i < inputs.size(); ++i) {
+        if (!DemandFor(binding.ports[i], inputs[i])) return false;
+      }
+    }
+    for (const auto& boundary : instance_.Boundaries()) {
+      if (!DemandFor(boundary.use, boundary.demand)) return false;
+    }
+    for (ValueId value = 0; value < demands_.size(); ++value) {
+      const auto mask = demands_[value];
+      if (problem_.values[value].single_representation && (mask & (mask - 1))) return false;
+    }
+    return true;
+  }
+
+  bool DemandFor(UseId use, const Demand& demand) {
+    const auto& numeric = problem_.values[demand.value];
+    const auto source = layouts_[demand.value];
+    if (graph_.sites[use.site].uses[use.occurrence].tensor != demand.value ||
+        (demand.native && source != demand.layout) ||
+        (!numeric.forbidden_targets.empty() && (numeric.forbidden_targets[source] & Bit(demand.layout)))) {
+      return false;
+    }
+    demands_[demand.value] |= Bit(demand.layout);
+    std::optional<size_t> selected_copy;
+    if (source != demand.layout) {
+      const auto found = copies_.find({demand.value, source, demand.layout});
+      if (found == copies_.end()) return false;
+      const size_t copy = found->second;
+      const auto& binding = instance_.Copies()[copy];
+      if (graph_.CheckPlacement(demand.value, binding.placement.after, use) != PlacementFailure::None)
+        return false;
+      if (!copy_for_binding_[copy]) {
+        copy_for_binding_[copy] = plan_.copies.size();
+        copies_at_[binding.placement.after].push_back(copy);
+        plan_.copies.push_back({copy, 0, {}});
+      }
+      selected_copy = copy_for_binding_[copy];
+      plan_.copies[*selected_copy].users.push_back(use);
+    }
+    routes_[use.site].push_back({use, demand.value, selected_copy});
+    return true;
+  }
+
+  EventId Event(SiteId site, RegionId region, std::optional<Exclusion> owner = std::nullopt, size_t step = 0,
+                std::optional<WorkKind> work = std::nullopt, double cycles = 0) {
+    const auto id = plan_.events.size();
+    plan_.events.push_back(
+        {site, region, plan_.region_events[region]++, owner, step, work, cycles, {}, std::nullopt});
+    return id;
+  }
+
+  std::vector<EventId> Events(SiteId site, RegionId region, const Exclusion& owner,
+                              const PricedRecipe& priced) {
+    std::vector<EventId> ids;
+    for (size_t i = 0; i < priced.recipe.actions.size(); ++i) {
+      ids.push_back(Event(site, region, owner, i, priced.recipe.actions[i].kind, priced.weighted_cycles[i]));
+    }
+    return ids;
+  }
+
+  void IndexEvents() {
+    std::vector<bool> inactive(graph_.regions.size());
+    for (RegionId id = 0; id < graph_.regions.size(); ++id) {
+      const auto parent = graph_.regions[id].enclosing_site;
+      inactive[id] = graph_.regions[id].executions == 0;
+      if (parent) {
+        const auto outer = graph_.sites[*parent].region;
+        domains_[id] = domains_[outer];
+        fixed_anchors_[id] = fixed_anchors_[outer].value_or(*parent);
+        inactive[id] = inactive[id] || inactive[outer];
+      } else {
+        domains_[id] = id;
+      }
+    }
+    std::vector<bool> unknown(graph_.regions.size());
+    for (SiteId id = 0; id < graph_.sites.size(); ++id) {
+      const auto& site = graph_.sites[id];
+      if (inactive[site.region]) continue;
+      const auto domain = domains_[site.region];
+      if (const auto anchor = fixed_anchors_[site.region]) {
+        // Fixed nested execution may touch surrounding storage. Preserve its
+        // read through the enclosing event instead of inventing a new heap.
+        site_events_[id] = site_events_[*anchor];
+      } else if (const auto op = site_ops_[id]) {
+        op_events_[*op] = Events(id, domain, *op, SelectedRecipe(*op));
+        site_events_[id] = op_events_[*op].back();
+      } else {
+        site_events_[id] = Event(id, domain);
+      }
+      for (size_t copy : copies_at_[id]) {
+        const auto& binding = instance_.Copies()[copy];
+        copy_events_[copy] = Events(id, domain, binding.conversion, binding.recipe);
+      }
+      if (!site_ops_[id]) {
+        const auto call = As<Call>(site.invocation);
+        const auto* entry = call ? LookupOpEntry(call->op_) : nullptr;
+        if (site.boundary == Boundary::Call || site.boundary == Boundary::Submit || site.opaque_execution ||
+            As<InlineStmt>(site.statement) ||
+            (site.invocation && (!entry || entry->GetExecutionMemoryAccessEvidence() !=
+                                               ExecutionMemoryAccessEvidence::NoAccess))) {
+          unknown[domain] = true;
+        }
+      }
+    }
+    for (RegionId id = 0; id < unknown.size(); ++id) {
+      if (unknown[id]) plan_.unknown_scratch.push_back(id);
+    }
+  }
+
+  BufferId Allocate(EventId first, EventId last, std::optional<MemorySpace> space,
+                    std::optional<uint64_t> bytes, std::optional<Exclusion> owner = std::nullopt,
+                    bool mandatory = false) {
+    const auto id = plan_.storage.size();
+    const auto& begin = plan_.events[first];
+    const auto& end = plan_.events[last];
+    plan_.storage.push_back({begin.region, space, bytes, begin.time, end.time, {}});
+    if (owner) plan_.storage.back().owners.push_back(*owner);
+    lifetime_.push_back({mandatory, false, {}});
+    return id;
+  }
+
+  std::optional<Exclusion> OutputOwner(OpId op) const {
+    const auto& choices = problem_.operations[op].choices;
+    const auto& bindings = instance_.Sites()[op].choices;
+    for (size_t i = 1; i < choices.size(); ++i) {
+      if (choices[i].output_layout != choices[0].output_layout ||
+          bindings[i].recipe.output_bytes != bindings[0].recipe.output_bytes) {
+        return op;
+      }
+    }
+    return std::nullopt;
+  }
+
+  void AllocateTensors() {
+    // Buffer identities are scoped to one execution domain even if two
+    // functions happen to reuse the same Var object in the snapshot.
+    std::vector<std::unordered_map<const Var*, BufferId>> roots(graph_.regions.size());
+    for (ValueId value = 0; value < graph_.tensors.size(); ++value) {
+      const auto& tensor = graph_.tensors[value];
+      const auto event = site_events_[tensor.defined_at];
+      if (!event) continue;
+      auto space = tensor.descriptor->memory_space_;
+      auto bytes = FixedBytes(tensor);
+      const auto op = producer_[value];
+      if (op) {
+        space = instance_.Layouts(value)[layouts_[value]]->space;
+        if (!tensor.storage.memref) bytes = SelectedRecipe(*op).recipe.output_bytes;
+      }
+      const auto& memref = tensor.storage.memref;
+      const bool mandatory = memref && (memref->is_pinned_ || memref->slot_count_ > 1);
+      auto& map = roots[plan_.events[*event].region];
+      const auto alias = tensor.storage.alias_of;
+      const auto root = tensor.storage.root;
+      std::optional<BufferId> existing;
+      if (alias) existing = plan_.tensor_backings[*alias];
+      if (!existing && root) {
+        if (const auto found = map.find(root.get()); found != map.end()) existing = found->second;
+      }
+
+      auto& backing = plan_.tensor_backings[value];
+      if (!existing) {
+        backing = Allocate(*event, *event, space, bytes, op ? OutputOwner(*op) : std::nullopt, mandatory);
+        if (root) map.emplace(root.get(), *backing);
+      } else {
+        backing = existing;
+        auto& storage = plan_.storage[*backing];
+        if (storage.space != space) storage.space.reset();
+        // An inherited view occupies its parent's allocation. An explicit
+        // window contributes its byte footprint to the common base instead.
+        if (!alias || tensor.descriptor->memref_.value_or(nullptr)) {
+          storage.bytes =
+              storage.bytes && bytes ? std::optional{std::max(*storage.bytes, *bytes)} : std::nullopt;
+        }
+        lifetime_[*backing].mandatory |= mandatory;
+        // A fixed in-place definition still observes this allocation here.
+        Extend(*backing, *event, std::nullopt);
+      }
+      if (op) plan_.events[*event].write = *backing;
+    }
+  }
+
+  void Extend(BufferId backing, EventId event, std::optional<Exclusion> owner) {
+    auto& storage = plan_.storage[backing];
+    const auto& use = plan_.events[event];
+    if (storage.region != use.region || storage.first > use.time) {
+      plan_.error = SolveError::InvalidLifetime;
+      return;
+    }
+    if (use.time < storage.last) return;
+    auto& lifetime = lifetime_[backing];
+    if (use.time > storage.last) {
+      storage.last = use.time;
+      lifetime.end.clear();
+      lifetime.fixed_end = false;
+    }
+    if (!owner) {
+      lifetime.fixed_end = true;
+      lifetime.end.clear();
+    } else if (!lifetime.fixed_end) {
+      AddOwner(lifetime.end, *owner);
+    }
+  }
+
+  std::vector<std::optional<BufferId>> Temporaries(const Recipe& recipe, const std::vector<EventId>& events,
+                                                   std::optional<Exclusion> owner, size_t ports) {
+    std::vector<std::optional<BufferId>> adapted(ports);
+    // These reservations add at coincident events. No proven workspace
+    // reuse is assumed for capacity.h's maximum-scratch field.
+    for (const auto& temporary : *recipe.temporaries) {
+      const auto id = Allocate(events[temporary.first_action], events[temporary.last_action], temporary.space,
+                               temporary.bytes, owner);
+      if (temporary.adapted_argument) adapted[*temporary.adapted_argument] = id;
+    }
+    return adapted;
+  }
+
+  void ResolveCopies() {
+    for (auto& selected : plan_.copies) {
+      const auto& binding = instance_.Copies()[selected.binding];
+      const auto& recipe = binding.recipe.recipe;
+      const auto& events = copy_events_[selected.binding];
+      const auto [value, source, target] = binding.conversion;
+      const auto root = plan_.tensor_backings[value];
+      if (!root || events.empty()) {
+        plan_.error = SolveError::InvalidLifetime;
+        continue;
+      }
+      selected.backing = Allocate(events.front(), events.back(), instance_.Layouts(value)[target]->space,
+                                  recipe.output_bytes, binding.conversion);
+      plan_.events[events.front()].reads.push_back(*root);
+      plan_.events[events.back()].write = selected.backing;
+      // Only the pack reads the original representation. Later readers
+      // extend the copied allocation and have no use of the source root.
+      Extend(*root, events.back(), binding.conversion);
+      Temporaries(recipe, events, binding.conversion, 0);
+    }
+  }
+
+  std::optional<size_t> Adapter(const Recipe& recipe, size_t port) const {
+    for (size_t i = 0; i < recipe.actions.size(); ++i) {
+      if (recipe.actions[i].argument == port) return i;
+    }
+    return std::nullopt;
+  }
+
+  std::optional<Exclusion> ReaderOwner(OpId op, size_t port) const {
+    const auto& choices = problem_.operations[op].choices;
+    const auto& recipes = instance_.Sites()[op].choices;
+    const auto adapter = Adapter(recipes[0].recipe, port);
+    for (size_t i = 1; i < choices.size(); ++i) {
+      if (choices[i].inputs[port].layout != choices[0].inputs[port].layout ||
+          Adapter(recipes[i].recipe, port) != adapter) {
+        return op;
+      }
+    }
+    return std::nullopt;
+  }
+
+  void RecordRead(const Route& route, EventId event, std::optional<Exclusion> owner) {
+    const auto backing =
+        route.copy ? std::optional{plan_.copies[*route.copy].backing} : plan_.tensor_backings[route.value];
+    if (!backing || *backing >= plan_.storage.size()) {
+      plan_.error = SolveError::InvalidLifetime;
+      return;
+    }
+    plan_.events[event].reads.push_back(*backing);
+    plan_.reads.push_back({route.use, event, *backing});
+    Extend(*backing, event, route.copy ? std::nullopt : owner);
+  }
+
+  void ResolveReaders() {
+    for (SiteId id = 0; id < routes_.size(); ++id) {
+      const auto main = site_events_[id];
+      if (!main) continue;
+      const auto op = site_ops_[id];
+      size_t i = 0;
+      if (op) {
+        const auto& recipe = SelectedRecipe(*op).recipe;
+        const auto& events = op_events_[*op];
+        const auto ports = instance_.Sites()[*op].ports.size();
+        const auto owner =
+            problem_.operations[*op].choices.size() > 1 ? std::optional<Exclusion>{*op} : std::nullopt;
+        const auto adapted = Temporaries(recipe, events, owner, ports);
+        for (; i < ports; ++i) {
+          const auto step = Adapter(recipe, i);
+          RecordRead(routes_[id][i], step ? events[*step] : *main, ReaderOwner(*op, i));
+          if (adapted[i]) {
+            plan_.events[events[*step]].write = *adapted[i];
+            plan_.events[*main].reads.push_back(*adapted[i]);
+          }
+        }
+      }
+      // Boundary uses preserve the original backing even when they are on
+      // a modeled statement (for example, metadata outside a port binding).
+      for (; i < routes_[id].size(); ++i) RecordRead(routes_[id][i], *main, std::nullopt);
+    }
+  }
+
+  void FinishLifetimes() {
+    for (BufferId id = 0; id < plan_.storage.size(); ++id) {
+      auto& storage = plan_.storage[id];
+      const auto& lifetime = lifetime_[id];
+      if (lifetime.mandatory) {
+        storage.first = 0;
+        storage.last = plan_.region_events[storage.region] - 1;
+        storage.owners.clear();
+      } else if (storage.owners.empty() && !lifetime.fixed_end) {
+        // A producer or conversion owner already controls this allocation.
+        // A reader alone cannot remove that reservation.
+        for (const auto& owner : lifetime.end) AddOwner(storage.owners, owner);
+      }
+    }
+  }
+
+  const LayoutInstance& instance_;
+  const LayoutAnalysis& graph_;
+  const Problem& problem_;
+  SelectedPlan plan_;
+  std::vector<std::vector<Route>> routes_;
+  std::vector<std::optional<OpId>> site_ops_;
+  std::vector<std::optional<OpId>> producer_;
+  std::vector<uint16_t> layouts_;
+  std::vector<uint64_t> demands_;
+  std::map<CopyKey, size_t> copies_;
+  std::vector<std::vector<size_t>> copies_at_;
+  std::vector<std::optional<size_t>> copy_for_binding_;
+  std::vector<std::optional<EventId>> site_events_;
+  std::vector<std::vector<EventId>> op_events_;
+  std::vector<std::vector<EventId>> copy_events_;
+  std::vector<RegionId> domains_;
+  std::vector<std::optional<SiteId>> fixed_anchors_;
+  std::vector<LifetimeOwners> lifetime_;
+};
+
+}  // namespace
+
+SelectedPlan LayoutInstance::Resolve(const Assignment& selected) const {
+  return Resolver(*this).Run(selected);
+}
+
+std::vector<MemoryRegion> SelectedPlan::MemoryRegions(const std::vector<MemoryLimit>& limits) const {
+  // CheckCapacity reports InvalidLifetime for an allocation outside its
+  // timeline. Use that result to stop capacity repair on unproved storage.
+  const auto invalid = [] { return std::vector<MemoryRegion>{{0, 0, {}, {{0, 0, 1, 0, {}}}}}; };
+  if (error != SolveError::None) return invalid();
+
+  std::map<std::pair<RegionId, MemorySpace>, size_t> indexes;
+  std::vector<bool> checked(region_events.size());
+  std::vector<MemoryRegion> memory;
+  for (const auto& limit : limits) {
+    if (limit.region >= region_events.size() || region_events[limit.region] == 0 ||
+        std::binary_search(unknown_scratch.begin(), unknown_scratch.end(), limit.region) ||
+        !indexes.emplace(std::pair{limit.region, limit.space}, memory.size()).second) {
+      return invalid();
+    }
+    checked[limit.region] = true;
+    memory.push_back({limit.bytes, 0, std::vector<uint64_t>(region_events[limit.region]), {}});
+  }
+  for (const auto& allocation : storage) {
+    if (!checked[allocation.region]) continue;
+    if (!allocation.space) return invalid();
+    const auto found = indexes.find({allocation.region, *allocation.space});
+    if (found == indexes.end()) continue;
+    if (!allocation.bytes) return invalid();
+    memory[found->second].allocations.push_back(
+        {allocation.first, allocation.last, *allocation.bytes, 0, allocation.owners});
+  }
+  return memory;
+}
+
+}  // namespace pypto::ir::auto_layout

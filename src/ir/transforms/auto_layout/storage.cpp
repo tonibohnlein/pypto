@@ -1,0 +1,490 @@
+/*
+ * Copyright (c) PyPTO Contributors.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ * -----------------------------------------------------------------------------------------------------------
+ */
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "pypto/core/dtype.h"
+#include "pypto/ir/expr.h"
+#include "pypto/ir/kind_traits.h"
+#include "pypto/ir/op_registry.h"
+#include "pypto/ir/scalar_expr.h"
+#include "pypto/ir/tile_view_semantics.h"
+#include "pypto/ir/transforms/utils/buffer_view_analysis.h"
+#include "pypto/ir/transforms/utils/memref_utils.h"
+#include "pypto/ir/transforms/utils/op_predicates.h"
+#include "pypto/ir/transforms/utils/transform_utils.h"
+#include "pypto/ir/type_inference.h"
+#include "src/ir/transforms/auto_layout/analysis.h"
+
+namespace pypto::ir::auto_layout {
+namespace {
+
+template <class T>
+using Range = std::pair<T, T>;  // Half-open.
+
+struct Changes {
+  std::optional<SiteId> data;
+  std::optional<SiteId> descriptor;
+};
+
+Changes Latest(Changes a, Changes b) {
+  return {std::max(a.data, b.data), std::max(a.descriptor, b.descriptor)};
+}
+
+// Each root is indexed in either byte offsets or unresolved declared slots.
+// Store the newest data and descriptor effects over each range. Coordinates
+// come from this function's windows, so query/update work is logarithmic in
+// the number of distinct endpoints, including with many readers of one Tile.
+class RootEffects {
+ public:
+  void NoteRef(const MemRefPtr& ref) {
+    if (!ref || !ref->is_pinned_ || ref->slot_count_ <= 1) return;
+    conflicting_slots_ |= slots_ != 0 && slots_ != ref->slot_count_;
+    slots_ = ref->slot_count_;
+  }
+
+  void Index(const MemRefPtr& ref) {
+    if (const auto range = Window(ref)) {
+      coordinates_.push_back(range->first);
+      coordinates_.push_back(range->second);
+    }
+  }
+
+  void Freeze() {
+    std::sort(coordinates_.begin(), coordinates_.end());
+    coordinates_.erase(std::unique(coordinates_.begin(), coordinates_.end()), coordinates_.end());
+    if (coordinates_.size() > 1) size_ = coordinates_.size() - 1;
+    ranges_.resize(4 * size_);
+  }
+
+  void Add(const MemRefPtr& ref, Changes value) { Add(1, {0, size_}, Indices(ref), value); }
+
+  [[nodiscard]] Changes Get(const MemRefPtr& ref) const { return Get(1, {0, size_}, Indices(ref)); }
+
+ private:
+  struct Node {
+    Changes whole;
+    Changes latest;
+  };
+
+  std::optional<Range<uint64_t>> Window(const MemRefPtr& ref) const {
+    if (!ref || conflicting_slots_) return std::nullopt;
+    if (slots_) {
+      // InitMemRef sizes and lays out these slots together. Before that
+      // phase, the declared constant slot, not byte_offset_, proves disjointness.
+      if (!ref->is_pinned_ || ref->slot_count_ != slots_ || !ref->slot_index_) return std::nullopt;
+      const auto slot = transform_utils::EvalConstInt(*ref->slot_index_);
+      if (!slot || *slot < 0 || static_cast<uint64_t>(*slot) >= slots_) return std::nullopt;
+      const auto begin = static_cast<uint64_t>(*slot);
+      return Range<uint64_t>{begin, begin + 1};
+    }
+    if (ref->is_pinned_ || ref->size_ == 0) return std::nullopt;
+    const auto offset = transform_utils::EvalConstInt(ref->byte_offset_);
+    if (!offset || *offset < 0 || ref->size_ > UINT64_MAX - static_cast<uint64_t>(*offset))
+      return std::nullopt;
+    return Range<uint64_t>{*offset, static_cast<uint64_t>(*offset) + ref->size_};
+  }
+
+  Range<size_t> Indices(const MemRefPtr& ref) const {
+    const auto window = Window(ref);
+    // Unknown offsets or extents overlap every candidate window on this root.
+    if (!window) return {0, size_};
+    const auto index = [this](uint64_t coordinate) {
+      return static_cast<size_t>(std::lower_bound(coordinates_.begin(), coordinates_.end(), coordinate) -
+                                 coordinates_.begin());
+    };
+    return {index(window->first), index(window->second)};
+  }
+
+  void Add(size_t node, Range<size_t> span, Range<size_t> range, Changes value) {
+    if (span.second <= range.first || range.second <= span.first) return;
+    auto& current = ranges_[node];
+    current.latest = Latest(current.latest, value);
+    if (range.first <= span.first && span.second <= range.second) {
+      current.whole = Latest(current.whole, value);
+      return;
+    }
+    const auto mid = span.first + (span.second - span.first) / 2;
+    Add(2 * node, {span.first, mid}, range, value);
+    Add(2 * node + 1, {mid, span.second}, range, value);
+  }
+
+  Changes Get(size_t node, Range<size_t> span, Range<size_t> range) const {
+    if (span.second <= range.first || range.second <= span.first) return {};
+    const auto& current = ranges_[node];
+    if (range.first <= span.first && span.second <= range.second) return current.latest;
+    const auto mid = span.first + (span.second - span.first) / 2;
+    return Latest(current.whole, Latest(Get(2 * node, {span.first, mid}, range),
+                                        Get(2 * node + 1, {mid, span.second}, range)));
+  }
+
+  uint64_t slots_ = 0;
+  bool conflicting_slots_ = false;
+  size_t size_ = 1;
+  std::vector<uint64_t> coordinates_;
+  std::vector<Node> ranges_;
+};
+
+bool Covers(const std::vector<ExprPtr>& initialized, const std::vector<ExprPtr>& requested) {
+  if (initialized.empty() || initialized.size() != requested.size()) return false;
+  for (size_t axis = 0; axis < requested.size(); ++axis) {
+    if (ProveValidExtentLessEqual(requested[axis], initialized[axis]) != ProofResult::kTrue) return false;
+  }
+  return true;
+}
+
+std::vector<ExprPtr> ValidShape(const TileType& type) {
+  return tile_view_semantics::GetEffectiveTileView(type).valid_shape;
+}
+
+bool Functional(const OpRegistryEntry* entry) {
+  return entry && entry->GetExecutionMemoryAccessEvidence() == ExecutionMemoryAccessEvidence::Functional;
+}
+
+bool NoDataAccess(const OpRegistryEntry* entry) {
+  return entry && entry->GetExecutionMemoryAccessEvidence() == ExecutionMemoryAccessEvidence::NoAccess;
+}
+
+bool SameBinding(const MemRefPtr& requested, const MemRefPtr& inherited) {
+  if (!inherited || CompareBaseAddress(requested, inherited) != AddressRelation::kSame) return false;
+  if (!requested->is_pinned_ && !inherited->is_pinned_) return true;
+  if (requested->slot_count_ != inherited->slot_count_) return false;
+  return AreExprsEqual(requested->slot_index_.value_or(nullptr), inherited->slot_index_.value_or(nullptr));
+}
+
+bool SliceIsInitialized(const TileStorage& window, const TileStorage& parent,
+                        const std::vector<ExprPtr>& requested) {
+  if (!window.window || !window.offsets || !parent.offsets || !window.row_bytes ||
+      window.row_bytes != parent.row_bytes || parent.initialized.size() != 2 || requested.size() != 2) {
+    return false;
+  }
+  for (size_t axis = 0; axis < requested.size(); ++axis) {
+    const auto offset = (*window.offsets)[axis] - (*parent.offsets)[axis];
+    const auto extent = transform_utils::EvalConstInt(requested[axis]);
+    const auto limit = transform_utils::EvalConstInt(parent.initialized[axis]);
+    if (!extent || !limit || offset < 0 || *extent < 0 || offset > *limit || *extent > *limit - offset) {
+      return false;
+    }
+  }
+  return true;
+}
+
+class StorageAnalysis {
+ public:
+  explicit StorageAnalysis(LayoutAnalysis& graph)
+      : graph_(graph),
+        aliases_(graph.tensors.size()),
+        root_ids_(graph.tensors.size()),
+        current_at_(graph.tensors.size()),
+        exposed_unknown_(graph.sites.size()),
+        opaque_(graph.regions.size()),
+        unknown_writes_(graph.regions.size()) {}
+
+  void Run() {
+    IndexRoots();
+    IndexUnknownExposures();
+    for (TensorId tensor = 0; tensor < root_ids_.size(); ++tensor) {
+      if (root_ids_[tensor]) roots_[*root_ids_[tensor]].Index(graph_.tensors[tensor].storage.memref);
+    }
+    for (auto& root : roots_) root.Freeze();
+    for (SiteId id = 0; id < graph_.sites.size(); ++id) Observe(id);
+  }
+
+ private:
+  void IndexUnknownExposures() {
+    // A nested fixed region may expose storage through uses absent from its
+    // statement header. Fold that evidence towards the enclosing site once.
+    for (SiteId id = graph_.sites.size(); id-- > 0;) {
+      const auto& site = graph_.sites[id];
+      exposed_unknown_[id] =
+          exposed_unknown_[id] || std::any_of(site.uses.begin(), site.uses.end(), [&](const LayoutUse& use) {
+            return use.tensor ? !root_ids_[*use.tensor] : As<TileType>(use.operand->GetType()) != nullptr;
+          });
+      if (const auto parent = graph_.regions[site.region].enclosing_site) {
+        exposed_unknown_[*parent] = exposed_unknown_[*parent] || exposed_unknown_[id];
+      }
+    }
+  }
+
+  void IndexRoots() {
+    std::unique_ptr<BufferViewAnalysis> views;
+    std::unordered_map<const Var*, size_t> ids;
+    for (auto& site : graph_.sites) {
+      const auto& region = graph_.regions[site.region];
+      if (!region.enclosing_site && site.boundary == Boundary::Entry) {
+        views = std::make_unique<BufferViewAnalysis>(region.function->body_);
+        ids.clear();
+      }
+      if (site.results.empty()) continue;
+      // A tuple can contribute multiple fields to one argument occurrence.
+      // Only an unambiguous Tile operand identifies an alias source here.
+      std::unordered_map<const Expr*, std::optional<TensorId>> operands;
+      for (const auto& use : site.uses) {
+        if (!use.tensor) continue;
+        auto [it, inserted] = operands.emplace(use.operand.get(), use.tensor);
+        if (!inserted && it->second != use.tensor) it->second.reset();
+      }
+      const auto assign = As<AssignStmt>(site.statement);
+      const auto call = As<Call>(site.invocation);
+      const auto* entry = call ? LookupOpEntry(call->op_) : nullptr;
+      for (TensorId id : site.results) {
+        auto& tensor = graph_.tensors[id];
+        auto& storage = tensor.storage;
+        storage.memref = tensor.descriptor->memref_.value_or(nullptr);
+        const auto view = views->Get(tensor.definition);
+        storage.window = view.window;
+        storage.offsets = view.offsets;
+        // BufferViewAnalysis's byte pitch describes row-major Vec payload.
+        // Otherwise this field cannot describe a feature such as blocked NZ.
+        const auto layout = tile_view_semantics::GetEffectiveTileView(*tensor.descriptor);
+        if (tensor.descriptor->memory_space_ == MemorySpace::Vec && layout.blayout == TileLayout::row_major &&
+            layout.slayout == TileLayout::none_box && layout.stride.empty()) {
+          storage.row_bytes = view.row_bytes;
+        }
+
+        auto alias = tensor.declared_alias;
+        if (!alias && assign && (!call || entry)) alias = op_predicates::GetBufferAliasSource(assign->value_);
+        const auto source = operands.find(alias.get());
+        if (source != operands.end()) aliases_[id] = source->second;
+        if (storage.memref) {
+          storage.root = storage.memref->base_;
+          // Conflicting alias pins are fixed, even when both individual bases
+          // would otherwise be known.
+          if (alias &&
+              (!aliases_[id] || !SameBinding(storage.memref, graph_.tensors[*aliases_[id]].storage.memref))) {
+            storage.root.reset();
+            aliases_[id].reset();
+          }
+        } else if (aliases_[id]) {
+          const auto& original = graph_.tensors[*aliases_[id]].storage;
+          storage.root = original.root;
+          storage.memref = original.memref;
+          // Without an explicit sub-window MemRef the enclosing byte range
+          // remains the conservative interference window.
+        } else if (!alias && tensor.field.empty() && site.results.size() == 1 && Functional(entry) &&
+                   entry->GetIRStage() == OpIRStage::Functional && !entry->GetCrossCoreRole() &&
+                   !op_predicates::OutputInheritsSourceBuffer(call->op_->name_)) {
+          // The functional result writes a new Tile and no registered
+          // storage constraint binds it to an input allocation.
+          storage.root = tensor.definition;
+          storage.fresh = true;
+        }
+        storage.alias_of = aliases_[id];
+        if (!storage.root) continue;
+        auto [it, inserted] = ids.emplace(storage.root.get(), roots_.size());
+        if (inserted) roots_.emplace_back();
+        root_ids_[id] = it->second;
+        roots_[it->second].NoteRef(storage.memref);
+      }
+    }
+  }
+
+  void Write(TensorId tensor, SiteId site, bool descriptor) {
+    const auto root = root_ids_[tensor];
+    if (!root) {
+      const auto region = graph_.sites[site].region;
+      opaque_[region] = site;
+      unknown_writes_[region] = site;
+      return;
+    }
+    roots_[*root].Add(graph_.tensors[tensor].storage.memref,
+                      descriptor ? Changes{std::nullopt, site} : Changes{site, std::nullopt});
+  }
+
+  void Opaque(SiteId site, RegionId region) {
+    opaque_[region] = site;
+    // An ordinary unbound input starts initialized. Its backing remains
+    // unproved, so an effect that can see any unknown Tile can invalidate it.
+    if (exposed_unknown_[site]) unknown_writes_[region] = site;
+  }
+
+  void ApplyEffects(SiteId id, const LayoutSite& site, const CallPtr& call, const OpRegistryEntry* entry) {
+    if (site.boundary == Boundary::Call || site.boundary == Boundary::Submit ||
+        site.boundary == Boundary::Scope || site.boundary == Boundary::ControlFlow || site.opaque_execution ||
+        (call && !entry) || As<InlineStmt>(site.statement)) {
+      Opaque(id, site.region);
+      return;
+    }
+    if (!entry) return;
+    if (entry->GetIRStage() != OpIRStage::Functional || entry->GetCrossCoreRole()) {
+      Opaque(id, site.region);
+      return;
+    }
+    if (!Functional(entry) && !NoDataAccess(entry) && !entry->HasDeclaredArgEffects()) {
+      Opaque(id, site.region);
+    }
+    for (const auto& use : site.uses) {
+      if (use.kind != UseKind::Argument) continue;
+      if (NoDataAccess(entry) && entry->GetOutputReusesInputArg() == use.slot) {
+        // A discarded result can still change the input descriptor.
+        if (use.tensor) {
+          Write(*use.tensor, id, true);
+        } else {
+          Opaque(id, site.region);
+        }
+      }
+      const bool declared = entry->HasDeclaredArgEffect(use.slot);
+      const bool may_write = entry->IsWorkspaceArg(use.slot) ||
+                             (declared && ArgEffectWrites(entry->GetArgEffect(use.slot, call->kwargs_))) ||
+                             (!declared && !Functional(entry) && !NoDataAccess(entry));
+      if (may_write) {
+        if (use.tensor) {
+          Write(*use.tensor, id, false);
+        } else if (As<TileType>(use.operand->GetType())) {
+          Opaque(id, site.region);
+        }
+      }
+    }
+    for (auto tensor : site.results) {
+      // Classified operand effects say nothing about a result's coverage.
+      // Account for the possible write to a result's declared backing even
+      // when the execution contract cannot prove any initialized bytes.
+      if (!NoDataAccess(entry)) Write(tensor, id, false);
+    }
+  }
+
+  StorageVersions Versions(TensorId id, RegionId region) const {
+    const auto root = root_ids_[id];
+    if (!root) return {std::nullopt, std::nullopt, unknown_writes_[region]};
+    const auto changes = roots_[*root].Get(graph_.tensors[id].storage.memref);
+    return {changes.data, changes.descriptor, opaque_[region]};
+  }
+
+  void Observe(SiteId id) {
+    auto& site = graph_.sites[id];
+    const auto& region = graph_.regions[site.region];
+    // A nested execution is fixed; its enclosing site is already an opaque
+    // event in the parent region. Do not treat one lexical iteration as an
+    // execution or allow its effects to leak out as a single precise write.
+    if (region.enclosing_site) return;
+    const auto call = As<Call>(site.invocation);
+    const auto* entry = call ? LookupOpEntry(call->op_) : nullptr;
+    // Check incoming payload and descriptor versions before propagating
+    // initialization. A write at this site can forbid a cached copy, but
+    // the original operation reads its own inputs before that write.
+    bool inputs_initialized = true;
+    std::vector<bool> initialized_args(site.access && call ? call->args_.size() : 0);
+    for (auto& use : site.uses) {
+      if (!use.tensor) {
+        if (use.kind == UseKind::Argument && As<TileType>(use.operand->GetType())) inputs_initialized = false;
+        continue;
+      }
+      const auto& source = graph_.tensors[*use.tensor];
+      const auto before = Versions(*use.tensor, site.region);
+      const auto& expected = source.storage.versions;
+      const bool current = before.data <= expected.data && before.descriptor <= expected.descriptor &&
+                           before.opaque <= expected.opaque;
+      if (current) current_at_[*use.tensor] = id;
+      use.initialized = current && Covers(source.storage.initialized, ValidShape(*source.descriptor));
+      if (use.kind == UseKind::Argument) {
+        inputs_initialized &= use.initialized;
+        if (use.slot < initialized_args.size() && use.operand == call->args_[use.slot]) {
+          initialized_args[use.slot] = use.initialized;
+        }
+      }
+    }
+    inputs_initialized &=
+        std::all_of(initialized_args.begin(), initialized_args.end(), [](bool b) { return b; });
+    ApplyEffects(id, site, call, entry);
+    for (auto& use : site.uses) {
+      if (use.tensor) use.observed = Versions(*use.tensor, site.region);
+    }
+
+    for (auto tensor : site.results) {
+      auto& result = graph_.tensors[tensor];
+      auto& storage = result.storage;
+      storage.versions.descriptor = id;
+      const auto root = root_ids_[tensor];
+      storage.versions.opaque = root ? opaque_[site.region] : unknown_writes_[site.region];
+      const bool writeback = root && roots_[*root].Get(storage.memref).data == id;
+      // A write establishes a new storage version even if some of its bytes
+      // have no initialization proof.
+      if (writeback) storage.versions.data = id;
+      if (aliases_[tensor]) {
+        const auto& alias_of = graph_.tensors[*aliases_[tensor]];
+        const auto& original = alias_of.storage;
+        if (!writeback) storage.versions.data = original.versions.data;
+        storage.versions.opaque = original.versions.opaque;
+        if (!result.declared_alias || !NoDataAccess(entry)) {
+          storage.versions.descriptor = original.versions.descriptor;
+        }
+        // An in-place partial write preserves known initialized bytes. It
+        // cannot promote an uninitialized window to a fully defined one.
+        if (current_at_[*aliases_[tensor]] == id &&
+            result.descriptor->dtype_ == alias_of.descriptor->dtype_) {
+          if (storage.offsets == original.offsets && storage.row_bytes == original.row_bytes &&
+              ValidExtentsEqual(result.descriptor->shape_, alias_of.descriptor->shape_) &&
+              (result.declared_alias || !site.invocation || writeback) &&
+              (!writeback || inputs_initialized)) {
+            storage.initialized = original.initialized;
+          } else if (!writeback) {
+            const auto valid = ValidShape(*result.descriptor);
+            if (SliceIsInitialized(storage, original, valid)) storage.initialized = valid;
+          }
+        }
+      } else if ((site.boundary == Boundary::Entry &&
+                  region.function->param_directions_[result.result_slot] != ParamDirection::Out) ||
+                 (site.access && inputs_initialized)) {
+        storage.initialized = ValidShape(*result.descriptor);
+        storage.versions.data = id;
+      }
+    }
+  }
+
+  LayoutAnalysis& graph_;
+  std::vector<std::optional<TensorId>> aliases_;
+  std::vector<std::optional<size_t>> root_ids_;
+  std::vector<std::optional<SiteId>> current_at_;
+  std::vector<bool> exposed_unknown_;
+  std::vector<RootEffects> roots_;
+  std::vector<std::optional<SiteId>> opaque_;
+  std::vector<std::optional<SiteId>> unknown_writes_;
+};
+
+}  // namespace
+
+PlacementFailure LayoutAnalysis::CheckPlacement(TensorId tensor, SiteId after, UseId reader) const {
+  const auto& value = tensors.at(tensor);
+  const auto& use_site = sites.at(reader.site);
+  const auto& use = use_site.uses.at(reader.occurrence);
+  const auto& definition = sites[value.defined_at];
+  const auto executions = regions[definition.region].executions;
+  if (use.tensor != tensor || use.fixed || use_site.region != definition.region ||
+      sites.at(after).region != definition.region || !executions || *executions == 0) {
+    return PlacementFailure::Boundary;
+  }
+  // In one straight-line region the ordered definition dominates all later
+  // occurrences. This argument does not generalize to child regions or joins.
+  if (after < value.defined_at || after >= reader.site) return PlacementFailure::Order;
+  if (!value.storage.root) return PlacementFailure::UnknownStorage;
+  // A later write can already be visible at the reader. Even a new copy
+  // after that write cannot represent the pre-write SSA value.
+  if (use.observed.opaque > value.storage.versions.opaque) return PlacementFailure::Opaque;
+  if (use.observed.descriptor > value.storage.versions.descriptor) return PlacementFailure::Descriptor;
+  if (use.observed.data > value.storage.versions.data) return PlacementFailure::Data;
+  if (!use.initialized) return PlacementFailure::Uninitialized;
+  return PlacementFailure::None;
+}
+
+namespace detail {
+
+void AnalyzeStorage(LayoutAnalysis& analysis) { StorageAnalysis(analysis).Run(); }
+
+}  // namespace detail
+}  // namespace pypto::ir::auto_layout

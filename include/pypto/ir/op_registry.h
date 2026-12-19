@@ -34,6 +34,7 @@
 #include <typeindex>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "pypto/core/any_cast.h"
@@ -56,6 +57,23 @@ using CallPtr = std::shared_ptr<const Call>;
 /// The representation an operator consumes and produces. Existing operators
 /// keep their functional SSA contract; buffer operators name mutable storage.
 enum class OpIRStage : uint8_t { Functional, Buffer };
+
+/// Logical element access of an operation, independent of its instruction,
+/// physical layout and allocation constraints.
+enum class PointwiseIndexing : uint8_t { Broadcast, ColumnExpand };
+
+struct PointwiseAccess {
+  ObjectKind scalar_op;  ///< The corresponding scalar IR arithmetic.
+  PointwiseIndexing indexing;
+};
+
+struct TransferAccess {
+  // Transfer operators can also have arithmetic variants. The guard
+  // identifies call forms that only transport the same logical elements.
+  bool (*preserves_elements)(const Call&);
+};
+
+using LogicalAccess = std::variant<PointwiseAccess, TransferAccess>;
 
 /// Access to buffer data or descriptor metadata. None is explicit: an
 /// unclassified buffer argument must never silently become a read-only one.
@@ -1086,6 +1104,13 @@ class OpRegistryEntry {
 
   [[nodiscard]] const std::set<size_t>& GetPointwiseValidityArgs() const { return pointwise_validity_args_; }
 
+  inline OpRegistryEntry& set_logical_access(LogicalAccess access) {
+    logical_access_ = access;
+    return *this;
+  }
+
+  [[nodiscard]] const std::optional<LogicalAccess>& GetLogicalAccess() const { return logical_access_; }
+
   /// True when this operator declared its per-argument effects. False means the
   /// operator has never been classified — an analysis that needs the answer must
   /// say so loudly rather than assume read-only.
@@ -1257,6 +1282,7 @@ class OpRegistryEntry {
   bool is_inplace_safe_{true};  ///< Whether the op supports in-place execution (src == dst buffer)
   ExecutionMemoryAccessEvidence execution_memory_access_evidence_{ExecutionMemoryAccessEvidence::Unknown};
   std::set<size_t> forbid_output_alias_args_;  ///< Input args whose buffer the output must not reuse
+  std::optional<LogicalAccess> logical_access_;
   std::optional<core_affinity::CoreAffinity> core_affinity_;     ///< Explicit core-affinity override
   std::optional<core_affinity::CrossCoreRole> cross_core_role_;  ///< Cross-core role (for predicates)
   bool no_duplicate_{false};   ///< True when the op must not run on a second core (set_no_duplicate)

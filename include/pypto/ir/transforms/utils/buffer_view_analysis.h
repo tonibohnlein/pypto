@@ -42,7 +42,9 @@ class BufferViewAnalysis : public IRVisitor {
     std::optional<std::array<int64_t, 2>> offsets = std::array<int64_t, 2>{0, 0};
   };
 
-  explicit BufferViewAnalysis(const StmtPtr& body) { VisitStmt(body); }
+  explicit BufferViewAnalysis(const StmtPtr& body) {
+    if (body) VisitStmt(body);
+  }
 
   View Get(const ExprPtr& value) const {
     const auto var = AsVarLike(value);
@@ -73,8 +75,9 @@ class BufferViewAnalysis : public IRVisitor {
     auto view = Get(assign->var_);
     if (AsVarLike(assign->value_)) {
       view = Get(assign->value_);
-    } else if (const auto call = As<Call>(assign->value_); call && !call->args_.empty()) {
-      if (IsOp(call, "tile.slice")) {
+    } else if (const auto call = As<Call>(assign->value_);
+               call && LookupOpEntry(call->op_) && !call->args_.empty()) {
+      if (IsOp(call, "tile.slice") && call->args_.size() >= 3) {
         view = Get(call->args_[0]);
         view.window = true;
         view.slice = call;
