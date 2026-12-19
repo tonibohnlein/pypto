@@ -189,6 +189,30 @@ bool IsExactVectorFill(const CallPtr& call, const TileTypePtr& tile) {
          call->GetKwarg<DataType>("dtype", DataType{}) == tile->dtype_;
 }
 
+DenseTransform DescribeDenseTransform(const CallPtr& call) {
+  if (IsDirectFloatConversion(call)) return DenseTransform::SkipsInvalidRectangle;
+  if ((!IsOp(call, "tile.adds") && !IsOp(call, "tile.muls")) || call->args_.size() != 2 ||
+      !call->kwargs_.empty()) {
+    return DenseTransform::None;
+  }
+  const auto input = As<ir::TileType>(call->args_[0]->GetType());
+  const auto scalar = As<ir::ScalarType>(call->args_[1]->GetType());
+  const auto output = As<ir::TileType>(call->GetType());
+  // The Tile emitter lowers these FP32 signatures to one TADDS/TMULS, with
+  // no scratch or old-destination read. In PTO-ISA 01439aa71 TAddS.hpp and
+  // TMulS.hpp require matching, nonempty valid rectangles. This is static
+  // geometry only. The directional proof also checks the live descriptors.
+  if (!input || !scalar || !output || input->dtype_ != DataType::FP32 || scalar->dtype_ != input->dtype_ ||
+      output->dtype_ != input->dtype_ || !AreExprVectorsEqual(input->shape_, output->shape_) ||
+      !AreExprVectorsEqual(GetValidShape(input), input->shape_) ||
+      !AreExprVectorsEqual(GetValidShape(output), output->shape_)) {
+    return DenseTransform::None;
+  }
+  // TADDS guards the instruction. TMULS asserts its validity precondition.
+  return IsOp(call, "tile.adds") ? DenseTransform::SkipsInvalidRectangle
+                                 : DenseTransform::RequiresValidRectangle;
+}
+
 bool OrdinaryLoad(const CallPtr& call, const TileTypePtr& tile) {
   if (call->args_.size() < 3 || call->args_.size() > 4) return false;
   const auto offsets = As<MakeTuple>(call->args_[1]);
@@ -213,11 +237,23 @@ TileAccessRule QualifyTileAccess(const AscendTargetSpec* target, const CallPtr& 
     if (operand.position == OperandPosition::Argument && operand.index == 1) {
       QualifyRowScratch(call, rule);
     }
-    if (operand.index == 0) rule.dense_conversion = IsDirectFloatConversion(call);
+    if (operand.index == 0) rule.transform = DescribeDenseTransform(call);
+    if (operand.position == OperandPosition::Result && operand.phase == AccessKind::Write &&
+        operand.index == 0 && IsPlainRowReduction(call)) {
+      // A2/A3 TRowReduceOps.hpp writes one value per valid row with
+      // destination repeat stride TileDataOut::Cols. Only a single column
+      // gives a packed output. The caller must prove live input validity.
+      const auto input = As<ir::TileType>(call->args_[0]->GetType());
+      rule.packed_row_result = input->dtype_ == tile->dtype_ && tile->shape_.size() == 2 &&
+                               GetConstantDimension(tile->shape_[1]) == 1 &&
+                               AreExprsEqual(input->shape_[0], tile->shape_[0]) &&
+                               AreExprVectorsEqual(GetValidShape(input), input->shape_) &&
+                               AreExprVectorsEqual(GetValidShape(tile), tile->shape_);
+    }
     if (operand.position == OperandPosition::Argument && operand.phase == AccessKind::Read) {
-      rule.dense_vector_read =
-          (operand.index == 0 && (rule.dense_conversion || IsPlainRowReduction(call) || IsRowCopy(call))) ||
-          IsDensePointwiseInput(call, operand.index, tile);
+      rule.dense_vector_read = (operand.index == 0 && (rule.transform != DenseTransform::None ||
+                                                       IsPlainRowReduction(call) || IsRowCopy(call))) ||
+                               IsDensePointwiseInput(call, operand.index, tile);
     }
   }
   if (operand.index != 0) return rule;

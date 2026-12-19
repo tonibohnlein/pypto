@@ -267,31 +267,6 @@ bool IsByteAddressableUnpacked(DataType dtype) {
   return dtype.GetBit() >= 8 && dtype.GetBit() % 8 == 0 && !dtype.IsPackedFp4();
 }
 
-enum class DenseScalarIssue { RequiresValidRectangle, SkipsInvalidRectangle };
-
-std::optional<DenseScalarIssue> DenseScalarElementwise(const CallPtr& call) {
-  if ((!IsOp(call, "tile.adds") && !IsOp(call, "tile.muls")) || call->args_.size() != 2 ||
-      !call->kwargs_.empty()) {
-    return std::nullopt;
-  }
-  const auto input = As<TileType>(call->args_[0]->GetType());
-  const auto scalar = As<ScalarType>(call->args_[1]->GetType());
-  const auto output = As<TileType>(call->GetType());
-  // The Tile emitter lowers these FP32 signatures to one TADDS/TMULS, with
-  // no scratch or old-destination read. In PTO-ISA 01439aa71 TAddS.hpp and
-  // TMulS.hpp require matching, nonempty valid rectangles. This is static
-  // geometry only. The directional proof also checks the live descriptors.
-  if (!input || !scalar || !output || input->dtype_ != DataType::FP32 || scalar->dtype_ != input->dtype_ ||
-      output->dtype_ != input->dtype_ || !AreExprVectorsEqual(input->shape_, output->shape_) ||
-      !AreExprVectorsEqual(GetValidShape(input), input->shape_) ||
-      !AreExprVectorsEqual(GetValidShape(output), output->shape_)) {
-    return std::nullopt;
-  }
-  // TADDS guards the instruction. TMULS asserts its validity precondition.
-  return IsOp(call, "tile.adds") ? DenseScalarIssue::SkipsInvalidRectangle
-                                 : DenseScalarIssue::RequiresValidRectangle;
-}
-
 }  // namespace
 
 /// Prove that one view covers a complete allocation in ordinary row-major
@@ -1013,7 +988,7 @@ bool FootprintAnalysis::HasExactVectorTransform(const CallPtr& call, const Opera
                                                 const VarPtr& result, const Occurrence& fact,
                                                 std::optional<PipeType> pipe) {
   if (pipe != PipeType::V || !SupportsDenseWrites() || !result || operand.index != 0 ||
-      (!fact.native.dense_conversion && !DenseScalarElementwise(call))) {
+      fact.native.transform == backend::DenseTransform::None) {
     return false;
   }
   const auto source = AsVarLike(call->args_[0]);
@@ -1043,8 +1018,7 @@ std::optional<VectorOverwrite> FootprintAnalysis::DescribeVectorOverwrite(const 
   }
   const bool declares_descriptor = result == plan_.intervals[operand.interval].variable;
   if (fact.native.literal_fill) return VectorOverwrite{false, declares_descriptor, false};
-  const auto issue = DenseScalarElementwise(call);
-  if (!issue && !fact.native.dense_conversion) return std::nullopt;
+  if (fact.native.transform == backend::DenseTransform::None) return std::nullopt;
   for (size_t i = 0; i < call->args_.size(); ++i) {
     const auto& argument = call->args_[i];
     if (GetArgumentEffect(call, i) != ArgEffect::Read ||
@@ -1055,7 +1029,7 @@ std::optional<VectorOverwrite> FootprintAnalysis::DescribeVectorOverwrite(const 
   // Preserve the old reservation tier at the contract boundary. It plays no
   // role in the physical overwrite or issuing predicates.
   return VectorOverwrite{true, declares_descriptor,
-                         fact.native.dense_conversion || issue == DenseScalarIssue::SkipsInvalidRectangle};
+                         fact.native.transform == backend::DenseTransform::SkipsInvalidRectangle};
 }
 
 bool FootprintAnalysis::HasDenseAbsFootprint(const CallPtr& call, const Operand& operand,
@@ -1363,7 +1337,7 @@ std::optional<ByteSpan> FootprintAnalysis::ContiguousStoreWindow(const VarPtr& s
   return {};
 }
 
-bool FootprintAnalysis::WholeAlignedLoad(const VarPtr& tile, uint64_t size) const {
+bool FootprintAnalysis::IsWholeAlignedVecView(const VarPtr& tile, uint64_t size) const {
   const auto t = As<TileType>(tile->GetType());
   if (!t || !t->memref_ || t->shape_.size() != 2 || t->memory_space_ != MemorySpace::Vec) return false;
   const auto ref = GetDefinedMemRef(t);

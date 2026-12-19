@@ -427,6 +427,7 @@ nb::dict RenderPair(const ir::dsa_adapter::ReusePairDetails& explanation, const 
     result["operand_role_direction"] = nb::none();
   }
   result["gm_dependencies"] = ReuseWitnesses(explanation.gm_dependencies);
+  result["vector_exposures"] = ReuseWitnesses(explanation.vector_exposures);
   result["accumulator_handoffs"] = ReuseWitnesses(explanation.accumulator_handoffs);
   result["index_dependency_status"] = explanation.index_dependency_status;
   nb::list index_dependencies;

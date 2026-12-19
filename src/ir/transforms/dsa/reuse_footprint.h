@@ -197,7 +197,8 @@ class FootprintAnalysis {
                                                 const Operand& write) const;
   static bool IsFullyValidTile(const TileTypePtr& tile);
   std::optional<ByteSpan> ContiguousStoreWindow(const VarPtr& source, size_t interval) const;
-  bool WholeAlignedLoad(const VarPtr& tile, uint64_t size) const;
+  // Aligned dense rows or one contiguous physical column, independent of the issuing pipe.
+  bool IsWholeAlignedVecView(const VarPtr& tile, uint64_t size) const;
   std::optional<ByteSpan> ContiguousSlice(const VarPtr& value, size_t interval) const;
   std::optional<ByteSpan> ScalarLane(const CallPtr& call, const Operand& operand);
   std::optional<VectorOperandProof> ProveVectorOperandRoles(const CallPtr& call, const VarPtr& result,

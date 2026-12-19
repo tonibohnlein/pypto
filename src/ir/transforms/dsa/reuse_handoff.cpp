@@ -67,7 +67,7 @@ const char* HandoffBlocker(const AccessAnalysis& analysis, const AllocationFront
     const size_t id = terminal.loop_stack[i];
     // Any compatible enclosing loop can carry the handoff, including an outer
     // loop around a single-trip inner loop. An unknown count may repeat.
-    if (analysis.Loops().at(id).trip_count == 1) {
+    if (analysis.Loops().at(id).trip_count == 1 || analysis.Loops().at(id).at_most_once) {
       blocker = "single_trip";
       continue;
     }

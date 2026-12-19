@@ -40,6 +40,10 @@ enum class TileRowSupport : uint8_t {
   Eligible
 };
 
+// A single dense transformation reads its source and initializes a distinct
+// destination. The native instruction determines how invalid masks behave.
+enum class DenseTransform : uint8_t { None, RequiresValidRectangle, SkipsInvalidRectangle };
+
 // Native capabilities for one operand. Ordinary DMA has a wider target domain
 // than exact pitched rows. Payload coverage still requires view proofs.
 struct TileAccessRule {
@@ -47,7 +51,10 @@ struct TileAccessRule {
   bool literal_fill = false;
   TileRowSupport rows = TileRowSupport::NotApplicable;
   bool unused_scratch = false;
-  bool dense_conversion = false;
+  DenseTransform transform = DenseTransform::None;
+  // A full input descriptor implies one output element per row. Workspace
+  // effects remain independent of this destination contract.
+  bool packed_row_result = false;
   // Full valid source rectangle consumed by V, independent of workspace effects.
   bool dense_vector_read = false;
   // This workspace is read when the indicated source is fully valid.

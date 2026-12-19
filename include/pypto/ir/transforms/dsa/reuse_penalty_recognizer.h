@@ -306,6 +306,8 @@ struct ReusePairDetails {
   std::vector<ReuseHandoffWitness> gm_dependencies;
   // Forward FIX-to-MAD evidence at hypothetical equal bases. Diagnostic only.
   std::vector<ReuseHandoffWitness> accumulator_handoffs;
+  // Operand-local probes, independent of production eligibility and pricing.
+  std::vector<ReuseHandoffWitness> vector_exposures;
   std::string index_dependency_status = "not_evaluated";
   std::vector<ReuseIndexDependency> index_dependencies;
 };

@@ -28,6 +28,7 @@
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
 #include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
+#include "src/ir/transforms/dsa/caller_gm_disjointness.h"
 #include "src/ir/transforms/dsa/reuse_access_contracts.h"
 #include "src/ir/transforms/dsa/reuse_access_facts.h"
 #include "src/ir/transforms/dsa/reuse_control_flow.h"
@@ -143,6 +144,8 @@ struct CountedLoop {
   size_t node;
   // Exclusive endpoint of the loop subtree in issue-node order.
   size_t end_node = 0;
+  // An upper bound per worker. Some workers may have no iteration.
+  bool at_most_once = false;
   // Lowered software-pipeline regions can look sequential in the IR.
   bool has_pipeline_membership = false;
   // Includes barriers in nested regions of this loop.
@@ -230,7 +233,8 @@ struct AccessRecorder {
 class AccessAnalysis {
  public:
   AccessAnalysis(const FunctionPtr& function, const AllocationPlan& plan, const backend::Backend& backend,
-                 AccessRecorder* recorder, ReuseRecognitionWork* work = nullptr);
+                 AccessRecorder* recorder, ReuseRecognitionWork* work = nullptr,
+                 CallerGmDisjointness* caller = nullptr);
   AccessAnalysis(const AccessAnalysis&) = delete;
   AccessAnalysis& operator=(const AccessAnalysis&) = delete;
 
@@ -258,6 +262,8 @@ class AccessAnalysis {
     const auto it = operations_.find(node);
     return it == operations_.end() ? nullptr : &it->second;
   }
+  bool IsWholeVectorRead(const AllocationPlan& plan, size_t prior, const AccessEndpoint& read,
+                         bool workspace = false) const;
   auto DenseVectorReads(size_t expression) const { return dense_vector_reads_.equal_range(expression); }
   const auto& IntervalsByBase() const { return footprints_.IntervalsByBase(); }
   const ExecutionMasks* ExecutionAt(size_t node) const {
@@ -362,6 +368,7 @@ class AccessAnalysis {
   std::map<size_t, AccumulatorAccesses> accumulator_accesses_;
   std::map<size_t, CountedLoop> loops_;
   std::map<size_t, ExprPtr> guards_;
+  void RefineDistributedVisits(const FunctionPtr& function, CallerGmDisjointness& caller);
   void BuildExecutionMasks(ReuseRecognitionWork* work);
   bool execution_budget_exhausted_ = false;
   std::unordered_map<size_t, ExecutionMasks> executions_;

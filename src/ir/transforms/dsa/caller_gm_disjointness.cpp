@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <optional>
@@ -32,6 +33,7 @@
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/utils/return_lineage_utils.h"
+#include "pypto/ir/transforms/utils/spmd_launch_utils.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 
@@ -64,6 +66,8 @@ struct Site {
   size_t count;
   size_t order;
   bool sequential;
+  ExprPtr launch_width;
+  bool inherits_launch;
 };
 
 constexpr size_t kMaxCallerDepth = 32;
@@ -116,17 +120,47 @@ class CallerGmDisjointness::Index : public IRVisitor {
     return entry->second;
   }
 
+  std::optional<int64_t> MinimumLaunchWidth(const FunctionPtr& callee, size_t depth = 0) {
+    if (depth >= kMaxCallerDepth) return {};
+    // The empty entry also breaks cycles. An unspecified dispatch or a
+    // dynamic width anywhere prevents a lower bound across all callers.
+    auto [entry, inserted] = widths_.try_emplace(callee.get());
+    if (!inserted) return entry->second;
+    const auto found = sites_.find(callee.get());
+    if (found == sites_.end()) return {};
+    std::optional<int64_t> minimum;
+    for (const auto& site : found->second) {
+      std::optional<int64_t> width;
+      if (site.inherits_launch) {
+        width = MinimumLaunchWidth(site.caller->function, depth + 1);
+      } else if (site.launch_width) {
+        width = transform_utils::EvalConstInt(site.launch_width);
+      }
+      if (!width || *width <= 0) return {};
+      if (!minimum || *width < *minimum) minimum = width;
+    }
+    widths_.at(callee.get()) = minimum;
+    return minimum;
+  }
+
  protected:
+  void VisitStmt_(const SpmdScopeStmtPtr& op) override {
+    // Before outlining the enclosing scope takes precedence over the call.
+    const auto previous = scope_width_;
+    scope_width_ = op->core_num_;
+    IRVisitor::VisitStmt_(op);
+    scope_width_ = previous;
+  }
   void VisitExpr_(const CallPtr& op) override {
-    Record(op->op_, op->args_);
+    Record(op->op_, op->args_, op->GetAttr<ExprPtr>(kAttrCoreNum, nullptr), true);
     IRVisitor::VisitExpr_(op);
   }
   void VisitExpr_(const SubmitPtr& op) override {
-    Record(op->op_, op->args_);
+    Record(op->op_, op->args_, op->core_num_.value_or(nullptr), false);
     IRVisitor::VisitExpr_(op);
   }
   void VisitStmt_(const SimtLaunchStmtPtr& op) override {
-    Record(op->callee_, op->args_);
+    Record(op->callee_, op->args_, nullptr, false);
     IRVisitor::VisitStmt_(op);
   }
   void VisitStmt_(const AssignStmtPtr& op) override {
@@ -184,6 +218,8 @@ class CallerGmDisjointness::Index : public IRVisitor {
   }
 
  private:
+  ExprPtr scope_width_;
+  std::unordered_map<const Function*, std::optional<int64_t>> widths_;
   const ProgramPtr& program_;
   Caller* current_ = nullptr;
   size_t region_ = 0;
@@ -270,7 +306,7 @@ class CallerGmDisjointness::Index : public IRVisitor {
     return true;
   }
 
-  void Record(const OpPtr& op, const std::vector<ExprPtr>& args) {
+  void Record(const OpPtr& op, const std::vector<ExprPtr>& args, ExprPtr width, bool synchronous) {
     if (!op) return;
     const auto target = program_->GetFunction(op->name_);
     if (!target) return;
@@ -279,8 +315,11 @@ class CallerGmDisjointness::Index : public IRVisitor {
     // site still counts and prevents a proof for missing arguments.
     const auto ctx = transform_utils::TrailingCommCtxParamCount(target);
     const size_t count = args.size() >= ctx && args.size() <= target->params_.size() ? args.size() - ctx : 0;
-    sites_[target.get()].push_back(
-        {current_, current_->actuals.size(), count, current_->next_order++, nonsequential_depth_ == 0});
+    if (scope_width_) width = scope_width_;
+    const bool inherits = synchronous && !width && IsLaunchWrapper(current_->function);
+    if (!width && !inherits) width = target->GetAttr<ExprPtr>(kAttrCoreNum, nullptr);
+    sites_[target.get()].push_back({current_, current_->actuals.size(), count, current_->next_order++,
+                                    nonsequential_depth_ == 0, width, inherits});
     current_->actuals.insert(current_->actuals.end(), args.begin(),
                              args.begin() + static_cast<std::ptrdiff_t>(count));
   }
@@ -288,6 +327,12 @@ class CallerGmDisjointness::Index : public IRVisitor {
 
 CallerGmDisjointness::CallerGmDisjointness(ProgramPtr program) : program_(std::move(program)) {}
 CallerGmDisjointness::~CallerGmDisjointness() = default;
+
+std::optional<int64_t> CallerGmDisjointness::MinimumLaunchWidth(const FunctionPtr& callee) {
+  if (!program_ || !callee) return {};
+  if (!index_) index_ = std::make_unique<Index>(program_);
+  return index_->MinimumLaunchWidth(callee);
+}
 
 std::vector<std::pair<size_t, size_t>> CallerGmDisjointness::Prove(
     const FunctionPtr& callee, const Var* destination, const std::unordered_set<const Var*>& loads) {

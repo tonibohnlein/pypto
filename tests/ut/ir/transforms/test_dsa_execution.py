@@ -1752,7 +1752,8 @@ def test_vec_refill_non_reduction_sources(op, origin):
     assert [e["cost"] for e in edges] == [1]
 
 
-@pytest.mark.parametrize(("op", "index"), [("add", 0), ("sub", 1)])
+@pytest.mark.parametrize("op", ["add", "sub", "mul", "div", "minimum", "maximum"])
+@pytest.mark.parametrize("index", [0, 1])
 @pytest.mark.parametrize("mode", ["repeat", "fence", "dead"])
 def test_vec_refill_pointwise_reads_through_full_reshape(op, index, mode):
     args = "view, left" if index == 0 else "left, view"
@@ -1782,15 +1783,19 @@ def test_vec_refill_pointwise_reads_through_full_reshape(op, index, mode):
 
 
 @pytest.mark.parametrize("op", ["row_sum", "row_min", "row_max"])
-@pytest.mark.parametrize("mode", ["repeat", "fence", "partial", "alias", "after", "dead", "long"])
+@pytest.mark.parametrize(
+    "mode", ["repeat", "fence", "loop_tail", "loop_head", "partial", "alias", "after", "dead", "long"]
+)
 def test_vec_exit_reload(op, mode):
     scratch = "payload" if mode == "alias" else "workspace"
     barrier = "pl.system.barrier(pipe=pl.PipeType.ALL)"
     valid = ",valid_shape=[2,16]" if mode == "partial" else ""
     body = f"""for i in pl.range({63 if mode == "long" else 3}):
+    {barrier if mode == "loop_head" else ""}
     payload = pl.tile.full([2,80],dtype=pl.FP32,value=1.0)
     workspace = pl.tile.create([2,80],dtype=pl.FP32,target_memory=pl.Mem.Vec)
     reduced = pl.tile.{op}(payload, {scratch})
+    {barrier if mode == "loop_tail" else ""}
 {barrier if mode == "fence" else ""}
 incoming = pl.load(x,[0,0],[2,32]{valid},target_memory=pl.Mem.Vec)
 converted = pl.cast(incoming,target_type=pl.FP32)
@@ -1800,7 +1805,7 @@ converted = pl.cast(incoming,target_type=pl.FP32)
     proof, offsets, _ = _analyze(
         "x: pl.Tensor[[2,32],pl.FP16], p: pl.Scalar[pl.BOOL]", body, ("payload", "incoming")
     )
-    hit = mode in ("repeat", "long", "after")
+    hit = mode in ("repeat", "long", "after", "loop_head")
     assert (proof["edge_origin"] == "vector_read_refill") is hit
     if hit:
         (event,) = proof["activations"]
@@ -2033,3 +2038,139 @@ return pl.store(b,[1,0],o)""",
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+@pytest.mark.parametrize("op", ["adds", "muls"])
+@pytest.mark.parametrize("mode", ["forward", "exit", "backedge", "partial", "address", "fence"])
+def test_operand_local_refill_across_scopes(op, mode):
+    reduce = f"""a = pl.load(x,[0,0],[16,64],target_memory=pl.Mem.Vec)
+ws = pl.tile.create([16,64],dtype=pl.FP32,target_memory=pl.Mem.Vec)
+source = pl.tile.row_min(a,ws)
+view = pl.tile.reshape(source,[1,16])
+result = pl.tile.{op}(view,2.0)"""
+    load = "incoming = pl.load(y,[0,0],[4,32],target_memory=pl.Mem.Vec)"
+    if mode == "partial":
+        load = load.replace("target_memory", "valid_shape=[2,32],target_memory")
+    if mode == "address":
+        reduce += "\nv = pl.tile.read(result,[0,0])\nidx = pl.cast(v > 0.0,pl.INDEX)"
+        load = load.replace("y,[0,0]", "y,[idx,0]")
+    if mode == "fence":
+        reduce += "\npl.system.barrier(pipe=pl.PipeType.ALL)"
+    if mode == "exit":
+        reduce = "for i in pl.range(3):\n" + indent(reduce, "    ")
+    body = reduce + "\n" + load
+    if mode == "backedge":
+        body = "for i in pl.range(3):\n" + indent(load + "\n" + reduce, "    ")
+    proof, _, _ = _analyze(
+        "x: pl.Tensor[[32,64],pl.FP32], y: pl.Tensor[[32,64],pl.FP32]", body, ("source", "incoming")
+    )
+    assert [w["reason"] for w in proof["vector_exposures"]] == (
+        ["vector_read_refill"] if mode == "forward" else []
+    )
+    assert proof["edge_origin"] == ("vector_read_refill" if mode in {"exit", "backedge"} else "none")
+
+
+@pytest.mark.parametrize("mode", ["independent", "dependent", "late", "fenced"])
+def test_same_pipe_probe_keeps_completion_order(mode):
+    source = "c" if mode == "dependent" else "b"
+    load = "b = pl.load(y,[0,0],[4,32],target_memory=pl.Mem.Vec)"
+    proof, _, _ = _analyze(
+        "x: pl.Tensor[[4,32],pl.FP32], y: pl.Tensor[[4,32],pl.FP32]",
+        f"""a = pl.load(x,[0,0],[4,32],target_memory=pl.Mem.Vec)
+{load if mode != "late" else ""}
+c = pl.tile.adds(a,1.0)
+{load if mode == "late" else ""}
+{"pl.system.barrier(pipe=pl.PipeType.ALL)" if mode == "fenced" else ""}
+d = pl.tile.muls({source},2.0)""",
+        ("a", "d"),
+    )
+    assert proof["edge_origin"] == "none"
+    assert [w["reason"] for w in proof["vector_exposures"]] == (
+        ["same_pipe_vector_reuse"] if mode == "independent" else []
+    )
+
+
+@pytest.mark.parametrize(
+    ("width", "other", "outer", "repeats"),
+    [
+        (15, None, False, True),
+        (16, None, False, False),
+        (17, None, False, False),
+        ("width", None, False, True),
+        (17, 15, False, True),
+        (16, "width", False, True),
+        (16, None, True, True),
+    ],
+)
+def test_distributed_loop_checks_every_launch(width, other, outer, repeats):
+    body = """for i in pl.range(start, 16, step):
+    a = pl.load(x,[i,0],[1,32],target_memory=pl.Mem.Vec)
+    b = pl.cast(a,target_type=pl.FP32)
+    c = pl.load(x,[i,0],[1,32],target_memory=pl.Mem.Vec)
+    d = pl.cast(c,target_type=pl.FP32)
+    out = pl.store(d,[i,0],out)"""
+    if outer:
+        body = "for j in pl.range(2):\n" + indent(body, "    ")
+    second = f"out, done2 = pl.spmd_submit(self.kernel, x, out, core_num={other})" if other else ""
+    program = pl.parse(f"""@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, x: pl.Tensor[[16,32],pl.FP16],
+               out: pl.InOut[pl.Tensor[[16,32],pl.FP32]]) -> pl.Tensor[[16,32],pl.FP32]:
+        start = pl.tile.get_block_idx()
+        step = pl.cast(pl.tile.get_block_num(),pl.INDEX)
+{indent(body, "        ")}
+        return out
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self,x: pl.Tensor[[16,32],pl.FP16],out: pl.InOut[pl.Tensor[[16,32],pl.FP32]],
+             width: pl.Scalar[pl.INDEX]) -> pl.Tensor[[16,32],pl.FP32]:
+        with pl.manual_scope():
+            out, done = pl.spmd_submit(self.kernel, x, out, core_num={width})
+            {second}
+        return out
+""")
+    assert isinstance(program, ir.Program)
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        manager = PassManager(OptimizationStrategy.Default)
+        for name, step in zip(manager.pass_names, manager.passes, strict=True):
+            if name == "AllocateMemoryAddr":
+                fn = program.get_function("kernel")
+                assert fn is not None
+                edges = testing.get_dsa_allocation_decision(fn, program=program)["production_edges"]
+                assert edges is not None
+                assert edges == testing.recognize_dsa_reuse_penalties(
+                    fn, program=program, reference_enumeration=True
+                )
+                pairs = {(e["first_name"].split("__")[0], e["second_name"].split("__")[0]) for e in edges}
+                assert ("a", "c") in pairs
+                assert (("a", "d") in pairs) is repeats
+            program = step(program)
+
+
+@pytest.mark.parametrize("op", ["row_sum", "row_min", "row_max"])
+@pytest.mark.parametrize("mode", ["repeat", "fenced", "once", "partial"])
+def test_competing_store_and_packed_result(op, mode):
+    valid = ",valid_shape=[8,64]" if mode == "partial" else ""
+    proof, _, _ = _analyze(
+        "x: pl.Tensor[[16,64],pl.FP32], out: pl.Out[pl.Tensor[[16,64],pl.FP16]]",
+        f"""for i in pl.range({1 if mode == "once" else 3}):
+    a = pl.load(x,[0,0],[16,64]{valid},target_memory=pl.Mem.Vec)
+    ws = pl.tile.create([16,64],dtype=pl.FP32,target_memory=pl.Mem.Vec)
+    result = pl.tile.{op}(a,ws)
+    view = pl.tile.reshape(result,[1,16])
+    used = pl.tile.adds(view,1.0)
+    other = pl.load(x,[0,0],[16,64],target_memory=pl.Mem.Vec)
+    writer = pl.cast(other,target_type=pl.FP16)
+    out = pl.store(writer,[0,0],out)
+    {"pl.system.barrier(pipe=pl.PipeType.ALL)" if mode == "fenced" else ""}
+return out""",
+        ("result", "writer"),
+    )
+    competing = [w for w in proof["vector_exposures"] if w["reason"] == "store_vector_overwrite"]
+    if mode == "repeat":
+        (witness,) = competing
+        assert (witness["old_byte_size"], witness["new_byte_size"]) == (2048, 64)
+        assert witness["crossed_loop"] is not None
+    else:
+        assert not competing

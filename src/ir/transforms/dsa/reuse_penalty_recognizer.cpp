@@ -248,30 +248,12 @@ void RecognizeExitRefills(const AllocationPlan& plan, const AccessAnalysis& anal
                           ReusePenaltyPolicy& policy, size_t prior, const DirectionalAccess& last,
                           bool workspace, size_t& budget, ReuseRecognitionWork* work) {
   const auto& read = last.endpoint;
-  if (read.loop_stack.empty() || read.access_kind != AccessKind::Read ||
-      read.operand_position != OperandPosition::Argument || analysis.TileEscapes(prior))
-    return;
+  if (read.loop_stack.empty()) return;
   const auto& loop = analysis.Loops().at(read.loop_stack.back());
   if (!loop.statement || loop.has_pipeline_membership || !loop.statement->attrs_.empty() ||
       loop.trip_count.value_or(0) < 2 || !loop.gm_writes.empty())
     return;
-  const auto [begin, end] = analysis.DenseVectorReads(read.global_order);
-  if (!workspace && std::none_of(begin, end, [&](const auto& entry) {
-        return entry.second.statement == read.node && entry.second.operand == read.operand_index;
-      }))
-    return;
-  const auto [op, result] = GetStatementCall(read.statement);
-  if (!op || !result || read.operand_index >= op->args_.size() || analysis.IntervalOf(result) == prior)
-    return;
-  const auto source = AsVarLike(op->args_[read.operand_index]);
-  if (!source || analysis.IntervalOf(source) != prior ||
-      !IsWholeDenseVecView(source, plan.intervals[prior].size, analysis.Footprints().Views()) ||
-      !analysis.HasWholeValidityAt(source, read) ||
-      std::count_if(op->args_.begin(), op->args_.end(), [&](const auto& arg) {
-        const auto v = AsVarLike(arg);
-        return v && analysis.IntervalOf(v) == prior;
-      }) != 1)
-    return;
+  if (!analysis.IsWholeVectorRead(plan, prior, read, workspace)) return;
   std::optional<VisitStatus> sample;
   for (size_t i = 0; i < kDirectionalAccessLimit; ++i) {
     // VisitRegionStatement inserts a synthetic exit after a nonempty
@@ -292,7 +274,7 @@ void RecognizeExitRefills(const AllocationPlan& plan, const AccessAnalysis& anal
     const auto id = analysis.IntervalOf(value);
     if (!id || call->args_.empty() || !SingleVecStorage(value) || plan.intervals[*id].variable != value ||
         IsExternalRoot(plan, *id, analysis) ||
-        !analysis.Footprints().WholeAlignedLoad(value, plan.intervals[*id].size) ||
+        !analysis.Footprints().IsWholeAlignedVecView(value, plan.intervals[*id].size) ||
         !IndependentPrefetch(analysis, loop, call, *next, read, PrefetchGmEvidence::NoCompatibleWrite))
       break;
     const auto& writes = analysis.DirectionalAccesses(*id);
@@ -603,7 +585,7 @@ ReuseRecognition RecognizeWithCaller(const FunctionPtr& func, const AllocationPl
                                      const backend::Backend& backend, ReuseEnumeration enumeration,
                                      CallerGmDisjointness& caller, ReuseRecognitionWork* work) {
   if (!func || allocation_plan.intervals.empty()) return {};
-  const reuse_access::AccessAnalysis analysis(func, allocation_plan, backend, nullptr, work);
+  const reuse_access::AccessAnalysis analysis(func, allocation_plan, backend, nullptr, work, &caller);
   return reuse_access::RecognizeFromAccesses(func, backend, allocation_plan, analysis, enumeration, caller,
                                              work, nullptr);
 }

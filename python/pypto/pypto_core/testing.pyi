@@ -381,6 +381,7 @@ class DsaPairExplanation(TypedDict):
     directional_proofs: list[DsaDirectionExplanation]
     gm_dependencies: list[DsaHandoffWitness]
     accumulator_handoffs: list[DsaHandoffWitness]
+    vector_exposures: list[DsaHandoffWitness]
     index_dependency_status: str
     index_dependencies: list[DsaIndexDependency]
 
@@ -416,6 +417,9 @@ def explain_dsa_reuse_penalties(
     The operand-role direction shows the forward handoff from proved Tile operand roles.
     The directional proofs describe scope, first definition and terminal ownership
     of exact byte segments, including reverse loop handoffs when feasible.
+    ``vector_exposures`` reports unpriced operand-local evidence for forward refills,
+    competing store overwrites and same-pipe reuse. Execution may be conditional.
+    Pass the owning program to rule out repeats using known launch widths.
     ``edge_origin`` identifies which rule emitted the requested pair's edge.
     ``mat_stream_overlap`` prices inferred whole-root overlap and has no dynamic activations.
     Footprints are relative to the corresponding allocation base. Indexed

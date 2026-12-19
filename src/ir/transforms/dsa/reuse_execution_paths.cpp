@@ -535,9 +535,20 @@ bool HasVisit(const VisitMasks& masks) {
 
 std::optional<int64_t> DistributedStop(const CountedLoop& loop, const AccessAnalysis& analysis) {
   if (!loop.statement || loop.statement->kind_ != ForKind::Sequential || loop.trip_count) return {};
-  const auto query = [&](const ExprPtr& value) {
-    const auto var = AsVarLike(value);
-    return As<Call>(var ? analysis.DefinitionOf(var) : value);
+  const auto query = [&](ExprPtr value) -> CallPtr {
+    // Bound the walk through scalar relabels independently of loop trips.
+    constexpr size_t kMaxQueryCasts = 8;
+    for (size_t depth = 0; depth <= kMaxQueryCasts; ++depth) {
+      if (const auto var = AsVarLike(value)) value = analysis.DefinitionOf(var);
+      if (auto call = As<Call>(value)) return call;
+      const auto cast = As<Cast>(value);
+      if (!cast) break;
+      const auto input = As<ScalarType>(cast->operand_->GetType());
+      const auto output = As<ScalarType>(cast->GetType());
+      if (!input || !output || !IsLosslessIntegerCast(input->dtype_, output->dtype_)) break;
+      value = cast->operand_;
+    }
+    return {};
   };
   if (!IsOp(query(loop.statement->start_), "tile.get_block_idx") ||
       !IsOp(query(loop.statement->step_), "tile.get_block_num"))
@@ -664,7 +675,8 @@ std::optional<LoopEntryMasks> BuildLoopEntryMasks(const std::vector<size_t>& loo
     if (empty) continue;
     const auto mask = static_cast<uint16_t>(1U << bit);
     masks.may |= mask;
-    if (may_repeat) masks.may_repeat |= mask;
+    if (may_repeat && (loop_stack.empty() || !analysis.Loops().at(loop_stack.back()).at_most_once))
+      masks.may_repeat |= mask;
     if (known) masks.must |= mask;
   }
   return masks;
@@ -721,6 +733,19 @@ std::vector<ExecutionChoice> BooleanChoices(const std::vector<const Var*>& param
 }
 
 }  // namespace
+
+void AccessAnalysis::RefineDistributedVisits(const FunctionPtr& function, CallerGmDisjointness& caller) {
+  if (function->func_type_ != FunctionType::AIV) return;
+  for (auto& [id, loop] : loops_) {
+    const auto stop = DistributedStop(loop, *this);
+    if (!stop || *stop <= 0) continue;
+    const auto width = caller.MinimumLaunchWidth(function);
+    if (!width) return;
+    // Worker i starts at i and advances by the launch width. Even worker
+    // zero cannot reach a second iteration when width >= exclusive stop.
+    loop.at_most_once = *width >= *stop;
+  }
+}
 
 // Whole-root queries only need exclusion proofs. Build each statement's
 // truth table once, in a deterministic order independent of pair enumeration.
@@ -965,6 +990,7 @@ VisitStatus FindFixedStoreVisit(const AccessAnalysis& analysis, const Site& anch
       op->loop_stack.back() != carrying_loop)
     return VisitStatus::Unknown;
   const auto& loop = analysis.Loops().at(carrying_loop);
+  if (loop.at_most_once) return VisitStatus::Impossible;
   for (auto id : op->loop_stack) {
     if (analysis.Loops().at(id).trip_count == 0) return VisitStatus::Impossible;
   }
@@ -1159,7 +1185,8 @@ VisitStatus FindVisit(const AccessAnalysis& analysis, const Site& terminal, cons
   const bool carried = relation != IterationRelation::Forward;
   if (carried) {
     if (!carrying_loop || old->loop_stack.empty() || old->loop_stack.back() != *carrying_loop ||
-        old->loop_stack != next->loop_stack || terminal.expression <= initial.expression)
+        analysis.Loops().at(*carrying_loop).at_most_once || old->loop_stack != next->loop_stack ||
+        terminal.expression <= initial.expression)
       return VisitStatus::Impossible;
   } else {
     if (const auto blocker = ForwardIssueBlocker(analysis, *old, *next)) return *blocker;
@@ -1419,6 +1446,7 @@ VisitStatus FindSampledNextVisit(const AccessAnalysis& analysis, const AccessEnd
   const auto& loops = terminal.loop_stack;
   const auto owner = std::find(loops.begin(), loops.end(), carrying_loop);
   if (ExceedsScopedFenceLimit(analysis) || owner == loops.end()) return VisitStatus::Unknown;
+  if (analysis.Loops().at(carrying_loop).at_most_once) return VisitStatus::Impossible;
   const std::vector<size_t> prefix(loops.begin(), owner + 1);
   if (!IsLoopPrefix(prefix, initial.loop_stack)) return VisitStatus::Unknown;
   std::set<const Var*> bound;

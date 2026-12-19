@@ -34,6 +34,7 @@
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
 #include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
+#include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/type.h"
 #include "src/ir/transforms/dsa/caller_gm_disjointness.h"
 #include "src/ir/transforms/dsa/reuse_access_analysis.h"
@@ -733,6 +734,125 @@ std::optional<MatTransferOverlap> ExplainMatTransferOverlap(const AllocationPlan
   return {};
 }
 
+// These probes describe operand pairs, not complete root frontiers. In
+// particular they cannot establish global memory disjointness, or that a
+// new placement avoids a competing handoff. Keep them out of pricing.
+bool IndependentVectorInputs(const AccessAnalysis& analysis, const AccessEndpoint& read,
+                             const AccessEndpoint& write, const CallPtr& call) {
+  // Resource order already models completion on this pipe. Ask the separate
+  // question whether the writer's inputs were defined before the reader.
+  if (!analysis.HasStructuralExecution(read) || !analysis.HasStructuralExecution(write) ||
+      !HasUnfencedCommonVisit(analysis, read, write) ||
+      analysis.HasSyncBetween(read.global_order, write.global_order) ||
+      !analysis.Order().SameRegion(read.node, write.node) ||
+      analysis.Order().ChainIndexOf(write.node) != analysis.Order().ChainIndexOf(read.node) + 1)
+    return false;
+  for (const auto& arg : call->args_) {
+    if (As<ConstInt>(arg) || As<ConstFloat>(arg)) continue;
+    const auto value = AsVarLike(arg);
+    if (!value) return false;
+    if (analysis.IsParameter(value.get())) continue;
+    const auto definition = analysis.DefinitionNode(value.get());
+    if (!definition || *definition >= read.node || analysis.IsConditionalDefinition(value.get(), write))
+      return false;
+  }
+  return true;
+}
+
+bool WholeVectorDestination(const AccessAnalysis& analysis, const AllocationPlan& plan, size_t id,
+                            const DirectionalAccess& access, const CallPtr& call, const VarPtr& result) {
+  const auto& write = access.endpoint;
+  const auto bytes = plan.intervals[id].size;
+  if (!analysis.Footprints().IsWholeAlignedVecView(result, bytes) ||
+      !analysis.HasWholeValidityAt(result, write, true))
+    return false;
+  for (const auto& arg : call->args_) {
+    if (const auto value = AsVarLike(arg);
+        value && As<TileType>(value->GetType()) && analysis.IntervalOf(value) == id)
+      return false;
+  }
+  if (access.pure_write && access.bytes && access.bytes->begin == 0 && access.bytes->end == bytes)
+    return true;
+  const auto contract = analysis.Footprints().QualifyAccess(call, As<TileType>(result->GetType()),
+                                                            write.GetSite(), access.pipe);
+  if (!contract.packed_row_result) return false;
+  const auto input = AsVarLike(call->args_.front());
+  return input && analysis.HasWholeValidityAt(input, write);
+}
+
+void RecordVectorExposure(const AllocationPlan& plan, const AccessAnalysis& analysis, size_t prior,
+                          size_t incoming, bool carried, ReusePairDetails& details) {
+  const auto& a = analysis.DirectionalAccesses(prior);
+  const auto& b = analysis.DirectionalAccesses(incoming);
+  if (a.empty() || b.empty() || a.size() > kDirectionalAccessLimit || b.size() > kDirectionalAccessLimit ||
+      analysis.HasEarlyExit() || analysis.TileEscapes(prior) || analysis.TileEscapes(incoming) ||
+      IsExternalRoot(plan, prior, analysis) || IsExternalRoot(plan, incoming, analysis))
+    return;
+  const auto& last = a.back();
+  const auto& first = b.front();
+  const auto& read = last.endpoint;
+  const auto& write = first.endpoint;
+  if (read.access_kind != AccessKind::Read || write.access_kind != AccessKind::Write ||
+      write.operand_position != OperandPosition::Result || read.loop_stack != write.loop_stack ||
+      read.branch_path != write.branch_path || read.node == write.node || (read.node > write.node) != carried)
+    return;
+  const auto [call, result] = GetStatementCall(write.statement);
+  if (!call || !result || result != plan.intervals[incoming].variable) return;
+  const auto* loop = read.loop_stack.empty() ? nullptr : &analysis.Loops().at(read.loop_stack.back());
+  if (loop && !loop->statement) return;
+  if (loop && loop->has_pipeline_membership) {
+    // Diagnostic only. Distinct pipeline slots cannot establish a common issue region.
+    const auto reader = GetStatementCall(read.statement).first;
+    const auto tag = call->GetAttr<std::string>(kPipelineMembershipAttr, "");
+    if (carried || first.pipe != PipeType::V || !reader || tag.empty() ||
+        reader->GetAttr<std::string>(kPipelineMembershipAttr, "") != tag)
+      return;
+  }
+  ReuseHandoffWitness witness{};
+  if (carried) {
+    if (!loop || analysis.HasUnmodelledSync() || last.pipe != PipeType::MTE3 || first.pipe != PipeType::V ||
+        !last.bytes || last.bytes->begin != 0 || last.bytes->end != plan.intervals[prior].size ||
+        !WholeVectorDestination(analysis, plan, incoming, first, call, result))
+      return;
+    const size_t id = read.loop_stack.back();
+    const auto visit =
+        FindVisit(analysis, read.GetSite(), write.GetSite(), IterationRelation::NextIteration, id);
+    if (!HasVisitEvidence(visit) || loop->trip_count == 1 || loop->trip_count == 0) return;
+    witness.crossed_loop = id;
+    witness.reason = "store_vector_overwrite";
+    witness.execution_path = visit == VisitStatus::Witnessed ? "next_iteration" : "conditional_on_repeat";
+  } else {
+    if (last.pipe != PipeType::V || !analysis.IsWholeVectorRead(plan, prior, read)) return;
+    if (first.pipe == PipeType::MTE2) {
+      if (!analysis.IsProvedWholeLoad(write, plan.intervals[incoming].size) ||
+          !analysis.Footprints().IsWholeAlignedVecView(result, plan.intervals[incoming].size))
+        return;
+      const auto visit = FindVisit(analysis, read.GetSite(), write.GetSite(), IterationRelation::Forward);
+      if (!HasVisitEvidence(visit)) return;
+      const auto source = ResolvePrefetchSource(analysis, loop, call);
+      if (!source.storage || !HasIndependentPrefetchAddress(analysis, loop, call, write, read, source.value))
+        return;
+      witness.reason = "vector_read_refill";
+      witness.execution_path = visit == VisitStatus::Witnessed ? "same_visit" : "conditional_on_entry";
+    } else {
+      if (first.pipe != PipeType::V ||
+          !WholeVectorDestination(analysis, plan, incoming, first, call, result) ||
+          !IndependentVectorInputs(analysis, read, write, call))
+        return;
+      witness.reason = "same_pipe_vector_reuse";
+      witness.execution_path = "common_visit";
+      witness.completion = "ordered_same_pipe";
+      witness.value_dependency = "inputs_defined_before_reader";
+    }
+  }
+  witness.old_access = FindOperandBySite(details.accesses, read.GetSite());
+  witness.new_access = FindOperandBySite(details.accesses, write.GetSite());
+  witness.old_byte_offset = witness.new_byte_offset = 0;
+  witness.old_byte_size = plan.intervals[prior].size;
+  witness.new_byte_size = plan.intervals[incoming].size;
+  details.vector_exposures.push_back(std::move(witness));
+}
+
 void ExplainRequestedPair(const AllocationPlan& plan, const AccessAnalysis& analysis,
                           const AccessFrontiers& models, const AccessRecorder& batch,
                           PairRecorder& recorder) {
@@ -766,6 +886,10 @@ void ExplainRequestedPair(const AllocationPlan& plan, const AccessAnalysis& anal
   if (plan.intervals[ordered.first].memory_space == MemorySpace::Vec &&
       plan.intervals[ordered.second].memory_space == MemorySpace::Vec) {
     RecordIndexDependency(ordered.second, analysis, recorder);
+    if (explanation.pair_gate == "eligible" && HasStrictForwardGap(plan, ordered.first, ordered.second)) {
+      RecordVectorExposure(plan, analysis, ordered.first, ordered.second, false, explanation);
+      RecordVectorExposure(plan, analysis, ordered.second, ordered.first, true, explanation);
+    }
   }
   if (const auto overlap = ExplainMatTransferOverlap(plan, analysis, batch, requested)) {
     ReuseHandoffWitness witness{};
@@ -864,7 +988,7 @@ ReuseExplanationBatch ExplainReusePenaltiesBatch(const FunctionPtr& func,
     }
   }
   CallerGmDisjointness caller(program);
-  const reuse_access::AccessAnalysis analysis(func, allocation_plan, backend, &inventory);
+  const reuse_access::AccessAnalysis analysis(func, allocation_plan, backend, &inventory, nullptr, &caller);
   batch.production_edges = reuse_access::RecognizeFromAccesses(func, backend, allocation_plan, analysis,
                                                                enumeration, caller, nullptr, &trace)
                                .penalties;

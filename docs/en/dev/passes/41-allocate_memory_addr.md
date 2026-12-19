@@ -637,9 +637,32 @@ of a repeating sequential loop to an independent inbound DMA on exit.
 The proof uses the last recorded payload or private workspace read, a known
 trip count of at least two, a shared enclosing path and the common execution
 and completion checks. It requires a strict lifetime gap, whole descriptors
-and no GM writes in the loop. It checks up to 32 following issue nodes.
+and no GM writes in the loop. An ALL fence between the final read and the
+load blocks this proof even in a Vec-only loop. It checks up to 32 following issue nodes.
 An unproved DMA, control transfer or missing operation ends the search.
 This operand proof does not promote an incomplete whole-operation summary.
+
+The Ascend backend describes dense source reads and destination validity
+requirements for scalar transforms. For example, TADDS can skip an invalid
+rectangle while TMULS requires a valid rectangle. The recognizer uses the
+operand contract and verifies live descriptors, regardless of the operation
+that supplied the evidence.
+
+For AIV loops from the block index to a constant exclusive bound in steps of
+the block count, execution analysis can rule out a second visit by any worker.
+It uses the minimum positive constant launch width across all known callers,
+including calls through launch wrappers. Dynamic or missing widths leave
+repetition possible. The bound does not imply that every worker enters the
+loop. A repeating outer loop can still carry a handoff.
+
+Pair explanations expose additional hypotheses in `vector_exposures`. These
+include a forward vector read followed by a DMA with an independently computed
+address, a store followed by a vector overwrite on a later iteration, and
+adjacent vector operations whose second inputs are already defined. A packed
+single-column reduction result can establish destination coverage even when
+the scratch footprint is unknown. A conditional witness needs the indicated
+visit to execute. The probes do not prove GM disjointness, outstanding work or
+a latency benefit. They add no penalties and preserve same-pipe ordering.
 
 For nested loops the evaluator binds enclosing sequential indices to their
 first visit under the same inputs used for validity and address evaluation.

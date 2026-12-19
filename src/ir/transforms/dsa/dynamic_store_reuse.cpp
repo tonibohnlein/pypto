@@ -392,7 +392,8 @@ class DynamicStoreRecognizer {
         const auto tile = As<TileType>(value->GetType());
         const auto rect = FullRect(value, next);
         if (value != interval.variable || IsExternalRoot(plan_, id, analysis_) ||
-            ((!rect || rect->bytes != interval.size) && !footprints.WholeAlignedLoad(value, interval.size)))
+            ((!rect || rect->bytes != interval.size) &&
+             !footprints.IsWholeAlignedVecView(value, interval.size)))
           return Decline("load_extent_unknown_or_partial");
         std::optional<size_t> gm;
         if (load) {

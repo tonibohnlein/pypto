@@ -13,7 +13,9 @@
 #define SRC_IR_TRANSFORMS_DSA_CALLER_GM_DISJOINTNESS_H_
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -30,6 +32,10 @@ class CallerGmDisjointness {
  public:
   explicit CallerGmDisjointness(ProgramPtr program);
   ~CallerGmDisjointness();
+
+  // Share the reverse call index with execution analysis. Every caller,
+  // including calls without a launch specification, must be accounted for.
+  std::optional<int64_t> MinimumLaunchWidth(const FunctionPtr& callee);
 
   std::vector<std::pair<size_t, size_t>> Prove(const FunctionPtr& callee, const Var* destination,
                                                const std::unordered_set<const Var*>& loads);

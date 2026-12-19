@@ -662,7 +662,9 @@ class AccessAnalysis::Builder final : public IRVisitor {
           !facts_.exceeds_directional_control_depth_) {
         auto access = endpoint;
         access.SetSite(fact.site);
-        if (!loop_stack_.empty()) facts_.dense_vector_reads_.emplace(fact.site.expression, fact.site);
+        if (recorder_ || !loop_stack_.empty()) {
+          facts_.dense_vector_reads_.emplace(fact.site.expression, fact.site);
+        }
         facts_.operations_.try_emplace(access.node, std::move(access));
       }
       if (!fact.exact && fact.supported) {
@@ -1251,8 +1253,9 @@ class AccessAnalysis::Builder final : public IRVisitor {
     }
     if (facts_.track_matrix_operands_ && IsManualSync(call)) RecordMatIssueEffect(nullptr);
     if (!buffer_ir_selected_ && IsAllPipeBarrier(call)) {
-      if (track_issue_dependencies_ || facts_.track_matrix_operands_)
-        facts_.all_pipe_fence_orders_.push_back(global_order_);
+      // Forward sampling also checks Vec loop exits. A fence after the
+      // last read must block that witness even in a Vec-only function.
+      facts_.all_pipe_fence_orders_.push_back(global_order_);
       // Keep loop membership even when the bounded fence index overflows.
       // The control-depth limit bounds the work for each barrier.
       if (!facts_.exceeds_directional_control_depth_) {
@@ -1544,7 +1547,7 @@ class AccessAnalysis::Builder final : public IRVisitor {
 
 AccessAnalysis::AccessAnalysis(const FunctionPtr& function, const AllocationPlan& plan,
                                const backend::Backend& backend, AccessRecorder* recorder,
-                               ReuseRecognitionWork* work)
+                               ReuseRecognitionWork* work, CallerGmDisjointness* caller)
     : footprints_(plan, backend, function->body_, function->GetAttr<bool>(kAttrBufferIrSelected, false)),
       backend_(backend),
       use_directional_policy_(
@@ -1580,7 +1583,32 @@ AccessAnalysis::AccessAnalysis(const FunctionPtr& function, const AllocationPlan
                   function->GetAttr<bool>(tensor_view_semantics::kNzBlockedAttr, false), function->params_,
                   work);
   builder.Collect(function->body_);
+  if (caller && use_directional_policy_ && has_repeating_loop_) RefineDistributedVisits(function, *caller);
   BuildExecutionMasks(work);
+}
+
+bool AccessAnalysis::IsWholeVectorRead(const AllocationPlan& plan, size_t prior, const AccessEndpoint& read,
+                                       bool workspace) const {
+  if (read.access_kind != AccessKind::Read || read.operand_position != OperandPosition::Argument ||
+      TileEscapes(prior))
+    return false;
+  const auto [begin, end] = DenseVectorReads(read.global_order);
+  if (!workspace && std::none_of(begin, end, [&](const auto& entry) {
+        return entry.second.statement == read.node && entry.second.operand == read.operand_index;
+      }))
+    return false;
+  const auto [op, result] = GetStatementCall(read.statement);
+  if (!op || !result || read.operand_index >= op->args_.size() || IntervalOf(result) == prior) return false;
+  const auto source = AsVarLike(op->args_[read.operand_index]);
+  if (!source || IntervalOf(source) != prior ||
+      !IsWholeDenseVecView(source, plan.intervals[prior].size, Footprints().Views()) ||
+      !HasWholeValidityAt(source, read) ||
+      std::count_if(op->args_.begin(), op->args_.end(), [&](const auto& arg) {
+        const auto v = AsVarLike(arg);
+        return v && IntervalOf(v) == prior;
+      }) != 1)
+    return false;
+  return true;
 }
 
 const std::vector<DirectionalAccess>& AccessAnalysis::DirectionalAccesses(size_t interval) const {
