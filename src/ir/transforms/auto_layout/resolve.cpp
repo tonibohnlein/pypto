@@ -19,11 +19,6 @@
 #include <utility>
 #include <vector>
 
-#include "pypto/ir/kind_traits.h"
-#include "pypto/ir/op_registry.h"
-#include "pypto/ir/tile_view_semantics.h"
-#include "pypto/ir/transforms/utils/l0c_footprint.h"
-#include "pypto/ir/transforms/utils/transform_utils.h"
 #include "src/ir/transforms/auto_layout/instance.h"
 
 namespace pypto::ir::auto_layout {
@@ -63,31 +58,15 @@ void AddOwner(std::vector<Exclusion>& owners, const Exclusion& owner) {
   }
 }
 
-std::optional<uint64_t> FixedBytes(const LayoutTensor& tensor) {
-  if (const auto& memref = tensor.storage.memref) {
-    // An unresolved slotted declaration does not encode the stride or the
-    // full reservation. The member's byte count alone is insufficient.
-    if (memref->slot_count_ != 1 || !memref->size_) return std::nullopt;
-    const auto offset = transform_utils::EvalConstInt(memref->byte_offset_);
-    if (!offset || *offset < 0 || memref->size_ > UINT64_MAX - static_cast<uint64_t>(*offset))
-      return std::nullopt;
-    return static_cast<uint64_t>(*offset) + memref->size_;
-  }
-  const auto& type = tensor.descriptor;
-  const auto view = tile_view_semantics::GetEffectiveTileView(*type);
-  if (!type->memory_space_ || tensor.storage.window || !view.stride.empty() ||
-      (view.start_offset && transform_utils::EvalConstInt(view.start_offset) != 0)) {
-    return std::nullopt;
-  }
-  return utils::StaticPhysicalAllocationBytes(type, *type->memory_space_);
-}
-
 class Resolver {
  public:
-  explicit Resolver(const LayoutInstance& instance)
+  Resolver(const LayoutInstance& instance, const std::vector<ResultStorage>& fixed_storage,
+           const std::vector<bool>& fixed_scratch_unknown)
       : instance_(instance),
         graph_(instance.Analysis()),
         problem_(instance.Numeric()),
+        fixed_storage_(fixed_storage),
+        fixed_scratch_unknown_(fixed_scratch_unknown),
         routes_(graph_.sites.size()),
         site_ops_(graph_.sites.size()),
         producer_(problem_.values.size()),
@@ -241,16 +220,7 @@ class Resolver {
         const auto& binding = instance_.Copies()[copy];
         copy_events_[copy] = Events(id, domain, binding.conversion, binding.recipe);
       }
-      if (!site_ops_[id]) {
-        const auto call = As<Call>(site.invocation);
-        const auto* entry = call ? LookupOpEntry(call->op_) : nullptr;
-        if (site.boundary == Boundary::Call || site.boundary == Boundary::Submit || site.opaque_execution ||
-            As<InlineStmt>(site.statement) ||
-            (site.invocation && (!entry || entry->GetExecutionMemoryAccessEvidence() !=
-                                               ExecutionMemoryAccessEvidence::NoAccess))) {
-          unknown[domain] = true;
-        }
-      }
+      if (!site_ops_[id] && fixed_scratch_unknown_[id]) unknown[domain] = true;
     }
     for (RegionId id = 0; id < unknown.size(); ++id) {
       if (unknown[id]) plan_.unknown_scratch.push_back(id);
@@ -259,11 +229,11 @@ class Resolver {
 
   BufferId Allocate(EventId first, EventId last, std::optional<MemorySpace> space,
                     std::optional<uint64_t> bytes, std::optional<Exclusion> owner = std::nullopt,
-                    bool mandatory = false) {
+                    bool mandatory = false, bool borrowed = false) {
     const auto id = plan_.storage.size();
     const auto& begin = plan_.events[first];
     const auto& end = plan_.events[last];
-    plan_.storage.push_back({begin.region, space, bytes, begin.time, end.time, {}});
+    plan_.storage.push_back({begin.region, space, bytes, begin.time, end.time, {}, borrowed});
     if (owner) plan_.storage.back().owners.push_back(*owner);
     lifetime_.push_back({mandatory, false, {}});
     return id;
@@ -273,8 +243,10 @@ class Resolver {
     const auto& choices = problem_.operations[op].choices;
     const auto& bindings = instance_.Sites()[op].choices;
     for (size_t i = 1; i < choices.size(); ++i) {
-      if (choices[i].output_layout != choices[0].output_layout ||
-          bindings[i].recipe.output_bytes != bindings[0].recipe.output_bytes) {
+      const auto& a = bindings[i].recipe.output;
+      const auto& b = bindings[0].recipe.output;
+      if (choices[i].output_layout != choices[0].output_layout || a.bytes != b.bytes ||
+          a.borrowed != b.borrowed) {
         return op;
       }
     }
@@ -290,11 +262,11 @@ class Resolver {
       const auto event = site_events_[tensor.defined_at];
       if (!event) continue;
       auto space = tensor.descriptor->memory_space_;
-      auto bytes = FixedBytes(tensor);
+      auto result = fixed_storage_[value];
       const auto op = producer_[value];
       if (op) {
         space = instance_.Layouts(value)[layouts_[value]]->space;
-        if (!tensor.storage.memref) bytes = SelectedRecipe(*op).recipe.output_bytes;
+        if (!tensor.storage.memref) result = SelectedRecipe(*op).recipe.output;
       }
       const auto& memref = tensor.storage.memref;
       const bool mandatory = memref && (memref->is_pinned_ || memref->slot_count_ > 1);
@@ -309,7 +281,8 @@ class Resolver {
 
       auto& backing = plan_.tensor_backings[value];
       if (!existing) {
-        backing = Allocate(*event, *event, space, bytes, op ? OutputOwner(*op) : std::nullopt, mandatory);
+        backing = Allocate(*event, *event, space, result.bytes, op ? OutputOwner(*op) : std::nullopt,
+                           mandatory, result.borrowed);
         if (root) map.emplace(root.get(), *backing);
       } else {
         backing = existing;
@@ -318,14 +291,16 @@ class Resolver {
         // An inherited view occupies its parent's allocation. An explicit
         // window contributes its byte footprint to the common base instead.
         if (!alias || tensor.descriptor->memref_.value_or(nullptr)) {
-          storage.bytes =
-              storage.bytes && bytes ? std::optional{std::max(*storage.bytes, *bytes)} : std::nullopt;
+          storage.bytes = storage.bytes && result.bytes
+                              ? std::optional{std::max(*storage.bytes, *result.bytes)}
+                              : std::nullopt;
+          storage.borrowed |= result.borrowed;
         }
         lifetime_[*backing].mandatory |= mandatory;
         // A fixed in-place definition still observes this allocation here.
         Extend(*backing, *event, std::nullopt);
       }
-      if (op) plan_.events[*event].write = *backing;
+      if (op && !result.borrowed) plan_.events[*event].write = *backing;
     }
   }
 
@@ -376,7 +351,7 @@ class Resolver {
         continue;
       }
       selected.backing = Allocate(events.front(), events.back(), instance_.Layouts(value)[target]->space,
-                                  recipe.output_bytes, binding.conversion);
+                                  recipe.output.bytes, binding.conversion);
       plan_.events[events.front()].reads.push_back(*root);
       plan_.events[events.back()].write = selected.backing;
       // Only the pack reads the original representation. Later readers
@@ -465,6 +440,8 @@ class Resolver {
   const LayoutInstance& instance_;
   const LayoutAnalysis& graph_;
   const Problem& problem_;
+  const std::vector<ResultStorage>& fixed_storage_;
+  const std::vector<bool>& fixed_scratch_unknown_;
   SelectedPlan plan_;
   std::vector<std::vector<Route>> routes_;
   std::vector<std::optional<OpId>> site_ops_;
@@ -485,7 +462,7 @@ class Resolver {
 }  // namespace
 
 SelectedPlan LayoutInstance::Resolve(const Assignment& selected) const {
-  return Resolver(*this).Run(selected);
+  return Resolver(*this, fixed_storage_, fixed_scratch_unknown_).Run(selected);
 }
 
 std::vector<MemoryRegion> SelectedPlan::MemoryRegions(const std::vector<MemoryLimit>& limits) const {

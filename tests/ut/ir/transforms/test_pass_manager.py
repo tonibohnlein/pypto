@@ -12,8 +12,10 @@
 import os
 from typing import cast
 
+import pypto.language as pl
 import pytest
 from pypto import DataType, ir, passes
+from pypto.backend import BackendType
 from pypto.pypto_core.backend import Backend
 
 TENSOR_ONLY_PASSES = [
@@ -434,6 +436,135 @@ class TestPassManagerDumpIR:
             "pl.Mem.Acc, pl.TileView(blayout=pl.TileLayout.col_major, "
             "slayout=pl.TileLayout.row_major, fractal=1024)" in frontend
         )
+
+
+def _two_vec_to_mat_transfers(shared_repack: bool) -> ir.Program:
+    shared_move = ""
+    send_source = "product"
+    if shared_repack:
+        shared_move = (
+            "        packed = pl.tile.move(product, target_memory=pl.Mem.Vec, "
+            "blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major)\n"
+        )
+        send_source = "packed"
+    return pl.parse_program(f"""\
+import pypto.language as pl
+
+@pl.program
+class TwoTransfers:
+    @pl.function(type=pl.FunctionType.InCore, level=pl.Level.CHIP_DIE, role=pl.Role.SubWorker)
+    def main(
+        a: pl.Tensor[[32, 32], pl.BF16],
+        scale: pl.Tensor[[1, 32], pl.BF16],
+        out: pl.Out[pl.Tensor[[32, 32], pl.FP32]],
+    ) -> pl.Tensor[[32, 32], pl.FP32]:
+        matrix = pl.tile.load(a, [0, 0], [32, 32], [32, 32], target_memory=pl.Mem.Vec)
+        row = pl.tile.load(scale, [0, 0], [1, 32], [1, 32], target_memory=pl.Mem.Vec)
+        product = pl.tile.mul(matrix, row)
+{shared_move}        lhs_mat = pl.tile.move({send_source}, target_memory=pl.Mem.Mat)
+        rhs_mat = pl.tile.move({send_source}, target_memory=pl.Mem.Mat)
+        lhs = pl.tile.move(lhs_mat, target_memory=pl.Mem.Left)
+        rhs = pl.tile.move(rhs_mat, target_memory=pl.Mem.Right)
+        result = pl.tile.matmul(lhs, rhs)
+        stored = pl.tile.store(result, [0, 0], out)
+        return stored
+""")
+
+
+def _assignments(body: ir.SeqStmts, op_name: str) -> list[tuple[ir.Var, ir.Call]]:
+    name = ir.get_op(op_name).name
+    return [
+        (stmt.var, stmt.value)
+        for stmt in body.stmts
+        if isinstance(stmt, ir.AssignStmt) and isinstance(stmt.value, ir.Call) and stmt.value.op.name == name
+    ]
+
+
+def _pushes(body: ir.SeqStmts) -> list[ir.Call]:
+    name = ir.get_op("tile.tpush_to_aic").name
+    return [
+        stmt.expr
+        for stmt in body.stmts
+        if isinstance(stmt, ir.EvalStmt) and isinstance(stmt.expr, ir.Call) and stmt.expr.op.name == name
+    ]
+
+
+@pytest.mark.parametrize(
+    ("ascend_backend", "shared_repack", "repack_count"),
+    [
+        pytest.param(BackendType.Ascend950, False, 2, id="a5-per-push-nz"),
+        pytest.param(BackendType.Ascend950, True, 1, id="a5-explicit-shared-nz"),
+        pytest.param(BackendType.Ascend910, False, 0, id="a2a3-flat"),
+    ],
+    indirect=["ascend_backend"],
+)
+def test_two_vec_to_mat_transfers(
+    ascend_backend: BackendType, shared_repack: bool, repack_count: int
+) -> None:
+    """Track logical transfers, layout conversions, and physical reuse independently."""
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO):
+        lowered = ir.PassManager.get_strategy().run_passes(_two_vec_to_mat_transfers(shared_repack))
+
+    [aic] = [fn.body for fn in lowered.functions.values() if fn.func_type == ir.FunctionType.AIC]
+    [aiv] = [fn.body for fn in lowered.functions.values() if fn.func_type == ir.FunctionType.AIV]
+    assert isinstance(aic, ir.SeqStmts)
+    assert isinstance(aiv, ir.SeqStmts)
+
+    (lhs_pop, _), (rhs_pop, _) = _assignments(aic, "tile.tpop_from_aiv")
+    (lhs, lhs_move), (rhs, rhs_move) = _assignments(aic, "tile.move")
+    [(result, matmul)] = _assignments(aic, "tile.matmul")
+    [(_, store)] = _assignments(aic, "tile.store")
+    assert lhs_move.args[0].same_as(lhs_pop)
+    assert rhs_move.args[0].same_as(rhs_pop)
+    assert matmul.args[0].same_as(lhs)
+    assert matmul.args[1].same_as(rhs)
+    assert store.args[0].same_as(result)
+
+    if ascend_backend == BackendType.Ascend910:
+        # Ascend910 dispatches both lanes. The inactive lane uses empty tiles
+        # but must match the active lane's transfer count and order.
+        [dispatch] = [stmt for stmt in aiv.stmts if isinstance(stmt, ir.IfStmt)]
+        assert not _pushes(aiv)
+        branches = (dispatch.then_body.stmts, dispatch.else_body.stmts)
+    else:
+        branches = (aiv,)
+
+    for lane, branch in enumerate(branches):
+        [(product, mul)] = _assignments(branch, "tile.mul")
+        (matrix, _), (row, _) = _assignments(branch, "tile.load" if lane == 0 else "tile.create")
+        assert mul.args[0].same_as(matrix)
+        assert mul.args[1].same_as(row)
+        repacks = _assignments(branch, "tile.move")
+        pushes = _pushes(branch)
+        assert len(repacks) == repack_count
+        assert len(pushes) == 2
+        for packed, move in repacks:
+            assert move.args[0].same_as(product)
+            assert isinstance(packed.type, ir.TileType)
+            view = packed.type.get_effective_tile_view()
+            assert view.blayout == ir.TileLayout.col_major
+            assert view.slayout == ir.TileLayout.row_major
+
+        # Each implicit A5 conversion has its own SSA result. Their lifetimes
+        # are disjoint, so the PYPTO planner can reuse the same Vec storage.
+        if repack_count == 2:
+            (first, _), (second, _) = repacks
+            assert not first.same_as(second)
+            assert isinstance(first.type, ir.TileType) and isinstance(second.type, ir.TileType)
+            first_ref, second_ref = first.type.memref, second.type.memref
+            assert first_ref is not None and second_ref is not None
+            assert first_ref.base_.same_as(second_ref.base_)
+            assert ir.structural_equal(first_ref.byte_offset_, second_ref.byte_offset_)
+            sources = (first, second)
+        elif repack_count == 1:
+            [(packed, _)] = repacks
+            sources = (packed, packed)
+        else:
+            assert isinstance(product.type, ir.TileType)
+            assert product.type.get_effective_tile_view().slayout == ir.TileLayout.none_box
+            sources = (product, product)
+        for push, source in zip(pushes, sources, strict=True):
+            assert push.args[0].same_as(source)
 
 
 if __name__ == "__main__":

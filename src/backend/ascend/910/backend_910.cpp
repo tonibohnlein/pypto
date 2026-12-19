@@ -37,6 +37,7 @@
 #include "pypto/ir/type.h"
 #include "pypto/sync/isa_macro_resources.h"
 #include "pypto/sync/resource_catalog.h"
+#include "src/backend/ascend/ascend_layout_implementation.h"
 #include "src/backend/ascend/isa_macro_resources.h"
 
 namespace pypto {
@@ -50,6 +51,8 @@ Backend910::Backend910() : Backend(Create910SoC()) {
   RegisterExtension(&fixpipe);
   RegisterExtension(&GetAscend910L0Spec());
   RegisterExtension(&GetAscend910CrossCoreSpec());
+  static const auto layout = MakeAscendLayoutImplementation(*this);
+  RegisterExtension(&layout);
   RegisterExtension<sync::ResourceCatalog>(&GetAscend910SyncResourceCatalog());
   RegisterExtension(&GetAscend910BufferIrSpec());
   RegisterExtension(&GetAscend910LocalSoftwarePipelineSpec());

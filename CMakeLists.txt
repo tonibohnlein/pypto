@@ -455,6 +455,7 @@ set(PYPTO_SOURCES
     src/backend/ascend/950/backend_950_ops.cpp
     src/backend/ascend/ascend_buffer_ir_spec.cpp
     src/backend/ascend/ascend_cross_core_plan.cpp
+    src/backend/ascend/ascend_layout_implementation.cpp
     src/backend/ascend/ascend_kernel_abi.cpp
     src/backend/ascend/ascend_cast_spec.cpp
     src/backend/ascend/ascend_fixpipe_spec.cpp

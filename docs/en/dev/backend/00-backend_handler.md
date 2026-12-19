@@ -191,6 +191,34 @@ ownership of implicit scratch. Codegen supplies static-valid views for the
 scratch-backed casts. Caller-provided tmp operands are preserved, rather than
 checked against the compiler's synthesis recipe.
 
+## Optional tile layout descriptions
+
+`LayoutImplementation` is an optional C++ extension in
+`include/pypto/backend/common/layout_implementation.h`. Internal callers can
+build a layout instance with an explicit backend or use the target from the
+active `PassContext`. The default lowering pipeline does not run layout selection
+or apply a selected plan. Without a configured target or extension, the builder
+preserves the input IR and supplies no selection baseline.
+
+- `DescribeOperation` receives the typed call, its assignment result when present,
+  and available logical, operand, and execution facts. It returns evidence for
+  the ordinary lowering and may offer alternative layouts with their recipes.
+- `DescribeConversion` receives the value's tile facts, source and destination
+  layouts, and placement facts. Returning no recipe rules out that conversion.
+
+Register an immutable `LayoutImplementation` with `RegisterExtension` in the
+backend constructor. Implement both queries using that target's lowering rules
+and allocation sizes. The builder validates their answers and weights each
+action's setup and recurring cycles once. Solving and plan resolution use the
+stored evidence. An explicit zero differential cost is appropriate for an
+invariant action with no alternatives. An absent estimate makes a recipe
+unusable, and unknown scratch prevents capacity certification.
+
+A borrowed result, such as an Ascend Mat FIFO receipt, establishes no separate
+owned allocation. Capacity for its memory space still requires evidence for the
+underlying reservation. A Vec-only capacity check can succeed with that Mat
+reservation unresolved.
+
 ## Memory capacity
 
 `Backend::GetMemSize(space)` and `backend.get_mem_size(space)` return the byte capacity of the

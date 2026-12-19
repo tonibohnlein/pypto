@@ -16,6 +16,7 @@
 #include <memory>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -309,6 +310,7 @@ class StorageAnalysis {
 
   void Opaque(SiteId site, RegionId region) {
     opaque_[region] = site;
+    gm_inputs_current_ = false;
     // An ordinary unbound input starts initialized. Its backing remains
     // unproved, so an effect that can see any unknown Tile can invalidate it.
     if (exposed_unknown_[site]) unknown_writes_[region] = site;
@@ -348,6 +350,10 @@ class StorageAnalysis {
           Write(*use.tensor, id, false);
         } else if (As<TileType>(use.operand->GetType())) {
           Opaque(id, site.region);
+        } else if (AsTensorTypeLike(use.operand->GetType())) {
+          // A GM write can overlap an entry tensor, including through a view.
+          // The Tile storage model does not prove disjoint GM windows.
+          gm_inputs_current_ = false;
         }
       }
     }
@@ -373,6 +379,17 @@ class StorageAnalysis {
     // event in the parent region. Do not treat one lexical iteration as an
     // execution or allow its effects to leak out as a single precise write.
     if (region.enclosing_site) return;
+    if (site.boundary == Boundary::Entry) {
+      readable_gm_inputs_ = std::unordered_set<const Var*>{};
+      gm_inputs_current_ = true;
+      for (size_t i = 0; i < region.function->params_.size(); ++i) {
+        const auto& parameter = region.function->params_[i];
+        if (As<TensorType>(parameter->GetType()) &&
+            region.function->param_directions_[i] != ParamDirection::Out) {
+          readable_gm_inputs_.insert(parameter.get());
+        }
+      }
+    }
     const auto call = As<Call>(site.invocation);
     const auto* entry = call ? LookupOpEntry(call->op_) : nullptr;
     // Check incoming payload and descriptor versions before propagating
@@ -443,6 +460,10 @@ class StorageAnalysis {
                  (site.access && inputs_initialized)) {
         storage.initialized = ValidShape(*result.descriptor);
         storage.versions.data = id;
+      } else if (site.load_coverage && storage.fresh && gm_inputs_current_ &&
+                 readable_gm_inputs_.count(site.load_coverage->source.get())) {
+        storage.initialized = site.load_coverage->valid;
+        storage.versions.data = id;
       }
     }
   }
@@ -455,6 +476,8 @@ class StorageAnalysis {
   std::vector<RootEffects> roots_;
   std::vector<std::optional<SiteId>> opaque_;
   std::vector<std::optional<SiteId>> unknown_writes_;
+  std::unordered_set<const Var*> readable_gm_inputs_;
+  bool gm_inputs_current_ = false;
 };
 
 }  // namespace

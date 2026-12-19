@@ -12,113 +12,37 @@
 #ifndef PYPTO_SRC_IR_TRANSFORMS_AUTO_LAYOUT_INSTANCE_H_
 #define PYPTO_SRC_IR_TRANSFORMS_AUTO_LAYOUT_INSTANCE_H_
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <optional>
 #include <vector>
 
-#include "pypto/core/dtype.h"
+#include "pypto/backend/common/layout_implementation.h"
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/type.h"
 #include "src/ir/transforms/auto_layout/analysis.h"
 #include "src/ir/transforms/auto_layout/capacity.h"
 #include "src/ir/transforms/auto_layout/problem.h"
 
+namespace pypto::backend {
+class Backend;
+}
+
 namespace pypto::ir::auto_layout {
 
-struct Representation {
-  MemorySpace space;
-  TileLayout block;
-  TileLayout scatter;
-  uint64_t fractal;
-  // Distance between consecutive physical runs in bytes. Zero uses the
-  // canonical pitch of the layout.
-  uint64_t pitch_bytes = 0;
-  PadValue pad = PadValue::null;
-  CompactMode compact = CompactMode::null;
-
-  [[nodiscard]] bool SameAddressing(const Representation& other) const;
-  [[nodiscard]] bool operator==(const Representation& other) const;
-};
-
-struct TensorFacts {
-  Representation declared;
-  DataType dtype;
-  std::array<uint64_t, 2> shape;
-  std::array<uint64_t, 2> valid;
-  bool fresh;
-};
-
-struct SiteFacts {
-  SiteId site;
-  TensorFacts output;
-  std::vector<TensorFacts> inputs;
-  uint64_t executions;
-};
+using backend::layout::InputPort;
+using backend::layout::Offer;
+using backend::layout::Recipe;
+using backend::layout::Representation;
+using backend::layout::ResultStorage;
+using backend::layout::Temporary;
+using backend::layout::TensorFacts;
+using backend::layout::Work;
+using backend::layout::WorkKind;
 
 struct Placement {
   SiteId after;
   uint64_t executions;
-};
-
-struct InputPort {
-  Representation layout;
-  bool native = false;
-  // Absent means any authorized source. Otherwise list every accepted
-  // source, including identity if original backing is also accepted.
-  std::optional<std::vector<Representation>> sources;
-};
-
-enum class WorkKind { Pointwise, Transfer, Repack, ByteCopy };
-struct Work {
-  WorkKind kind;
-  uint64_t elements;  ///< Logical elements processed.
-  uint64_t runs;      ///< Contiguous physical runs issued by this action.
-  uint64_t source_pitch_bytes = 0;
-  uint64_t destination_pitch_bytes = 0;
-  // A private adapter changes the execution layout of this original slot.
-  // Shared copies and the main operation use the frozen bindings.
-  std::optional<size_t> argument;
-  std::optional<Representation> execution_layout;
-  std::optional<ObjectKind> scalar_op;
-};
-
-struct Temporary {
-  MemorySpace space;
-  uint64_t bytes;
-  size_t first_action;
-  size_t last_action;  ///< Inclusive offsets within this recipe.
-  std::optional<size_t> adapted_argument;
-};
-
-struct Recipe {
-  std::vector<Work> actions;
-  std::optional<uint64_t> output_bytes;
-  // An empty vector proves zero scratch. An absent answer leaves scratch unknown.
-  std::optional<std::vector<Temporary>> temporaries;
-};
-
-struct Offer {
-  std::vector<InputPort> inputs;
-  Representation output;
-  Recipe recipe;
-  bool declared = false;
-  std::vector<size_t> disjoint_output_args;
-};
-
-struct LayoutTarget {
-  std::function<std::vector<Offer>(const SiteAccess&, const SiteFacts&)> implementations;
-  std::function<std::optional<Recipe>(const TensorFacts&, const Representation&, const Representation&,
-                                      const Placement&)>
-      conversion;
-  struct Estimate {
-    double setup_once;
-    double recurring_cycles;
-  };
-  /// Unweighted estimates per physical action, in recipe order.
-  std::function<std::optional<std::vector<Estimate>>(const Recipe&)> price;
 };
 
 struct PricedRecipe {
@@ -177,6 +101,7 @@ struct LiveStorage {
   size_t first;
   size_t last;  ///< Inclusive, in region-local event positions.
   std::vector<Exclusion> owners;
+  bool borrowed = false;
 };
 
 struct MemoryLimit {
@@ -234,11 +159,16 @@ class LayoutInstance {
   std::vector<CopyBinding> copies_;
   std::vector<BoundaryBinding> boundaries_;
   std::vector<BuildDiagnostic> diagnostics_;
+  std::vector<ResultStorage> fixed_storage_;
+  std::vector<bool> fixed_scratch_unknown_;
 };
 
 /// An absent baseline means the instance cannot be used for optimization.
 /// The owned analysis still preserves the original program and diagnostics.
-[[nodiscard]] LayoutInstance BuildLayoutInstance(LayoutAnalysis analysis, const LayoutTarget& target);
+[[nodiscard]] LayoutInstance BuildLayoutInstance(LayoutAnalysis analysis,
+                                                 const backend::LayoutImplementation& target);
+[[nodiscard]] LayoutInstance BuildLayoutInstance(LayoutAnalysis analysis, const backend::Backend& backend);
+[[nodiscard]] LayoutInstance BuildLayoutInstance(LayoutAnalysis analysis);
 
 }  // namespace pypto::ir::auto_layout
 

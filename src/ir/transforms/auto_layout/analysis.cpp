@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "pypto/core/dtype.h"
+#include "pypto/core/error.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
@@ -144,6 +145,69 @@ std::optional<SiteAccess> ResolveAccess(const OpRegistryEntry& entry, const Call
     return std::nullopt;
   }
   return SiteAccess{TransferSiteAccess{}};
+}
+
+bool SameLoadDescriptor(const TileType& expected, const TileType& actual) {
+  return !actual.memref_ && expected.dtype_ == actual.dtype_ &&
+         expected.memory_space_ == actual.memory_space_ &&
+         ValidExtentsEqual(expected.shape_, actual.shape_) &&
+         tile_view_semantics::GetEffectiveTileView(expected) ==
+             tile_view_semantics::GetEffectiveTileView(actual);
+}
+
+std::optional<LoadSiteCoverage> ResolveLoadCoverage(const CallPtr& call, const OpRegistryEntry& entry,
+                                                    const TileTypePtr& result) {
+  if (!result || !IsOp(call, "tile.load") || call->args_.size() != 4 ||
+      entry.GetExecutionMemoryAccessEvidence() != ExecutionMemoryAccessEvidence::Functional ||
+      entry.GetIRStage() != OpIRStage::Functional) {
+    return {};
+  }
+  const auto source_var = AsVarLike(call->args_[0]);
+  const auto source = source_var ? As<TensorType>(source_var->GetType()) : nullptr;
+  const auto offsets = As<MakeTuple>(call->args_[1]);
+  const auto declared = As<TileType>(call->GetType());
+  if (!source || !offsets || !declared || source->shape_.size() != 2 || offsets->elements_.size() != 2 ||
+      source->dtype_.IsPackedFp4()) {
+    return {};
+  }
+  const auto layout = source->tensor_view_.value_or(TensorView{}).layout;
+  if (layout != TensorLayout::ND && layout != TensorLayout::DN) return {};
+
+  // The operator owns the result extent, including the clamp. A hand-built
+  // call or assignment may claim a different view or a larger valid region.
+  TileTypePtr inferred;
+  try {
+    inferred = As<TileType>(entry.GetDeduceType()(call->args_, call->kwargs_));
+  } catch (const ValueError&) {
+    return {};
+  }
+  if (!inferred || !SameLoadDescriptor(*inferred, *declared) || !SameLoadDescriptor(*inferred, *result)) {
+    return {};
+  }
+
+  auto valid = GetValidShape(inferred);
+  const auto& source_valid = GetEffectiveTensorValidShape(*source);
+  if (valid.size() != 2 || source_valid.size() != 2) return {};
+  const auto zero = std::make_shared<ConstInt>(0, DataType::INDEX, call->span_);
+  for (size_t axis = 0; axis < valid.size(); ++axis) {
+    const auto& offset = offsets->elements_[axis];
+    const auto zero_offset = ProveValidExtentEqual(offset, zero) == ProofResult::kTrue;
+    // Type deduction may trust an undecidable window precondition. A storage
+    // proof requires nonnegative extents and a provably in-bounds read.
+    if (ProveValidExtentLessEqual(zero, offset) != ProofResult::kTrue ||
+        ProveValidExtentLessEqual(zero, valid[axis]) != ProofResult::kTrue ||
+        ProveValidExtentLessEqual(valid[axis], inferred->shape_[axis]) != ProofResult::kTrue) {
+      return {};
+    }
+    for (const auto* bound : {&source->shape_[axis], &source_valid[axis]}) {
+      if (ProveValidExtentLessEqual(offset, *bound) != ProofResult::kTrue ||
+          ProveValidExtentLessEqual(valid[axis], zero_offset ? *bound : MakeSub(*bound, offset)) !=
+              ProofResult::kTrue) {
+        return {};
+      }
+    }
+  }
+  return LoadSiteCoverage{source_var, std::move(valid)};
 }
 
 class Analyzer final : public IRVisitor {
@@ -296,7 +360,11 @@ class Analyzer final : public IRVisitor {
         site.boundary = Boundary::Call;
       } else if (entry) {
         if (As<TupleType>(call->GetType())) site.boundary = Boundary::Tuple;
-        if (As<TileType>(call->GetType()) && As<TileType>(result_type)) site.boundary = Boundary::None;
+        if (const auto tile_result = As<TileType>(result_type);
+            tile_result && As<TileType>(call->GetType())) {
+          site.boundary = Boundary::None;
+          site.load_coverage = ResolveLoadCoverage(call, *entry, tile_result);
+        }
       }
       RecordOperands(call->args_, UseKind::Argument);
       RecordAttributes(call->attrs_, 0);

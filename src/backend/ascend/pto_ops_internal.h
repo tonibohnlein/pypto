@@ -60,6 +60,8 @@ namespace backend {
 // signature and registers one op category to the backend (skipping exclude_ops).
 void RegisterElementwiseOps(Backend& backend, AscendPtoTarget target,
                             const std::unordered_set<std::string>& exclude_ops);
+/// Membership in the direct two-operand emission family for materialized operands.
+[[nodiscard]] bool HasSimpleBinaryLowering(std::string_view op_name);
 void RegisterMemoryOps(Backend& backend, AscendPtoTarget target,
                        const std::unordered_set<std::string>& exclude_ops);
 void RegisterDataMoveOps(Backend& backend, AscendPtoTarget target,

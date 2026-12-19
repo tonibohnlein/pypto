@@ -16,10 +16,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
-#include <variant>
 #include <vector>
 
 #include "pypto/ir/expr.h"
+#include "pypto/ir/layout_access.h"
 #include "pypto/ir/memref.h"
 #include "pypto/ir/program.h"
 #include "pypto/ir/stmt.h"
@@ -33,17 +33,6 @@ using RegionId = size_t;
 
 enum class Boundary { None, Entry, Return, ControlFlow, Scope, Call, Submit, Tuple, Opaque };
 enum class UseKind { Argument, Dependency, Value, Yield, Metadata };
-
-enum class Index { Row, Column, Zero };
-using Projection = std::array<Index, 2>;
-
-struct PointwiseSiteAccess {
-  ObjectKind scalar_op;
-  std::array<Projection, 2> inputs;  ///< Indexed by original call argument slot.
-};
-
-struct TransferSiteAccess {};  ///< Preserves logical indices and element values.
-using SiteAccess = std::variant<PointwiseSiteAccess, TransferSiteAccess>;
 
 struct StorageVersions {
   std::optional<SiteId> data;
@@ -117,6 +106,11 @@ struct LayoutRegion {
   std::optional<uint64_t> executions;
 };
 
+struct LoadSiteCoverage {
+  VarPtr source;
+  std::vector<ExprPtr> valid;
+};
+
 struct LayoutSite {
   RegionId region;
   // Null at function and loop-body entry. Yield sites use the original body.
@@ -128,6 +122,8 @@ struct LayoutSite {
   std::vector<TensorId> results;
   std::vector<LayoutUse> uses;
   bool opaque_execution = false;  ///< An unmodelled nested invocation.
+  // A direct load covers these inferred extents if its GM source is initialized.
+  std::optional<LoadSiteCoverage> load_coverage = std::nullopt;
 };
 
 struct LayoutAnalysis {

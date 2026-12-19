@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -1149,6 +1150,12 @@ static const SimpleOpEntry kSimpleOps[] = {
     {"tile.partmin",         "pto.tpartmin",         2},
 };
 // clang-format on
+
+bool HasSimpleBinaryLowering(std::string_view op_name) {
+  return std::any_of(std::begin(kSimpleOps), std::end(kSimpleOps), [&](const auto& entry) {
+    return op_name == entry.op_name && entry.arity == 2 && !entry.i32_operand_idx;
+  });
+}
 
 void RegisterElementwiseOps(Backend& backend, AscendPtoTarget pto_target,
                             const std::unordered_set<std::string>& exclude_ops) {
