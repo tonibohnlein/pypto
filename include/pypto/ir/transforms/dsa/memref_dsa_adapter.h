@@ -14,6 +14,7 @@
 
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
@@ -33,6 +34,12 @@ class MemoryAllocatorPolicy;
 
 namespace dsa_adapter {
 
+struct PipelinePair {
+  dsa::Separation separation;
+  std::vector<PipelineStageOwner> owners;
+  bool has_reuse_hazard;
+};
+
 /**
  * @brief One memory space and its transient IR correspondence.
  *
@@ -43,7 +50,8 @@ namespace dsa_adapter {
 struct PreparedProblem {
   dsa::DsaProblem strict_problem;
   std::unordered_map<const Var*, dsa::BufferId> buffer_id_by_base;
-  std::vector<dsa::Separation> pipeline_pairs;
+  std::vector<PipelinePair> pipeline_pairs;
+  PipelineDepths pipeline_depths;
 };
 
 using PreparedProblems = std::map<MemorySpace, PreparedProblem>;
@@ -53,10 +61,16 @@ using PreparedProblems = std::map<MemorySpace, PreparedProblem>;
     const FunctionPtr& func, const AllocationPlan& allocation_plan, const MemoryAllocatorPolicy& policy,
     const std::unordered_map<MemorySpace, uint64_t>& reserved_end_by_space, const backend::Backend* backend);
 
-/**
- * @brief Remove only pipeline-only hard relations and price the newly legal reuse.
- */
-[[nodiscard]] dsa::DsaProblem RelaxPipelineIntent(const PreparedProblem& prepared);
+struct PipelineSolveResult {
+  dsa::DsaResult result;
+  std::optional<dsa::DsaProblem> relaxed_problem;
+  std::vector<dsa::Separation> released;
+  dsa::SolveStatus strict_status;
+};
+
+/// Solve one memory space, preferring strict placement and then retaining as
+/// much pipeline protection as the bounded retry sequence can find.
+[[nodiscard]] PipelineSolveResult SolveWithPipelineIntent(const PreparedProblem& prepared);
 
 }  // namespace dsa_adapter
 }  // namespace ir

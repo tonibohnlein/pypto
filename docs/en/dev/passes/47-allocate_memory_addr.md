@@ -124,8 +124,17 @@ geometry, unknown endpoints, invalid byte windows or total weight overflow
 without changing the problem. A well-formed problem may still be infeasible.
 The solver consumes the completed instance directly.
 
-The only objective is the sum of active reuse penalties. The solver tries
-size-ordered first fit first. Canonical greedy then considers aligned boundaries
+Before placing buffers, each solve grows one set of pairwise hard conflicts,
+preferring larger buffers and breaking size ties by higher conflict count,
+then buffer ID. These buffers need disjoint bytes. If their total size exceeds
+capacity after subtracting the union of reserved ranges, the solver returns
+`kNoFit` and the buffer IDs in the conflicting set, including the buffer that
+exceeded the bound. Otherwise it continues normally. This bound can
+miss conflicts, alignment costs and fragmentation. A relaxed solve recomputes
+the bound with its own hard constraints.
+
+Within each solve, the only objective is the sum of active reuse penalties.
+The solver tries size-ordered first fit first. Canonical greedy then considers aligned boundaries
 of legal base ranges and penalty windows. Within each order it minimizes
 incremental penalty and chooses the lowest address on a tie. Across complete
 placements, only a strictly lower cost replaces the incumbent. Peak usage is
@@ -140,16 +149,29 @@ limit is 100,000 candidates per space per solve. This fallback seeks
 feasibility only. The allocator validates every selected placement before
 writeback.
 
-Pipeline intent uses a strict-then-soft policy independently in each space.
+Each space solves for pipeline intent independently.
 
 1. Run the solver with all requested pipeline separations hard.
-2. On either `kNoFit` or `kSearchExhausted`, relax only separations whose
-   sole reason is pipeline intent, add unit reuse penalties and solve again
-   in that space. Other spaces keep their own strict constraints and results.
-3. Emit the `PH-DSA-001` performance diagnostic if the selected placement
-   overlaps a relaxed pair. Semantic and target-hazard separations stay hard.
-   If the relaxed search also fails, the diagnostic distinguishes proven
-   infeasibility of that allocation problem from budget exhaustion.
+2. After `kNoFit` or `kSearchExhausted`, try up to two intermediate placements
+   using constructive search only. In each group, sort the observed stages and
+   protect pairs whose ordinal distance is smaller than the group's current
+   depth. Reduce depths monotonically, lowering each owner of a selected pair
+   only as far as necessary to release it. A capacity witness restricts the
+   choice to pairs within that conflicting set. When no such pair can be
+   released, the witness proves failure even if every other pair were relaxed.
+   Without a witness, select among all protected eligible pairs. Prefer distant
+   pairs, then smaller total depth reductions, then larger potential byte relief.
+3. Use the first feasible intermediate placement to preserve its remaining
+   pipeline separations, even if a later retry could have a lower penalty.
+   If the intermediate attempts fail, solve once with all eligible pairs
+   relaxed and the usual 100,000 candidate budget. Each retry starts from the
+   strict problem, charging one unit per relaxed pair regardless of owner count or independent reuse-hazard
+   evidence. Co-live buffers and separations with semantic, declared-allocation,
+   or target-hazard reasons stay hard.
+4. If the selected placement overlaps a relaxed pair, `PH-DSA-001` reports
+   overlapping, relaxed, and eligible pair counts, relevant group IDs, and
+   the overlap count with independently recognized reuse hazards. The
+   diagnostic distinguishes proven strict infeasibility from search exhaustion.
 
 > **Toolchain requirement:** `DSA_RP` relies on ptoas InsertSync recognizing
 > physical range overlap across distinct allocation roots. Use a modern ptoas

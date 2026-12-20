@@ -271,6 +271,42 @@ void ForEachActiveReusePenalty(const DsaProblem& problem, const DsaSolution& sol
   return merged;
 }
 
+// A clique of hard conflicts needs disjoint bytes even when its lifetimes
+// do not all intersect. Grow one clique, preferring large, highly connected
+// buffers. Failure to find an overweight clique says nothing about feasibility.
+[[nodiscard]] std::optional<std::vector<BufferId>> FindCapacityConflict(const DsaProblem& problem,
+                                                                        const SearchSpace& search) {
+  uint64_t remaining = problem.Capacity();
+  for (const auto& range : MergeBlockingRanges(problem.ReservedRanges())) {
+    remaining -= range.end - range.begin;
+  }
+
+  std::vector<size_t> order(search.nodes.size());
+  for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+  std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+    if (search.nodes[a].size != search.nodes[b].size) return search.nodes[a].size > search.nodes[b].size;
+    if (search.hard_neighbors[a].size() != search.hard_neighbors[b].size()) {
+      return search.hard_neighbors[a].size() > search.hard_neighbors[b].size();
+    }
+    return search.nodes[a].id < search.nodes[b].id;
+  });
+
+  // Each selected vertex contributes once to each neighbor's count. Equality
+  // means the candidate conflicts with every vertex already selected.
+  std::vector<size_t> neighbors_in_clique(order.size(), 0);
+  std::vector<BufferId> clique;
+  for (size_t node : order) {
+    if (neighbors_in_clique[node] != clique.size()) continue;
+    clique.push_back(search.nodes[node].id);
+    // Include the buffer that exceeds the bound, and subtract only while the
+    // result stays representable even when the clique's full size would wrap.
+    if (search.nodes[node].size > remaining) return clique;
+    remaining -= search.nodes[node].size;
+    for (size_t other : search.hard_neighbors[node]) ++neighbors_in_clique[other];
+  }
+  return std::nullopt;
+}
+
 // Project hard constraints into integer bases for the moving buffer. An
 // in-place relation leaves a single legal base inside the overlap domain.
 // Split before merging so any other constraint can still block that base.
@@ -751,6 +787,13 @@ CanonicalGreedySolver::CanonicalGreedySolver(CanonicalGreedyOptions options) : o
 DsaResult CanonicalGreedySolver::Solve(const DsaProblem& problem) const {
   DsaResult result;
   SearchSpace search = BuildSearchSpace(problem);
+  result.capacity_conflict = FindCapacityConflict(problem, search);
+  if (result.capacity_conflict) {
+    result.status = SolveStatus::kNoFit;
+    result.diagnostics.emplace_back("mutually disjoint buffers require more than the unreserved capacity");
+    return result;
+  }
+
   // First fit has no canonical order index. All heuristic attempts, including
   // geometry retries, compete under the original reuse penalties.
   const auto consider = [&](std::optional<DsaSolution> placement, std::optional<size_t> order) {

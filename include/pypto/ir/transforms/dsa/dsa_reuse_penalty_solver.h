@@ -147,7 +147,7 @@ struct DsaSolution {
 
 enum class SolveStatus {
   kFeasible,
-  // Complete exact fallback proved that no capacity-fitting placement exists.
+  // A capacity lower bound or exhaustive search proved that no placement fits.
   kNoFit,
   kInvalidSolution,
   // The constructive search failed and the exact fallback reached its fixed
@@ -172,6 +172,9 @@ struct DsaResult {
   uint64_t reuse_cost = 0;
   SolverStatistics statistics;
   std::vector<std::string> diagnostics;
+  /// Mutually disjoint buffers exceeding unreserved capacity, in deterministic
+  /// clique construction order. Other kNoFit results may have no witness.
+  std::optional<std::vector<BufferId>> capacity_conflict;
 };
 
 struct CanonicalGreedyOptions {
@@ -182,6 +185,9 @@ struct CanonicalGreedyOptions {
 
 /**
  * @brief Deterministic canonical greedy solver for the PyPTO DSA-RP model.
+ *
+ * Before placement, a greedy clique of mandatory conflicts gives a lower
+ * bound on required bytes. Exceeding unreserved capacity proves infeasibility.
  *
  * For each buffer, the solver tests offset zero, aligned ends of forbidden
  * base ranges and soft overlap boundaries. It rejects candidates
