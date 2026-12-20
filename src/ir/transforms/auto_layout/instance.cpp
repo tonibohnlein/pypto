@@ -30,6 +30,7 @@
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/pass_context.h"
+#include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
@@ -70,6 +71,15 @@ std::optional<uint64_t> FixedBytes(const LayoutTensor& tensor) {
 bool OpaqueExecution(const LayoutSite& site) {
   return site.boundary == Boundary::Call || site.boundary == Boundary::Submit || site.opaque_execution ||
          As<InlineStmt>(site.statement);
+}
+
+bool EscapesInterval(const LayoutAnalysis& graph, const LayoutTensor& tensor) {
+  const auto& definition = graph.sites[tensor.defined_at];
+  return std::any_of(tensor.users.begin(), tensor.users.end(), [&](UseId user) {
+    const auto& reader = graph.sites[user.site];
+    return reader.region != definition.region || reader.interval_start != definition.interval_start ||
+           reader.uses[user.occurrence].kind == UseKind::Yield;
+  });
 }
 
 std::optional<TensorFacts> Describe(const LayoutTensor& value) {
@@ -227,6 +237,9 @@ struct PendingSite {
   std::vector<UseId> ports;
   std::vector<PendingChoice> choices;
   bool fixed = false;
+  bool escapes = false;
+  bool unique_declared = false;
+  bool preserves_captured_receipt = false;
 };
 
 struct Request {
@@ -265,8 +278,14 @@ class InstanceBuilder {
       instance_.layouts_.push_back({facts ? std::optional{facts->declared} : std::nullopt});
       facts_.push_back(std::move(facts));
       instance_.fixed_storage_.push_back({FixedBytes(tensor)});
+      // Storage analysis already resolves the root of an alias chain. A
+      // capture of any such alias exposes the same borrowed FIFO receipt.
+      if (tensor.storage.alias_of && tensor.storage.root && EscapesInterval(analysis, tensor)) {
+        escaped_alias_roots_.insert(tensor.storage.root.get());
+      }
     }
     instance_.fixed_scratch_unknown_.resize(analysis.sites.size());
+    fixed_reads_.resize(analysis.sites.size());
     std::unordered_set<const Function*> split_functions;
     for (const auto& site : analysis.sites) {
       if (As<SplitAivScopeStmt>(site.statement)) {
@@ -293,11 +312,13 @@ class InstanceBuilder {
       contexts_.push_back(
           {function->func_type_, axis,
            function->GetAttr<bool>(kAttrSplitAiv, false) || split_functions.count(function.get()) != 0,
-           addressed, buffer_may_select, selected_buffer});
+           addressed, buffer_may_select, selected_buffer,
+           function->GetAttr<bool>(kTensorRowQuantVectorsAttr)});
     }
     stable_alias_sources_.resize(analysis.tensors.size());
     readable_.resize(analysis.tensors.size());
     for (SiteId id = 0; id < analysis.sites.size() && !limit_; ++id) CollectSite(id);
+    if (!limit_) PrepareChoices();
     if (limit_) return std::move(instance_);
 
     CreateValues();
@@ -536,12 +557,27 @@ class InstanceBuilder {
       const auto& use = site.uses[occurrence];
       if (use.kind == UseKind::Argument && use.tensor && use.slot < call->args_.size() &&
           use.operand == call->args_[use.slot] && As<TileType>(use.operand->GetType())) {
-        const auto& definition = graph.sites[graph.tensors[*use.tensor].defined_at];
-        facts.inputs[use.slot] = {facts_[*use.tensor], As<Call>(definition.invocation), Readable(use),
-                                  LogicalReadCurrent(use), HasCurrentFullPadding(graph, {id, occurrence})};
+        const auto& tensor = graph.tensors[*use.tensor];
+        const auto& definition = graph.sites[tensor.defined_at];
+        const auto& view = tensor.storage;
+        const auto alias = view.alias_of;
+        bool owned_alias = false;
+        if (alias && view.root && !view.memref && !view.window) {
+          const auto& source = graph.tensors[*alias].storage;
+          owned_alias = source.fresh && source.root == view.root && !source.memref;
+        }
+        facts.inputs[use.slot] = {
+            facts_[*use.tensor],
+            As<Call>(definition.invocation),
+            Readable(use),
+            LogicalReadCurrent(use),
+            HasCurrentFullPadding(graph, {id, occurrence}),
+            owned_alias,
+            IsOp(call, "tile.move") && CurrentIndependentFullLoad(graph, {id, occurrence}) != nullptr};
       }
     }
     auto description = target_.DescribeOperation(call, result, facts);
+    fixed_reads_[id] = description.ordinary.fixed_read_only_input;
     if (description.ordinary.zero_extra_scratch) instance_.fixed_scratch_unknown_[id] = false;
     if (observed) {
       *observed = {description.ordinary, description.offers.size(), 0, instance_.fixed_scratch_unknown_[id],
@@ -641,12 +677,16 @@ class InstanceBuilder {
     bool declared_recipe_proof = false;
     bool retained_ordinary_proved = true;
     const auto& ordinary = description.ordinary.output;
-    const auto& users = graph.tensors[*output].users;
-    const bool escapes = std::any_of(users.begin(), users.end(), [&](UseId user) {
-      const auto& reader = graph.sites[user.site];
-      return reader.region != site.region || reader.interval_start != site.interval_start ||
-             reader.uses[user.occurrence].kind == UseKind::Yield;
-    });
+    const auto& value = graph.tensors[*output];
+    const bool borrowed_escape =
+        ordinary.borrowed && (escaped_alias_roots_.count(value.storage.root.get()) ||
+                              std::any_of(value.users.begin(), value.users.end(), [&](UseId user) {
+                                const auto& reader = graph.sites[user.site];
+                                return reader.boundary == Boundary::Return ||
+                                       (reader.boundary == Boundary::ControlFlow &&
+                                        reader.uses[user.occurrence].kind == UseKind::Value);
+                              }));
+    pending.escapes = EscapesInterval(graph, value) || borrowed_escape;
     for (auto& offer : description.offers) {
       if (!offer.declared && (!offer.recipe.proves_valid_access ||
                               std::any_of(pending.ports.begin(), pending.ports.end(),
@@ -660,7 +700,8 @@ class InstanceBuilder {
                              (ordinary.bytes && (ordinary.borrowed || ordinary.bytes != offered.bytes)));
       // A choice's storage cannot change reservations in another interval,
       // even if two implementations return the same layout.
-      if ((!offer.declared && escapes) || conflicts_with_ordinary || !OfferLegal(pending, facts, offer)) {
+      if ((!offer.declared && pending.escapes && !offer.recipe.original_mat_slot_bytes) ||
+          conflicts_with_ordinary || !OfferLegal(pending, facts, offer)) {
         Note(id, BuildIssue::Offer);
         continue;
       }
@@ -701,22 +742,110 @@ class InstanceBuilder {
       return;
     }
     publish_readable(legal_declared == 1 && retained_ordinary_proved);
-    if (pending.choices.size() > std::numeric_limits<uint16_t>::max()) {
-      Note(id, BuildIssue::Limit);
-      limit_ = true;
-      return;
+    pending.unique_declared = legal_declared == 1;
+    modeled_.push_back(std::move(pending));
+  }
+
+  bool FixedCaptureReads(const PendingSite& pending, const std::vector<size_t>& opaque_prefix) const {
+    const auto& graph = instance_.analysis_;
+    const auto& value = graph.tensors[pending.output];
+    const auto& producer = graph.sites[pending.site];
+    const auto& storage = value.storage;
+    if (!storage.fresh || storage.root != value.definition || storage.memref || storage.alias_of ||
+        storage.window) {
+      return false;
     }
-    for (auto& choice : pending.choices) {
-      choice.numeric.output_layout = Layout(*output, choice.output, id);
-      choice.numeric.cost = Cost(choice.recipe);
-      for (size_t i = 0; i < pending.ports.size(); ++i) {
-        const auto& use = site.uses[pending.ports[i].occurrence];
-        const auto value = static_cast<ValueId>(*use.tensor);
-        const auto& port = choice.inputs[i];
-        choice.numeric.inputs.push_back({value, Layout(value, port.layout, id), port.native});
+    return std::all_of(value.users.begin(), value.users.end(), [&](UseId user) {
+      const auto& reader = graph.sites[user.site];
+      const auto& use = reader.uses[user.occurrence];
+      const auto& body = graph.regions[reader.region];
+      const auto assign = As<AssignStmt>(reader.statement);
+      const auto call = As<Call>(reader.invocation);
+      // In a frozen body, observed versions can be empty. Prove that the
+      // original SSA receipt is never exposed except to these fixed reads.
+      if (!body.enclosing_site || !body.exit_site || body.role != RegionRole::Loop ||
+          !graph.IsFixed(user.site) || !use.fixed || use.workspace || !use.forbids_output_alias ||
+          use.kind != UseKind::Argument || use.tensor != pending.output || use.operand != value.definition ||
+          !assign || !call || assign->value_ != call || use.slot >= call->args_.size() ||
+          call->args_[use.slot] != value.definition || fixed_reads_[user.site] != use.slot) {
+        return false;
+      }
+      const auto& header = graph.sites[*body.enclosing_site];
+      const auto loop = As<ForStmt>(header.statement);
+      return loop && (loop->kind_ == ForKind::Sequential || loop->kind_ == ForKind::Pipeline) &&
+             header.region == producer.region && header.interval_start == producer.interval_start &&
+             *body.enclosing_site > pending.site && user.site < *body.exit_site &&
+             opaque_prefix[*body.exit_site] == opaque_prefix[pending.site + 1] &&
+             use.observed.data <= storage.versions.data &&
+             use.observed.descriptor <= storage.versions.descriptor &&
+             use.observed.opaque <= storage.versions.opaque;
+    });
+  }
+
+  void PrepareChoices() {
+    const auto& graph = instance_.analysis_;
+    // Reader evidence is available only after collection. Reject unproved
+    // captures before interning layouts, so they cannot affect the problem.
+    std::vector<size_t> opaque_prefix;
+    if (std::any_of(modeled_.begin(), modeled_.end(), [](const PendingSite& pending) {
+          return pending.escapes && pending.choices.size() > 1;
+        })) {
+      opaque_prefix.push_back(0);
+      for (SiteId id = 0; id < graph.sites.size(); ++id) {
+        const auto& site = graph.sites[id];
+        const auto call = As<Call>(site.invocation);
+        const auto* entry = call ? LookupOpEntry(call->op_) : nullptr;
+        const bool uncertain =
+            OpaqueExecution(site) || site.boundary == Boundary::Scope ||
+            (site.invocation &&
+             (!entry || entry->GetIRStage() != OpIRStage::Functional || entry->GetCrossCoreRole() ||
+              (entry->GetExecutionMemoryAccessEvidence() == ExecutionMemoryAccessEvidence::Unknown &&
+               !fixed_reads_[id])));
+        opaque_prefix.push_back(opaque_prefix.back() + (uncertain ? 1 : 0));
       }
     }
-    modeled_.push_back(std::move(pending));
+    for (auto& pending : modeled_) {
+      if (pending.escapes && pending.choices.size() > 1) {
+        const auto declared = std::find_if(pending.choices.begin(), pending.choices.end(),
+                                           [](const PendingChoice& choice) { return choice.declared; });
+        const auto ordinary = declared->recipe.recipe;
+        const auto output = declared->output;
+        const bool captures = pending.unique_declared && output.space == MemorySpace::Mat &&
+                              output == facts_[pending.output]->declared &&
+                              ordinary.original_mat_slot_bytes && FixedCaptureReads(pending, opaque_prefix);
+        pending.choices.erase(std::remove_if(pending.choices.begin(), pending.choices.end(),
+                                             [&](const PendingChoice& choice) {
+                                               if (choice.declared ||
+                                                   (captures && choice.output == output &&
+                                                    SameOriginalMatReceipt(ordinary, choice.recipe.recipe))) {
+                                                 return false;
+                                               }
+                                               Note(pending.site, BuildIssue::Offer);
+                                               return true;
+                                             }),
+                              pending.choices.end());
+        pending.preserves_captured_receipt = pending.choices.size() > 1;
+        if (!instance_.site_evidence_.empty())
+          instance_.site_evidence_[pending.site].priced = pending.choices.size();
+      }
+      if (pending.choices.size() > std::numeric_limits<uint16_t>::max()) {
+        Note(pending.site, BuildIssue::Limit);
+        limit_ = true;
+        return;
+      }
+      const auto& site = graph.sites[pending.site];
+      for (auto& choice : pending.choices) {
+        choice.numeric.output_layout = Layout(pending.output, choice.output, pending.site);
+        choice.numeric.cost = Cost(choice.recipe);
+        for (size_t i = 0; i < pending.ports.size(); ++i) {
+          const auto& use = site.uses[pending.ports[i].occurrence];
+          const auto value = static_cast<ValueId>(*use.tensor);
+          const auto& port = choice.inputs[i];
+          choice.numeric.inputs.push_back({value, Layout(value, port.layout, pending.site), port.native});
+        }
+      }
+      if (limit_) return;
+    }
   }
 
   void CreateValues() {
@@ -908,7 +1037,7 @@ class InstanceBuilder {
     for (auto& model : modeled_) {
       if (model.fixed) continue;
       Operation op{model.output, {}};
-      SiteBinding binding{model.site, model.ports, {}};
+      SiteBinding binding{model.site, model.ports, {}, model.preserves_captured_receipt};
       std::optional<uint16_t> declared;
       for (auto& pending : model.choices) {
         bool legal = true;
@@ -993,6 +1122,8 @@ class InstanceBuilder {
   // version and region proof, including when it reuses a materialized copy.
   std::vector<bool> readable_;
   std::vector<bool> stable_alias_sources_;
+  std::vector<std::optional<size_t>> fixed_reads_;
+  std::unordered_set<const Var*> escaped_alias_roots_;
   const backend::LayoutImplementation& target_;
   LayoutInstance instance_;
   std::vector<std::optional<TensorFacts>> facts_;

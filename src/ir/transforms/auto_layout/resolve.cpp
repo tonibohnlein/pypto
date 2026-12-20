@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "pypto/ir/kind_traits.h"
+#include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/core_affinity.h"
 #include "src/ir/transforms/auto_layout/instance.h"
 
@@ -83,6 +84,7 @@ class Resolver {
         copy_events_(instance_.Copies().size()),
         domains_(graph_.regions.size()),
         fixed_anchors_(graph_.regions.size()),
+        staged_regions_(graph_.regions.size()),
         explicit_children_(graph_.regions.size()) {
     plan_.region_events.resize(graph_.regions.size());
     plan_.tensor_backings.resize(graph_.tensors.size());
@@ -119,6 +121,12 @@ class Resolver {
       const auto& binding = instance_.Sites()[op];
       if (selected[op] >= operation.choices.size() || producer_[operation.output] || site_ops_[binding.site])
         return false;
+      const auto declared = (*instance_.Baseline())[op];
+      if (binding.preserves_captured_receipt && selected[op] != declared &&
+          (operation.choices[selected[op]].output_layout != 0 ||
+           !SameOriginalMatReceipt(binding.choices[declared].recipe, binding.choices[selected[op]].recipe))) {
+        return false;
+      }
       site_ops_[binding.site] = op;
       producer_[operation.output] = op;
       layouts_[operation.output] = SelectedChoice(op).output_layout;
@@ -199,6 +207,12 @@ class Resolver {
       if (parent) {
         const auto outer = graph_.sites[*parent].region;
         domains_[id] = domains_[outer];
+        staged_regions_[id] = staged_regions_[outer];
+        if (const auto loop = As<ForStmt>(graph_.sites[*parent].statement)) {
+          staged_regions_[id] =
+              staged_regions_[id] || loop->HasAttr(kSoftwarePipelineSlotsAttr) ||
+              (loop->kind_ == ForKind::Pipeline && loop->GetAttr<int>(kPipelineStagesAttr, 0) != 1);
+        }
         if (graph_.regions[id].allows_local_choices) {
           explicit_children_[outer].push_back(id);
         } else {
@@ -251,8 +265,7 @@ class Resolver {
     for (size_t i = 1; i < choices.size(); ++i) {
       const auto& a = bindings[i].recipe.output;
       const auto& b = bindings[0].recipe.output;
-      if (choices[i].output_layout != choices[0].output_layout || a.bytes != b.bytes ||
-          a.borrowed != b.borrowed || a.alias_argument != b.alias_argument) {
+      if (choices[i].output_layout != choices[0].output_layout || !(a == b)) {
         return op;
       }
     }
@@ -337,6 +350,12 @@ class Resolver {
       if (!existing) {
         backing = Allocate(*event, *event, space, result.bytes, op ? OutputOwner(*op) : std::nullopt,
                            mandatory, result.borrowed);
+        // An ordinary owned result may get one allocation per overlapping
+        // stage even when the operation proves zero extra scratch. No local
+        // choices are admitted in these regions, so test their fixed storage
+        // only in the spaces that a surrounding choice can affect.
+        plan_.storage[*backing].unbounded_stage_storage =
+            !result.borrowed && staged_regions_[graph_.sites[tensor.defined_at].region];
         if (result.borrowed && !result.bytes && space == MemorySpace::Vec) {
           const auto call = As<Call>(graph_.sites[tensor.defined_at].invocation);
           plan_.storage[*backing].automatic_c2v_receipt =
@@ -479,7 +498,16 @@ class Resolver {
       plan_.error = SolveError::InvalidLifetime;
       return;
     }
-    if (graph_.sites[route.use.site].uses[route.use.occurrence].workspace) {
+    const auto& use = graph_.sites[route.use.site].uses[route.use.occurrence];
+    if (const auto producer = producer_[route.value];
+        producer && instance_.Sites()[*producer].preserves_captured_receipt &&
+        plan_.choices[*producer] != (*instance_.Baseline())[*producer] &&
+        (route.copy || site_ops_[route.use.site] || use.workspace ||
+         !plan_.storage[*backing].IsBorrowedMatReceipt())) {
+      plan_.error = SolveError::InvalidLifetime;
+      return;
+    }
+    if (use.workspace) {
       plan_.events[event].workspace.push_back(*backing);
     } else {
       plan_.events[event].reads.push_back(*backing);
@@ -589,6 +617,7 @@ class Resolver {
   std::vector<std::vector<EventId>> copy_events_;
   std::vector<RegionId> domains_;
   std::vector<std::optional<SiteId>> fixed_anchors_;
+  std::vector<bool> staged_regions_;
   std::vector<std::vector<RegionId>> explicit_children_;
   std::vector<LifetimeOwners> lifetime_;
   std::vector<std::pair<BufferId, BufferId>> branch_reservations_;
@@ -626,8 +655,8 @@ std::vector<MemoryRegion> SelectedPlan::MemoryRegions(const std::vector<MemoryLi
     if (!allocation.space) return invalid();
     const auto found = indexes.find({allocation.region, *allocation.space});
     if (found == indexes.end()) continue;
-    if (allocation.automatic_c2v_receipt && *limits[found->second].reserved_c2v != 0) continue;
-    if (!allocation.bytes) return invalid();
+    if (limits[found->second].CoversAutomaticC2VReceipt(allocation)) continue;
+    if (!allocation.bytes || allocation.unbounded_stage_storage) return invalid();
     memory[found->second].allocations.push_back(
         {allocation.first, allocation.last, *allocation.bytes, 0, allocation.owners});
   }

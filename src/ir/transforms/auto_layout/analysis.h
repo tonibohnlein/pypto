@@ -184,6 +184,7 @@ struct LayoutAnalysis {
 [[nodiscard]] LayoutAnalysis AnalyzeLayout(ProgramPtr program);
 [[nodiscard]] LayoutAnalysis AnalyzeLayoutFunction(const FunctionPtr& function);
 [[nodiscard]] bool HasCurrentFullPadding(const LayoutAnalysis& analysis, UseId reader);
+[[nodiscard]] CallPtr CurrentIndependentFullLoad(const LayoutAnalysis& analysis, UseId reader);
 
 }  // namespace pypto::ir::auto_layout
 

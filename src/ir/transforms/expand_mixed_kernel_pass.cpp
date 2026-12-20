@@ -2120,7 +2120,7 @@ ValidatedFlatTransfers ValidateDirectFlatTransfers(const FunctionPtr& function,
   }
   // A selected marker describes the earlier choice. Recheck payload
   // versions on the current body once before cloning either lane, since
-  // intervening passes can change which padding or descriptor a move reads.
+  // intervening passes can change which initialized bytes a move reads.
   auto current = MutableCopy(function);
   current->body_ = MakeBody(statements, function->span_);
   const auto analysis = auto_layout::AnalyzeLayoutFunction(current);
@@ -2146,7 +2146,9 @@ ValidatedFlatTransfers ValidateDirectFlatTransfers(const FunctionPtr& function,
     for (size_t occurrence = 0; occurrence < site.uses.size(); ++occurrence) {
       const auto& use = site.uses[occurrence];
       if (use.kind == auto_layout::UseKind::Argument && use.slot == 0 && use.operand == move.source_tile &&
-          auto_layout::HasCurrentFullPadding(analysis, {id, occurrence})) {
+          (auto_layout::HasCurrentFullPadding(analysis, {id, occurrence}) ||
+           backend::CanReadA5DirectFlatLoad(
+               target, auto_layout::CurrentIndependentFullLoad(analysis, {id, occurrence})))) {
         validated.emplace(found->first, receipt);
         break;
       }

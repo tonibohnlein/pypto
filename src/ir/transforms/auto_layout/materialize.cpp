@@ -140,11 +140,11 @@ class Materializer final : public IRMutator {
       // A new destination must be defined by its own recipe's last event.
       writes_[*event.write] = &event;
     }
-    std::vector<std::unordered_map<size_t, BufferId>> reads(graph_.sites.size());
+    std::vector<std::unordered_map<size_t, const PlanRead*>> reads(graph_.sites.size());
     for (const auto& read : plan_.reads) {
       if (read.use.site >= reads.size() || read.event >= plan_.events.size() ||
           read.backing >= plan_.storage.size() ||
-          !reads[read.use.site].emplace(read.use.occurrence, read.backing).second) {
+          !reads[read.use.site].emplace(read.use.occurrence, &read).second) {
         return false;
       }
     }
@@ -155,6 +155,7 @@ class Materializer final : public IRMutator {
       const auto assign = As<AssignStmt>(graph_.sites[binding.site].statement);
       if (!assign || !operations_.emplace(assign.get(), op).second) return false;
       changed_functions_.insert(graph_.regions[graph_.sites[binding.site].region].function.get());
+      if (binding.preserves_captured_receipt && !CheckCapturedReceipt(op, reads)) return false;
     }
     std::unordered_set<size_t> seen_copies;
     for (size_t i = 0; i < plan_.copies.size(); ++i) {
@@ -187,7 +188,7 @@ class Materializer final : public IRMutator {
         const auto read = reads[use.site].find(use.occurrence);
         if (!assign || !operations_.count(assign.get()) || occurrence.kind != UseKind::Argument ||
             occurrence.tensor != binding.conversion.value || read == reads[use.site].end() ||
-            read->second != copy.backing ||
+            read->second->backing != copy.backing ||
             graph_.CheckPlacement(binding.conversion.value, anchor, use) != PlacementFailure::None ||
             !copy_uses_[use.site].emplace(use.occurrence, i).second) {
           return false;
@@ -195,6 +196,29 @@ class Materializer final : public IRMutator {
       }
     }
     return true;
+  }
+
+  bool CheckCapturedReceipt(OpId op,
+                            const std::vector<std::unordered_map<size_t, const PlanRead*>>& reads) const {
+    const auto& binding = instance_.Sites()[op];
+    const auto& operation = instance_.Numeric().operations[op];
+    const auto& selected = binding.choices[plan_.choices[op]].recipe;
+    const auto& ordinary = binding.choices[(*instance_.Baseline())[op]].recipe;
+    const auto backing = plan_.tensor_backings[operation.output];
+    if (operation.choices[plan_.choices[op]].output_layout != 0 ||
+        !SameOriginalMatReceipt(ordinary, selected) || !backing || *backing >= plan_.storage.size() ||
+        !plan_.storage[*backing].IsBorrowedMatReceipt()) {
+      return false;
+    }
+    const auto& users = graph_.tensors[operation.output].users;
+    return std::all_of(users.begin(), users.end(), [&](UseId user) {
+      const auto read = reads[user.site].find(user.occurrence);
+      if (read == reads[user.site].end() || read->second->backing != *backing || !graph_.IsFixed(user.site)) {
+        return false;
+      }
+      const auto anchor = plan_.events[read->second->event].anchor;
+      return anchor == user.site || anchor == graph_.regions[graph_.sites[user.site].region].enclosing_site;
+    });
   }
 
   FunctionPtr VisitFunction(const FunctionPtr& function) override {
@@ -382,15 +406,14 @@ class Materializer final : public IRMutator {
     const auto& ordinary = binding.choices[(*instance_.Baseline())[op]].recipe;
     if (action.borrowed_receipt != ordinary.actions.back().borrowed_receipt) return false;
     if (recipe.output.borrowed) {
-      if (!ordinary.output.borrowed || !plan_.storage[*backing].borrowed ||
-          recipe.output.bytes != ordinary.output.bytes) {
+      if (!plan_.storage[*backing].borrowed || !(recipe.output == ordinary.output)) {
         return false;
       }
     } else if (!OwnsAllocation(*backing, output, recipe, As<TileType>(statement->var_->GetType()))) {
       return false;
     }
     if (direct_flat) {
-      // The exact selected port remains the source of the padded payload.
+      // The exact selected port remains the source of the full payload.
       // Mixed expansion checks the resulting marker against its final IR.
       if (action.kind != WorkKind::Transfer || !IsOp(call, "tile.move") || call->args_.size() != 1 ||
           call->args_ != original->args_ || !recipe.temporaries || !recipe.temporaries->empty() ||
@@ -453,10 +476,7 @@ std::vector<MemoryLimit> LayoutMemoryLimits(const LayoutInstance& instance, cons
       if (i == ordinary || numeric_op.choices[i].incompatible) continue;
       const auto& choice = numeric_op.choices[i];
       const auto& recipe = site.choices[i].recipe;
-      if (choice.output_layout != original_choice.output_layout ||
-          recipe.output.bytes != original.output.bytes ||
-          recipe.output.alias_argument != original.output.alias_argument ||
-          recipe.output.borrowed != original.output.borrowed) {
+      if (choice.output_layout != original_choice.output_layout || !(recipe.output == original.output)) {
         for (const auto layout : {choice.output_layout, original_choice.output_layout}) {
           affected.emplace(domain, instance.Layouts(numeric_op.output)[layout]->space);
         }

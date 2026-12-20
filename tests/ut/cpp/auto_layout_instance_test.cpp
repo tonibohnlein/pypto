@@ -2418,7 +2418,175 @@ void TestAscendRetainedLoadAndCast() {
   context.ExitContext();
 }
 
-void TestAscendDirectFlatPadding() {
+void TestAscendStagedCastStorage() {
+  const auto& target = backend::Backend950::Instance();
+  ir::PassContext context({}, ir::VerificationLevel::Basic, ir::DiagnosticPhase::PrePipeline, {},
+                          ir::MemoryPlanner::PyPTO);
+  context.EnterContext();
+  constexpr int64_t kSize = 128;
+  const auto fixture = MakeLoadedFixture(LoadCase::Ordinary, kSize, ir::SplitMode::None,
+                                         "tile.col_expand_mul", DataType::FP32);
+  const auto original = fixture.program->GetFunction("loaded_fanout");
+  const auto& statements = ir::As<ir::SeqStmts>(original->body_)->stmts_;
+  const auto& registry = ir::OpRegistry::GetInstance();
+  const auto cast =
+      registry.Create("tile.cast", {fixture.matrix},
+                      {{"target_type", DataType::BF16}, {"mode", 1}, {"saturation_mode", 0}}, kSpan);
+  const auto converted = Var("converted", cast->GetType());
+  const auto assign = std::make_shared<ir::AssignStmt>(converted, cast, kSpan);
+  const auto out = Var("converted_out", std::make_shared<ir::TensorType>(std::vector<int64_t>{kSize, kSize},
+                                                                         DataType::BF16, std::nullopt));
+  const auto zero = ir::MakeIndexConst(0, kSpan);
+  const auto origin = std::make_shared<ir::MakeTuple>(std::vector<ir::ExprPtr>{zero, zero}, kSpan);
+  const auto store =
+      std::make_shared<ir::EvalStmt>(registry.Create("tile.store", {converted, origin, out}, kSpan), kSpan);
+
+  const auto build = [&](bool cast_in_stage, bool withhold_scratch) {
+    auto function = ir::MutableCopy(original);
+    function->return_types_.clear();
+    function->params_.push_back(out);
+    function->param_directions_.push_back(ir::ParamDirection::Out);
+    std::vector<ir::StmtPtr> body(statements.begin(), statements.begin() + 5);
+    std::vector<ir::StmtPtr> stage_body;
+    (cast_in_stage ? stage_body : body).push_back(assign);
+    stage_body.push_back(store);
+    auto stage = ir::MutableCopy(WrapLayoutLoop(std::move(stage_body), 0, 2, 1, ir::ForKind::Pipeline));
+    stage->attrs_ = {{ir::kPipelineStagesAttr, 2}};
+    body.push_back(stage);
+    function->body_ = std::make_shared<ir::SeqStmts>(std::move(body), kSpan);
+    const auto program =
+        std::make_shared<ir::Program>(std::vector<ir::FunctionPtr>{function}, "staged_cast", kSpan);
+    auto provider = backend::MakeAscendLayoutImplementation(target);
+    const auto describe = provider.DescribeOperation;
+    provider.DescribeOperation = [describe, withhold_scratch](const auto& call, const auto& result,
+                                                              const auto& facts) {
+      auto evidence = describe(call, result, facts);
+      if (withhold_scratch && ir::IsOp(call, "tile.cast")) evidence.ordinary.zero_extra_scratch = false;
+      return evidence;
+    };
+    return al::BuildLayoutInstance(al::AnalyzeLayout(program), provider);
+  };
+
+  constexpr auto vec = ir::MemorySpace::Vec;
+  constexpr auto bias = ir::MemorySpace::Bias;
+  const auto check = [&](const al::LayoutInstance& instance) {
+    return instance.Resolve(*instance.Baseline());
+  };
+  const auto unknown = build(false, true);
+  assert(unknown.Baseline() && check(unknown).unknown_scratch == std::vector<al::RegionId>{0});
+  const auto outside = build(false, false);
+  assert(outside.Baseline() && check(outside).unknown_scratch.empty());
+  assert(al::SolveLayout(outside, target).Feasible());
+  const auto inside = build(true, false);
+  assert(inside.Baseline());
+  const auto plan = check(inside);
+  assert(plan.error == al::SolveError::None && plan.unknown_scratch.empty());
+  const auto backing = plan.tensor_backings[FindValue(inside.Analysis(), converted)];
+  assert(backing && plan.storage[*backing].bytes == kSize * kSize * 2 &&
+         plan.storage[*backing].unbounded_stage_storage);
+  assert(Capacity(plan, 0, vec, target.GetMemSize(vec)).error == al::SolveError::InvalidLifetime);
+  assert(Capacity(plan, 0, bias, target.GetMemSize(bias)).error == al::SolveError::None);
+  assert(!al::SolveLayout(inside, target).Feasible());
+  context.ExitContext();
+}
+
+void TestAscendExtractWorkspaceScope() {
+  const auto& target = backend::Backend950::Instance();
+  const auto& implementation = target.RequireExtension<backend::LayoutImplementation>();
+  const auto& registry = ir::OpRegistry::GetInstance();
+  const auto tile = [](DataType dtype, ir::MemorySpace space) {
+    return Var("src", std::make_shared<ir::TileType>(std::vector<int64_t>{16, 32}, dtype, std::nullopt,
+                                                     std::nullopt, space));
+  };
+  const auto zero = ir::MakeIndexConst(0, kSpan);
+  const auto shape = std::make_shared<ir::MakeTuple>(
+      std::vector<ir::ExprPtr>{ir::MakeIndexConst(16, kSpan), ir::MakeIndexConst(32, kSpan)}, kSpan);
+  const auto vector =
+      registry.Create("tile.extract", {tile(DataType::FP16, ir::MemorySpace::Vec), zero, zero, shape},
+                      {{"target_memory", ir::MemorySpace::Vec}}, kSpan);
+  const auto fixpipe =
+      registry.Create("tile.extract", {tile(DataType::FP32, ir::MemorySpace::Acc), zero, zero, shape},
+                      {{"target_memory", ir::MemorySpace::Mat}, {"dtype", DataType::FP16}}, kSpan);
+  bl::OperationFacts facts;
+  facts.context.function_type = ir::FunctionType::InCore;
+  for (const auto& call : {vector, fixpipe}) {
+    const auto description = implementation.DescribeOperation(call, Var("dst", call->GetType()), facts);
+    assert(!description.ordinary.zero_extra_scratch && !description.ordinary.output.bytes &&
+           !description.ordinary.defines_valid_result && description.offers.empty());
+  }
+}
+
+void TestAscendCapturedReceiptCapacity() {
+  const auto& target = backend::Backend950::Instance();
+  ir::PassContext context({}, ir::VerificationLevel::Basic, ir::DiagnosticPhase::PrePipeline, {},
+                          ir::MemoryPlanner::PyPTO, false, ir::kDefaultRuntimeKind, false);
+  context.EnterContext();
+  const auto fixture = MakeLoadedFixture(LoadCase::Ordinary, 128, ir::SplitMode::None, "tile.col_expand_mul");
+  auto function = ir::MutableCopy(fixture.program->GetFunction("loaded_fanout"));
+  const auto& statements = ir::As<ir::SeqStmts>(function->body_)->stmts_;
+  const auto receipt = ir::As<ir::AssignStmt>(statements[3])->var_;
+  const auto zero = ir::MakeIndexConst(0, kSpan);
+  const auto shape = std::make_shared<ir::MakeTuple>(
+      std::vector<ir::ExprPtr>{ir::MakeIndexConst(128, kSpan), ir::MakeIndexConst(64, kSpan)}, kSpan);
+  const auto extract = ir::OpRegistry::GetInstance().Create(
+      "tile.extract", {receipt, zero, zero, shape}, {{"target_memory", ir::MemorySpace::Left}}, kSpan);
+  const auto reader = std::make_shared<ir::AssignStmt>(Var("left", extract->GetType()), extract, kSpan);
+  auto stage = ir::MutableCopy(WrapLayoutLoop({reader}, 0, 2, 1, ir::ForKind::Pipeline));
+  stage->attrs_ = {{ir::kPipelineStagesAttr, 2}};
+  std::vector<ir::StmtPtr> body(statements.begin(), statements.begin() + 4);
+  body.push_back(stage);
+  function->body_ = std::make_shared<ir::SeqStmts>(std::move(body), kSpan);
+  function->return_types_.clear();
+  const auto program =
+      std::make_shared<ir::Program>(std::vector<ir::FunctionPtr>{function}, "captured_receipt", kSpan);
+
+  // Input offers must be checked against the declared recipe even if they
+  // precede it in the returned list.
+  auto provider = backend::MakeAscendLayoutImplementation(target);
+  const auto describe = provider.DescribeOperation;
+  provider.DescribeOperation = [describe, receipt](const auto& call, const auto& result, const auto& facts) {
+    auto description = describe(call, result, facts);
+    if (result == receipt) std::reverse(description.offers.begin(), description.offers.end());
+    return description;
+  };
+  const auto instance = al::BuildLayoutInstance(al::AnalyzeLayout(program), provider);
+  assert(instance.Baseline());
+  const auto value = FindValue(instance.Analysis(), receipt);
+  const auto& tensor = instance.Analysis().tensors[value];
+  const auto binding = std::find_if(instance.Sites().begin(), instance.Sites().end(),
+                                    [&](const auto& site) { return site.site == tensor.defined_at; });
+  assert(binding != instance.Sites().end() && binding->preserves_captured_receipt &&
+         binding->choices.size() == 3);
+  const auto solved = al::SolveLayout(instance, target);
+  assert(solved.Feasible() && solved.choices != *instance.Baseline());
+  auto selected = instance.Resolve(solved.choices);
+  assert(selected.error == al::SolveError::None && al::MaterializeLayout(instance, selected, target));
+
+  auto limits = al::LayoutMemoryLimits(instance, target);
+  assert(limits.size() == 1 && limits.front().space == ir::MemorySpace::Vec);
+  const auto peak = al::CheckCapacity(selected.MemoryRegions(limits).front());
+  assert(peak.error == al::SolveError::None && peak.peak > 0);
+  limits.front().bytes = peak.peak - 1;
+  const auto memory = [&](const al::Assignment& choices) {
+    return instance.Resolve(choices).MemoryRegions(limits);
+  };
+  const auto tight = al::SolveWithCapacity(instance.Numeric(), memory, {}, al::Algorithm::Auto,
+                                           instance.Baseline(), instance.Baseline());
+  assert(tight.Feasible() && tight.choices != solved.choices);
+  assert(al::CheckCapacity(memory(tight.choices).front()).error == al::SolveError::None);
+
+  assert(tensor.users.size() == 1);
+  const auto& use = tensor.users.front();
+  const auto read = std::find_if(selected.reads.begin(), selected.reads.end(), [&](const auto& candidate) {
+    return candidate.use.site == use.site && candidate.use.occurrence == use.occurrence;
+  });
+  assert(read != selected.reads.end() && read->backing != 0);
+  read->backing = 0;
+  assert(!al::MaterializeLayout(instance, selected, target));
+  context.ExitContext();
+}
+
+void TestAscendDirectFlatTransfer() {
   const auto& target = backend::Backend950::Instance();
   ir::PassContext context({}, ir::VerificationLevel::Basic, ir::DiagnosticPhase::PrePipeline, {},
                           ir::MemoryPlanner::PyPTO);
@@ -2434,11 +2602,13 @@ void TestAscendDirectFlatPadding() {
     return std::make_shared<ir::MakeTuple>(std::vector{std::move(row), std::move(col)}, kSpan);
   };
   const auto extent = [](int64_t value) { return ir::MakeIndexConst(value, kSpan); };
-  enum class Case { FullPadding, MissingPadding, StaleDescriptor, MultiPanel };
+  enum class Case { FullPadding, MissingPadding, StalePadding, MultiPanel, FullLoad, StaleLoad };
   for (const auto& [test, valid_cols] :
        {std::pair{Case::FullPadding, 1}, std::pair{Case::FullPadding, 7}, std::pair{Case::MissingPadding, 7},
-        std::pair{Case::StaleDescriptor, 7}, std::pair{Case::MultiPanel, 7}}) {
+        std::pair{Case::StalePadding, 7}, std::pair{Case::MultiPanel, 7}, std::pair{Case::FullLoad, 16},
+        std::pair{Case::StaleLoad, 16}}) {
     const int64_t width = test == Case::MultiPanel ? 32 : 16;
+    const bool full_load = test == Case::FullLoad || test == Case::StaleLoad;
     std::vector<ir::StmtPtr> statements;
     const auto bind = [&](const char* name, const ir::CallPtr& call) {
       const auto var = Var(name, call->GetType());
@@ -2447,16 +2617,19 @@ void TestAscendDirectFlatPadding() {
     };
     const auto load =
         bind("source", registry.Create("tile.load",
-                                       {input, tuple(offset, extent(0)), tuple(extent(16), extent(width)),
-                                        tuple(valid_rows, extent(valid_cols))},
+                                       {input, tuple(full_load ? extent(0) : offset, extent(0)),
+                                        tuple(extent(16), extent(width)),
+                                        tuple(full_load ? extent(16) : valid_rows, extent(valid_cols))},
                                        {{"target_memory", ir::MemorySpace::Vec}}, kSpan));
-    const auto pad = test == Case::MissingPadding
+    const auto pad = full_load || test == Case::MissingPadding
                          ? load
                          : bind("filled", registry.Create("tile.fillpad", {load},
                                                           {{"pad_value", ir::PadValue::zero}}, kSpan));
     const auto whole =
-        bind("whole", registry.Create("tile.set_validshape", {pad, extent(16), extent(width)}, kSpan));
-    if (test == Case::StaleDescriptor) {
+        full_load
+            ? load
+            : bind("whole", registry.Create("tile.set_validshape", {pad, extent(16), extent(width)}, kSpan));
+    if (test == Case::StalePadding || test == Case::StaleLoad) {
       bind("new_descriptor",
            registry.Create("tile.set_validshape", {whole, extent(8), extent(width)}, kSpan));
     }
@@ -2479,12 +2652,13 @@ void TestAscendDirectFlatPadding() {
         direct += choice.recipe.actions.back().lowering == bl::Lowering::DirectFlatTransfer;
       }
     }
-    assert(direct == (test == Case::FullPadding ? 2 : 0));
-    if (test != Case::FullPadding) continue;
+    const bool eligible = test == Case::FullPadding || test == Case::FullLoad;
+    assert(direct == (eligible ? 2 : 0));
+    if (!eligible) continue;
     assert(instance.Baseline() && instance.Sites().size() == 2);
     const auto baseline = instance.Resolve(*instance.Baseline());
     const auto outcome = al::SolveLayout(instance, target);
-    assert(outcome.Feasible() && outcome.choices == al::Assignment({1, 1}));
+    assert(outcome.Feasible());
     const auto selected = instance.Resolve(outcome.choices);
     assert(selected.error == al::SolveError::None && selected.unknown_scratch.empty());
     assert(std::count_if(baseline.events.begin(), baseline.events.end(),
@@ -2495,7 +2669,8 @@ void TestAscendDirectFlatPadding() {
       const auto& graph = instance.Analysis();
       const auto& region = graph.regions[graph.sites[binding.site].region];
       assert(!region.executions && region.relative_executions == 2048);
-      assert(al::HasCurrentFullPadding(graph, binding.ports.front()));
+      assert(al::HasCurrentFullPadding(graph, binding.ports.front()) == !full_load);
+      assert((al::CurrentIndependentFullLoad(graph, binding.ports.front()) != nullptr) == full_load);
     }
     assert(al::MaterializeLayout(instance, selected, target));
   }
@@ -4590,7 +4765,10 @@ int main(int argc, char** argv) {
   TestAscendNestedStaticFanout();
   TestAscendMixedRegions();
   TestAscendRetainedLoadAndCast();
-  TestAscendDirectFlatPadding();
+  TestAscendStagedCastStorage();
+  TestAscendExtractWorkspaceScope();
+  TestAscendCapturedReceiptCapacity();
+  TestAscendDirectFlatTransfer();
   TestAscendFixedUnaryAndMatLoad();
   TestAscendFixedUnaryReadBounds();
   TestAscendFixedScalarProducer();

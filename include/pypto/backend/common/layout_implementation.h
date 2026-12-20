@@ -121,8 +121,13 @@ struct ResultStorage {
   // A FIFO receipt or another borrowed tile establishes no local allocation
   // size. Capacity for this space still needs independent reservation evidence.
   bool borrowed = false;
-  // A view refers to an owned Tile in this original argument slot.
+  // The result shares the backing of the Tile in this original argument slot.
   std::optional<size_t> alias_argument = std::nullopt;
+
+  [[nodiscard]] bool operator==(const ResultStorage& other) const {
+    return std::tie(bytes, borrowed, alias_argument) ==
+           std::tie(other.bytes, other.borrowed, other.alias_argument);
+  }
 };
 
 struct Recipe {
@@ -133,6 +138,9 @@ struct Recipe {
   // The complete recipe reads only proved input data and defines the entire
   // valid destination domain. Allocation, scratch and pricing are separate.
   bool proves_valid_access = false;
+  // Payload bytes when the backend proves that KeepOriginal retains the
+  // original unsplit FIFO protocol and the exact borrowed Mat result.
+  std::optional<uint64_t> original_mat_slot_bytes = std::nullopt;
 };
 
 struct Offer {
@@ -150,14 +158,17 @@ struct ExecutionContext {
   bool addressed_vf = false;
   bool buffer_may_select = false;  ///< The function policy permits prospective selection.
   bool buffer_selected = false;
+  bool aligns_cast_vectors = false;  ///< Allocation can pad Vec pitches using other casts in the function.
 };
 
 struct OperandFacts {
   std::optional<TensorFacts> tensor;
   ir::CallPtr definition;
   bool initialized = false;  ///< Logical initialization and a proved physical producer at this version.
-  bool logical_initialized = false;  ///< Storage analysis alone, for describing unchanged execution.
-  bool full_padding = false;         ///< The unchanged view refers to the current full pad definition.
+  bool logical_initialized = false;    ///< Storage analysis alone, for describing unchanged execution.
+  bool full_padding = false;           ///< The unchanged view refers to the current full pad definition.
+  bool aliases_owned_tile = false;     ///< An unbound non-window alias of a fresh allocation.
+  bool independent_full_load = false;  ///< Current full coverage from the original GM window.
 };
 
 struct OperationFacts {
@@ -181,6 +192,9 @@ struct OrdinaryEvidence {
   // The actual unchanged binding reads within the proved inputs and writes
   // the full valid result. The caller still checks provenance and freshness.
   bool defines_valid_result = false;
+  // The unchanged native binding only reads this original argument and
+  // writes a distinct result. This is not permission to insert a read.
+  std::optional<size_t> fixed_read_only_input = std::nullopt;
 };
 
 struct OperationDescription {

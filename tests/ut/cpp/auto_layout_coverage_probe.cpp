@@ -27,6 +27,7 @@
 #include <variant>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_buffer_ir_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/backend/common/backend_type.h"
@@ -37,6 +38,7 @@
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/printer.h"
+#include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
 #include "src/ir/transforms/auto_layout/instance.h"
 #include "src/ir/transforms/auto_layout/materialize.h"
 #include "src/ir/transforms/auto_layout/search.h"
@@ -143,6 +145,23 @@ void ReportDiagnostic(const al::BuildDiagnostic& diagnostic) {
 
 void ReportSites(const al::LayoutInstance& instance, const b::Backend& target) {
   const auto& graph = instance.Analysis();
+  for (al::RegionId id = 0; id < graph.regions.size(); ++id) {
+    const auto& region = graph.regions[id];
+    const auto& function = region.function;
+    if (region.enclosing_site || !ir::IsInCoreType(function->func_type_)) continue;
+    const auto planner = Name(ir::GetFunctionMemoryPlanner(function), {"PyPTO", "PtoAS", "DsaRP"});
+    const bool can_select =
+        ir::PassContext::Current()->GetEnableBufferIR() && b::SupportsAscendBufferIRSelection(&target);
+    // At the capture point, per-kernel selection generally has yet to run.
+    const char* lowering = "tile";
+    if (function->ir_stage_ == ir::FunctionIRStage::Buffer ||
+        function->GetAttr<bool>(ir::kAttrBufferIrSelected, false)) {
+      lowering = "buffer";
+    } else if (can_select && !function->HasAttr(ir::kAttrBufferIrSelected)) {
+      lowering = "pending";
+    }
+    Record("function", id, function->name_, planner, lowering);
+  }
   std::vector<size_t> choices(graph.sites.size());
   for (const auto& binding : instance.Sites()) choices[binding.site] = binding.choices.size();
   for (al::SiteId id = 0; id < graph.sites.size(); ++id) {
@@ -239,9 +258,33 @@ void ReportCapacity(std::string_view label, const al::SelectedPlan& plan,
                     const std::vector<al::MemoryLimit>& limits) {
   Record("plan", label, Error(plan.error), plan.copies.size(), plan.unknown_scratch.size());
   if (plan.error != al::SolveError::None) return;
+  for (const auto region : plan.unknown_scratch) Record("memory_unknown", label, region, "", "scratch", 1);
+  using DomainSpace = std::pair<al::RegionId, std::optional<ir::MemorySpace>>;
+  std::map<DomainSpace, size_t> unknown_storage;
+  std::map<DomainSpace, size_t> stage_storage;
+  for (const auto& allocation : plan.storage) {
+    if (allocation.automatic_c2v_receipt && std::any_of(limits.begin(), limits.end(), [&](const auto& limit) {
+          return limit.CoversAutomaticC2VReceipt(allocation);
+        })) {
+      continue;
+    }
+    if (!allocation.space || !allocation.bytes) ++unknown_storage[{allocation.region, allocation.space}];
+    if (allocation.unbounded_stage_storage) ++stage_storage[{allocation.region, allocation.space}];
+  }
+  const auto report_storage = [&](const auto& storage, std::string_view evidence) {
+    for (const auto& [key, count] : storage) {
+      const auto& [region, space] = key;
+      Record("memory_unknown", label, region, space ? ir::MemorySpaceToString(*space) : "", evidence, count);
+    }
+  };
+  report_storage(unknown_storage, "storage");
+  report_storage(stage_storage, "stage_storage");
   // MemoryRegions returns a sentinel for missing evidence. A single limit
   // per query keeps a failure local and never assigns the sentinel's peak.
   for (const auto& limit : limits) {
+    if (!limit.reserved_c2v) {
+      Record("memory_unknown", label, limit.region, ir::MemorySpaceToString(limit.space), "c2v_ring", 1);
+    }
     const auto memory = plan.MemoryRegions({limit});
     const auto result = al::CheckCapacity(memory.front());
     Record("capacity", label, limit.region, ir::MemorySpaceToString(limit.space), limit.bytes,
@@ -425,10 +468,8 @@ int RunAutoLayoutCoverage(int argc, char** argv) {
     if (!program) throw std::invalid_argument("Expected a post-InferTileMemorySpace Program");
     ir::PassContext context({}, ir::VerificationLevel::Basic, ir::DiagnosticPhase::PrePipeline, {}, planner,
                             false, ir::kDefaultRuntimeKind, mode == "buffer");
-    const auto instance = [&] {
-      const ActiveContext active(context);
-      return al::BuildLayoutInstance(al::AnalyzeLayout(program), target, true);
-    }();
+    const ActiveContext active(context);
+    const auto instance = al::BuildLayoutInstance(al::AnalyzeLayout(program), target, true);
 
     std::cout << std::setprecision(std::numeric_limits<double>::max_digits10);
     Record("program", target_name, target.GetTargetName(), planner_name, mode,
@@ -436,7 +477,6 @@ int RunAutoLayoutCoverage(int argc, char** argv) {
            instance.Copies().size());
     ReportSites(instance, target);
     if (materialize) {
-      const ActiveContext active(context);
       Materialize(instance, target, argv[6], selection, argc - 8, argv + 8);
     } else {
       ReportPlans(instance, target);

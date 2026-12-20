@@ -54,7 +54,20 @@ struct SiteBinding {
   SiteId site;
   std::vector<UseId> ports;
   std::vector<PricedRecipe> choices;
+  bool preserves_captured_receipt = false;
 };
+
+inline bool SameOriginalMatReceipt(const Recipe& ordinary, const Recipe& candidate) {
+  const auto keeps_receipt = [](const Recipe& recipe) {
+    return recipe.original_mat_slot_bytes && recipe.output.borrowed && !recipe.output.alias_argument &&
+           !recipe.output.bytes && !recipe.actions.empty() &&
+           recipe.actions.back().kind == WorkKind::Transfer &&
+           recipe.actions.back().lowering == backend::layout::Lowering::KeepOriginal &&
+           !recipe.actions.back().borrowed_receipt;
+  };
+  return keeps_receipt(ordinary) && keeps_receipt(candidate) && ordinary.output == candidate.output &&
+         ordinary.original_mat_slot_bytes == candidate.original_mat_slot_bytes;
+}
 
 struct CopyBinding {
   Conversion conversion;
@@ -106,6 +119,12 @@ struct LiveStorage {
   // The automatic C2V ring owns this backing; a proved Vec reservation
   // accounts for it together with every other receipt in that ring.
   bool automatic_c2v_receipt = false;
+  // One tile's bytes do not bound the backing replicated by a staged loop.
+  bool unbounded_stage_storage = false;
+
+  [[nodiscard]] bool IsBorrowedMatReceipt() const {
+    return space == MemorySpace::Mat && borrowed && !bytes && !automatic_c2v_receipt;
+  }
 };
 
 struct MemoryLimit {
@@ -113,6 +132,11 @@ struct MemoryLimit {
   MemorySpace space;
   uint64_t bytes;
   std::optional<uint64_t> reserved_c2v = 0;  ///< Absent when the automatic ring floor cannot be proved.
+
+  [[nodiscard]] bool CoversAutomaticC2VReceipt(const LiveStorage& allocation) const {
+    return allocation.automatic_c2v_receipt && allocation.region == region && allocation.space == space &&
+           reserved_c2v.value_or(0) != 0;
+  }
 };
 
 struct SelectedPlan {

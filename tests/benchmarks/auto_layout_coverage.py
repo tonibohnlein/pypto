@@ -35,6 +35,7 @@ from pypto.pypto_core import passes as _passes
 
 _COLUMNS = {
     "program": "target arch planner mode sites baseline bindings copies",
+    "function": "region name planner lowering",
     "site": (
         "id region function function_type op boundary enclosing_site executions split_axis split_aiv "
         "addressed_vf buffer_may_select declared_access access access_failure target_registered "
@@ -50,6 +51,7 @@ _COLUMNS = {
         "site issue fixed_reason placement_failure tensor source target reader_site reader_occurrence"
     ),
     "plan": "label resolve_status copies unknown_scratch_regions",
+    "memory_unknown": "plan region memory evidence count",
     "capacity": "plan region memory limit_bytes peak_bytes status",
     "solve": "status numerically_feasible violations initial_cycles selected_cycles termination",
     "choice": (
@@ -88,7 +90,8 @@ def _inventory(output: str, source: str) -> list[dict[str, str]]:
     return rows
 
 
-def _records(output: str) -> dict[str, list[dict[str, str]]]:
+def parse_records(output: str) -> dict[str, list[dict[str, str]]]:
+    """Parse the probe's coverage records by column name."""
     records = defaultdict(list)
     for kind, *values in csv.reader(io.StringIO(output)):
         records[kind].append(dict(zip(_COLUMNS[kind].split(), values, strict=True)))
@@ -180,7 +183,7 @@ def collect(manifest: Path, cpp_dir: Path) -> dict[str, Any]:
             programs[duplicate]["cases"].append(case_info)
             continue
         try:
-            records = _records(_run(probe, target, str(path), planner, mode))
+            records = parse_records(_run(probe, target, str(path), planner, mode))
         except subprocess.CalledProcessError as error:
             raise RuntimeError(f"Coverage probe failed for {case_id}\n{error.stderr}") from error
         bucket.append((program, len(programs)))

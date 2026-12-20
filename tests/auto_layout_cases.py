@@ -11,6 +11,7 @@
 """Exercise AutoLayout plans through the C++ probe and the normal lowering suffix."""
 
 import csv
+import runpy
 import subprocess
 from collections import defaultdict
 from pathlib import Path
@@ -33,19 +34,28 @@ def pipeline(items: tuple[passes.Pass, ...]) -> passes.PassPipeline:
     return pipeline
 
 
+def _run_probe(probe: Path, *args: str) -> str:
+    result = subprocess.run([str(probe), *args], capture_output=True, text=True, check=False, timeout=30)
+    assert result.returncode == 0, result.stderr
+    return result.stdout
+
+
+def coverage(
+    probe: Path, source: Path, target: str, *, planner: str = "PyPTO", mode: str = "buffer"
+) -> dict[str, list[dict[str, str]]]:
+    collector = Path(__file__).with_name("benchmarks") / "auto_layout_coverage.py"
+    parse_records = runpy.run_path(str(collector))["parse_records"]
+    return parse_records(_run_probe(probe, "--coverage", target, str(source), planner, mode))
+
+
 def materialize(
     probe: Path, source: Path, output: Path, target: str, label: str, *overrides: str, mode: str = "tile"
 ) -> tuple[ir.Program, dict[str, list[list[str]]]]:
-    result = subprocess.run(
-        [str(probe), "--materialize", target, str(source), "PyPTO", mode, str(output), label, *overrides],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=30,
+    records = _run_probe(
+        probe, "--materialize", target, str(source), "PyPTO", mode, str(output), label, *overrides
     )
-    assert result.returncode == 0, result.stderr
     rows: dict[str, list[list[str]]] = defaultdict(list)
-    for kind, *columns in csv.reader(result.stdout.splitlines()):
+    for kind, *columns in csv.reader(records.splitlines()):
         rows[kind].append(columns)
     program = ir.deserialize_from_file(str(output))
     assert isinstance(program, ir.Program)

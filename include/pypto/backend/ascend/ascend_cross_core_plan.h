@@ -70,6 +70,10 @@ inline constexpr int kMaxA5NZInsertPanels = 4095;
 [[nodiscard]] bool CanA5TransferFlatPanel(const Backend& backend, const ir::CallPtr& push,
                                           const ir::TileTypePtr& mat_receipt);
 
+/// Audit the native ND load for a direct flat transfer. Callers establish
+/// independent GM coverage and current ownership of the resulting Tile.
+[[nodiscard]] bool CanReadA5DirectFlatLoad(const Backend& backend, const ir::CallPtr& load);
+
 }  // namespace pypto::backend
 
 #endif  // PYPTO_BACKEND_ASCEND_ASCEND_CROSS_CORE_PLAN_H_

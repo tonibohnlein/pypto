@@ -21,7 +21,7 @@ from pypto.backend import BackendType, pto_backend
 from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 
-from tests.auto_layout_cases import emit, materialize, pipeline, probe_path
+from tests.auto_layout_cases import coverage, emit, materialize, pipeline, probe_path
 
 _DIRECT_TRANSFER = "auto_layout_direct_flat_transfer"
 _TILE_MOVE = ir.get_op("tile.move").name
@@ -226,6 +226,10 @@ def test_nested_transfers_materialized(ascend_backend: BackendType, tmp_path: Pa
             ]
             ring = re.search(r"pto\.aiv_initialize_pipe.*slot_size = (\d+), slot_num = (\d+)", pto)
             assert ring and [int(row[2]) for row in rows["reserve_c2v"]] == [int(ring[1]) * int(ring[2])]
+            assert all(
+                memory != "Vec" or evidence != "storage"
+                for _, _, memory, evidence, _ in rows["memory_unknown"]
+            )
             assert 0 < actual_vec <= max(int(row[4]) for row in rows["capacity"] if row[2] == "Vec")
             if find_ptoas_binary() is not None:
                 cpp = pto_backend._compile_pto_module(pto, f"transfer{expected}", str(tmp_path))
@@ -279,3 +283,372 @@ def test_expand_revalidates_transfer_marker(ascend_backend: BackendType, width: 
         bundle, _ = emit(marked, pipeline(manager.passes[boundary:]))
     assert len(_pushes(bundle.caller_source)) == 2
     assert _repacks(bundle.caller_source) == 2
+
+
+@pytest.mark.parametrize(
+    ("ascend_backend", "width", "offset", "direct"),
+    [
+        (BackendType.Ascend950, 16, "0, 16", True),
+        (BackendType.Ascend950, 32, "0, 0", False),
+        (BackendType.Ascend950, 16, "0, 1", False),
+        (BackendType.Ascend950, 16, "row, 0", False),
+        (BackendType.Ascend910, 16, "0, 16", False),
+    ],
+    indirect=["ascend_backend"],
+    ids=["aligned", "multiple_panels", "unaligned_column", "unproved_row", "a2a3"],
+)
+def test_direct_transfer_from_full_load(
+    ascend_backend: BackendType, tmp_path: Path, width: int, offset: str, direct: bool
+) -> None:
+    program = pl.parse_program(f"""
+@pl.program
+class LoadTransfer:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        self,
+        a: pl.Tensor[[32, 32], pl.BF16],
+        b: pl.Tensor[[{width}, 64], pl.BF16],
+        out: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
+        row: pl.Scalar[pl.INDEX],
+    ) -> pl.Tensor[[16, 64], pl.FP32]:
+        x = pl.tile.load(a, [{offset}], [16, {width}], target_memory=pl.Mem.Vec)
+        w = pl.tile.load(b, [0, 0], [{width}, 64], target_memory=pl.Mem.Mat)
+        lhs = pl.tile.move(x, target_memory=pl.Mem.Left)
+        rhs = pl.tile.move(w, target_memory=pl.Mem.Right)
+        return pl.tile.store(pl.tile.matmul(lhs, rhs), [0, 0], out)
+""")
+    target = "Ascend950" if ascend_backend == BackendType.Ascend950 else "Ascend910"
+    with passes.PassContext([], enable_buffer_ir=True):
+        manager = PassManager.get_strategy()
+        capture = manager.pass_names.index("InferTileMemorySpace") + 1
+        snapshot = pipeline(manager.passes[:capture]).run(program)
+        source = tmp_path / "load.msgpack"
+        ir.serialize_to_file(snapshot, str(source))
+        chosen, rows = materialize(
+            probe_path(), source, tmp_path / "selected.msgpack", target, "solver", mode="buffer"
+        )
+        assert len(_direct_routes(rows)) == int(direct)
+        assert _DirectMarkers(chosen).count == int(direct)
+        if ascend_backend == BackendType.Ascend910:
+            return
+
+        suffix = pipeline(manager.passes[capture:])
+        ordinary, _ = emit(snapshot, suffix)
+        assert _repacks(ordinary.caller_source) == 1
+        if not direct:
+            stale = _StaleDirectMarker()
+            chosen = stale.visit_program(snapshot)
+            assert stale.marked == 1
+        actual, _ = emit(chosen, suffix)
+        assert _payloads(actual.caller_source) == _payloads(ordinary.caller_source) == [("16", str(width))]
+        assert _repacks(actual.caller_source) == int(not direct)
+
+
+def _matrix_loop(
+    schedule: str, width: int = 512, *, outer_setup: str = "", reader_setup: str = "", reader: str = "receipt"
+) -> ir.Program:
+    body = {
+        "generated_k": """
+        result = pl.tile.matmul(scaled, rhs_mat)
+        return pl.tile.store(result, [0, 0], out)
+""",
+        "authored_k": f"""
+        receipt = pl.tile.move(scaled, target_memory=pl.Mem.Mat)
+        seed = pl.tile.create([16, 64], dtype=pl.FP32, target_memory=pl.Mem.Acc)
+{outer_setup}
+        for k, (acc,) in pl.pipeline(0, {width}, 256, stage=2, init_values=(seed,)):
+{reader_setup}
+            left = pl.tile.extract({reader}, 0, k, [16, 256], target_memory=pl.Mem.Left)
+            right = pl.tile.extract(rhs_mat, k, 0, [256, 64], target_memory=pl.Mem.Right)
+            update = pl.tile.matmul_acc(acc, left, right, init_cond=(k == 0))
+            result = pl.yield_(update)
+        return pl.tile.store(result, [0, 0], out)
+""",
+        "authored_n": """
+        receipt = pl.tile.move(scaled, target_memory=pl.Mem.Mat)
+        left = pl.tile.move(receipt, target_memory=pl.Mem.Left)
+        for n in pl.range(0, 64, 32):
+            right = pl.tile.extract(rhs_mat, 0, n, [512, 32], target_memory=pl.Mem.Right)
+            result = pl.tile.matmul(left, right)
+            out = pl.tile.store(result, [0, n], out)
+        return out
+""",
+    }[schedule]
+    return pl.parse_program(f"""
+@pl.program
+class MatrixLoop:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        self,
+        lhs: pl.Tensor[[16, {width}], pl.BF16],
+        scale: pl.Tensor[[1, {width}], pl.BF16],
+        rhs: pl.Tensor[[{width}, 64], pl.BF16],
+        out: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
+    ) -> pl.Tensor[[16, 64], pl.FP32]:
+        lhs_vec = pl.tile.load(lhs, [0, 0], [16, {width}], target_memory=pl.Mem.Vec)
+        scale_vec = pl.tile.load(scale, [0, 0], [1, {width}], target_memory=pl.Mem.Vec)
+        rhs_mat = pl.tile.load(rhs, [0, 0], [{width}, 64], target_memory=pl.Mem.Mat)
+        scaled = pl.tile.mul(lhs_vec, scale_vec)
+{body}
+""")
+
+
+def _matrix_loop_schedule(program: ir.Program) -> tuple[ir.ForKind, int, int] | None:
+    kernel = program["kernel"]
+    assert kernel is not None and isinstance(kernel.body, ir.SeqStmts)
+    loops = [stmt for stmt in kernel.body.stmts if isinstance(stmt, ir.ForStmt)]
+    if not loops:
+        return None
+    (loop,) = loops
+    assert isinstance(loop.stop, ir.ConstInt) and isinstance(loop.step, ir.ConstInt)
+    return loop.kind, loop.stop.value, loop.step.value
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize(
+    ("schedule", "width"),
+    [("generated_k", k) for k in (256, 512, 768, 1024, 2048)] + [("authored_k", 512), ("authored_n", 512)],
+)
+def test_auto_layout_preserves_matrix_loop_schedule(
+    ascend_backend: BackendType, tmp_path: Path, schedule: str, width: int
+) -> None:
+    """Changing the transfer input keeps the original receipt and scheduled Cube work."""
+    reduction = schedule != "authored_n" and width > 256
+    expected = (ir.ForKind.Pipeline, width, 256) if reduction else None
+    if schedule == "authored_n":
+        expected = (ir.ForKind.Sequential, 64, 32)
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=True):
+        manager = PassManager.get_strategy(OptimizationStrategy.AutoLayout)
+        boundary = manager.pass_names.index("AutoLayout")
+        snapshot = pipeline(manager.passes[:boundary]).run(_matrix_loop(schedule, width))
+        assert _matrix_loop_schedule(snapshot) == expected
+        selected = manager.passes[boundary](snapshot)
+        assert _matrix_loop_schedule(selected) == expected
+        suffix = pipeline(manager.passes[boundary + 1 :])
+        lowered = suffix.run(selected)
+        _assert_tile_mode(lowered)
+        bundle, _ = emit(lowered)
+        ordinary, _ = emit(snapshot, suffix)
+    pto = bundle.caller_source
+    assert "pto.tmatmul " in pto
+    assert ("pto.tmatmul.acc " in pto) == reduction
+    assert len(_pushes(pto)) == 1
+
+    if schedule != "authored_n":
+        assert _repacks(ordinary.caller_source) == 1 and _repacks(pto) == 0
+        assert len(bundle.helpers) == 1
+        invariant_ops = (
+            "pto.textract",
+            "pto.tmatmul",
+            "pto.tstore",
+            "pto.tpop_from_aiv",
+            "pto.tfree_from_aiv",
+            "slot_num",
+        )
+        assert [line for line in pto.splitlines() if any(op in line for op in invariant_ops)] == [
+            line for line in ordinary.caller_source.splitlines() if any(op in line for op in invariant_ops)
+        ]
+
+    if reduction:
+        source = tmp_path / "input.msgpack"
+        ir.serialize_to_file(snapshot, str(source))
+        rows = coverage(probe_path(), source, "Ascend950")
+        assert rows["function"] == [{"region": "0", "name": "kernel", "planner": "PyPTO", "lowering": "tile"}]
+        (transfer,) = [
+            row for row in rows["site"] if row["op"] == _TILE_MOVE and row["ordinary_binding"] == "borrowed"
+        ]
+        (receipt,) = [row["id"] for row in rows["tensor"] if row["definition_site"] == transfer["id"]]
+        (reader,) = [row["site"] for row in rows["use"] if row["tensor"] == receipt and row["fixed"] == "1"]
+        (extract,) = [row for row in rows["site"] if row["id"] == reader]
+        assert extract["op"] == ir.get_op("tile.extract").name and extract["enclosing_site"]
+        assert extract["scratch_unknown"] == "0" and extract["readable_result"] == "0"
+        assert int(extract["ordinary_bytes"]) == 16 * 256 * 2
+        (accumulate,) = [row for row in rows["site"] if row["op"] == ir.get_op("tile.matmul_acc").name]
+        assert accumulate["scratch_unknown"] == "0" and accumulate["readable_result"] == "0"
+        assert accumulate["ordinary_alias"] == "0" and not accumulate["ordinary_bytes"]
+        assert rows["solve"][0]["numerically_feasible"] == "1"
+        (selected_transfer,) = [
+            row for row in rows["choice"] if row["site"] == transfer["id"] and row["probe_selected"] == "1"
+        ]
+        assert selected_transfer["declared"] == "0" and selected_transfer["output_layout"] == "0"
+        assert {row["memory"] for row in rows["memory_unknown"] if row["evidence"] == "stage_storage"} == {
+            "Left",
+            "Right",
+        }
+        pop = re.search(r"(%[\w.]+) = pto\.tpop_from_aiv", pto)
+        assert pop and f"pto.textract ins({pop[1]}," in pto
+        assert pto.rindex(f"pto.textract ins({pop[1]},") < pto.index("pto.tfree_from_aiv")
+        assert "extract_buf" not in pto
+        acc_addresses = r"pto\.alloc_tile addr = (%\w+).*loc=acc"
+        assert set(re.findall(acc_addresses, pto)) == set(re.findall(acc_addresses, ordinary.caller_source))
+        assert len(set(re.findall(acc_addresses, pto))) == 1
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize(
+    ("outer_setup", "reader_setup", "reader"),
+    [
+        (
+            "",
+            "            transposed = pl.tile.transpose_view(receipt)\n"
+            "            alias = pl.tile.transpose_view(transposed)",
+            "alias",
+        ),
+        (
+            "        transposed = pl.tile.transpose_view(receipt)\n"
+            "        alias = pl.tile.transpose_view(transposed)",
+            "",
+            "alias",
+        ),
+        ("", "            pl.system.barrier(pipe=pl.PipeType.M)", "receipt"),
+    ],
+    ids=["inner_alias", "outer_alias", "opaque_effect"],
+)
+def test_auto_layout_keeps_unproved_captured_receipt(
+    ascend_backend: BackendType, tmp_path: Path, outer_setup: str, reader_setup: str, reader: str
+) -> None:
+    """An alias or unclassified effect prevents changing the captured handoff."""
+    with passes.PassContext([], enable_buffer_ir=True):
+        manager = PassManager.get_strategy(OptimizationStrategy.AutoLayout)
+        boundary = manager.pass_names.index("AutoLayout")
+        snapshot = pipeline(manager.passes[:boundary]).run(
+            _matrix_loop("authored_k", outer_setup=outer_setup, reader_setup=reader_setup, reader=reader)
+        )
+        selected = manager.passes[boundary](snapshot)
+        ir.assert_structural_equal(selected, snapshot)
+    source = tmp_path / "input.msgpack"
+    ir.serialize_to_file(snapshot, str(source))
+    rows = coverage(probe_path(), source, "Ascend950")
+    (transfer,) = [
+        row for row in rows["site"] if row["op"] == _TILE_MOVE and row["ordinary_binding"] == "borrowed"
+    ]
+    assert transfer["offered"] == "3" and transfer["choices"] == "1"
+    if reader == "alias":
+        (receipt,) = [row["id"] for row in rows["tensor"] if row["definition_site"] == transfer["id"]]
+        alias_sites = {
+            row["id"] for row in rows["site"] if row["op"] == ir.get_op("tile.transpose_view").name
+        }
+        assert any(row["tensor"] == receipt and row["site"] in alias_sites for row in rows["use"])
+
+
+@pytest.mark.parametrize(
+    ("ascend_backend", "dtype", "saturation", "has_scratch", "buffer_selected", "rank"),
+    [
+        (BackendType.Ascend950, "FP16", "off", False, False, 2),
+        (BackendType.Ascend950, "BF16", "off", False, False, 1),
+        (BackendType.Ascend910, "FP16", "off", False, True, 2),
+        (BackendType.Ascend910, "INT16", "off", True, False, 2),
+        (BackendType.Ascend910, "INT16", "on", False, False, 2),
+    ],
+    ids=["a5-tile", "a5-rank-one", "a2a3-buffer", "a2a3-scratch", "a2a3-saturating"],
+    indirect=["ascend_backend"],
+)
+def test_auto_layout_fixed_cast_emission(
+    ascend_backend: BackendType,
+    tmp_path: Path,
+    dtype: str,
+    saturation: str,
+    has_scratch: bool,
+    buffer_selected: bool,
+    rank: int,
+) -> None:
+    """The ordinary cast stays unchanged while the selected lowering owns its scratch decision."""
+    shape, origin = ([32], [0]) if rank == 1 else ([16, 32], [0, 0])
+    output_shape = [1, 32] if rank == 1 else shape
+    stored = "pl.tile.reshape(converted, [1, 32])" if rank == 1 else "converted"
+    program = pl.parse_program(f"""
+@pl.program
+class Cast:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        self,
+        src: pl.Tensor[{shape}, pl.FP32],
+        out: pl.Out[pl.Tensor[{output_shape}, pl.{dtype}]],
+    ) -> pl.Tensor[{output_shape}, pl.{dtype}]:
+        tile = pl.tile.load(src, {origin}, {shape}, target_memory=pl.Mem.Vec)
+        converted = pl.tile.cast(tile, target_type=pl.{dtype}, mode="rint", saturation_mode="{saturation}")
+        return pl.tile.store({stored}, [0, 0], out)
+""")
+    source = tmp_path / "input.msgpack"
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=True):
+        manager = PassManager.get_strategy(OptimizationStrategy.AutoLayout)
+        boundary = manager.pass_names.index("AutoLayout")
+        snapshot = pipeline(manager.passes[:boundary]).run(program)
+        ir.serialize_to_file(snapshot, str(source))
+        selected = manager.passes[boundary](snapshot)
+        ir.assert_structural_equal(snapshot, selected)
+        lowered = pipeline(manager.passes[boundary + 1 :]).run(selected)
+        kernel = lowered["kernel"]
+        assert kernel is not None
+        assert (kernel.ir_stage == ir.FunctionIRStage.Buffer) == buffer_selected
+        bundle, _ = emit(lowered)
+    target = "Ascend950" if ascend_backend == BackendType.Ascend950 else "Ascend910"
+    rows = coverage(probe_path(), source, target)
+    (function,) = rows["function"]
+    assert function["planner"] == "PyPTO"
+    assert function["lowering"] == ("tile" if target == "Ascend950" else "pending")
+    (cast,) = [row for row in rows["site"] if row["op"] == ir.get_op("tile.cast").name]
+    assert cast["choices"] == "0"
+    assert int(cast["ordinary_bytes"]) == (64 if rank == 1 else 1024)
+    assert cast["scratch_unknown"] == str(int(has_scratch))
+    assert cast["readable_result"] == str(int(target == "Ascend950" and dtype == "FP16"))
+    if rank == 1:
+        assert not cast["access"]
+    (tcvt,) = [line for line in bundle.caller_source.splitlines() if "pto.tcvt " in line]
+    assert ("tcvt_tmp_view" in tcvt) == has_scratch
+    assert f"satmode = #pto<saturation_mode {saturation.upper()}>" in tcvt
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("columns", [64, 48], ids=["full_row", "partial_row"])
+def test_auto_layout_rank_one_bias_storage(ascend_backend: BackendType, tmp_path: Path, columns: int) -> None:
+    """The original rank-one GM partition and its reshaped Vec row keep their physical backing."""
+    program = pl.parse_program(f"""
+@pl.program
+class Bias:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        self,
+        matrix: pl.Tensor[[16, 64], pl.FP32],
+        bias: pl.Tensor[[128], pl.BF16],
+        out: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
+    ) -> pl.Tensor[[16, 64], pl.FP32]:
+        offset = pl.tile.get_block_idx() % 2 * 64
+        data = pl.tile.load(matrix, [0, 0], [16, 64], [16, {columns}], target_memory=pl.Mem.Vec)
+        vector = pl.tile.load(bias, [offset], [64], [{columns}], target_memory=pl.Mem.Vec)
+        converted = pl.tile.cast(vector, target_type=pl.FP32, mode="round")
+        row = pl.tile.reshape(converted, [1, 64])
+        result = pl.tile.col_expand_add(data, row)
+        return pl.tile.store(result, [0, 0], out)
+""")
+    source = tmp_path / "bias.msgpack"
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=True):
+        manager = PassManager.get_strategy(OptimizationStrategy.AutoLayout)
+        boundary = manager.pass_names.index("AutoLayout")
+        snapshot = pipeline(manager.passes[:boundary]).run(program)
+        ir.serialize_to_file(snapshot, str(source))
+        selected = manager.passes[boundary](snapshot)
+        ir.assert_structural_equal(snapshot, selected)
+        if columns == 64:
+            bundle, _ = emit(selected, pipeline(manager.passes[boundary + 1 :]))
+            pto = bundle.caller_source
+            assert re.search(r"pto\.partition_view .*offsets = \[%\w+\].*partition_tensor_view<64xbf16>", pto)
+            cast = re.search(r"pto\.tcvt .*outs\((%[\w.]+) :", pto)
+            broadcast = re.search(r"pto\.tcolexpandadd ins\(%[\w.]+, (%[\w.]+) :", pto)
+            assert cast and broadcast
+            allocations = dict(re.findall(r"(%[\w.]+) = pto\.alloc_tile addr = (%\w+)", pto))
+            assert allocations[cast[1]] == allocations[broadcast[1]]
+
+    rows = coverage(probe_path(), source, "Ascend950")
+    (bias_tensor,) = [row for row in rows["tensor"] if row["dtype"] == "BF16" and row["shape"] == "64"]
+    (load,) = [row for row in rows["site"] if row["id"] == bias_tensor["definition_site"]]
+    (add,) = [row for row in rows["site"] if row["op"] == ir.get_op("tile.col_expand_add").name]
+    assert load["op"] == ir.get_op("tile.load").name
+    for site, footprint in ((load, 128), (add, 4096)):
+        assert site["offered"] == "0" and site["readable_result"] == "0"
+        assert site["scratch_unknown"] == ("0" if columns == 64 else "1")
+        assert site["ordinary_bytes"] == (str(footprint) if columns == 64 else "")
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])

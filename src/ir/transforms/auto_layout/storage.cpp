@@ -734,6 +734,24 @@ bool HasCurrentFullPadding(const LayoutAnalysis& analysis, UseId reader) {
          use.observed.opaque <= storage.versions.opaque;
 }
 
+CallPtr CurrentIndependentFullLoad(const LayoutAnalysis& analysis, UseId reader) {
+  const auto& site = analysis.sites.at(reader.site);
+  const auto& use = site.uses.at(reader.occurrence);
+  if (!use.tensor || !use.initialized || use.kind != UseKind::Argument || use.workspace) return nullptr;
+  const auto& tensor = analysis.tensors[*use.tensor];
+  const auto& storage = tensor.storage;
+  const auto& producer = analysis.sites[tensor.defined_at];
+  if (!producer.load_coverage || !producer.load_coverage->independently_bounded || producer.retained_load ||
+      producer.region != site.region || use.operand != tensor.definition || !storage.fresh ||
+      storage.root != tensor.definition || storage.memref || storage.window ||
+      use.observed.data > storage.versions.data || use.observed.descriptor > storage.versions.descriptor ||
+      use.observed.opaque > storage.versions.opaque ||
+      !ValidExtentsEqual(storage.initialized, tensor.descriptor->shape_)) {
+    return nullptr;
+  }
+  return As<Call>(producer.invocation);
+}
+
 namespace detail {
 
 void AnalyzeStorage(LayoutAnalysis& analysis) { StorageAnalysis(analysis).Run(); }

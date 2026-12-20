@@ -17,7 +17,11 @@ Nested serial bodies contribute events to their function's allocation domain.
 Known trip counts weight work. Shared copies are emitted at their original
 placement once per execution of that body. The pass keeps control-flow
 conditions, carried values, and yields in place. Existing FIFO allocation and
-protocol decisions remain with mixed-kernel lowering.
+protocol decisions remain with mixed-kernel lowering. A proved shared FIFO
+reservation accounts for its automatic Cube-to-Vec receipts.
+In a multistage loop, owned allocations may be replicated when the pipeline
+is lowered. The pass keeps the ordinary program if it cannot bound that
+storage in a memory space affected by a layout choice.
 
 For an A5 NZ block write, the default analytical model counts
 `rows × (panels − ceil(panels / 8))` additional unstaggered panel addresses
@@ -29,10 +33,23 @@ charges payload blocks and bursts, with a zero default charge for skipped
 source-gap blocks. These estimates rank implementations and do not predict
 hardware latency.
 
-A backend can also offer an unsplit flat Vec push when one physical panel
-has the same byte order as the Mat receipt. The selected move carries a
-lowering marker. Mixed-kernel expansion rechecks the current padded payload
-and the exact transport before skipping the Vec repack.
+On A5, an unsplit flat Vec push can skip repacking when its single 32-byte-wide
+panel has the same byte order as the Mat receipt. The Vec payload comes from
+a full pad or a fresh, full rank-two ND load with aligned addressing and
+independently proved GM coverage. Mixed-kernel expansion rechecks the current
+payload and the transport geometry before lowering the selected move.
+
+An unchanged native Ascend cast can supply its destination footprint and its
+scratch requirement without a layout choice. A separate valid-data proof is
+required before an alternative can read that result.
+Ordinary Mat-to-Left/Right extracts and in-place matrix accumulations can also
+prove zero additional workspace. Accumulation keeps its original Acc backing.
+For an unsplit Vec-to-Mat transfer captured by a fixed extract in a nested
+loop, the pass can change the Vec input layout when the borrowed Mat result,
+FIFO slot size, and read and release behavior are all preserved.
+An unchanged rank-one A5 load can provide the footprint of its dense Vec
+destination. A full flat reshape of such a vector or a fresh cast result can
+feed a native column broadcast through the same allocation.
 
 A rewrite requires legal operand bindings, known affected storage, a feasible
 assignment, and a verified replacement IR. The pass retains the ordinary
