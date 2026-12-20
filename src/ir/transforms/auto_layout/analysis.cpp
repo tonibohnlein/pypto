@@ -57,34 +57,6 @@ std::optional<int> SplitAxis(SplitMode mode) {
   return split_axis::SplitDimension(mode);
 }
 
-std::optional<SiteAccess> ResolveAccess(const OpRegistryEntry& entry, const Call& call,
-                                        const TileTypePtr& result) {
-  const auto& semantics = entry.GetLogicalAccess();
-  if (!semantics || !IsElementTile(result) ||
-      entry.GetExecutionMemoryAccessEvidence() != ExecutionMemoryAccessEvidence::Functional) {
-    return std::nullopt;
-  }
-  if (const auto pointwise = std::get_if<PointwiseAccess>(&*semantics)) {
-    if (auto access = ResolvePointwiseAccess(*pointwise, call, result)) return SiteAccess{*access};
-    return std::nullopt;
-  }
-  const auto& transfer = std::get<TransferAccess>(*semantics);
-  if (call.args_.size() != 1 || !transfer.preserves_elements || !transfer.preserves_elements(call)) {
-    return std::nullopt;
-  }
-  const auto source = As<TileType>(call.args_[0]->GetType());
-  const auto declared = As<TileType>(call.GetType());
-  if (!IsElementTile(source) || !IsElementTile(declared) || source->dtype_ != result->dtype_ ||
-      declared->dtype_ != result->dtype_ || declared->memory_space_ != result->memory_space_ ||
-      !ValidExtentsEqual(source->shape_, result->shape_) ||
-      !ValidExtentsEqual(declared->shape_, result->shape_) ||
-      !ValidExtentsEqual(GetValidShape(source), GetValidShape(result)) ||
-      !ValidExtentsEqual(GetValidShape(declared), GetValidShape(result))) {
-    return std::nullopt;
-  }
-  return SiteAccess{TransferSiteAccess{}};
-}
-
 bool SameLoadDescriptor(const TileType& expected, const TileType& actual) {
   return !actual.memref_ && expected.dtype_ == actual.dtype_ &&
          expected.memory_space_ == actual.memory_space_ &&
@@ -317,7 +289,7 @@ class Analyzer final : public IRVisitor {
           }
         }
         if (site.boundary == Boundary::None) {
-          site.access = ResolveAccess(*entry, *call, As<TileType>(result_type));
+          site.access = ResolveSiteAccess(*entry, *call, As<TileType>(result_type), site.access_failure);
           if (!site.access) site.boundary = Boundary::Opaque;
         }
       }

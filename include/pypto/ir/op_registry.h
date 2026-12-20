@@ -62,10 +62,13 @@ enum class OpIRStage : uint8_t { Functional, Buffer };
 /// physical layout and allocation constraints.
 enum class PointwiseIndexing : uint8_t { Broadcast, ColumnExpand, Identity };
 
+enum class BroadcastDomain : uint8_t { Default, MatrixForSingleRow };
+
 struct PointwiseAccess {
-  ObjectKind scalar_op;  ///< The corresponding scalar IR arithmetic.
+  std::optional<ObjectKind> scalar_op;  ///< A proved scalar substitute, when one exists.
   PointwiseIndexing indexing;
   std::vector<size_t> scalar_args = {};  ///< Scalar values in original argument order.
+  BroadcastDomain domain = BroadcastDomain::Default;
 };
 
 struct TransferAccess {

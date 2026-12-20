@@ -297,6 +297,7 @@ REGISTER_OP("tile.neg")
 
 REGISTER_OP("tile.exp")
     .set_op_category("TileOp")
+    .set_logical_access(PointwiseAccess{std::nullopt, PointwiseIndexing::Identity})
     .functional_execution_memory_access()
     .set_description("Exponential function of a tile (element-wise)")
     .add_argument("tile", "Input tile (TileType)")

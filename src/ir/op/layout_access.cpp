@@ -25,10 +25,6 @@
 
 namespace pypto::ir {
 
-using auto_layout::Index;
-using auto_layout::PointwiseSiteAccess;
-using auto_layout::Projection;
-
 constexpr Projection kIdentity{Index::Row, Index::Column};
 constexpr Projection kColumnExpansion{Index::Zero, Index::Column};
 
@@ -44,7 +40,8 @@ static bool ProvedEqual(const ExprPtr& lhs, const ExprPtr& rhs) {
   return ProveValidExtentEqual(lhs, rhs) == ProofResult::kTrue;
 }
 
-std::optional<size_t> FindColumnBroadcastOperand(const TileTypePtr& lhs, const TileTypePtr& rhs) {
+std::optional<ColumnBroadcastDomain> GetColumnBroadcastDomain(const TileTypePtr& lhs,
+                                                              const TileTypePtr& rhs) {
   if (!IsElementTile(lhs) || !IsElementTile(rhs) || !ProvedEqual(lhs->shape_[1], rhs->shape_[1])) {
     return std::nullopt;
   }
@@ -52,7 +49,60 @@ std::optional<size_t> FindColumnBroadcastOperand(const TileTypePtr& lhs, const T
   const bool lhs_row = ProvedEqual(lhs->shape_[0], one);
   const bool rhs_row = ProvedEqual(rhs->shape_[0], one);
   if (lhs_row == rhs_row) return std::nullopt;
-  return lhs_row ? 0 : 1;
+  const auto& row = lhs_row ? lhs : rhs;
+  const auto& matrix = lhs_row ? rhs : lhs;
+  const auto row_valid = GetValidShape(row);
+  const auto row_height = ProveValidExtentEqual(row_valid[0], one);
+  const auto row_width = ProveValidExtentLessEqual(GetValidShape(matrix)[1], row_valid[1]);
+  auto coverage = ProofResult::kUnknown;
+  if (row_height == ProofResult::kFalse || row_width == ProofResult::kFalse) {
+    coverage = ProofResult::kFalse;
+  } else if (row_height == ProofResult::kTrue && row_width == ProofResult::kTrue) {
+    coverage = ProofResult::kTrue;
+  }
+  return ColumnBroadcastDomain{lhs_row ? size_t{0} : size_t{1}, coverage};
+}
+
+std::optional<SiteAccess> ResolveSiteAccess(const OpRegistryEntry& entry, const Call& call,
+                                            const TileTypePtr& result, AccessFailure& failure) {
+  const auto& semantics = entry.GetLogicalAccess();
+  if (!semantics) {
+    failure = AccessFailure::Undeclared;
+    return std::nullopt;
+  }
+  if (!IsElementTile(result)) {
+    failure = AccessFailure::NonElementResult;
+    return std::nullopt;
+  }
+  if (entry.GetExecutionMemoryAccessEvidence() != ExecutionMemoryAccessEvidence::Functional) {
+    failure = AccessFailure::Effects;
+    return std::nullopt;
+  }
+  failure = AccessFailure::IncompatibleCall;
+  if (const auto pointwise = std::get_if<PointwiseAccess>(&*semantics)) {
+    if (auto access = ResolvePointwiseAccess(*pointwise, call, result)) {
+      failure = AccessFailure::None;
+      return SiteAccess{*access};
+    }
+    return std::nullopt;
+  }
+  const auto* transfer = std::get_if<TransferAccess>(&*semantics);
+  if (!transfer || call.args_.size() != 1 || !call.args_[0] || !transfer->preserves_elements ||
+      !transfer->preserves_elements(call)) {
+    return std::nullopt;
+  }
+  const auto source = As<TileType>(call.args_[0]->GetType());
+  const auto declared = As<TileType>(call.GetType());
+  if (!IsElementTile(source) || !IsElementTile(declared) || source->dtype_ != result->dtype_ ||
+      declared->dtype_ != result->dtype_ || declared->memory_space_ != result->memory_space_ ||
+      !ValidExtentsEqual(source->shape_, result->shape_) ||
+      !ValidExtentsEqual(declared->shape_, result->shape_) ||
+      !ValidExtentsEqual(GetValidShape(source), GetValidShape(result)) ||
+      !ValidExtentsEqual(GetValidShape(declared), GetValidShape(result))) {
+    return std::nullopt;
+  }
+  failure = AccessFailure::None;
+  return SiteAccess{TransferSiteAccess{}};
 }
 
 std::optional<PointwiseSiteAccess> ResolvePointwiseAccess(const PointwiseAccess& access, const Call& call,
@@ -129,13 +179,18 @@ std::optional<PointwiseSiteAccess> ResolvePointwiseAccess(const PointwiseAccess&
       return std::nullopt;
     }
     resolved.inputs[data[1]] = kColumnExpansion;
-  } else {
+  } else if (access.indexing == PointwiseIndexing::Broadcast) {
     const auto shape = BroadcastShapes(inputs[0]->shape_, inputs[1]->shape_);
-    if (!shape.success || !ValidExtentsEqual(shape.shape, result->shape_) ||
-        (!FindColumnBroadcastOperand(inputs[0], inputs[1]) &&
-         !BroadcastValidRegionsAgree(*inputs[0], *inputs[1]))) {
-      return std::nullopt;
-    }
+    if (!shape.success || !ValidExtentsEqual(shape.shape, result->shape_)) return std::nullopt;
+    const auto domain = access.domain == BroadcastDomain::MatrixForSingleRow
+                            ? GetColumnBroadcastDomain(inputs[0], inputs[1])
+                            : std::nullopt;
+    // Matrix-domain inference checks the matrix's validity. A resolved
+    // call may narrow that result. Prove the actual output's coverage below
+    // and leave exact native-validity matching to the backend.
+    if (!domain && !BroadcastValidRegionsAgree(*inputs[0], *inputs[1])) return std::nullopt;
+  } else {
+    return std::nullopt;
   }
 
   for (size_t slot = 0; slot < inputs.size(); ++slot) {

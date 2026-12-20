@@ -126,6 +126,7 @@ struct LayoutSite {
   bool opaque_execution = false;  ///< An unmodelled nested invocation.
   // A direct load covers these inferred extents if its GM source is initialized.
   std::optional<LoadSiteCoverage> load_coverage = std::nullopt;
+  AccessFailure access_failure = AccessFailure::None;
 };
 
 struct LayoutAnalysis {

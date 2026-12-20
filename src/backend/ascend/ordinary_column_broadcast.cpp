@@ -146,9 +146,9 @@ const ColumnInstruction* FindColumnInstruction(ir::ObjectKind scalar_op) {
 
 bool HasMatchingColumnBinaryDomain(const ir::TileTypePtr& lhs, const ir::TileTypePtr& rhs,
                                    const ir::TileTypePtr& result) {
-  const auto row = FindColumnBroadcastOperand(lhs, rhs);
+  const auto row = GetColumnBroadcastDomain(lhs, rhs);
   if (!row || !result) return false;
-  const auto& matrix = *row == 0 ? rhs : lhs;
+  const auto& matrix = row->row_operand == 0 ? rhs : lhs;
   const auto valid = GetValidShape(result);
   // The larger descriptor still determines the allocation and row pitch.
   // Only the valid row is read and written, in either operand order.
@@ -161,25 +161,30 @@ std::optional<OrdinaryColumnBroadcast> DescribeOrdinaryColumnBroadcast(const ir:
   const auto* entry = LookupOpEntry(call.op_);
   if (!entry || !entry->GetLogicalAccess() || call.args_.size() != 2) return std::nullopt;
   const auto* pointwise = std::get_if<PointwiseAccess>(&*entry->GetLogicalAccess());
-  if (!pointwise || pointwise->indexing != PointwiseIndexing::Broadcast) return std::nullopt;
+  if (!pointwise || pointwise->indexing != PointwiseIndexing::Broadcast ||
+      pointwise->domain != ir::BroadcastDomain::MatrixForSingleRow || !pointwise->scalar_op ||
+      !call.args_[0] || !call.args_[1]) {
+    return std::nullopt;
+  }
 
   const std::array inputs{As<TileType>(call.args_[0]->GetType()), As<TileType>(call.args_[1]->GetType())};
-  const auto row = FindColumnBroadcastOperand(inputs[0], inputs[1]);
+  const auto row = GetColumnBroadcastDomain(inputs[0], inputs[1]);
   if (!row || HasMatchingColumnBinaryDomain(inputs[0], inputs[1], result) ||
       !ResolvePointwiseAccess(*pointwise, call, result)) {
     return std::nullopt;
   }
 
-  const auto* instruction = FindColumnInstruction(pointwise->scalar_op);
+  const auto* instruction = FindColumnInstruction(*pointwise->scalar_op);
   if (!instruction) return std::nullopt;
-  const auto& matrix = inputs[1 - *row];
+  const auto& matrix = inputs[1 - row->row_operand];
   const auto result_valid = GetValidShape(result);
   // The ISA chooses the matrix operand using an exact valid-shape match.
   // ResolvePointwiseAccess already proved the row covers its columns.
-  if ((*row == 1 || instruction->can_swap) && ValidExtentsEqual(GetValidShape(matrix), result_valid)) {
-    return OrdinaryColumnBroadcast{*row, instruction->fused_op};
+  if ((row->row_operand == 1 || instruction->can_swap) &&
+      ValidExtentsEqual(GetValidShape(matrix), result_valid)) {
+    return OrdinaryColumnBroadcast{row->row_operand, instruction->fused_op};
   }
-  return OrdinaryColumnBroadcast{*row, nullptr};
+  return OrdinaryColumnBroadcast{row->row_operand, nullptr};
 }
 
 TileTypePtr DescribeOrderedColumnExpansion(const TileTypePtr& matrix, const TileTypePtr& row,

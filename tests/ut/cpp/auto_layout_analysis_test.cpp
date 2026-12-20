@@ -15,9 +15,13 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
+#include <iostream>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <variant>
@@ -358,8 +362,8 @@ ir::CallPtr DeduceCall(const std::string& name, const std::vector<ir::ExprPtr>& 
 }
 
 void TestPointwiseAccesses() {
-  constexpr al::Projection dense{al::Index::Row, al::Index::Column};
-  constexpr al::Projection row{al::Index::Zero, al::Index::Column};
+  constexpr ir::Projection dense{ir::Index::Row, ir::Index::Column};
+  constexpr ir::Projection row{ir::Index::Zero, ir::Index::Column};
   const auto one = Extent(1);
   const auto height = Extent(4);
   const auto width = Extent(8);
@@ -385,7 +389,7 @@ void TestPointwiseAccesses() {
       ir::VarPtr lhs;
       ir::VarPtr rhs;
       std::optional<ir::ObjectKind> action;
-      std::vector<std::optional<al::Projection>> projections;
+      std::vector<std::optional<ir::Projection>> projections;
       bool requires_disjoint_rhs = false;
     };
     const std::vector<Case> cases{
@@ -427,15 +431,43 @@ void TestPointwiseAccesses() {
         // Type deduction accepts the explicit expansion's unknown relations.
         // Such a call cannot supply a proved logical projection.
         assert(graph.IsFixed(id) && !site.access && site.uses[0].fixed && site.uses[1].fixed);
+        const auto declared = ir::OpRegistry::GetInstance().GetEntry(item.name).GetLogicalAccess();
+        assert(site.access_failure ==
+               (declared ? ir::AccessFailure::IncompatibleCall : ir::AccessFailure::Undeclared));
         continue;
       }
-      assert(!graph.IsFixed(id) && site.access);
-      const auto& pointwise = std::get<al::PointwiseSiteAccess>(*site.access);
+      assert(!graph.IsFixed(id) && site.access && site.access_failure == ir::AccessFailure::None);
+      const auto& pointwise = std::get<ir::PointwiseSiteAccess>(*site.access);
       assert(pointwise.scalar_op == item.action && pointwise.inputs == item.projections);
       const auto& output = graph.tensors[site.results.at(0)].descriptor;
       assert(ir::ValidExtentsEqual(ir::GetValidShape(output), {valid_rows, valid_columns}));
     }
   }
+}
+
+void TestAccessOnlyPointwise() {
+  const auto matrix = Variable("matrix", TileGeometry({Extent(4), Extent(8)}, {Extent(3), Extent(6)}));
+  const auto row = Variable("row", TileGeometry({Extent(1), Extent(8)}, {Extent(1), Extent(8)}));
+  const auto binary = DeduceCall("tile.add", {row, matrix});
+  const auto result = ir::As<ir::TileType>(binary->GetType());
+  constexpr ir::Projection projected_row{ir::Index::Zero, ir::Index::Column};
+  const ir::PointwiseAccess default_domain{std::nullopt, ir::PointwiseIndexing::Broadcast};
+  const ir::PointwiseAccess matrix_domain{
+      std::nullopt, ir::PointwiseIndexing::Broadcast, {}, ir::BroadcastDomain::MatrixForSingleRow};
+  // A wide valid row has a legal projection under the existing matrix
+  // policy. A new access-only declaration does not opt into that policy.
+  assert(!ir::ResolvePointwiseAccess(default_domain, *binary, result));
+  const auto broadcast = ir::ResolvePointwiseAccess(matrix_domain, *binary, result);
+  assert(broadcast && !broadcast->scalar_op && broadcast->inputs[0] == projected_row);
+  assert(ir::ValidExtentsEqual(ir::GetValidShape(result),
+                               ir::GetValidShape(ir::As<ir::TileType>(matrix->GetType()))));
+
+  const auto exponential = DeduceCall("tile.exp", {matrix});
+  const auto unary_result = ir::As<ir::TileType>(exponential->GetType());
+  const auto identity =
+      ir::ResolvePointwiseAccess({std::nullopt, ir::PointwiseIndexing::Identity}, *exponential, unary_result);
+  assert(identity && !identity->scalar_op && ir::ReadsDataArgument(*identity, 0) &&
+         !ir::ReadsDataArgument(*identity, 1));
 }
 
 void TestTransferAccesses() {
@@ -473,7 +505,7 @@ void TestTransferAccesses() {
   for (const auto& stmt : {move_first, move_second, pinned, back}) {
     const auto id = SiteFor(graph, stmt);
     const auto& site = graph.sites[id];
-    assert(!graph.IsFixed(id) && site.access && std::holds_alternative<al::TransferSiteAccess>(*site.access));
+    assert(!graph.IsFixed(id) && site.access && std::holds_alternative<ir::TransferSiteAccess>(*site.access));
     assert(site.uses.size() == 1 && site.uses[0].forbids_output_alias);
   }
   for (const auto& stmt : {arithmetic, missing, wrong_call, wrong_assignment}) {
@@ -779,13 +811,122 @@ void TestUnboundInOutWrite() {
   assert(Placement(graph, stale, read) == al::PlacementFailure::Uninitialized);
 }
 
+// Reviewed dispositions for public Tile names lacking an access contract.
+// This inventory belongs to the audit. Compiler behavior uses registry and call facts.
+void AuditPublicTileAccess(bool report) {
+  std::map<std::string, std::string> dispositions;
+  const auto review = [&](const char* why, std::initializer_list<const char*> names) {
+    for (const auto* name : names) {
+      if (!dispositions.emplace(name, why).second) {
+        std::cerr << "Duplicate Tile disposition: " << name << '\n';
+        assert(false);
+      }
+    }
+  };
+  review("pending allocation and initialization proof",
+         {"tile.alloc", "tile.ci", "tile.create", "tile.full", "tile.random", "tile.tri"});
+  review("pending reduction domain and workspace proof",
+         {"tile.col_argmax", "tile.col_argmin", "tile.col_max", "tile.col_min", "tile.col_prod",
+          "tile.col_sum", "tile.row_argmax", "tile.row_argmin", "tile.row_max", "tile.row_min",
+          "tile.row_prod", "tile.row_sum"});
+  review("pending projected domain and workspace proof",
+         {"tile.col_expand", "tile.col_expand_div", "tile.col_expand_expdif", "tile.col_expand_max",
+          "tile.col_expand_min", "tile.expands", "tile.row_expand", "tile.row_expand_add",
+          "tile.row_expand_div", "tile.row_expand_expdif", "tile.row_expand_max", "tile.row_expand_min",
+          "tile.row_expand_mul", "tile.row_expand_sub"});
+  review("pending contraction staging and accumulation proof",
+         {"tile.gemv", "tile.gemv_acc", "tile.gemv_bias", "tile.gemv_mx", "tile.gemv_mx_acc",
+          "tile.gemv_mx_bias", "tile.matmul", "tile.matmul_acc", "tile.matmul_bias", "tile.matmul_mx",
+          "tile.matmul_mx_acc", "tile.matmul_mx_bias"});
+  review("execution context query with no tile element access",
+         {"tile.get_block_idx", "tile.get_block_num", "tile.get_subblock_idx"});
+  review("indexed or indirect effect boundary",
+         {"tile.gather", "tile.gather_compare", "tile.gather_mask", "tile.gather_row", "tile.gatherb",
+          "tile.mgather", "tile.mscatter", "tile.read", "tile.scatter", "tile.scatter_mask", "tile.write"});
+  review("lowered by composite, mixed-kernel or rank legalization",
+         {"tile.aic_gather", "tile.aiv_shard", "tile.batch_matmul", "tile.batch_matmul_acc", "tile.cos",
+          "tile.scatter_update", "tile.select", "tile.sin", "tile.tquant_mx"});
+  review("partial region or padding effect boundary",
+         {"tile.fillpad", "tile.fillpad_expand", "tile.fillpad_inplace", "tile.part_add", "tile.part_max",
+          "tile.part_min", "tile.part_mul"});
+  review("pending physical permutation or alias proof", {"tile.transpose"});
+  review("pending pointwise operand and output proof",
+         {"tile.and",  "tile.ands",  "tile.div",     "tile.divs",     "tile.fmod",    "tile.fmods",
+          "tile.log",  "tile.lrelu", "tile.maximum", "tile.maximums", "tile.minimum", "tile.minimums",
+          "tile.not",  "tile.or",    "tile.ors",     "tile.prelu",    "tile.recip",   "tile.relu",
+          "tile.rem",  "tile.rems",  "tile.rsqrt",   "tile.shl",      "tile.shls",    "tile.shr",
+          "tile.shrs", "tile.sqrt",  "tile.xor",     "tile.xors"});
+  review("pending predicate, operand or workspace proof",
+         {"tile.addc", "tile.addsc", "tile.cmp", "tile.cmps", "tile.sel", "tile.sels", "tile.subc",
+          "tile.subsc"});
+  review("explicit protocol or address effect boundary",
+         {"tile.bind_reserved_mat", "tile.bind_scale_addr", "tile.mark_remote_written",
+          "tile.tget_scale_addr", "tile.tpop_from_aic", "tile.tpop_from_aiv", "tile.tpush_to_aic",
+          "tile.tpush_to_aiv", "tile.tpush_to_aiv_direct"});
+  review("pending sorting domain and workspace proof",
+         {"tile.mrgsort_format1", "tile.mrgsort_format2", "tile.sort32"});
+  review("pending transfer or window initialization proof",
+         {"tile.assemble", "tile.concat", "tile.extract", "tile.extract_into", "tile.load", "tile.store"});
+  review("pending numeric conversion and packed storage proof",
+         {"tile.cast", "tile.dequant", "tile.quant", "tile.tmov_x2zz", "tile.tquant_mx_raw"});
+  review("pending metadata and alias proof", {"tile.reinterpret_view", "tile.reshape", "tile.set_validshape",
+                                              "tile.slice", "tile.transpose_view"});
+
+  const auto& registry = ir::OpRegistry::GetInstance();
+  if (report) std::cout << "op,category,access,disposition\n";
+  for (const auto& name : registry.GetPublicOpNames()) {
+    if (name.rfind("tile.", 0) != 0) continue;
+    const auto& entry = registry.GetEntry(name);
+    const auto& access = entry.GetLogicalAccess();
+    const auto disposition = dispositions.find(name);
+    if (access.has_value() == (disposition != dispositions.end())) {
+      std::cerr << "Missing or stale Tile access disposition: " << name << '\n';
+      assert(false);
+    }
+    const char* kind = "absent";
+    if (access) {
+      if (std::holds_alternative<ir::PointwiseAccess>(*access)) {
+        kind = "PointwiseAccess";
+      } else if (std::holds_alternative<ir::TransferAccess>(*access)) {
+        kind = "TransferAccess";
+      } else {
+        std::cerr << "Unreviewed logical access variant: " << name << '\n';
+        assert(false);
+      }
+    }
+    if (report) {
+      std::cout << name << ',' << entry.GetOpCategory() << ',' << kind << ',';
+      if (disposition != dispositions.end()) {
+        std::cout << '"';
+        for (char ch : disposition->second) {
+          if (ch == '"') std::cout << '"';
+          std::cout << ch;
+        }
+        std::cout << '"';
+      }
+      std::cout << '\n';
+    }
+    if (disposition != dispositions.end()) dispositions.erase(disposition);
+  }
+  for (const auto& [name, reason] : dispositions) {
+    std::cerr << "Stale Tile disposition: " << name << " (" << reason << ")\n";
+  }
+  assert(dispositions.empty());
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  if (argc == 2 && std::string_view(argv[1]) == "--coverage") {
+    AuditPublicTileAccess(true);
+    return 0;
+  }
+  AuditPublicTileAccess(false);
   TestOrderedUses();
   TestCallAndTupleBoundaries();
   TestControlFlowAndSubmitBoundaries();
   TestPointwiseAccesses();
+  TestAccessOnlyPointwise();
   TestTransferAccesses();
   TestStorageWindows();
   TestInitializedRegionsAndVersions();

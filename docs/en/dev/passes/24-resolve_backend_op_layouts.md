@@ -23,18 +23,32 @@ validity mode after the layout has been resolved. Implicit column broadcasts
 use the ordinary fused binding when applicable. Reversed subtraction retains
 operand order by expanding its row operand into a separate temporary.
 
-AutoLayout tracks the logical reads of absolute value and negation even when
-their native storage cost is unknown. A fixed unary operation supplies exact
-result bytes and zero workspace only when its dense Vec inputs and output
-already use the native layout, the input is initialized, and the physical
-vector loads fit the allocated input. Layout repair and unproved tail reads
-withhold that evidence.
+AutoLayout tracks the logical reads of absolute value, negation, exponential,
+and tile–scalar addition, subtraction and multiplication. Its fixed native Vec
+proof covers dense, initialized tiles with complete register-width rows and
+an audited typed instruction. Layout repair, unproved tails and prospective
+Buffer lowering withhold the physical proof. The exponential declaration
+carries no scalar substitute. These operators keep their original calls and
+can supply initialized results to a downstream layout choice.
 
-For tile–scalar multiply, the scalar stays in its original argument slot and
-only the Tile data contributes a layout port. Explicit workspace stays live
+A scalar stays in its original argument slot and only the Tile data
+contributes a layout port. Explicit workspace stays live
 through the operation on its declared backing. When a typed scratch planner
 proves that the supplied workspace covers the ordinary lowering, capacity is
 charged for that allocation once. A missing proof leaves capacity unknown.
+
+A logical access declaration describes index relationships. The matrix-domain
+policy for the existing implicit add, multiply and subtract controls ordinary
+result inference separately. An implementation that replaces arithmetic needs
+a proved scalar operation. An implementation retaining the original call
+preserves its operands and attributes.
+
+Before introducing a read, AutoLayout requires both logical initialization and
+physical evidence that the producer wrote the full valid region of the current
+storage version. Every selectable implementation must establish bounded reads
+and complete writes for its own binding. A copy also needs its own proof.
+Exact allocation bytes, scratch and estimated cycles are independent facts.
+An unproved alternative leaves the original layout demand in place.
 
 The layout model can bind a reader to a shared conversion and then apply a
 private adapter to that binding. Successive adapters for one argument keep

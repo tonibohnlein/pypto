@@ -119,6 +119,9 @@ struct Recipe {
   ResultStorage output;
   // An empty vector proves zero scratch. An absent answer leaves scratch unknown.
   std::optional<std::vector<Temporary>> temporaries;
+  // The complete recipe reads only proved input data and defines the entire
+  // valid destination domain. Allocation, scratch and pricing are separate.
+  bool proves_valid_access = false;
 };
 
 struct Offer {
@@ -140,11 +143,12 @@ struct ExecutionContext {
 struct OperandFacts {
   std::optional<TensorFacts> tensor;
   ir::CallPtr definition;
-  bool initialized = false;
+  bool initialized = false;  ///< Logical initialization and a proved physical producer at this version.
+  bool logical_initialized = false;  ///< Storage analysis alone, for describing unchanged execution.
 };
 
 struct OperationFacts {
-  std::optional<ir::auto_layout::SiteAccess> access;
+  std::optional<ir::SiteAccess> access;
   std::optional<TensorFacts> output;
   // Indexed by original call argument. Missing facts leave that operand unknown.
   std::vector<OperandFacts> inputs;
@@ -160,6 +164,9 @@ struct PlacementFacts {
 struct OrdinaryEvidence {
   ResultStorage output;
   bool zero_extra_scratch = false;
+  // The actual unchanged binding reads within the proved inputs and writes
+  // the full valid result. The caller still checks provenance and freshness.
+  bool defines_valid_result = false;
 };
 
 struct OperationDescription {

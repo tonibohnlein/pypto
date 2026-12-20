@@ -25,6 +25,7 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -49,6 +50,7 @@
 #include "pypto/ir/phase.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/tile_view_semantics.h"
+#include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
 #include "src/backend/ascend/ordinary_column_broadcast.h"
@@ -234,12 +236,24 @@ enum class PointwiseInstruction {
   kAbs,
   kNeg,
   kMulScalar,
+  kAddScalar,
+  kSubScalar,
+  kExp,
   kColumnExpand
 };
 
 static bool IsColumnBinaryInstruction(PointwiseInstruction instruction) {
   return instruction == PointwiseInstruction::kColumnAddSub ||
          instruction == PointwiseInstruction::kColumnMul;
+}
+
+static bool IsScalarInstruction(PointwiseInstruction instruction) {
+  return instruction == PointwiseInstruction::kMulScalar || instruction == PointwiseInstruction::kAddScalar ||
+         instruction == PointwiseInstruction::kSubScalar;
+}
+
+static bool IsScalarAddOrSub(PointwiseInstruction instruction) {
+  return instruction == PointwiseInstruction::kAddScalar || instruction == PointwiseInstruction::kSubScalar;
 }
 
 static OpSupportResult UnsupportedPointwise(const CallPtr& call, const std::string& reason) {
@@ -253,6 +267,17 @@ static bool SupportsPointwiseDtype(PointwiseInstruction instruction, AscendPtoTa
   const bool a2_arithmetic = common || dtype == DataType::INT16 || dtype == DataType::INT32;
   const bool a5_arithmetic =
       a2_arithmetic || dtype == DataType::BF16 || dtype == DataType::UINT16 || dtype == DataType::UINT32;
+  if (instruction == PointwiseInstruction::kExp) return common;
+  if (IsScalarAddOrSub(instruction)) {
+    // TADDS/TSUBS have separate A2/A3 type checks and A5 scalar
+    // traversals. In particular, MLIR accepts A2/A3 unsigned additions
+    // that the native C++ instruction cannot instantiate.
+    if (target == AscendPtoTarget::kA2A3) return a2_arithmetic;
+    const bool signed_or_float = a2_arithmetic || dtype == DataType::BF16 || dtype == DataType::INT8;
+    return signed_or_float ||
+           (instruction == PointwiseInstruction::kAddScalar &&
+            (dtype == DataType::UINT8 || dtype == DataType::UINT16 || dtype == DataType::UINT32));
+  }
   if (instruction == PointwiseInstruction::kAbs) {
     return common || (target == AscendPtoTarget::kA5 &&
                       (dtype == DataType::INT8 || dtype == DataType::INT16 || dtype == DataType::INT32));
@@ -382,7 +407,7 @@ static OpSupportResult CheckPointwiseCall(const CallPtr& call, PointwiseInstruct
   const bool plain_binary =
       instruction == PointwiseInstruction::kAddSub || instruction == PointwiseInstruction::kMul;
   const bool expand = instruction == PointwiseInstruction::kColumnExpand;
-  const bool scalar = instruction == PointwiseInstruction::kMulScalar;
+  const bool scalar = IsScalarInstruction(instruction);
   const bool binary = plain_binary || IsColumnBinaryInstruction(instruction);
   const OpSupportResult unknown{OpSupportStatus::Unknown, "native pointwise binding lacks typed evidence"};
   if (call->args_.size() != (binary || expand || scalar ? 2 : 1) || !call->kwargs_.empty() ||
@@ -399,10 +424,15 @@ static OpSupportResult CheckPointwiseCall(const CallPtr& call, PointwiseInstruct
     const auto support =
         CheckPointwiseInstruction(call, instruction, target, {operands[0]}, dst, static_full_columns);
     if (support.status != OpSupportStatus::Supported) return support;
-    // Leave PTOAS's other scalar conversions to the ordinary compiler.
-    return rhs && rhs->dtype_ == dst->dtype_ ? support : unknown;
+    if (!rhs) return unknown;
+    // PTOAS's scalar add/sub lowering accepts an f32 scalar for its
+    // narrower floating instruction. Keep the original operand and let
+    // the existing lowering perform that conversion.
+    const bool float_narrowing = IsScalarAddOrSub(instruction) && rhs->dtype_ == DataType::FP32 &&
+                                 (dst->dtype_ == DataType::FP16 || dst->dtype_ == DataType::BF16);
+    return rhs->dtype_ == dst->dtype_ || float_narrowing ? support : unknown;
   }
-  if (plain_binary && ir::FindColumnBroadcastOperand(operands[0], operands[1]) &&
+  if (plain_binary && ir::GetColumnBroadcastDomain(operands[0], operands[1]) &&
       !HasMatchingColumnBinaryDomain(operands[0], operands[1], dst)) {
     if (!allow_column_lowering) {
       return UnsupportedPointwise(call,
@@ -1261,6 +1291,9 @@ struct SimpleOpEntry {
   size_t arity;
   std::optional<size_t> i32_operand_idx = std::nullopt;
   PointwiseInstruction checked = PointwiseInstruction::kNone;
+  // A failed native proof for these existing ops leaves ordinary lowering
+  // available. A typed checker here does not enumerate other legalizations.
+  bool proof_only = false;
 };
 
 // clang-format off
@@ -1285,7 +1318,7 @@ static const SimpleOpEntry kSimpleOps[] = {
     {"tile.minimum",         nullptr,                  2},
     // Unary operations
     {"tile.abs",             nullptr,                  1, std::nullopt, PointwiseInstruction::kAbs},
-    {"tile.exp",             nullptr,                  1},
+    {"tile.exp",             nullptr,                  1, std::nullopt, PointwiseInstruction::kExp, true},
     {"tile.sqrt",            nullptr,                  1},
     // tile.rsqrt is registered with a custom codegen handler below (supports 1 or 2 args).
     {"tile.neg",             nullptr,                  1, std::nullopt, PointwiseInstruction::kNeg},
@@ -1295,8 +1328,8 @@ static const SimpleOpEntry kSimpleOps[] = {
     {"tile.addc",            "pto.taddc",            3},
     {"tile.subc",            "pto.tsubc",            3},
     // Tile x Scalar operations
-    {"tile.adds",            nullptr,                  2},
-    {"tile.subs",            nullptr,                  2},
+    {"tile.adds",            nullptr,                  2, std::nullopt, PointwiseInstruction::kAddScalar, true},
+    {"tile.subs",            nullptr,                  2, std::nullopt, PointwiseInstruction::kSubScalar, true},
     {"tile.muls",            nullptr,                  2, std::nullopt, PointwiseInstruction::kMulScalar},
     {"tile.divs",            nullptr,                  2},
     {"tile.ands",            "pto.tands",            2},
@@ -1361,49 +1394,82 @@ static const SimpleOpEntry kSimpleOps[] = {
 };
 // clang-format on
 
-bool HasSimpleBinaryLowering(std::string_view op_name) {
-  return std::any_of(std::begin(kSimpleOps), std::end(kSimpleOps), [&](const auto& entry) {
-    return op_name == entry.op_name && entry.arity == 2 && !entry.i32_operand_idx;
-  });
+static const SimpleOpEntry* FindSimpleOp(std::string_view name) {
+  static const auto index = [] {
+    std::unordered_map<std::string_view, const SimpleOpEntry*> entries;
+    for (const auto& entry : kSimpleOps) entries.emplace(entry.op_name, &entry);
+    return entries;
+  }();
+  const auto it = index.find(name);
+  return it == index.end() ? nullptr : it->second;
 }
 
-bool HasBoundedSingleTileRead(std::string_view op_name, AscendPtoTarget target, const ir::TileTypePtr& input,
-                              uint64_t bytes) {
-  const auto entry = std::find_if(std::begin(kSimpleOps), std::end(kSimpleOps),
-                                  [&](const auto& op) { return op_name == op.op_name; });
-  if (entry == std::end(kSimpleOps) || !input || input->shape_.size() != 2 ||
-      !SupportsPointwiseDtype(entry->checked, target, input->dtype_)) {
+static bool HasDenseBoundedDomain(const Backend& backend, const ir::TileTypePtr& type,
+                                  const layout::TensorFacts& facts, AscendPtoTarget target,
+                                  bool row_operand) {
+  if (!type || type->memref_ || !facts.fresh || facts.valid != facts.shape) return false;
+  const auto view = ir::tile_view_semantics::GetEffectiveTileView(*type);
+  const auto native = ir::tile_view_semantics::GetImplicitTileView(type->shape_, ir::MemorySpace::Vec);
+  if (view.fractal != native.fractal || !view.stride.empty() || view.start_offset) return false;
+  const auto bytes = ir::utils::StaticPhysicalAllocationBytes(type, ir::MemorySpace::Vec, backend);
+  const auto element_bytes = type->dtype_.GetByte();
+  const auto [height, width] = facts.shape;
+  if (!bytes || !element_bytes || element_bytes > 4 || !height || !width ||
+      width > *bytes / element_bytes / height) {
     return false;
   }
-  const auto rows = As<ir::ConstInt>(input->shape_[0]);
-  const auto cols = As<ir::ConstInt>(input->shape_[1]);
-  if (!rows || !cols || rows->value_ <= 0 || cols->value_ <= 0) return false;
   constexpr uint64_t kRegisterBytes = 256;
-  const auto element_bytes = input->dtype_.GetByte();
-  // B64 abs and neg have separate ISA traversals. The proof here follows the
-  // ordinary vector instruction shared by the narrower byte-addressable types.
-  if (element_bytes == 0 || element_bytes > 4) return false;
-  const auto lanes = kRegisterBytes / element_bytes;
-  const auto width = static_cast<uint64_t>(cols->value_);
-  const auto height = static_cast<uint64_t>(rows->value_);
-  if (width % lanes || width > bytes / element_bytes / height) return false;
-
-  // TABS (TUnaryOp) and TMULS, also used by TNEG, independently issue full A5
-  // vector loads in their flat and row loops. Aligned, complete rows fit either
-  // loop, including the final read. Bound both loop counters before allocation.
-  // A2/A3 uses the vabs/vmuls repeat and mask paths. Restrict the proof to the
-  // same full repeats and to rows/strides that fit the repeat instructions.
-  switch (entry->checked) {
-    case PointwiseInstruction::kAbs:
-    case PointwiseInstruction::kNeg:
-    case PointwiseInstruction::kMulScalar:
-      if (target == AscendPtoTarget::kA5) {
-        return bytes / kRegisterBytes <= std::numeric_limits<uint16_t>::max();
-      }
-      return FitsA2ColumnBroadcastRepeat(rows->value_, cols->value_, cols->value_, input->dtype_);
-    default:
-      return false;
+  // The audited A5 kernels can issue a complete vlds on a masked tail.
+  // Full register widths make every read lie in the initialized row.
+  // Bound the flat traversal as well as the nested row/chunk loops.
+  if (width % (kRegisterBytes / element_bytes) != 0) return false;
+  if (target == AscendPtoTarget::kA5) {
+    return *bytes / kRegisterBytes <= std::numeric_limits<uint16_t>::max();
   }
+  // The A2/A3 case uses full repeats. A column row is read from the same
+  // register-width blocks for every destination row.
+  return FitsA2ColumnBroadcastRepeat(row_operand ? 1 : static_cast<int64_t>(height),
+                                     static_cast<int64_t>(width), static_cast<int64_t>(width), type->dtype_);
+}
+
+std::optional<SimplePointwiseBinding> DescribeSimplePointwiseBinding(const Backend& backend,
+                                                                     AscendPtoTarget target,
+                                                                     const ir::CallPtr& call,
+                                                                     const ir::TileTypePtr& result,
+                                                                     const layout::OperationFacts& facts) {
+  const auto* entry = FindSimpleOp(call->op_->name_);
+  const auto* access = facts.access ? std::get_if<ir::PointwiseSiteAccess>(&*facts.access) : nullptr;
+  if (!entry || !access || !facts.output || entry->checked == PointwiseInstruction::kNone ||
+      access->inputs.size() != facts.inputs.size() ||
+      CheckPointwiseCall(call, entry->checked, target, result, true, true).status !=
+          OpSupportStatus::Supported) {
+    return std::nullopt;
+  }
+  // These descriptor entries have an audited full-domain traversal. New
+  // checked instructions must prove their own physical reads and writes.
+  const bool binary = entry->checked == PointwiseInstruction::kAddSub ||
+                      entry->checked == PointwiseInstruction::kMul ||
+                      IsColumnBinaryInstruction(entry->checked);
+  // TEXP uses the native TUnaryOp traversal. TADDS and TSUBS use the
+  // same BinaryInstr traversal as TMULS, with one Tile and a scalar.
+  const bool single = entry->checked == PointwiseInstruction::kAbs ||
+                      entry->checked == PointwiseInstruction::kNeg ||
+                      entry->checked == PointwiseInstruction::kExp || IsScalarInstruction(entry->checked);
+  if (!binary && !single) return std::nullopt;
+  bool bounded = HasDenseBoundedDomain(backend, result, *facts.output, target, false);
+  for (size_t slot = 0; slot < access->inputs.size(); ++slot) {
+    const auto& projection = access->inputs[slot];
+    if (!projection) continue;
+    const auto& operand = facts.inputs[slot];
+    const auto type = As<ir::TileType>(call->args_[slot]->GetType());
+    const bool row = (*projection)[0] == ir::Index::Zero && (*projection)[1] == ir::Index::Column;
+    bounded &= operand.initialized && operand.tensor &&
+               HasDenseBoundedDomain(backend, type, *operand.tensor, target, row);
+  }
+  // Keep the previously audited single-input scratch boundary when the
+  // actual operand is unproven. Typed binary scratch evidence is independent.
+  if (single && !bounded) return std::nullopt;
+  return SimplePointwiseBinding{bounded};
 }
 
 void RegisterElementwiseOps(Backend& backend, AscendPtoTarget pto_target,
@@ -1415,25 +1481,31 @@ void RegisterElementwiseOps(Backend& backend, AscendPtoTarget pto_target,
     size_t arity = entry.arity;
     std::optional<size_t> i32_operand_idx = entry.i32_operand_idx;
     auto reg_entry = backend.RegisterOp(entry.op_name);
-    reg_entry.f_codegen([pto_op, arity, i32_operand_idx, pto_target, checked = entry.checked](
+    const auto check = [pto_target, checked = entry.checked, proof_only = entry.proof_only](
+                           const CallPtr& op, const ir::TileTypePtr& result, bool allow_column_lowering,
+                           std::optional<bool> static_full_columns = std::nullopt) {
+      auto support =
+          CheckPointwiseCall(op, checked, pto_target, result, allow_column_lowering, static_full_columns);
+      if (proof_only && support.status == OpSupportStatus::Unsupported) {
+        support.status = OpSupportStatus::Unknown;
+      }
+      return support;
+    };
+    reg_entry.f_codegen([pto_op, arity, i32_operand_idx, check, checked = entry.checked](
                             const CallPtr& op, codegen::CodegenBase& codegen) {
       if (checked != PointwiseInstruction::kNone) {
         auto& pto = AsPto(codegen);
         RejectUnsupportedPointwise(
-            op, CheckPointwiseCall(op, checked, pto_target, pto.GetCurrentResultTileType(), false,
-                                   pto.GetCurrentResultHasStaticFullColumns()));
+            op, check(op, pto.GetCurrentResultTileType(), false, pto.GetCurrentResultHasStaticFullColumns()));
       }
       return MakeNaryCodegenPTO(pto_op, arity, op, codegen, i32_operand_idx);
     });
     if (entry.checked != PointwiseInstruction::kNone) {
-      reg_entry.f_check_support([pto_target, checked = entry.checked](const CallPtr& op) {
-        return CheckPointwiseCall(op, checked, pto_target, As<ir::TileType>(op->GetType()), true);
+      reg_entry.f_check_support(
+          [check](const CallPtr& op) { return check(op, As<ir::TileType>(op->GetType()), true); });
+      reg_entry.f_validate([check](const CallPtr& op, const ir::TypePtr& result) {
+        RejectUnsupportedPointwise(op, check(op, As<ir::TileType>(result), false));
       });
-      reg_entry.f_validate(
-          [pto_target, checked = entry.checked](const CallPtr& op, const ir::TypePtr& result) {
-            RejectUnsupportedPointwise(
-                op, CheckPointwiseCall(op, checked, pto_target, As<ir::TileType>(result), false));
-          });
     }
     if (std::string_view(entry.op_name) == "tile.gather") {
       reg_entry.f_check_support([&backend](const CallPtr& call) {

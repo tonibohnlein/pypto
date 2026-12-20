@@ -25,14 +25,16 @@
 namespace pypto::ir {
 
 struct PointwiseAccess;
+class OpRegistryEntry;
+enum class ProofResult;
 
-namespace auto_layout {
+enum class AccessFailure { None, Undeclared, NonElementResult, Effects, IncompatibleCall };
 
 enum class Index { Row, Column, Zero };
 using Projection = std::array<Index, 2>;
 
 struct PointwiseSiteAccess {
-  ObjectKind scalar_op;
+  std::optional<ObjectKind> scalar_op;
   // Original argument slots. Scalars and workspace have no element projection.
   std::vector<std::optional<Projection>> inputs;
 };
@@ -44,18 +46,23 @@ inline bool ReadsDataArgument(const SiteAccess& access, size_t slot) {
   if (const auto* pointwise = std::get_if<PointwiseSiteAccess>(&access)) {
     return slot < pointwise->inputs.size() && pointwise->inputs[slot].has_value();
   }
-  return slot == 0;
+  return std::holds_alternative<TransferSiteAccess>(access) && slot == 0;
 }
 
-}  // namespace auto_layout
+struct ColumnBroadcastDomain {
+  size_t row_operand;
+  ProofResult coverage;
+};
 
-/// The operand slot of [1, N] in a rank-2 [M, N] / [1, N] broadcast.
-std::optional<size_t> FindColumnBroadcastOperand(const TileTypePtr& lhs, const TileTypePtr& rhs);
+/// A rank-2 [M, N] / [1, N] domain and whether its row covers the matrix validity.
+std::optional<ColumnBroadcastDomain> GetColumnBroadcastDomain(const TileTypePtr& lhs, const TileTypePtr& rhs);
+
+std::optional<SiteAccess> ResolveSiteAccess(const OpRegistryEntry& entry, const Call& call,
+                                            const TileTypePtr& result, AccessFailure& failure);
 
 /// Prove the ordered inputs cover the actual result descriptor.
-std::optional<auto_layout::PointwiseSiteAccess> ResolvePointwiseAccess(const PointwiseAccess& access,
-                                                                       const Call& call,
-                                                                       const TileTypePtr& result);
+std::optional<PointwiseSiteAccess> ResolvePointwiseAccess(const PointwiseAccess& access, const Call& call,
+                                                          const TileTypePtr& result);
 
 bool IsElementTile(const TileTypePtr& type);
 

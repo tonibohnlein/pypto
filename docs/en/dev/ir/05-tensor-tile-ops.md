@@ -150,6 +150,13 @@ re-export them through the existing public modules.
 | **Scatter** | `tile.scatter` | Row-scatter `src` into `dst` at per-row indices (`pto.tscatter` index form; DPS — `dst` is in/out, the result aliases `dst`). `src`/`dst` dtype ∈ {I8, I16, I32, FP16, FP32, BF16}; `indexes` dtype ∈ {I16, I32}; element-size matching rule: 4-byte dst ↔ INT32, 2-byte dst ↔ INT16, 1-byte dst ↔ INT16. |
 | - | `tile.scatter_mask` | Mask-pattern row-scatter: write each `src` row into the mask-marked columns of `dst` (DPS — `dst` is in/out). A PyPTO codegen form lowered to a `pto.tscatter` mask emission — **not** a distinct pto-isa instruction (unlike `tile.gather_mask`). See [Mask patterns](#mask-patterns). |
 
+The logical access declarations for `tile.adds`, `tile.subs` and `tile.muls`
+describe one Tile data operand and a scalar in argument slot 1. `tile.exp`
+declares the same elementwise indexing over its single Tile operand and has
+no scalar substitute. AutoLayout uses these facts to follow initialized
+outputs of the original typed instructions. See [ResolveBackendOpLayouts](../passes/24-resolve_backend_op_layouts.md)
+for the physical proof and the ordinary lowering boundary.
+
 For `tile.add`, `tile.mul` and `tile.sub` with a rank-2 matrix and a single-row tile of the same width,
 the matrix determines the result's valid region. The row must cover its valid columns.
 Ascend selects matrix-first `tile.col_expand_*` when it can preserve the ordered scalar operation

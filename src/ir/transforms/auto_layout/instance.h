@@ -127,13 +127,49 @@ struct SelectedPlan {
   [[nodiscard]] std::vector<MemoryRegion> MemoryRegions(const std::vector<MemoryLimit>& limits) const;
 };
 
-enum class BuildIssue { Fixed, Offer, Price, Placement, Conversion, SelectiveSharing, Baseline, Limit };
+enum class BuildIssue {
+  Fixed,
+  Offer,
+  Price,
+  Placement,
+  Conversion,
+  SelectiveSharing,
+  Baseline,
+  Limit,
+  PhysicalAccess
+};
+
+enum class FixedReason {
+  OpaqueExecution,
+  UnregisteredCall,
+  Access,
+  Boundary,
+  Result,
+  ResultFacts,
+  ExecutionCount,
+  OperandFacts,
+  MissingOrdinaryOffer,
+  LostOrdinaryChoice
+};
 
 struct BuildDiagnostic {
   SiteId site;
   BuildIssue issue;
   std::optional<Conversion> conversion;
   std::optional<UseId> use;
+  std::optional<FixedReason> fixed_reason;
+  PlacementFailure placement_failure;
+};
+
+// Evidence from the single ordinary backend query, in analysis site order.
+// A missing ordinary result means the query did not run at this site.
+struct SiteBuildEvidence {
+  std::optional<backend::layout::OrdinaryEvidence> ordinary;
+  size_t offered = 0;
+  size_t priced = 0;
+  bool scratch_unknown = false;
+  std::optional<backend::layout::ExecutionContext> context = std::nullopt;
+  bool readable_result = false;
 };
 
 class LayoutInstance {
@@ -148,6 +184,7 @@ class LayoutInstance {
   [[nodiscard]] const std::vector<CopyBinding>& Copies() const { return copies_; }
   [[nodiscard]] const std::vector<BoundaryBinding>& Boundaries() const { return boundaries_; }
   [[nodiscard]] const std::vector<BuildDiagnostic>& Diagnostics() const { return diagnostics_; }
+  [[nodiscard]] const std::vector<SiteBuildEvidence>& SiteEvidence() const { return site_evidence_; }
   [[nodiscard]] SelectedPlan Resolve(const Assignment& selected) const;
 
  private:
@@ -162,13 +199,16 @@ class LayoutInstance {
   std::vector<BuildDiagnostic> diagnostics_;
   std::vector<ResultStorage> fixed_storage_;
   std::vector<bool> fixed_scratch_unknown_;
+  std::vector<SiteBuildEvidence> site_evidence_;
 };
 
 /// An absent baseline means the instance cannot be used for optimization.
 /// The owned analysis still preserves the original program and diagnostics.
 [[nodiscard]] LayoutInstance BuildLayoutInstance(LayoutAnalysis analysis,
-                                                 const backend::LayoutImplementation& target);
-[[nodiscard]] LayoutInstance BuildLayoutInstance(LayoutAnalysis analysis, const backend::Backend& backend);
+                                                 const backend::LayoutImplementation& target,
+                                                 bool collect_evidence = false);
+[[nodiscard]] LayoutInstance BuildLayoutInstance(LayoutAnalysis analysis, const backend::Backend& backend,
+                                                 bool collect_evidence = false);
 [[nodiscard]] LayoutInstance BuildLayoutInstance(LayoutAnalysis analysis);
 
 }  // namespace pypto::ir::auto_layout

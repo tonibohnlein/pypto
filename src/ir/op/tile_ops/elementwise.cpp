@@ -223,21 +223,18 @@ TypePtr DeduceTileOpElementwiseBinaryType(const std::vector<ExprPtr>& args,
                                   << FormatShape(tile_type1->shape_) << " and "
                                   << FormatShape(tile_type2->shape_);
 
-  // These operators share the ordered pointwise contract in the registry.
-  // The row supplies columns only. Retain the matrix domain and its layout,
-  // and require the row to cover that domain.
+  // Legacy matrix-domain inference is explicit. A new access declaration
+  // cannot change the ordinary broadcast result or inherit a different layout.
   const auto& logical_access = OpRegistry::GetInstance().GetEntry(op_name).GetLogicalAccess();
-  if (logical_access && std::holds_alternative<PointwiseAccess>(*logical_access)) {
-    if (const auto row = FindColumnBroadcastOperand(tile_type1, tile_type2)) {
-      const auto& matrix_type = *row == 0 ? tile_type2 : tile_type1;
-      const auto& row_type = *row == 0 ? tile_type1 : tile_type2;
-      const auto matrix_valid = GetValidShape(matrix_type);
-      const auto row_valid = GetValidShape(row_type);
-      CHECK_SPAN(ProveValidExtentEqual(row_valid[0], row_type->shape_[0]) != ProofResult::kFalse &&
-                     ProveValidExtentLessEqual(matrix_valid[1], row_valid[1]) != ProofResult::kFalse,
-                 args[*row]->span_)
-          << op_name << " broadcast row valid_shape " << FormatShape(row_valid)
-          << " must cover the matrix valid_shape " << FormatShape(matrix_valid);
+  const auto* pointwise = logical_access ? std::get_if<PointwiseAccess>(&*logical_access) : nullptr;
+  if (pointwise && pointwise->domain == BroadcastDomain::MatrixForSingleRow) {
+    if (const auto domain = GetColumnBroadcastDomain(tile_type1, tile_type2)) {
+      const auto row = domain->row_operand;
+      const auto& matrix_type = row == 0 ? tile_type2 : tile_type1;
+      const auto& row_type = row == 0 ? tile_type1 : tile_type2;
+      CHECK_SPAN(domain->coverage != ProofResult::kFalse, args[row]->span_)
+          << op_name << " broadcast row valid_shape " << FormatShape(GetValidShape(row_type))
+          << " must cover the matrix valid_shape " << FormatShape(GetValidShape(matrix_type));
       return MakeBroadcastTileType(broadcast_result.shape, *result_dtype, matrix_type);
     }
   }
@@ -580,7 +577,8 @@ TypePtr DeduceTileOpBitwiseScalarType(const std::vector<ExprPtr>& args,
 REGISTER_OP("tile.mul")
     .set_op_category("TileOp")
     .functional_execution_memory_access()
-    .set_logical_access(PointwiseAccess{ObjectKind::Mul, PointwiseIndexing::Broadcast})
+    .set_logical_access(PointwiseAccess{
+        ObjectKind::Mul, PointwiseIndexing::Broadcast, {}, BroadcastDomain::MatrixForSingleRow})
     .set_description("Element-wise multiplication of two tiles with broadcasting")
     .add_argument("lhs", "Left-hand side tile (TileType)")
     .add_argument("rhs", "Right-hand side tile (TileType)")
@@ -596,7 +594,8 @@ REGISTER_OP("tile.mul")
 REGISTER_OP("tile.add")
     .set_op_category("TileOp")
     .functional_execution_memory_access()
-    .set_logical_access(PointwiseAccess{ObjectKind::Add, PointwiseIndexing::Broadcast})
+    .set_logical_access(PointwiseAccess{
+        ObjectKind::Add, PointwiseIndexing::Broadcast, {}, BroadcastDomain::MatrixForSingleRow})
     .set_description("Element-wise addition of two tiles with broadcasting")
     .add_argument("lhs", "Left-hand side tile (TileType)")
     .add_argument("rhs", "Right-hand side tile (TileType)")
@@ -633,7 +632,8 @@ REGISTER_OP("tile.div")
 REGISTER_OP("tile.sub")
     .set_op_category("TileOp")
     .functional_execution_memory_access()
-    .set_logical_access(PointwiseAccess{ObjectKind::Sub, PointwiseIndexing::Broadcast})
+    .set_logical_access(PointwiseAccess{
+        ObjectKind::Sub, PointwiseIndexing::Broadcast, {}, BroadcastDomain::MatrixForSingleRow})
     .set_description("Element-wise subtraction of two tiles with broadcasting")
     .add_argument("lhs", "Left-hand side tile (TileType)")
     .add_argument("rhs", "Right-hand side tile (TileType)")
@@ -789,6 +789,7 @@ REGISTER_OP("tile.muls")
 
 REGISTER_OP("tile.adds")
     .set_op_category("TileOp")
+    .set_logical_access(PointwiseAccess{ObjectKind::Add, PointwiseIndexing::Identity, {1}})
     .functional_execution_memory_access()
     .set_description("Element-wise addition of tile and scalar")
     .add_argument("lhs", "Tile (TileType)")
@@ -815,6 +816,7 @@ REGISTER_OP("tile.divs")
 
 REGISTER_OP("tile.subs")
     .set_op_category("TileOp")
+    .set_logical_access(PointwiseAccess{ObjectKind::Sub, PointwiseIndexing::Identity, {1}})
     .functional_execution_memory_access()
     .set_description("Element-wise subtraction of tile and scalar")
     .add_argument("lhs", "Tile (TileType)")

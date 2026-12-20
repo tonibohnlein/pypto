@@ -948,9 +948,16 @@ bool IsColExpandMaterializingOperand(const CallPtr& call, size_t slot) {
   const auto* entry = LookupOpEntry(call->op_);
   if (!entry || !entry->GetLogicalAccess()) return false;
   const auto* access = std::get_if<PointwiseAccess>(&*entry->GetLogicalAccess());
-  return access && access->indexing == PointwiseIndexing::Broadcast &&
-         FindColumnBroadcastOperand(As<TileType>(call->args_[0]->GetType()),
-                                    As<TileType>(call->args_[1]->GetType())) == slot;
+  // An access-only declaration cannot make the ordinary compiler introduce
+  // an expansion. This legacy matrix-domain policy keeps the row protected
+  // even before target normalization and final result typing.
+  if (!access || access->domain != BroadcastDomain::MatrixForSingleRow || !call->args_[0] ||
+      !call->args_[1]) {
+    return false;
+  }
+  const auto domain = GetColumnBroadcastDomain(As<TileType>(call->args_[0]->GetType()),
+                                               As<TileType>(call->args_[1]->GetType()));
+  return domain && domain->row_operand == slot;
 }
 
 /// Phase 1b — the facts that decide whether a Vec slice can be materialized

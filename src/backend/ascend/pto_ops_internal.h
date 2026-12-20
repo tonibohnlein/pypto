@@ -33,6 +33,7 @@
 
 #include "pypto/backend/ascend/ascend_pto_ops.h"
 #include "pypto/backend/common/backend.h"
+#include "pypto/backend/common/layout_implementation.h"
 #include "pypto/codegen/codegen_base.h"
 #include "pypto/codegen/pto/pto_codegen.h"
 #include "pypto/codegen/pto/pto_type_utils.h"
@@ -60,11 +61,14 @@ namespace backend {
 // signature and registers one op category to the backend (skipping exclude_ops).
 void RegisterElementwiseOps(Backend& backend, AscendPtoTarget target,
                             const std::unordered_set<std::string>& exclude_ops);
-/// Membership in the direct two-operand emission family for materialized operands.
-[[nodiscard]] bool HasSimpleBinaryLowering(std::string_view op_name);
-/// Proves that the audited instruction's default traversal fits its one Tile input.
-[[nodiscard]] bool HasBoundedSingleTileRead(std::string_view op_name, AscendPtoTarget target,
-                                            const ir::TileTypePtr& input, uint64_t bytes);
+/// The checked native instruction's ordinary binding and valid-domain proof.
+struct SimplePointwiseBinding {
+  bool defines_valid_result;
+};
+
+[[nodiscard]] std::optional<SimplePointwiseBinding> DescribeSimplePointwiseBinding(
+    const Backend& backend, AscendPtoTarget target, const ir::CallPtr& call, const ir::TileTypePtr& result,
+    const layout::OperationFacts& facts);
 void RegisterMemoryOps(Backend& backend, AscendPtoTarget target,
                        const std::unordered_set<std::string>& exclude_ops);
 void RegisterDataMoveOps(Backend& backend, AscendPtoTarget target,

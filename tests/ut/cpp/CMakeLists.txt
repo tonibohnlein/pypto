@@ -139,6 +139,7 @@ target_link_libraries(pypto_auto_layout_analysis_objects PRIVATE pypto_native_ob
 
 add_executable(pypto_auto_layout_instance_test
     auto_layout_instance_test.cpp
+    auto_layout_coverage_probe.cpp
     $<TARGET_OBJECTS:pypto_auto_layout_analysis_objects>
     ${CMAKE_SOURCE_DIR}/src/ir/transforms/auto_layout/instance.cpp
     ${CMAKE_SOURCE_DIR}/src/ir/transforms/auto_layout/resolve.cpp

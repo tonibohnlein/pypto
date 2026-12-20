@@ -232,12 +232,12 @@ std::optional<layout::OperationDescription> DescribeA5ColumnPointwise(const Back
       !FullDenseVec(result)) {
     return std::nullopt;
   }
-  using ir::auto_layout::Index;
-  using ir::auto_layout::PointwiseSiteAccess;
-  using ir::auto_layout::Projection;
+  using ir::Index;
+  using ir::PointwiseSiteAccess;
+  using ir::Projection;
   const auto* access = std::get_if<PointwiseSiteAccess>(&*facts.access);
-  if (!access || access->inputs.size() != 2) return std::nullopt;
-  const auto* instruction = FindColumnInstruction(access->scalar_op);
+  if (!access || !access->scalar_op || access->inputs.size() != 2) return std::nullopt;
+  const auto* instruction = FindColumnInstruction(*access->scalar_op);
   if (!instruction) return std::nullopt;
   constexpr Projection kMatrix{Index::Row, Index::Column};
   constexpr Projection kScale{Index::Zero, Index::Column};
@@ -284,9 +284,12 @@ std::optional<layout::OperationDescription> DescribeA5ColumnPointwise(const Back
       layout::Lowering::KeepOriginal, ordinary_price};
   layout::OperationDescription description;
   if (ordinary_legal) {
-    description.ordinary = {storage, !ordered};
-    description.offers.push_back(
-        {ports, facts.output->declared, {{original}, storage, std::move(ordinary_temps)}, true, {}});
+    description.ordinary = {storage, !ordered, ordinary_supported};
+    description.offers.push_back({ports,
+                                  facts.output->declared,
+                                  {{original}, storage, std::move(ordinary_temps), ordinary_supported},
+                                  true,
+                                  {}});
   }
 
   if (!SupportsColumnArithmetic(backend, *instruction, result->dtype_, call->span_) ||
@@ -329,7 +332,7 @@ std::optional<layout::OperationDescription> DescribeA5ColumnPointwise(const Back
     description.offers.push_back(
         {ports,
          geometry.representation,
-         {{std::move(action)}, {geometry.storage_bytes, false}, std::vector<layout::Temporary>{}},
+         {{std::move(action)}, {geometry.storage_bytes, false}, std::vector<layout::Temporary>{}, true},
          false,
          {0, 1}});
   };

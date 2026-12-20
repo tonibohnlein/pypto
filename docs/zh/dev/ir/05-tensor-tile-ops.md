@@ -136,6 +136,11 @@ DSL 的 `_tile_common.py` 保存 `store` 和 `mscatter` 共用的张量类型参
 | **散布** | `tile.scatter` | 按行索引把 `src` 散布到 `dst`（`pto.tscatter` 索引形式；DPS：`dst` 为 in/out，结果别名为 `dst`）。`src` / `dst` dtype ∈ {I8, I16, I32, FP16, FP32, BF16}；`indexes` dtype ∈ {I16, I32}；元素宽度匹配规则：4 字节 dst ↔ INT32，2 字节 dst ↔ INT16，1 字节 dst ↔ INT16。 |
 | - | `tile.scatter_mask` | 按掩码模式把 `src` 行写入 `dst` 中由掩码选中的列（DPS：`dst` 为 in/out）。这是 PyPTO codegen 层形式，下降为 `pto.tscatter` 掩码发射 —— **并非**独立的 pto-isa 指令（与 `tile.gather_mask` 不同）。掩码语义见[掩码模式](#掩码模式)。 |
 
+`tile.adds`、`tile.subs` 和 `tile.muls` 的逻辑访问声明包含一个 Tile 数据操作数和位于
+实参位置 1 的标量。`tile.exp` 对其唯一的 Tile 操作数声明同样的逐元素索引关系，且没有
+等价标量运算。AutoLayout 使用这些信息追踪原有带类型指令的已初始化输出。
+物理证明与常规 lowering 的边界见 [ResolveBackendOpLayouts](../passes/24-resolve_backend_op_layouts.md)。
+
 对于相同宽度的二维矩阵和单行 Tile，`tile.add`、`tile.mul` 与 `tile.sub` 的结果有效区域
 由矩阵决定，单行输入必须覆盖矩阵的有效列。若能保留标量运算语义且矩阵与目标的有效
 形状一致，Ascend 选择矩阵在前的 `tile.col_expand_*`。若不能交换输入，则对完整且连续的

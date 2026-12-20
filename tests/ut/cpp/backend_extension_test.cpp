@@ -21,7 +21,9 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -611,6 +613,36 @@ void TestStorageRules(const b::Backend& backend, bool is_910) {
   assert(unresolved_src_only.status == b::OpSupportStatus::Unknown && !unresolved_src_only.reason.empty());
 }
 
+void TestAuditedPointwiseSupport(const b::Backend& backend, bool is_910) {
+  using Status = b::OpSupportStatus;
+  const auto scalar_binary = [&](const char* name, DataType tile_dtype, DataType scalar_dtype) {
+    const auto input = Tile(tile_dtype, ir::MemorySpace::Vec);
+    const auto scalar = std::make_shared<ir::Var>("scalar", std::make_shared<ir::ScalarType>(scalar_dtype),
+                                                  ir::Span::unknown());
+    return Call(name, {input, scalar}, {}, input->GetType());
+  };
+  for (const auto* name : {"tile.adds", "tile.subs"}) {
+    assert(backend.CheckOpSupport(scalar_binary(name, DataType::FP32, DataType::FP32)).status ==
+           Status::Supported);
+    assert(backend.CheckOpSupport(scalar_binary(name, DataType::FP16, DataType::FP32)).status ==
+           Status::Supported);
+    const auto unsupported_scalar = scalar_binary(name, DataType::FP32, DataType::INDEX);
+    assert(backend.CheckOpSupport(unsupported_scalar).status == Status::Unknown);
+    assert(backend.CheckOpSupport(scalar_binary(name, DataType::BF16, DataType::FP32)).status ==
+           (is_910 ? Status::Unknown : Status::Supported));
+  }
+  const auto unsigned_add = scalar_binary("tile.adds", DataType::UINT32, DataType::UINT32);
+  assert(backend.CheckOpSupport(unsigned_add).status == (is_910 ? Status::Unknown : Status::Supported));
+  assert(backend.CheckOpSupport(scalar_binary("tile.subs", DataType::UINT32, DataType::UINT32)).status ==
+         Status::Unknown);
+  for (const auto dtype : {DataType::FP16, DataType::FP32, DataType::BF16}) {
+    const auto input = Tile(dtype, ir::MemorySpace::Vec);
+    const auto exponential = Call("tile.exp", {input}, {}, input->GetType());
+    assert(backend.CheckOpSupport(exponential).status ==
+           (dtype == DataType::BF16 ? Status::Unknown : Status::Supported));
+  }
+}
+
 void TestSupportAndAliasRules(const b::Backend& backend, bool is_910) {
   const auto supported = b::OpSupportStatus::Supported;
   const auto unsupported = b::OpSupportStatus::Unsupported;
@@ -729,6 +761,7 @@ void TestBuiltInBackends() {
     assert(ir::GetFixpipeExtractError(*backend, extract) ==
            "tile.extract FIXPIPE requires an Acc source and Mat destination");
     TestSupportAndAliasRules(*backend, is_910);
+    TestAuditedPointwiseSupport(*backend, is_910);
     assert(backend->HasCapability(b::ir_capabilities::kHardwareLoop) == !is_910);
     assert(!backend->HasCapability("unknown.feature"));
     for (const auto& cap : backend->GetCapabilities()) {
@@ -773,10 +806,102 @@ void TestBuiltInBackends() {
   assert(pypto::sync::FindResourceCatalog("unknown") == nullptr);
 }
 
+const char* SupportName(b::OpSupportStatus status) {
+  switch (status) {
+    case b::OpSupportStatus::Supported:
+      return "supported";
+    case b::OpSupportStatus::Unsupported:
+      return "unsupported";
+    case b::OpSupportStatus::Unknown:
+      return "unknown";
+  }
+  assert(false);
+}
+
+void AuditTileRegistrations(bool report) {
+  using Status = b::OpSupportStatus;
+  // Test current exceptions to direct Tile emission. A removed registration
+  // must be reviewed with the pass or target restriction that explains it.
+  const std::set<std::string> earlier{"tile.aic_gather",       "tile.aiv_shard", "tile.batch_matmul",
+                                      "tile.batch_matmul_acc", "tile.cos",       "tile.scatter_update",
+                                      "tile.select",           "tile.sin"};
+  const std::set<std::string> a5_only{"tile.bind_reserved_mat",
+                                      "tile.bind_scale_addr",
+                                      "tile.extract_into",
+                                      "tile.gemv_mx",
+                                      "tile.gemv_mx_acc",
+                                      "tile.gemv_mx_bias",
+                                      "tile.mark_remote_written",
+                                      "tile.matmul_mx",
+                                      "tile.matmul_mx_acc",
+                                      "tile.matmul_mx_bias",
+                                      "tile.quant",
+                                      "tile.tget_scale_addr",
+                                      "tile.tmov_x2zz",
+                                      "tile.tpush_to_aiv_direct",
+                                      "tile.tquant_mx_raw"};
+  const std::set<std::string> internal{"tile.assign",  "tile.move_fp", "tile.partadd", "tile.partmax",
+                                       "tile.partmin", "tile.print",   "tile.selc",    "tile.store_fp"};
+  const auto names = ir::OpRegistry::GetInstance().GetPublicOpNames();
+  if (report) std::cout << "target,op,visibility,registered,name_support,disposition\n";
+  for (const auto* backend : b::GetBuiltInBackends()) {
+    const bool a5 = backend == &b::Backend950::Instance();
+    const auto backend_names = backend->GetRegisteredOpNames();
+    std::set<std::string> members(backend_names.begin(), backend_names.end());
+    auto pending = earlier;
+    pending.insert(a5_only.begin(), a5_only.end());
+    pending.insert({"tile.expands", "tile.tquant_mx"});
+    const auto write = [&](const auto& name, const char* visibility, bool registered, Status status,
+                           const char* reason) {
+      if (report) {
+        std::cout << backend->GetTypeName() << ',' << name << ',' << visibility << ',' << registered << ','
+                  << SupportName(status) << ',' << reason << '\n';
+      }
+    };
+    for (const auto& name : names) {
+      if (name.rfind("tile.", 0) != 0) continue;
+      const bool registered = members.erase(name) != 0;
+      pending.erase(name);
+      const bool mx = name == ir::OpRegistry::GetInstance().GetOp("tile.tquant_mx")->name_;
+      const bool expands = name == ir::OpRegistry::GetInstance().GetOp("tile.expands")->name_;
+      const bool lowered = earlier.count(name) != 0;
+      const bool a5_op = a5_only.count(name) != 0;
+      const bool expected = !lowered && !mx && !expands && (a5 || !a5_op);
+      const auto support = backend->CheckOpSupport(name).status;
+      const auto expected_support =
+          expected || lowered || (mx && a5) ? Status::Supported : Status::Unsupported;
+      if (registered != expected || support != expected_support) {
+        std::cerr << "Review Tile registration/support change on " << backend->GetTypeName() << " for "
+                  << name << '\n';
+        assert(false);
+      }
+      const char* reason = registered ? "direct registration"
+                           : lowered  ? "lowered before emission"
+                           : mx       ? "MX legalization requires Ascend950"
+                           : expands  ? "no target implementation"
+                                      : "Ascend950-only implementation";
+      write(name, "public", registered, support, reason);
+    }
+    assert(pending.empty() && "Stale public Tile registration exception");
+    std::set<std::string> actual_internal;
+    for (const auto& name : members) {
+      if (name.rfind("tile.", 0) != 0) continue;
+      actual_internal.insert(name);
+      write(name, "backend-only", true, backend->CheckOpSupport(name).status, "internal emitter");
+    }
+    assert(actual_internal == internal && "Review changes to backend-only Tile registrations");
+  }
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   try {
+    if (argc == 2 && std::string_view(argv[1]) == "--coverage") {
+      AuditTileRegistrations(true);
+      return 0;
+    }
+    AuditTileRegistrations(false);
     TestBuiltInBackends();
     TestExtensionRegistration();
     TestVecNzGeometry();

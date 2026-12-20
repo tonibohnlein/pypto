@@ -23,6 +23,7 @@
 #include <variant>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_buffer_ir_spec.h"
 #include "pypto/backend/ascend/ascend_cross_core_plan.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
@@ -90,7 +91,7 @@ bool OrdinaryLocalMove(const ir::TileType& source, const ir::TileType& target,
          target_view.fractal == nz.fractal;
 }
 
-using ir::auto_layout::PointwiseSiteAccess;
+using ir::PointwiseSiteAccess;
 
 bool OrdinaryPointwise(const BackendTileLayoutSpec* rules, const OperationFacts& facts,
                        const PointwiseSiteAccess& access) {
@@ -113,25 +114,50 @@ bool OrdinaryPointwise(const BackendTileLayoutSpec* rules, const OperationFacts&
   return true;
 }
 
-bool OrdinarySingleTilePointwise(const Backend& backend, const Backend::BackendOpInfo& info,
-                                 const ir::CallPtr& call, const ir::TileTypePtr& tile,
-                                 const OperationFacts& facts, size_t slot) {
-  const auto* target = backend.GetExtension<AscendTargetSpec>();
-  if (!target || !info.check_support_func || !info.tile_layout_spec || info.alias_rule_func ||
-      !facts.output || !facts.output->fresh || facts.output->valid != facts.output->shape ||
-      !facts.inputs[slot].tensor || !facts.inputs[slot].tensor->fresh || !facts.inputs[slot].initialized ||
-      facts.inputs[slot].tensor->valid != facts.inputs[slot].tensor->shape) {
+bool ProvesOrdinaryVecLoad(const Backend& backend, const ir::CallPtr& call, const ir::TileTypePtr& tile,
+                           const OperationFacts& facts) {
+  const auto& result = *facts.output;
+  if (!facts.load_initialized || !result.fresh || !tile || tile->memref_ || !FlatVec(result.declared) ||
+      result.shape != result.valid || result.dtype.IsPackedFp4()) {
     return false;
   }
-  const auto input = As<ir::TileType>(call->args_[slot]->GetType());
-  if (!input || input->memref_ || !tile || tile->memref_) return false;
-  for (const auto& type : {input, tile}) {
-    const auto layout = view::GetEffectiveTileView(*type);
-    const auto native = view::GetImplicitTileView(type->shape_, MemorySpace::Vec);
-    if (layout.fractal != native.fractal || !layout.stride.empty() || layout.start_offset) return false;
+  const auto& dims = result.shape;
+  const auto* target = backend.GetExtension<AscendTargetSpec>();
+  if (!target) return false;
+  const auto src = As<ir::TensorType>(call->args_[0]->GetType());
+  if (!src || src->shape_.size() != 2 || src->dtype_ != result.dtype) return false;
+  const auto pitch = As<ir::ConstInt>(src->shape_[1]);
+  const auto dtype_bytes = result.dtype.GetByte();
+  // Prove the ordinary aligned ND-to-ND DMA: source-window coverage comes
+  // from analysis, and the hardware burst reads and writes whole 32B blocks.
+  const auto offset = As<ir::MakeTuple>(call->args_[1]);
+  const auto col_offset =
+      offset && offset->elements_.size() == 2 ? As<ir::ConstInt>(offset->elements_[1]) : nullptr;
+  constexpr uint64_t kDmaBlock = 32;
+  const auto ub_bytes = backend.GetMemSize(MemorySpace::Vec);
+  if (!pitch || pitch->value_ <= 0 || !col_offset || col_offset->value_ < 0 || !dtype_bytes ||
+      dtype_bytes > 8 || result.dtype.GetBit() < 8 || !dims[0] ||
+      dims[1] > ub_bytes / dtype_bytes / dims[0] || dims[1] % (kDmaBlock / dtype_bytes) ||
+      pitch->value_ % (kDmaBlock / dtype_bytes) || col_offset->value_ % (kDmaBlock / dtype_bytes)) {
+    return false;
   }
-  const auto bytes = ir::utils::StaticPhysicalAllocationBytes(input, MemorySpace::Vec, backend);
-  return bytes && HasBoundedSingleTileRead(call->op_->name_, target->target, input, *bytes);
+  // PTO-ISA TLoadGm2ubNd2nd checks A2/A3 rows <4096 and passes the
+  // GM gap as uint32 on the native path. A5 TLoadVecAxisSwapImpl takes
+  // uint32 byte lengths and LoadOpL2Base uses a 40-bit source stride.
+  const auto source_pitch = static_cast<uint64_t>(pitch->value_);
+  if (target->target == AscendPtoTarget::kA2A3) {
+    if (dims[0] >= 4096 || source_pitch < dims[1] ||
+        source_pitch - dims[1] > std::numeric_limits<uint32_t>::max() / dtype_bytes) {
+      return false;
+    }
+  } else if (source_pitch > ((1ULL << 40) - 1) / dtype_bytes) {
+    return false;
+  }
+  if (!src->tensor_view_) return true;
+  const auto& view = *src->tensor_view_;
+  return view.layout == ir::TensorLayout::ND &&
+         (view.stride.empty() ||
+          ir::ValidExtentsEqual(view.stride, {src->shape_[1], ir::MakeIndexConst(1, call->span_)}));
 }
 
 bool OrdinaryMatLoad(const Backend& backend, const ir::CallPtr& call, const ir::TileTypePtr& tile,
@@ -224,20 +250,6 @@ bool OrdinaryLocalOp(const Backend& backend, const Backend::BackendOpInfo& info,
   if (info.scratch_plan_func) {
     return IsOp(call, "tile.sels") && OrdinarySelsWorkspace(backend, call, tile, facts);
   }
-  // These registered lowering forms directly read their operands and write
-  // their result/destination. Other forms may require hidden tile workspace.
-  if (const auto* access = facts.access ? std::get_if<PointwiseSiteAccess>(&*facts.access) : nullptr) {
-    if (!OrdinaryPointwise(info.tile_layout_spec ? &*info.tile_layout_spec : nullptr, facts, *access)) {
-      return false;
-    }
-    if (facts.inputs.size() == 2 && access->inputs[0] && access->inputs[1]) {
-      return HasSimpleBinaryLowering(call->op_->name_);
-    }
-    const auto data = std::find_if(access->inputs.begin(), access->inputs.end(),
-                                   [](const auto& input) { return input.has_value(); });
-    return data != access->inputs.end() &&
-           OrdinarySingleTilePointwise(backend, info, call, tile, facts, data - access->inputs.begin());
-  }
   if (IsOp(call, "tile.load")) {
     return facts.output && call->args_.size() == 4 &&
            ((facts.output->declared.space == MemorySpace::Vec && OrdinaryTensor(call->args_[0])) ||
@@ -307,7 +319,7 @@ OperationDescription DescribeCrossing(const Backend& backend, const AscendCrossC
                                       const OperationFacts& facts, const A5LayoutPricing& pricing) {
   if (facts.context.function_type != ir::FunctionType::InCore || facts.context.split_axis ||
       facts.context.has_split_aiv || facts.output->declared.space != MemorySpace::Mat ||
-      !facts.inputs[0].definition || !facts.inputs[0].initialized ||
+      !facts.inputs[0].definition || !(facts.inputs[0].logical_initialized || facts.inputs[0].initialized) ||
       ir::op_predicates::IsTPop(facts.inputs[0].definition)) {
     return {};
   }
@@ -357,11 +369,12 @@ OperationDescription DescribeCrossing(const Backend& backend, const AscendCrossC
   ordinary.actions.push_back(TransferWork(*transfer, pricing));
   OperationDescription description{{receipt, !flat},
                                    {{{{from, true, std::nullopt}}, to, std::move(ordinary), true, {}}}};
-  if (!flat) return description;
+  if (!flat || !facts.inputs[0].initialized) return description;
 
   const auto add_nz_input = [&](const VecNzTransfer& candidate) {
     const auto& input_layout = candidate.source.representation;
-    layout::Recipe recipe{{TransferWork(candidate, pricing)}, receipt, std::vector<layout::Temporary>{}};
+    layout::Recipe recipe{
+        {TransferWork(candidate, pricing)}, receipt, std::vector<layout::Temporary>{}, true};
     // Identity from NZ remains valid even if a flat pack lacks proof.
     description.offers.push_back(
         {{{input_layout, false, std::vector{from, input_layout}}}, to, std::move(recipe), false, {}});
@@ -392,7 +405,8 @@ std::optional<layout::Recipe> DescribeAscendConversion(const Backend& backend,
   if (!pack || !(to == pack->geometry.representation) || !pack->reads_within_tile) return std::nullopt;
   return layout::Recipe{{RepackWork(*pack, std::nullopt, pricing)},
                         {pack->geometry.storage_bytes, false},
-                        std::vector<layout::Temporary>{}};
+                        std::vector<layout::Temporary>{},
+                        true};
 }
 
 OperationDescription DescribeAscendOperation(const Backend& backend, const AscendCrossCoreSpec& cross_core,
@@ -415,11 +429,22 @@ OperationDescription DescribeAscendOperation(const Backend& backend, const Ascen
   if (facts.context.addressed_vf) {
     if (auto pointwise = DescribeA5ColumnPointwise(backend, call, tile, facts, pricing)) return *pointwise;
   }
-  if (backend.CheckOpSupport(call).status != OpSupportStatus::Supported) return {};
-  if (IsOp(call, "tile.move")) {
-    if (!tile || !facts.access ||
-        !std::holds_alternative<ir::auto_layout::TransferSiteAccess>(*facts.access) || !facts.output ||
-        facts.inputs.size() != 1 || !facts.inputs[0].tensor) {
+  bool defines_valid_result = false;
+  const auto* access = facts.access ? std::get_if<PointwiseSiteAccess>(&*facts.access) : nullptr;
+  if (access) {
+    const auto* target = backend.GetExtension<AscendTargetSpec>();
+    if (!target || info->scratch_plan_func || info->alias_rule_func ||
+        !OrdinaryPointwise(info->tile_layout_spec ? &*info->tile_layout_spec : nullptr, facts, *access)) {
+      return {};
+    }
+    const auto binding = DescribeSimplePointwiseBinding(backend, target->target, call, tile, facts);
+    if (!binding) return {};
+    defines_valid_result = binding->defines_valid_result;
+  } else if (backend.CheckOpSupport(call).status != OpSupportStatus::Supported) {
+    return {};
+  } else if (IsOp(call, "tile.move")) {
+    if (!tile || !facts.access || !std::holds_alternative<ir::TransferSiteAccess>(*facts.access) ||
+        !facts.output || facts.inputs.size() != 1 || !facts.inputs[0].tensor) {
       return {};
     }
     const auto direction = ir::core_affinity::ClassifyMoveDirection(call);
@@ -430,20 +455,33 @@ OperationDescription DescribeAscendOperation(const Backend& backend, const Ascen
     if (direction != ir::core_affinity::CVDirection::NONE || !source) return {};
     const bool vec_nz = cross_core.requires_vto_c_fractal_adapt &&
                         source->memory_space_ == MemorySpace::Vec && tile->memory_space_ == MemorySpace::Vec;
-    if (vec_nz ? !DescribeA5VecNzPack(backend, call)
-               : !OrdinaryLocalMove(*source, *tile, *facts.inputs[0].tensor, *facts.output)) {
-      return {};
+    if (vec_nz) {
+      const auto pack = DescribeA5VecNzPack(backend, call);
+      if (!pack) return {};
+      defines_valid_result = pack->reads_within_tile && facts.inputs[0].initialized;
+    } else {
+      if (!OrdinaryLocalMove(*source, *tile, *facts.inputs[0].tensor, *facts.output)) return {};
+      defines_valid_result = facts.inputs[0].initialized;
     }
   } else if (!OrdinaryLocalOp(backend, *info, call, tile, facts)) {
     return {};
+  } else if (IsOp(call, "tile.load")) {
+    defines_valid_result = facts.output->declared.space == MemorySpace::Vec
+                               ? ProvesOrdinaryVecLoad(backend, call, tile, facts)
+                               : OrdinaryMatLoad(backend, call, tile, facts);
   }
+  const auto* buffer = backend.GetExtension<AscendBufferIrSpec>();
+  // This proof describes Tile emission. If the target can still select
+  // Buffer IR, retain ordinary evidence without enabling a new read on
+  // the strength of a different lowering.
+  if (buffer && buffer->supports_selection && facts.context.buffer_may_select) defines_valid_result = false;
   const auto bytes = tile && facts.output ? ir::utils::StaticPhysicalAllocationBytes(
                                                 tile, facts.output->declared.space, backend)
                                           : std::nullopt;
   // An ordered broadcast is expanded after layout analysis. Lack of a
   // VF execution context must not erase that expansion's temporary.
   const auto column = DescribeOrdinaryColumnBroadcast(*call, tile);
-  return {{{bytes}, !column || column->fused_op != nullptr}, {}};
+  return {{{bytes}, !column || column->fused_op != nullptr, defines_valid_result}, {}};
 }
 
 }  // namespace

@@ -1,0 +1,213 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+
+
+"""Collect coverage from exact post-InferTileMemorySpace Program snapshots.
+
+Run with the worktree's Python package and built C++ unit tests. A CSV manifest
+has columns case_id,target,path and optional planner,mode. Paths are relative
+to the manifest. Use Ascend910 or Ascend950 for target, PyPTO/PtoAS/DsaRP for
+planner, and buffer/tile for mode. Defaults match the standard pass context.
+
+Register capture_after_infer(path) in a PassContext when running the normal
+pipeline. The probe uses the supplied snapshot unchanged. It runs the current
+analysis, instance builder and numeric solver, but never executes the kernel.
+"""
+
+import argparse
+import csv
+import hashlib
+import io
+import json
+import subprocess
+from collections import Counter, defaultdict
+from pathlib import Path
+from typing import Any
+
+from pypto.pypto_core import ir as _ir
+from pypto.pypto_core import passes as _passes
+
+_COLUMNS = {
+    "program": "target arch planner mode sites baseline bindings copies",
+    "site": (
+        "id region function function_type op boundary enclosing_site executions split_axis split_aiv "
+        "addressed_vf buffer_may_select declared_access access access_failure target_registered "
+        "has_typed_checker call_support call_support_reason ordinary_binding ordinary_bytes ordinary_alias "
+        "scratch_unknown offered priced choices readable_result"
+    ),
+    "tensor": (
+        "id definition_site result_slot name dtype shape valid_shape memory block scatter fractal "
+        "compact initialized_shape fresh"
+    ),
+    "use": "site occurrence kind slot tensor initialized fixed workspace",
+    "diagnostic": (
+        "site issue fixed_reason placement_failure tensor source target reader_site reader_occurrence"
+    ),
+    "plan": "label resolve_status copies unknown_scratch_regions",
+    "capacity": "plan region memory limit_bytes peak_bytes status",
+    "solve": "status numerically_feasible violations initial_cycles selected_cycles termination",
+    "choice": (
+        "site id declared probe_selected output_layout modeled_cycles output_bytes alias_argument "
+        "borrowed temporary_count"
+    ),
+    "action": "site choice step work lowering argument explicit_vf modeled_cycles",
+    "copy": "tensor source target after executions output_bytes",
+}
+
+
+def capture_after_infer(path: Path) -> _passes.CallbackInstrument:
+    """Serialize the exact program produced by InferTileMemorySpace."""
+
+    def after_pass(pass_: _passes.Pass, program: _ir.Program) -> None:
+        if pass_.get_name() == "InferTileMemorySpace":
+            path.parent.mkdir(parents=True, exist_ok=True)
+            _ir.serialize_to_file(program, str(path))
+
+    return _passes.CallbackInstrument(after_pass=after_pass, name="AutoLayoutCoverageCapture")
+
+
+def _run(executable: Path, *args: str) -> str:
+    return subprocess.run(
+        [str(executable.resolve()), "--coverage", *args], check=True, text=True, capture_output=True
+    ).stdout
+
+
+def _inventory(output: str, source: str) -> list[dict[str, str]]:
+    reader = csv.DictReader(io.StringIO(output))
+    rows = []
+    for row in reader:
+        if None in row or None in row.values():
+            raise ValueError(f"{source} produced the wrong number of CSV columns on line {reader.line_num}")
+        rows.append(row)
+    return rows
+
+
+def _records(output: str) -> dict[str, list[dict[str, str]]]:
+    records = defaultdict(list)
+    for kind, *values in csv.reader(io.StringIO(output)):
+        records[kind].append(dict(zip(_COLUMNS[kind].split(), values, strict=True)))
+    return dict(records)
+
+
+def _site_counts(records: dict[str, list[dict[str, str]]]) -> Counter[str]:
+    diagnostics = defaultdict(set)
+    for diagnostic in records.get("diagnostic", ()):
+        diagnostics[diagnostic["site"]].add(diagnostic["issue"])
+    counts = Counter()
+    for site in records.get("site", ()):
+        counts["all_sites"] += 1
+        if not site["op"].startswith("tile."):
+            continue
+        counts["tile_sites"] += 1
+        choices = int(site["choices"])
+        if choices > 1:
+            counts["selectable"] += 1
+        elif choices == 1 and int(site["offered"]) == 1:
+            counts["single_ordinary_offer"] += 1
+        elif choices == 1:
+            counts["ordinary_after_filtering"] += 1
+        elif "price" in diagnostics[site["id"]]:
+            counts["fixed_missing_price"] += 1
+        elif site["offered"] == "0":
+            counts["fixed_no_offers"] += 1
+        else:
+            counts["fixed_other"] += 1
+    return counts
+
+
+def _read_cases(manifest: Path) -> list[dict[str, str]]:
+    with manifest.open(newline="", encoding="utf-8") as handle:
+        reader = csv.DictReader(handle)
+        if not {"case_id", "target", "path"} <= set(reader.fieldnames or ()):
+            raise ValueError("Manifest requires case_id,target,path columns")
+        cases = list(reader)
+    case_ids = [case["case_id"] for case in cases]
+    if not cases or any(not case_id for case_id in case_ids) or len(set(case_ids)) != len(case_ids):
+        raise ValueError("Manifest requires nonempty, unique case IDs")
+    return cases
+
+
+def collect(manifest: Path, cpp_dir: Path) -> dict[str, Any]:
+    """Audit registry coverage and report deduplicated captured programs."""
+    analysis = cpp_dir / "pypto_auto_layout_analysis_test"
+    backend = cpp_dir / "pypto_backend_extension_test"
+    access = _inventory(_run(analysis), analysis.name)
+    registrations = _inventory(_run(backend), backend.name)
+    probe = cpp_dir / "pypto_auto_layout_instance_test"
+    # A structural hash identifies buckets. Confirm equality so hash collisions
+    # cannot hide a distinct program. Unsupported fields fall back to byte equality.
+    seen = defaultdict(list)
+    programs = []
+    counts = defaultdict(Counter)
+    for case in _read_cases(manifest):
+        case_id = case["case_id"]
+        target = case["target"]
+        planner = case.get("planner") or "PyPTO"
+        mode = case.get("mode") or "buffer"
+        path = manifest.parent / case["path"]
+        data = path.read_bytes()
+        program = _ir.deserialize(data)
+        if not isinstance(program, _ir.Program):
+            raise ValueError(f"{case_id} requires a post-InferTileMemorySpace Program")
+        try:
+            identity = _ir.structural_hash(program, enable_auto_mapping=True)
+            comparison = "structural"
+        except _ir.StructuralComparisonUnsupported:
+            identity = data
+            comparison = "byte_equal"
+        bucket = seen[target, planner, mode, identity]
+        duplicate = next(
+            (
+                index
+                for previous, index in bucket
+                if comparison == "byte_equal"
+                or _ir.structural_equal(program, previous, enable_auto_mapping=True)
+            ),
+            None,
+        )
+        case_info = {
+            "id": case_id,
+            "input": case["path"],
+            "sha256": hashlib.sha256(data).hexdigest(),
+        }
+        if duplicate is not None:
+            programs[duplicate]["cases"].append(case_info)
+            continue
+        try:
+            records = _records(_run(probe, target, str(path), planner, mode))
+        except subprocess.CalledProcessError as error:
+            raise RuntimeError(f"Coverage probe failed for {case_id}\n{error.stderr}") from error
+        bucket.append((program, len(programs)))
+        programs.append({"cases": [case_info], "comparison": comparison, "records": records})
+        counts[target].update(_site_counts(records))
+    return {
+        "public_tile_access": access,
+        "target_tile_registrations": registrations,
+        "case_count": sum(len(program["cases"]) for program in programs),
+        "distinct_program_count": len(programs),
+        "site_counts_by_target": dict(counts),
+        "selection_scope": "numeric probe; capacity results are separate",
+        "emission_observed": False,
+        "programs": programs,
+    }
+
+
+def main() -> None:
+    """Read a case manifest and write the coverage report as JSON."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("manifest", type=Path)
+    parser.add_argument("--cpp-dir", type=Path, default=Path("build/tests/ut/cpp"))
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    report = collect(args.manifest, args.cpp_dir)
+    args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()
