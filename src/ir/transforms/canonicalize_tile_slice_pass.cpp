@@ -162,6 +162,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "pypto/core/dtype.h"
@@ -169,6 +170,7 @@
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
+#include "pypto/ir/layout_access.h"
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/scalar_expr.h"
@@ -932,11 +934,23 @@ class SliceCollector : public IRVisitor {
 /// True for the col-expand ops whose `pto.*` lowering materializes a subview
 /// operand via the lazy `pto.textract` path (pto_ops_common.cpp).  Must mirror
 /// the materializing set in `MakeNaryCodegenPTO` exactly (#1640).
-bool IsColExpandMaterializingOp(const OpPtr& op) {
-  return IsOp(op, "tile.col_expand_mul") || IsOp(op, "tile.col_expand_add") ||
-         IsOp(op, "tile.col_expand_div") || IsOp(op, "tile.col_expand_sub") ||
-         IsOp(op, "tile.col_expand_max") || IsOp(op, "tile.col_expand_min") ||
-         IsOp(op, "tile.col_expand_expdif");
+bool IsColExpandMaterializingOperand(const CallPtr& call, size_t slot) {
+  if (call->args_.size() != 2) return false;
+  if (IsOp(call, "tile.col_expand")) return slot == 1;
+  if (IsOp(call, "tile.col_expand_mul") || IsOp(call, "tile.col_expand_add") ||
+      IsOp(call, "tile.col_expand_div") || IsOp(call, "tile.col_expand_sub") ||
+      IsOp(call, "tile.col_expand_max") || IsOp(call, "tile.col_expand_min") ||
+      IsOp(call, "tile.col_expand_expdif")) {
+    return true;
+  }
+  // An ordered implicit broadcast stays in this form until after selection.
+  // Protect the operand which the fallback will read with tile.col_expand.
+  const auto* entry = LookupOpEntry(call->op_);
+  if (!entry || !entry->GetLogicalAccess()) return false;
+  const auto* access = std::get_if<PointwiseAccess>(&*entry->GetLogicalAccess());
+  return access && access->indexing == PointwiseIndexing::Broadcast &&
+         FindColumnBroadcastOperand(As<TileType>(call->args_[0]->GetType()),
+                                    As<TileType>(call->args_[1]->GetType())) == slot;
 }
 
 /// Phase 1b — the facts that decide whether a Vec slice can be materialized
@@ -1035,13 +1049,12 @@ class SliceStorageAnalysis : public IRVisitor {
     // Mirror CanonicalizeMutator's consumer rewrites: a tile.slice operand is
     // peeled and a tile.extract operand is folded, so neither materializes.
     if (!IsOp(call, "tile.slice") && !IsOp(call, "tile.extract")) {
-      const bool col_expand = IsColExpandMaterializingOp(call->op_) && call->args_.size() == 2;
-      for (const auto& arg : call->args_) {
-        auto var = AsVarLike(arg);
+      for (size_t slot = 0; slot < call->args_.size(); ++slot) {
+        auto var = AsVarLike(call->args_[slot]);
         if (!var) continue;
         auto& uses = uses_[var.get()];
         uses.vec_operand = true;
-        uses.col_expand |= col_expand;
+        uses.col_expand |= IsColExpandMaterializingOperand(call, slot);
       }
     }
 
@@ -1711,7 +1724,7 @@ class CanonicalizeMutator : public IRMutator {
   /// Returns nullopt when no operand is such a Vec slice.
   std::optional<std::vector<StmtPtr>> TryRewriteColExpand(const AssignStmtPtr& assign) {
     auto call = As<Call>(assign->value_);
-    if (!call || !call->op_ || !IsColExpandMaterializingOp(call->op_) || call->args_.size() != 2) {
+    if (!call || !call->op_ || call->args_.size() != 2) {
       return std::nullopt;
     }
 
@@ -1723,6 +1736,7 @@ class CanonicalizeMutator : public IRMutator {
     // Both operands are materialized by the codegen lazy path, so both can be
     // a hazardous Vec slice.
     for (size_t i = 0; i < call->args_.size(); ++i) {
+      if (!IsColExpandMaterializingOperand(call, i)) continue;
       auto operand = AsVarLike(call->args_[i]);
       if (!operand) continue;
       auto it = slices_.find(operand.get());
@@ -1742,8 +1756,8 @@ class CanonicalizeMutator : public IRMutator {
     }
     if (!rewrote) return std::nullopt;
 
-    auto& reg = OpRegistry::GetInstance();
-    auto new_call = reg.Create(call->op_->name_, new_args, call->kwargs_, sp);
+    auto new_call = std::make_shared<Call>(call->op_, std::move(new_args), call->kwargs_, call->attrs_,
+                                           call->GetType(), sp);
     auto new_assign = MutableCopy(assign);
     new_assign->value_ = new_call;
     std::vector<StmtPtr> out = std::move(extracts);

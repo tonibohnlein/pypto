@@ -50,8 +50,8 @@ PyPTO IR 变换的参考文档，按阅读顺序组织。实际执行顺序请�
 | 18 | [LegalizeMxScaleTensorViews](18-block_mx_scale_tensor_views.md) | 验证 MX scale 对齐约束并保留逻辑 rank-2 视图 |
 | 19 | [LegalizeTileCast](19-legalize_tile_cast.md) | 把 ISA 无法单条指令完成的 `tile.cast` 展开为最短的原生 cast 链 |
 | 20 | [AutoTileMatmulL0](20-auto_tile_matmul_l0.md) | 依据后端 L0 容量选择 L0 tile 形状 `(m, n, k)` 并据此分块 matmul |
-| 21 | [CanonicalizeTileSlice](21-canonicalize_tile_slice.md) | 把 `tile.slice` 下降为规范的 `tile.extract` 形式 |
-| 22 | [InferTileMemorySpace](22-infer_tile_memory_space.md) | 推断每个 tile 的片上 `MemorySpace`，并插入 `tile.move` 消解残留不匹配 |
+| 21 | [NormalizeColumnBroadcasts](21-canonicalize_tile_slice.md#normalizecolumnbroadcasts)、[CanonicalizeTileSlice](21-canonicalize_tile_slice.md) | 选择融合的列广播算术，再规范化 tile 切片 |
+| 22 | [InferTileMemorySpace](22-infer_tile_memory_space.md)、[LowerOrderedColumnBroadcasts](22-infer_tile_memory_space.md#lowerorderedcolumnbroadcasts) | 合法化片上存储空间，再为保留操作数顺序的列广播算术展开行 |
 | 23 | [InsertMxScaleAddr](23-insert_mx_scale_addr.md) | 在 memory space 解析完成后，于 MX matmul 消费者前插入 `tile.tget_scale_addr` |
 | 24 | [ResolveBackendOpLayouts](24-resolve_backend_op_layouts.md) | 修正逐元素算子所需的后端 tile layout |
 | 25 | [LowerAutoVectorSplit](25-lower_auto_vector_split.md) | 准备用户编写的 `split_aiv` 区域，并拒绝混合 kernel 的隐式拆半 |

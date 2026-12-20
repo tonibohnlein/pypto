@@ -235,6 +235,29 @@ Ascend910 (a2a3) — cross-core transfer goes through GM → Mat, and Mat only s
 
 On both backends, the ordinary-data AIV push side (V→C) inserts a `tile.move` before `tpush_to_aic` to convert the source tile into the required fractal layout. The `tile.move` helper (`CreateMove`) propagates `blayout`/`slayout` kwargs when the result type carries a TileView. Ascend950 MX scales use the dedicated row/row carrier described below.
 
+For a full, unsplit Ascend950 Vec NZ source, each panel stores one 32-byte block
+per logical row. A RowPlusOne source reserves one extra block per panel, even
+for a single-panel tile. The FIFO still receives only the logical payload.
+Ascend's layout queries check the actual local TMOV and FIFO insert separately.
+TMOV's row and block-stride bounds differ from the register-store stride bound.
+An insert may accept a tile whose pack would need a partial-register load.
+Such a load needs proven readable backing before the pack can participate as an
+optimization alternative.
+
+The provisional A5 layout prices count the vector loop work in the pinned
+PTO-ISA, plus FIFO descriptor setup, bursts and payload blocks. The model uses
+unit issue coefficients and applies them per invocation. It does not reuse the
+earlier row intercepts or assume measured bandwidth. Register address lowering,
+dependencies and bank stalls still lack calibrated terms. With the default
+rates, transfers that skip source blocks between bursts have no comparable
+price. A single burst skips no blocks.
+
+Compatible full-tile readers can request one shared Vec pack at the producer.
+The source layout is checked per transfer. An already packed value can feed
+the same FIFO request directly. Shared pack placement requires initialized
+data and unchanged storage and descriptor versions through each use. The
+borrowed Mat receipt still occupies its original FIFO reservation.
+
 ### Hand-written pipes get the same adapter
 
 The rule above describes the boundary-move path, which only sees the pipes this pass

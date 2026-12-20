@@ -65,7 +65,7 @@ struct InputPort {
   std::optional<std::vector<Representation>> sources;
 };
 
-enum class WorkKind { Pointwise, Transfer, Repack, ByteCopy };
+enum class WorkKind { Pointwise, Transfer, Repack, ByteCopy, View };
 
 struct Estimate {
   double setup_once;
@@ -79,8 +79,8 @@ struct Work {
   uint64_t runs;      ///< Contiguous physical runs, or zero if not estimated.
   uint64_t source_pitch_bytes = 0;
   uint64_t destination_pitch_bytes = 0;
-  // A private adapter changes the execution layout of this original slot.
-  // Shared copies and the main operation use the frozen bindings.
+  // A private adapter consumes the current binding of this original slot.
+  // The next adapter for the slot, or the main action, consumes its result.
   std::optional<size_t> argument;
   std::optional<Representation> execution_layout;
   std::optional<ir::ObjectKind> scalar_op;
@@ -89,6 +89,9 @@ struct Work {
   Lowering lowering = Lowering::Explicit;
   // Unweighted cycle estimate. An absent estimate makes the recipe unusable.
   std::optional<Estimate> estimate = std::nullopt;
+  // An explicit pointwise implementation may write its final InOut formal.
+  // The binder allocates that destination, then aliases the result to it.
+  ir::FunctionPtr vf = nullptr;
 };
 
 struct Temporary {
@@ -96,6 +99,8 @@ struct Temporary {
   uint64_t bytes;
   size_t first_action;
   size_t last_action;  ///< Inclusive offsets within this recipe.
+  // For an adapter result, first_action writes it and last_action reads it.
+  // Other temporaries are reserved workspace for the specified interval.
   std::optional<size_t> adapted_argument;
 };
 
@@ -105,6 +110,8 @@ struct ResultStorage {
   // A FIFO receipt or another borrowed tile establishes no local allocation
   // size. Capacity for this space still needs independent reservation evidence.
   bool borrowed = false;
+  // A view refers to an owned Tile in this original argument slot.
+  std::optional<size_t> alias_argument = std::nullopt;
 };
 
 struct Recipe {
@@ -115,7 +122,7 @@ struct Recipe {
 };
 
 struct Offer {
-  std::vector<InputPort> inputs;
+  std::vector<InputPort> inputs;  ///< Projected Tile data in original argument order.
   Representation output;
   Recipe recipe;
   bool declared = false;
@@ -126,6 +133,8 @@ struct ExecutionContext {
   ir::FunctionType function_type;
   std::optional<int> split_axis;
   bool has_split_aiv = false;
+  bool addressed_vf = false;
+  bool buffer_may_select = false;
 };
 
 struct OperandFacts {
@@ -140,6 +149,7 @@ struct OperationFacts {
   // Indexed by original call argument. Missing facts leave that operand unknown.
   std::vector<OperandFacts> inputs;
   ExecutionContext context;
+  bool load_initialized = false;
 };
 
 struct PlacementFacts {

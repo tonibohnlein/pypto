@@ -342,7 +342,7 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
           const auto ret_name = NewNamedTemp(return_var->name_hint_);
           const auto ret_type = GetViewTileBufTypeStringFromTileType(tile_type);
           BindVarToMlir(return_var, ret_name);
-          RegisterTileBufType(ret_name, ret_type, tile_type);
+          RegisterTileBufType(ret_name, ret_type, tile_type, /*view_validity=*/true);
           scf_return_names.push_back(ret_name);
           scf_return_types.push_back(ret_type);
           returns_via_scf[i] = true;

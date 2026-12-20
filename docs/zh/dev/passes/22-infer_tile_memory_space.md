@@ -17,6 +17,13 @@
 
 **使用时机**：在 `FlattenTileNdTo2D` 之后运行（中间还隔着 `LegalizeTileCast`、`AutoTileMatmulL0` 与 `CanonicalizeTileSlice`），先于 `InsertMxScaleAddr` / `ResolveBackendOpLayouts` / `ExpandMixedKernel`。它是 tile memory 成为下游契约的标准时点——尤其是 `InsertMxScaleAddr` 的 scale 绑定、`ExpandMixedKernel` 的混合 kernel 检测和 `InitMemRef` 的缓冲区分配都直接读取该结果。
 
+## LowerOrderedColumnBroadcasts
+
+Ascend 在 `InferTileMemorySpace` 之后运行本 Pass。如果
+[矩阵作为第一个操作数的融合指令](21-canonicalize_tile_slice.md#normalizecolumnbroadcasts)
+无法保持列广播的操作数顺序，本 Pass 会先把行展开到新的 Vec tile，再按原顺序对完全有效的
+同类型稠密 tile 执行二元运算。在行减矩阵的操作中，左操作数仍是展开后的行。
+
 ## API
 
 | C++ | Python | 级别 |

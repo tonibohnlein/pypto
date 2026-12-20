@@ -25,10 +25,14 @@
 #include "pypto/backend/common/backend.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/op_registry.h"
+#include "pypto/ir/program.h"
+#include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
+#include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
+#include "src/ir/transforms/auto_layout/bind.h"
 
 namespace pypto::ir::auto_layout {
 
@@ -97,9 +101,10 @@ bool Accepts(const InputPort& port, const Representation& source) {
 }
 
 bool CompleteRecipe(const Recipe& recipe) {
-  if (recipe.actions.empty() || !recipe.temporaries ||
-      (recipe.output.borrowed ? recipe.output.bytes.has_value()
-                              : (!recipe.output.bytes || *recipe.output.bytes == 0))) {
+  if (recipe.actions.empty() || !recipe.temporaries) return false;
+  const bool external = recipe.output.borrowed || recipe.output.alias_argument.has_value();
+  if ((external && recipe.output.bytes) || (!external && (!recipe.output.bytes || !*recipe.output.bytes)) ||
+      (recipe.output.borrowed && recipe.output.alias_argument)) {
     return false;
   }
   return std::all_of(recipe.temporaries->begin(), recipe.temporaries->end(), [&](const Temporary& tmp) {
@@ -107,62 +112,74 @@ bool CompleteRecipe(const Recipe& recipe) {
   });
 }
 
-bool ImplementationRecipe(const SiteAccess& access, const Offer& offer) {
+bool ImplementationRecipe(const SiteAccess& access, const Offer& offer,
+                          const std::vector<std::optional<size_t>>& port_for_slot) {
   if (!CompleteRecipe(offer.recipe)) return false;
-  auto execution = offer.inputs;
-  std::vector<bool> adapted(execution.size());
   const auto& actions = offer.recipe.actions;
-  for (size_t i = 0; i + 1 < actions.size(); ++i) {
-    const auto& action = actions[i];
-    if (action.kind != WorkKind::Repack || action.lowering != Lowering::Explicit || !action.argument ||
-        *action.argument >= execution.size() || !action.execution_layout || action.scalar_op) {
-      return false;
-    }
-    auto& port = execution[*action.argument];
-    if (!port.native || adapted[*action.argument] || port.layout.space != action.execution_layout->space) {
-      return false;
-    }
-    const auto backing = std::count_if(
-        offer.recipe.temporaries->begin(), offer.recipe.temporaries->end(), [&](const Temporary& temporary) {
-          return temporary.adapted_argument == action.argument &&
-                 temporary.space == action.execution_layout->space && temporary.bytes > 0 &&
-                 temporary.first_action == i && temporary.last_action == actions.size() - 1;
-        });
-    if (backing != 1) return false;
-    adapted[*action.argument] = true;
-    port.layout = *action.execution_layout;
+  const auto& main = actions.back();
+  if (main.argument || main.execution_layout) return false;
+  if (const auto alias = offer.recipe.output.alias_argument) {
+    return !offer.declared && actions.size() == 1 && offer.recipe.temporaries->empty() && !main.vf &&
+           !main.scalar_op && main.kind == WorkKind::View && main.lowering == Lowering::Explicit &&
+           std::holds_alternative<TransferSiteAccess>(access) && offer.inputs.size() == 1 &&
+           *alias < port_for_slot.size() && port_for_slot[*alias] && offer.inputs.front().native &&
+           offer.disjoint_output_args.empty();
   }
+  if (main.kind == WorkKind::View ||
+      (offer.recipe.output.borrowed && main.lowering != Lowering::KeepOriginal)) {
+    return false;
+  }
+  auto execution = offer.inputs;
+  const size_t main_step = actions.size() - 1;
+  std::vector<const Temporary*> results(main_step);
   for (const auto& temporary : *offer.recipe.temporaries) {
     if (!temporary.adapted_argument) continue;
-    if (*temporary.adapted_argument >= adapted.size() || !adapted[*temporary.adapted_argument] ||
-        temporary.first_action == actions.size() - 1 ||
-        actions[temporary.first_action].argument != temporary.adapted_argument ||
-        temporary.last_action != actions.size() - 1 || temporary.bytes == 0 ||
-        temporary.space != actions[temporary.first_action].execution_layout->space) {
+    if (temporary.first_action >= main_step || results[temporary.first_action] || !temporary.bytes) {
       return false;
     }
+    results[temporary.first_action] = &temporary;
   }
-  const auto& main = actions.back();
-  if (main.argument || main.execution_layout ||
-      (offer.recipe.output.borrowed && main.lowering != Lowering::KeepOriginal)) {
+  std::vector<size_t> next_step(execution.size(), main_step);
+  for (size_t i = main_step; i-- > 0;) {
+    const auto& action = actions[i];
+    if (action.kind != WorkKind::Repack || action.lowering != Lowering::Explicit || !action.argument ||
+        *action.argument >= port_for_slot.size() || !port_for_slot[*action.argument] ||
+        !action.execution_layout || action.scalar_op || action.vf) {
+      return false;
+    }
+    const auto port = *port_for_slot[*action.argument];
+    const auto* result = results[i];
+    if (!result || result->adapted_argument != action.argument || result->last_action != next_step[port] ||
+        result->space != action.execution_layout->space ||
+        execution[port].layout.space != action.execution_layout->space) {
+      return false;
+    }
+    if (next_step[port] == main_step) execution[port].layout = *action.execution_layout;
+    next_step[port] = i;
+  }
+  if (main.vf && (main.lowering != Lowering::Explicit || actions.size() != 1 ||
+                  !offer.recipe.temporaries->empty() || offer.recipe.output.borrowed)) {
     return false;
   }
   if (const auto* pointwise = std::get_if<PointwiseSiteAccess>(&access)) {
     return main.kind == WorkKind::Pointwise && main.scalar_op == pointwise->scalar_op;
   }
-  if (main.scalar_op || execution.size() != 1) return false;
+  if (main.scalar_op || main.vf || execution.size() != 1) return false;
   return main.kind == WorkKind::Transfer ||
          (main.kind == WorkKind::ByteCopy && execution[0].layout.SameAddressing(offer.output));
 }
 
 bool ConversionRecipe(const Recipe& recipe, const Representation& from, const Representation& to) {
-  if (!CompleteRecipe(recipe) || recipe.actions.size() != 1 || recipe.output.borrowed) return false;
+  if (!CompleteRecipe(recipe) || recipe.actions.size() != 1 || recipe.output.borrowed ||
+      recipe.output.alias_argument) {
+    return false;
+  }
   if (std::any_of(recipe.temporaries->begin(), recipe.temporaries->end(),
                   [](const Temporary& temporary) { return temporary.adapted_argument.has_value(); })) {
     return false;
   }
   const auto& action = recipe.actions.front();
-  if (action.argument || action.execution_layout || action.scalar_op ||
+  if (action.argument || action.execution_layout || action.scalar_op || action.vf ||
       action.lowering != Lowering::Explicit) {
     return false;
   }
@@ -227,14 +244,29 @@ class InstanceBuilder {
         split_functions.insert(analysis.regions[site.region].function.get());
       }
     }
+    const auto entries =
+        analysis.program
+            ? std::count_if(analysis.program->functions_.begin(), analysis.program->functions_.end(),
+                            [](const auto& entry) { return IsInCoreType(entry.second->func_type_); })
+            : 0;
+    const auto* pass_context = PassContext::Current();
     for (const auto& region : analysis.regions) {
       auto axis = region.split_axis;
       if (!axis && region.enclosing_site)
         axis = contexts_[analysis.sites[*region.enclosing_site].region].split_axis;
-      contexts_.push_back({region.function->func_type_, axis,
-                           region.function->GetAttr<bool>(kAttrSplitAiv, false) ||
-                               split_functions.count(region.function.get()) != 0});
+      const auto& function = region.function;
+      const bool selected_buffer = function->GetAttr<bool>(kAttrBufferIrSelected, false) ||
+                                   function->ir_stage_ == FunctionIRStage::Buffer;
+      const bool addressed = pass_context && entries == 1 && !selected_buffer &&
+                             GetFunctionMemoryPlanner(function) == MemoryPlanner::PyPTO;
+      const bool buffer_may_select = pass_context && pass_context->GetEnableBufferIR() &&
+                                     function->GetAttr<bool>(kAttrBufferIrSelected, true);
+      contexts_.push_back(
+          {function->func_type_, axis,
+           function->GetAttr<bool>(kAttrSplitAiv, false) || split_functions.count(function.get()) != 0,
+           addressed, buffer_may_select});
     }
+    stable_alias_sources_.resize(analysis.tensors.size());
     for (SiteId id = 0; id < analysis.sites.size() && !limit_; ++id) CollectSite(id);
     if (limit_) return std::move(instance_);
 
@@ -299,25 +331,85 @@ class InstanceBuilder {
          storage.initialized.empty())) {
       return false;
     }
+    std::vector<std::optional<size_t>> port_for_slot(facts.inputs.size());
     for (size_t i = 0; i < offer.inputs.size(); ++i) {
       auto& port = offer.inputs[i];
-      if (port.layout.space != facts.inputs[i].tensor->declared.space) return false;
       const auto& use = site.uses[pending.ports[i].occurrence];
+      const auto& input = facts.inputs[use.slot].tensor;
+      port_for_slot[use.slot] = i;
+      if (port.layout.space != input->declared.space) return false;
       const auto& versions = graph.tensors[*use.tensor].storage.versions;
       if (use.fixed || !use.initialized || use.observed.data > versions.data ||
           use.observed.descriptor > versions.descriptor || use.observed.opaque > versions.opaque) {
-        if (!offer.declared || !(port.layout == facts.inputs[i].tensor->declared)) return false;
+        if (!offer.declared || !(port.layout == input->declared) ||
+            std::any_of(offer.recipe.actions.begin(), offer.recipe.actions.end(),
+                        [&](const Work& action) { return action.argument == use.slot; })) {
+          return false;
+        }
         port.native = true;
       }
     }
-    for (size_t slot : offer.disjoint_output_args) {
-      // A fresh logical result is not a promise that downstream allocation
-      // will keep a dead input disjoint from it during this instruction.
-      if (slot >= pending.ports.size() || !site.uses[pending.ports[slot].occurrence].forbids_output_alias) {
+    if (!ImplementationRecipe(*site.access, offer, port_for_slot)) return false;
+    if (offer.recipe.output.alias_argument && !AliasLegal(pending, facts, offer)) return false;
+    const auto& main = offer.recipe.actions.back();
+    if (main.vf) {
+      for (size_t i = 0; i < offer.inputs.size(); ++i) {
+        const auto slot = site.uses[pending.ports[i].occurrence].slot;
+        if (!offer.inputs[i].native || !(offer.inputs[i].layout == facts.inputs[slot].tensor->declared)) {
+          return false;
+        }
+      }
+      if (!facts.context.addressed_vf || !facts.output->fresh || storage.memref || storage.alias_of ||
+          storage.window ||
+          !ValidateDirectPointwise(main, As<Call>(site.invocation),
+                                   graph.tensors[pending.output].definition)) {
+        return false;
+      }
+      const auto destination = As<TileType>(main.vf->params_.back()->GetType());
+      const auto view = tile_view_semantics::GetEffectiveTileView(*destination);
+      const Representation layout{
+          *destination->memory_space_, view.blayout, view.slayout, view.fractal, 0, view.pad, view.compact};
+      if (!(layout == offer.output) || !view.stride.empty() ||
+          (view.start_offset && !IsConstValue(view.start_offset, 0)) ||
+          utils::StaticPhysicalAllocationBytes(destination, layout.space) != offer.recipe.output.bytes) {
         return false;
       }
     }
-    return ImplementationRecipe(*site.access, offer);
+    for (size_t slot : offer.disjoint_output_args) {
+      // A validated explicit destination is distinct while all call inputs
+      // are live. Ordinary offers still rely on the authored no-alias rule.
+      if (slot >= port_for_slot.size() || !port_for_slot[slot] ||
+          (!main.vf && !site.uses[pending.ports[*port_for_slot[slot]].occurrence].forbids_output_alias)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool AliasLegal(const PendingSite& pending, const OperationFacts& facts, const Offer& offer) const {
+    const auto& graph = instance_.analysis_;
+    const auto& site = graph.sites[pending.site];
+    const auto& use = site.uses[pending.ports.front().occurrence];
+    const auto input_id = *use.tensor;
+    const auto& source = graph.tensors[input_id];
+    const auto& output = graph.tensors[pending.output];
+    const auto& from = offer.inputs.front().layout;
+    const auto& to = offer.output;
+    const auto& input = *facts.inputs[use.slot].tensor;
+    const auto& result = *facts.output;
+    if (!stable_alias_sources_[input_id] || !source.storage.immutable_local ||
+        !output.storage.immutable_local || source.defined_at >= pending.site ||
+        graph.sites[source.defined_at].region != site.region || !use.initialized ||
+        !(from == input.declared) || !(to == result.declared) || !(from == to) ||
+        input.dtype != result.dtype || input.shape != result.shape || input.valid != input.shape ||
+        result.valid != result.shape) {
+      return false;
+    }
+
+    // Identical addressing over the same full logical domain and proved
+    // allocation admits a metadata view without any target-specific rule.
+    const auto bytes = FixedBytes(source);
+    return bytes && bytes == FixedBytes(output) && bytes == instance_.fixed_storage_[input_id].bytes;
   }
 
   void CollectSite(SiteId id) {
@@ -341,6 +433,7 @@ class InstanceBuilder {
     if (site.results.size() == 1 && graph.tensors[site.results.front()].field.empty()) {
       output = static_cast<ValueId>(site.results.front());
       facts.output = facts_[*output];
+      facts.load_initialized = site.load_coverage && !graph.tensors[*output].storage.initialized.empty();
     }
     facts.inputs.resize(call->args_.size());
     for (const auto& use : site.uses) {
@@ -355,7 +448,7 @@ class InstanceBuilder {
     if (output) {
       const auto& storage = graph.tensors[*output].storage;
       const auto& evidence = description.ordinary.output;
-      if (!storage.memref && !storage.alias_of && !storage.window) {
+      if (!storage.memref && !storage.alias_of && !storage.window && !evidence.alias_argument) {
         if (evidence.borrowed) {
           instance_.fixed_storage_[*output] = {std::nullopt, true};
         } else if (evidence.bytes && *evidence.bytes > 0) {
@@ -364,25 +457,40 @@ class InstanceBuilder {
       }
     }
 
+    if (output && facts.output && description.ordinary.output.bytes &&
+        !description.ordinary.output.borrowed && !description.ordinary.output.alias_argument) {
+      stable_alias_sources_[*output] =
+          std::all_of(description.offers.begin(), description.offers.end(), [&](const Offer& offer) {
+            const auto& storage = offer.recipe.output;
+            return offer.output == facts.output->declared && !storage.borrowed && !storage.alias_argument &&
+                   storage.bytes == description.ordinary.output.bytes;
+          });
+    }
+
     const auto executions = graph.regions[site.region].executions;
     if (!site.access || graph.IsFixed(id) || !output || !facts.output || !executions || *executions == 0) {
       if (site.invocation && !site.results.empty()) Note(id, BuildIssue::Fixed);
       return;
     }
     PendingSite pending{id, *output, {}, {}};
+    std::vector<std::optional<size_t>> occurrences(call->args_.size());
     for (size_t i = 0; i < site.uses.size(); ++i) {
       const auto& use = site.uses[i];
-      if (use.kind != UseKind::Argument) continue;
-      if (use.slot != pending.ports.size() || use.slot >= facts.inputs.size() ||
+      if (use.kind != UseKind::Argument || !ReadsDataArgument(*site.access, use.slot)) continue;
+      if (use.slot >= facts.inputs.size() || occurrences[use.slot] || use.workspace ||
           !facts.inputs[use.slot].tensor || !use.tensor || use.operand != call->args_[use.slot]) {
         Note(id, BuildIssue::Fixed);
         return;
       }
-      pending.ports.push_back({id, i});
+      occurrences[use.slot] = i;
     }
-    if (pending.ports.size() != call->args_.size()) {
-      Note(id, BuildIssue::Fixed);
-      return;
+    for (size_t slot = 0; slot < occurrences.size(); ++slot) {
+      if (!ReadsDataArgument(*site.access, slot)) continue;
+      if (!occurrences[slot]) {
+        Note(id, BuildIssue::Fixed);
+        return;
+      }
+      pending.ports.push_back({id, *occurrences[slot]});
     }
 
     size_t declared = 0;
@@ -676,6 +784,7 @@ class InstanceBuilder {
     return true;
   }
 
+  std::vector<bool> stable_alias_sources_;
   const backend::LayoutImplementation& target_;
   LayoutInstance instance_;
   std::vector<std::optional<TensorFacts>> facts_;

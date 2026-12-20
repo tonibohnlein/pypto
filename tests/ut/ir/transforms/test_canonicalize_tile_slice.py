@@ -2416,5 +2416,33 @@ class TestAccAccumulatorLoopEdges:
         _run_pass(self._if_merge_kernel([16, 64], [16, 32], [0, 32]))
 
 
+def test_implicit_column_broadcast_materializes_strided_matrix_slice():
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            x: pl.Tensor[[16, 128], pl.FP32],
+            scale: pl.Tensor[[1, 64], pl.FP32],
+            out: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
+        ) -> pl.Tensor[[16, 64], pl.FP32]:
+            full = pl.tile.load(x, [0, 0], [16, 128], target_memory=pl.Mem.Vec)
+            row = pl.tile.load(scale, [0, 0], [1, 64], target_memory=pl.Mem.Vec)
+            window = pl.tile.slice(full, [16, 64], [0, 64])
+            result = pl.tile.mul(row, window)
+            return pl.tile.store(result, [0, 0], out)
+
+    pipeline = passes.PassPipeline()
+    for stage in ir.PassManager.get_strategy().passes:
+        pipeline.add_pass(stage)
+        if stage.get_name() == "CanonicalizeTileSlice":
+            break
+    lowered = pipeline.run(Program)
+    text = lowered.as_python()
+    assert "pl.tile.extract(" in text
+    assert "pl.tile.slice(" not in text
+    assert "pl.tile.col_expand_mul(" in text
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

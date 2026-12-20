@@ -154,6 +154,7 @@ struct PTOCodegen::FunctionState {
     };
     std::vector<ExtraAllocTile> extra_alloc_tiles;
     std::map<std::string, std::string> ssa_to_tile_buf_type;
+    std::map<std::string, bool> ssa_has_static_full_columns;
     // Original descriptor of each emitted tile SSA. ExtractTileTypeInfo applies
     // the same effective layout / packed-type rules as its declaration. Only
     // physical configuration is compared here: valid extents and padding have

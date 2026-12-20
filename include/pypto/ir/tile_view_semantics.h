@@ -52,6 +52,11 @@ struct BoxedTileAlignment {
   int64_t cols = 1;
 };
 
+/// Element types with a native canonical Vec NZ RowPlusOne descriptor.
+inline bool SupportsVecNzRowPlusOneDtype(DataType dtype) {
+  return dtype == DataType::BF16 || dtype == DataType::FP32 || dtype == DataType::FP8E4M3FN;
+}
+
 /// Return the physical shape granularity imposed by a boxed TileView.
 ///
 /// The result mirrors PTO's boxed ``tile_buf`` contract. Fractal-512 tiles

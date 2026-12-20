@@ -1165,7 +1165,7 @@ void PTOCodegen::EmitAllocTileForVar(const ir::VarPtr& tile_var,
   line << " : " << fields.type_str;
   Emit(line.str());
 
-  RegisterTileBufType(tile_buf, fields.type_str, tile_type);
+  RegisterTileBufType(tile_buf, fields.type_str, tile_type, UsesSoftwarePipelineViewType(tile_type));
   RegisterMutableTileName(tile_buf);
   // A loop-local alloc_tile initializes the descriptor on every iteration.
   // Track all Cube operand allocations so an update inside only one branch
@@ -1385,9 +1385,16 @@ void PTOCodegen::DeclareTileBufAtHead(const std::string& ssa_name, const TileAll
 void PTOCodegen::SetCurrentResultBuf(const std::string& buf) { fs_->tile.current_result_buf = buf; }
 
 void PTOCodegen::RegisterTileBufType(const std::string& ssa_name, const std::string& type_string,
-                                     const std::shared_ptr<const ir::TileType>& tile_type) {
+                                     const std::shared_ptr<const ir::TileType>& tile_type,
+                                     bool view_validity) {
   fs_->tile.ssa_to_tile_buf_type[ssa_name] = type_string;
-  if (tile_type) fs_->tile.ssa_to_tile_type[ssa_name] = tile_type;
+  if (tile_type) {
+    fs_->tile.ssa_to_tile_type[ssa_name] = tile_type;
+    const auto c = SlotTileComponents(tile_type, GetTypeString(tile_type->dtype_), view_validity);
+    fs_->tile.ssa_has_static_full_columns[ssa_name] = !c.v_col_dynamic && c.v_col == c.cols;
+  } else {
+    fs_->tile.ssa_has_static_full_columns.erase(ssa_name);
+  }
 }
 
 std::string PTOCodegen::GetSSATileBufType(const std::string& ssa_name) const {
@@ -1533,7 +1540,8 @@ std::string PTOCodegen::EnsureTileView(
   // the source when initializing a mutable alias (e.g. fillpad's output).
   if (!mutable_valid_shape && source_type == view_type) return source;
   const std::string view = NewNamedTemp(name_hint);
-  RegisterTileBufType(view, view_type, tile_type);
+  RegisterTileBufType(view, view_type, tile_type,
+                      !mutable_valid_shape || UsesSoftwarePipelineViewType(tile_type));
   RegisterTileViewName(view, source);
   Emit(view + " = pto.treshape " + source +
        (source_type.empty() ? "" : " : " + source_type + " -> " + view_type));
@@ -1894,7 +1902,8 @@ void PTOCodegen::VisitStmt_(const AssignStmtPtr& op) {
       const auto target = NewNamedTemp(op->var_->name_hint_ + "_slot_view");
       Emit(target + " = pto.treshape " + source + " : " + source_type + " -> " + target_type);
       BindVarToMlir(op->var_, target);
-      fs_->tile.ssa_to_tile_buf_type[target] = target_type;
+      const auto type = As<TileType>(op->var_->GetType());
+      RegisterTileBufType(target, target_type, type, UsesSoftwarePipelineViewType(type));
     }
   }
 
@@ -1961,7 +1970,9 @@ void PTOCodegen::VisitStmt_(const AssignStmtPtr& op) {
         } else {
           result_buf = NewNamedTemp(op->var_->name_hint_);
           std::string type_str = GetTileBufTypeStringFromTileType(tile_type);
-          if (!type_str.empty()) RegisterTileBufType(result_buf, type_str, tile_type);
+          if (!type_str.empty()) {
+            RegisterTileBufType(result_buf, type_str, tile_type, UsesSoftwarePipelineViewType(tile_type));
+          }
         }
         BindVarToMlir(op->var_, result_buf);
       } else if (alias_array_update_to_input) {
@@ -2661,6 +2672,12 @@ std::string PTOCodegen::GetCurrentResultTileBufTypeStringFromTileType() const {
     return GetTileBufTypeStringFromTileType(fs_->tile.current_result_tile_type);
   }
   return "";
+}
+
+std::optional<bool> PTOCodegen::GetCurrentResultHasStaticFullColumns() const {
+  const auto found = fs_->tile.ssa_has_static_full_columns.find(fs_->tile.current_result_buf);
+  if (found == fs_->tile.ssa_has_static_full_columns.end()) return std::nullopt;
+  return found->second;
 }
 
 std::shared_ptr<const ir::TileType> PTOCodegen::GetCurrentResultTileType() const {

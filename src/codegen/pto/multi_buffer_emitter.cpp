@@ -513,7 +513,7 @@ bool MultiBufferEmitter::TryEmitMultiTileGet(const ir::TileTypePtr& type, const 
   if (carrier != tile_buf) {
     cg_.Emit(tile_buf + " = pto.treshape " + carrier + " : " + carrier_type + " -> " + result_type);
   }
-  cg_.fs_->tile.ssa_to_tile_buf_type[tile_buf] = result_type;
+  cg_.RegisterTileBufType(tile_buf, result_type, type, cg_.UsesSoftwarePipelineViewType(type));
   return true;
 }
 

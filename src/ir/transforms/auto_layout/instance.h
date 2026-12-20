@@ -80,6 +80,7 @@ struct PlanEvent {
   double cycles;
   std::vector<BufferId> reads;
   std::optional<BufferId> write;
+  std::vector<BufferId> workspace;
 };
 
 struct PlanRead {

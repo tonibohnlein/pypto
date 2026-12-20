@@ -17,6 +17,14 @@ After this pass every `TileType` in every InCore-variant function -- `InCore`, `
 
 **When to use**: Run after `FlattenTileNdTo2D` — with `LegalizeTileCast`, `AutoTileMatmulL0` and `CanonicalizeTileSlice` in between — and before `InsertMxScaleAddr` / `ResolveBackendOpLayouts` / `ExpandMixedKernel`. It is the canonical point at which tile memory becomes a contract that downstream passes (especially `InsertMxScaleAddr`'s scale binding, `ExpandMixedKernel`'s mixed-kernel detection and `InitMemRef`'s buffer allocation) read.
 
+## LowerOrderedColumnBroadcasts
+
+Ascend runs this pass after `InferTileMemorySpace`. If a column broadcast
+cannot use a [matrix-first fused instruction](21-canonicalize_tile_slice.md#normalizecolumnbroadcasts)
+without changing operand order, the pass expands the row into a fresh Vec tile
+and runs the original binary operation on full dense, same-dtype tiles.
+A row-minus-matrix subtraction keeps the expanded row on the left.
+
 ## API
 
 | C++ | Python | Level |

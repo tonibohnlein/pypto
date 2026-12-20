@@ -185,6 +185,7 @@ set(PYPTO_SOURCES
     src/ir/op/tensor_ops/unary.cpp
     src/ir/op/array_ops/memory.cpp
     src/ir/op/testing.cpp
+    src/ir/op/layout_access.cpp
     src/ir/op/type_inference.cpp
 
     # IR - Arith
@@ -327,6 +328,7 @@ set(PYPTO_SOURCES
     src/ir/transforms/utils/narrow_loop_carry.cpp
     src/ir/transforms/utils/buffer_root_collector.cpp
     src/ir/transforms/utils/core_affinity.cpp
+    src/ir/transforms/auto_layout/bind.cpp
     src/ir/transforms/utils/core_side_ops.cpp
     src/ir/transforms/utils/cross_core_pipe.cpp
     src/ir/transforms/utils/deep_clone_utils.cpp
@@ -449,6 +451,7 @@ set(PYPTO_SOURCES
 
     # Backend
     src/backend/ascend/ascend_lowering_passes.cpp
+    src/backend/ascend/ordinary_column_broadcast.cpp
     src/backend/ascend/910/backend_910.cpp
     src/backend/ascend/910/backend_910_ops.cpp
     src/backend/ascend/950/backend_950.cpp
@@ -456,6 +459,9 @@ set(PYPTO_SOURCES
     src/backend/ascend/ascend_buffer_ir_spec.cpp
     src/backend/ascend/ascend_cross_core_plan.cpp
     src/backend/ascend/ascend_layout_implementation.cpp
+    src/backend/ascend/vec_nz_geometry.cpp
+    src/backend/ascend/layout_pricing.cpp
+    src/backend/ascend/layout_pointwise.cpp
     src/backend/ascend/ascend_kernel_abi.cpp
     src/backend/ascend/ascend_cast_spec.cpp
     src/backend/ascend/ascend_fixpipe_spec.cpp

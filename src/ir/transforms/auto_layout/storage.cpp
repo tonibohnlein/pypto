@@ -205,9 +205,41 @@ class StorageAnalysis {
     }
     for (auto& root : roots_) root.Freeze();
     for (SiteId id = 0; id < graph_.sites.size(); ++id) Observe(id);
+    for (TensorId id = 0; id < graph_.tensors.size(); ++id) {
+      graph_.tensors[id].storage.immutable_local = ImmutableLocal(id);
+    }
   }
 
  private:
+  bool ImmutableLocal(TensorId id) const {
+    const auto& tensor = graph_.tensors[id];
+    const auto& storage = tensor.storage;
+    const auto region = graph_.sites[tensor.defined_at].region;
+    if (!storage.fresh || !storage.root || storage.memref || storage.alias_of || storage.window ||
+        storage.initialized.empty() || graph_.regions[region].enclosing_site ||
+        graph_.regions[region].split_axis) {
+      return false;
+    }
+    const auto latest = Versions(id, region);
+    if (latest.data > storage.versions.data || latest.descriptor > storage.versions.descriptor ||
+        latest.opaque > storage.versions.opaque) {
+      return false;
+    }
+    return std::all_of(tensor.users.begin(), tensor.users.end(), [&](UseId user) {
+      const auto& site = graph_.sites[user.site];
+      const auto& use = site.uses[user.occurrence];
+      const auto call = As<Call>(site.invocation);
+      const auto* entry = call ? LookupOpEntry(call->op_) : nullptr;
+      if (!Functional(entry) || entry->GetIRStage() != OpIRStage::Functional || entry->GetCrossCoreRole() ||
+          site.opaque_execution || site.region != region || use.kind != UseKind::Argument || use.workspace ||
+          !use.initialized || use.slot >= call->args_.size() || use.operand != call->args_[use.slot] ||
+          op_predicates::OutputInheritsSourceBuffer(call->op_->name_)) {
+        return false;
+      }
+      return entry->GetArgEffect(use.slot, call->kwargs_) == ArgEffect::Read;
+    });
+  }
+
   void IndexUnknownExposures() {
     // A nested fixed region may expose storage through uses absent from its
     // statement header. Fold that evidence towards the enclosing site once.
@@ -278,7 +310,8 @@ class StorageAnalysis {
           storage.memref = original.memref;
           // Without an explicit sub-window MemRef the enclosing byte range
           // remains the conservative interference window.
-        } else if (!alias && tensor.field.empty() && site.results.size() == 1 && Functional(entry) &&
+        } else if (!alias && tensor.field.empty() && site.results.size() == 1 &&
+                   (Functional(entry) || (call && IsOp(call, "tile.create"))) &&
                    entry->GetIRStage() == OpIRStage::Functional && !entry->GetCrossCoreRole() &&
                    !op_predicates::OutputInheritsSourceBuffer(call->op_->name_)) {
           // The functional result writes a new Tile and no registered
@@ -397,7 +430,19 @@ class StorageAnalysis {
     // the original operation reads its own inputs before that write.
     bool inputs_initialized = true;
     std::vector<bool> initialized_args(site.access && call ? call->args_.size() : 0);
+    for (size_t slot = 0; slot < initialized_args.size(); ++slot) {
+      initialized_args[slot] = !ReadsDataArgument(*site.access, slot);
+    }
+    std::unordered_set<const Var*> workspace_roots;
     for (auto& use : site.uses) {
+      if (use.workspace && site.access) {
+        const auto& workspace = graph_.tensors[*use.tensor].storage;
+        // A logical result is only proved across a scratch write when the
+        // workspace is a separate fresh allocation with an explicit alias guard.
+        inputs_initialized &= workspace.fresh && workspace.root && use.forbids_output_alias;
+        if (workspace.root) inputs_initialized &= workspace_roots.insert(workspace.root.get()).second;
+        continue;
+      }
       if (!use.tensor) {
         if (use.kind == UseKind::Argument && As<TileType>(use.operand->GetType())) inputs_initialized = false;
         continue;
@@ -408,12 +453,20 @@ class StorageAnalysis {
       const bool current = before.data <= expected.data && before.descriptor <= expected.descriptor &&
                            before.opaque <= expected.opaque;
       if (current) current_at_[*use.tensor] = id;
-      use.initialized = current && Covers(source.storage.initialized, ValidShape(*source.descriptor));
-      if (use.kind == UseKind::Argument) {
+      use.initialized =
+          !use.workspace && current && Covers(source.storage.initialized, ValidShape(*source.descriptor));
+      if (use.kind == UseKind::Argument && !use.workspace) {
         inputs_initialized &= use.initialized;
-        if (use.slot < initialized_args.size() && use.operand == call->args_[use.slot]) {
+        if (use.slot < initialized_args.size() && ReadsDataArgument(*site.access, use.slot) &&
+            use.operand == call->args_[use.slot]) {
           initialized_args[use.slot] = use.initialized;
         }
+      }
+    }
+    for (const auto& use : site.uses) {
+      if (workspace_roots.empty()) break;
+      if (use.tensor && !use.workspace) {
+        inputs_initialized &= !workspace_roots.count(graph_.tensors[*use.tensor].storage.root.get());
       }
     }
     inputs_initialized &=

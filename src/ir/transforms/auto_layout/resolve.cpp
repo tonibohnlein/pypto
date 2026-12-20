@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/ir/kind_traits.h"
 #include "src/ir/transforms/auto_layout/instance.h"
 
 namespace pypto::ir::auto_layout {
@@ -70,6 +71,7 @@ class Resolver {
         routes_(graph_.sites.size()),
         site_ops_(graph_.sites.size()),
         producer_(problem_.values.size()),
+        view_owners_(problem_.values.size()),
         layouts_(problem_.values.size()),
         demands_(problem_.values.size()),
         copies_at_(graph_.sites.size()),
@@ -174,7 +176,7 @@ class Resolver {
                 std::optional<WorkKind> work = std::nullopt, double cycles = 0) {
     const auto id = plan_.events.size();
     plan_.events.push_back(
-        {site, region, plan_.region_events[region]++, owner, step, work, cycles, {}, std::nullopt});
+        {site, region, plan_.region_events[region]++, owner, step, work, cycles, {}, std::nullopt, {}});
     return id;
   }
 
@@ -246,7 +248,7 @@ class Resolver {
       const auto& a = bindings[i].recipe.output;
       const auto& b = bindings[0].recipe.output;
       if (choices[i].output_layout != choices[0].output_layout || a.bytes != b.bytes ||
-          a.borrowed != b.borrowed) {
+          a.borrowed != b.borrowed || a.alias_argument != b.alias_argument) {
         return op;
       }
     }
@@ -267,6 +269,18 @@ class Resolver {
       if (op) {
         space = instance_.Layouts(value)[layouts_[value]]->space;
         if (!tensor.storage.memref) result = SelectedRecipe(*op).recipe.output;
+      }
+      if (result.alias_argument) {
+        const auto& route = routes_[tensor.defined_at].front();
+        const auto backing = plan_.tensor_backings[route.value];
+        if (!op || route.copy || !backing || plan_.storage[*backing].borrowed) {
+          plan_.error = SolveError::InvalidLifetime;
+          continue;
+        }
+        plan_.tensor_backings[value] = backing;
+        view_owners_[value] = *op;
+        Extend(*backing, *event, *op);
+        continue;
       }
       const auto& memref = tensor.storage.memref;
       const bool mandatory = memref && (memref->is_pinned_ || memref->slot_count_ > 1);
@@ -327,16 +341,24 @@ class Resolver {
   }
 
   std::vector<std::optional<BufferId>> Temporaries(const Recipe& recipe, const std::vector<EventId>& events,
-                                                   std::optional<Exclusion> owner, size_t ports) {
-    std::vector<std::optional<BufferId>> adapted(ports);
+                                                   std::optional<Exclusion> owner) {
+    std::vector<std::optional<BufferId>> results(events.size());
     // These reservations add at coincident events. No proven workspace
     // reuse is assumed for capacity.h's maximum-scratch field.
     for (const auto& temporary : *recipe.temporaries) {
       const auto id = Allocate(events[temporary.first_action], events[temporary.last_action], temporary.space,
                                temporary.bytes, owner);
-      if (temporary.adapted_argument) adapted[*temporary.adapted_argument] = id;
+      if (temporary.adapted_argument) results[temporary.first_action] = id;
     }
-    return adapted;
+    return results;
+  }
+
+  void ExtendValue(ValueId value, BufferId backing, EventId event, std::optional<Exclusion> owner) {
+    if (const auto view = view_owners_[value]) {
+      Extend(backing, event, *view);
+      if (!owner) return;
+    }
+    Extend(backing, event, owner);
   }
 
   void ResolveCopies() {
@@ -356,8 +378,8 @@ class Resolver {
       plan_.events[events.back()].write = selected.backing;
       // Only the pack reads the original representation. Later readers
       // extend the copied allocation and have no use of the source root.
-      Extend(*root, events.back(), binding.conversion);
-      Temporaries(recipe, events, binding.conversion, 0);
+      ExtendValue(value, *root, events.back(), binding.conversion);
+      Temporaries(recipe, events, binding.conversion);
     }
   }
 
@@ -368,29 +390,40 @@ class Resolver {
     return std::nullopt;
   }
 
-  std::optional<Exclusion> ReaderOwner(OpId op, size_t port) const {
+  std::optional<Exclusion> ReaderOwner(OpId op, size_t port, size_t slot) const {
     const auto& choices = problem_.operations[op].choices;
     const auto& recipes = instance_.Sites()[op].choices;
-    const auto adapter = Adapter(recipes[0].recipe, port);
+    const auto read_step = [&](const Recipe& recipe) {
+      return Adapter(recipe, slot).value_or(recipe.actions.size() - 1);
+    };
+    const auto step = read_step(recipes.front().recipe);
     for (size_t i = 1; i < choices.size(); ++i) {
       if (choices[i].inputs[port].layout != choices[0].inputs[port].layout ||
-          Adapter(recipes[i].recipe, port) != adapter) {
+          read_step(recipes[i].recipe) != step) {
         return op;
       }
     }
     return std::nullopt;
   }
 
-  void RecordRead(const Route& route, EventId event, std::optional<Exclusion> owner) {
+  void RecordUse(const Route& route, EventId event, std::optional<Exclusion> owner) {
     const auto backing =
         route.copy ? std::optional{plan_.copies[*route.copy].backing} : plan_.tensor_backings[route.value];
     if (!backing || *backing >= plan_.storage.size()) {
       plan_.error = SolveError::InvalidLifetime;
       return;
     }
-    plan_.events[event].reads.push_back(*backing);
-    plan_.reads.push_back({route.use, event, *backing});
-    Extend(*backing, event, route.copy ? std::nullopt : owner);
+    if (graph_.sites[route.use.site].uses[route.use.occurrence].workspace) {
+      plan_.events[event].workspace.push_back(*backing);
+    } else {
+      plan_.events[event].reads.push_back(*backing);
+      plan_.reads.push_back({route.use, event, *backing});
+    }
+    if (route.copy) {
+      Extend(*backing, event, std::nullopt);
+    } else {
+      ExtendValue(route.value, *backing, event, owner);
+    }
   }
 
   void ResolveReaders() {
@@ -403,21 +436,30 @@ class Resolver {
         const auto& recipe = SelectedRecipe(*op).recipe;
         const auto& events = op_events_[*op];
         const auto ports = instance_.Sites()[*op].ports.size();
+        const auto call = As<Call>(graph_.sites[id].invocation);
         const auto owner =
             problem_.operations[*op].choices.size() > 1 ? std::optional<Exclusion>{*op} : std::nullopt;
-        const auto adapted = Temporaries(recipe, events, owner, ports);
+        const auto results = Temporaries(recipe, events, owner);
+        std::vector<std::optional<BufferId>> adapted(call->args_.size());
+        for (size_t step = 0; step + 1 < events.size(); ++step) {
+          const auto slot = *recipe.actions[step].argument;
+          auto& action = plan_.events[events[step]];
+          if (adapted[slot]) action.reads.push_back(*adapted[slot]);
+          action.write = results[step];
+          adapted[slot] = action.write;
+        }
         for (; i < ports; ++i) {
-          const auto step = Adapter(recipe, i);
-          RecordRead(routes_[id][i], step ? events[*step] : *main, ReaderOwner(*op, i));
-          if (adapted[i]) {
-            plan_.events[events[*step]].write = *adapted[i];
-            plan_.events[*main].reads.push_back(*adapted[i]);
-          }
+          if (recipe.output.alias_argument) continue;  // A view refers to bytes without reading them.
+          const auto& route = routes_[id][i];
+          const auto slot = graph_.sites[id].uses[route.use.occurrence].slot;
+          const auto step = Adapter(recipe, slot);
+          RecordUse(route, step ? events[*step] : *main, ReaderOwner(*op, i, slot));
+          if (adapted[slot]) plan_.events[*main].reads.push_back(*adapted[slot]);
         }
       }
       // Boundary uses preserve the original backing even when they are on
       // a modeled statement (for example, metadata outside a port binding).
-      for (; i < routes_[id].size(); ++i) RecordRead(routes_[id][i], *main, std::nullopt);
+      for (; i < routes_[id].size(); ++i) RecordUse(routes_[id][i], *main, std::nullopt);
     }
   }
 
@@ -446,6 +488,7 @@ class Resolver {
   std::vector<std::vector<Route>> routes_;
   std::vector<std::optional<OpId>> site_ops_;
   std::vector<std::optional<OpId>> producer_;
+  std::vector<std::optional<OpId>> view_owners_;
   std::vector<uint16_t> layouts_;
   std::vector<uint64_t> demands_;
   std::map<CopyKey, size_t> copies_;

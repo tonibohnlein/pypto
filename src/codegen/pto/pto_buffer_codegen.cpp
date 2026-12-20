@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "pypto/backend/ascend/ascend_buffer_ir_spec.h"
+#include "pypto/backend/ascend/ascend_capabilities.h"
 #include "pypto/backend/ascend/ascend_cross_core_plan.h"
 #include "pypto/backend/ascend/ascend_kernel_abi.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
@@ -458,8 +459,15 @@ class BufferEmissionPreflight : public ir::IRVisitor {
           << "Direct Buffer cast/compare/select and indexed operations currently supports A2/A3 only";
     }
     const auto* recipe = backend::FindBufferElementwiseRecipe(call->op_->name_);
-    CHECK_SPAN(recipe || backend::FindBufferAxisRecipe(call->op_->name_) ||
-                   backend::FindBufferConversionRecipe(call->op_->name_) ||
+    const auto* axis_recipe = backend::FindBufferAxisRecipe(call->op_->name_);
+    if (axis_recipe && axis_recipe->axis == 0 && !axis_recipe->reduction) {
+      const auto matrix = As<ir::BufferType>(call->args_[0]->GetType());
+      const auto dst = As<ir::BufferType>(call->args_.back()->GetType());
+      CHECK_SPAN(backend::SupportsAscendBufferColumnBroadcast(*backend_, *matrix, *dst), call->span_)
+          << axis_recipe->logical_op << " exceeds Ascend910's 255-row repeat or 255-block row stride. "
+          << "Reduce the tile dimensions.";
+    }
+    CHECK_SPAN(recipe || axis_recipe || backend::FindBufferConversionRecipe(call->op_->name_) ||
                    backend::FindBufferIndexedRecipe(call->op_->name_) || ir::IsOp(call, "buffer.alloc") ||
                    ir::IsOp(call, "buffer.alloc_multi") || ir::IsOp(call, "buffer.slot") ||
                    ir::IsOp(call, "buffer.copy") || ir::IsOp(call, "buffer.subview") ||

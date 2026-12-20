@@ -192,6 +192,28 @@ artifact relocation. The direct FP32 variants exercise seven distinct producer
 payloads on a two-slot ring, masked writeback, a subsequent Tile consumer and
 the native MTE3 → V edge before credit return.
 
+## Direct Vec NZ destinations
+
+Ascend's column pointwise implementation accepts a declared full matrix and a
+single broadcast row. A checked VF prototype preserves the original argument
+order. The binder creates a fresh Vec NZ destination immediately before the VF
+call and binds the result to the destination's InOut formal. This keeps the new
+allocation disjoint from both live inputs and charges its storage only once.
+
+A hardware loop traverses the full vector chunks and loads each scale chunk
+outside the row loop. A separate tail uses a logically short predicate and
+bounded gathers. Each block-strided store writes one logical row across its
+panels while skipping the padding row in a RowPlusOne layout. The current
+register emitter requires a named SSA version even for a store whose result is
+observed through the destination formal.
+
+The transformation requires a PyPTO-planned Tile caller that can emit one AIV
+entry or one AIC/AIV pair. A function already selected for Buffer IR is
+ineligible. While selection is pending, a column form supported by the Buffer
+selector keeps its ordinary path. A short native tail has no comparable
+ordinary price while its register-read backing is unproved. The bounded direct
+tail remains available for forced codegen checks.
+
 ## Signed loop state
 
 An ordinary sequential `pl.range(stop, init_values=...)` can carry an INT32

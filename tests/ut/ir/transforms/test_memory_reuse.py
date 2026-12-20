@@ -9722,5 +9722,98 @@ def test_input_rmsnorm_keeps_four_stages_and_shared_scratch():
     assert sum(allocation_bytes) <= 188416, "The original schedule must fit the 910 UB budget"
 
 
+@pytest.mark.parametrize("op", ["add", "mul"])
+def test_ordered_column_broadcast_expansion_storage(op):
+    program = pl.parse_program(f"""\
+import pypto.language as pl
+
+@pl.program
+class OrderedBroadcast:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        a: pl.Tensor[[16, 64], pl.FP32],
+        s: pl.Tensor[[1, 64], pl.FP32],
+        out: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
+    ) -> pl.Tensor[[16, 64], pl.FP32]:
+        matrix = pl.tile.load(a, [0, 0], [16, 64], target_memory=pl.Mem.Vec)
+        scale = pl.tile.load(s, [0, 0], [1, 64], target_memory=pl.Mem.Vec)
+        result = pl.tile.{op}(scale, matrix)
+        return pl.tile.store(result, [0, 0], out)
+""")
+    # Exercise the two-instruction implementation with the registered and
+    # otherwise fusible operators.
+    pipeline = passes.PassPipeline()
+    for stage in ir.PassManager.get_strategy().passes:
+        if stage.get_name() != "NormalizeColumnBroadcasts":
+            pipeline.add_pass(stage)
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=False):
+        lowered = pipeline.run(program)
+    ranges = _collect_allocated_tile_ranges(lowered)
+    function = next(iter(lowered.functions.values()))
+    assert isinstance(function.body, ir.SeqStmts)
+    assignments = {
+        stmt.value.op.name: stmt
+        for stmt in function.body.stmts
+        if isinstance(stmt, ir.AssignStmt) and isinstance(stmt.value, ir.Call)
+    }
+    expand = assignments[ir.get_op("tile.col_expand").name]
+    binary = assignments[ir.get_op(f"tile.{op}").name]
+    expand_call = expand.value
+    binary_call = binary.value
+    assert isinstance(expand_call, ir.Call) and isinstance(binary_call, ir.Call)
+    assert binary_call.args[0].same_as(expand.var)
+    assert binary_call.args[1].same_as(expand_call.args[0])
+    expanded_addr, expanded_bytes = ranges[expand.var.name_hint]
+    assert expanded_addr % 32 == 0
+    assert expanded_bytes == 16 * 64 * 4
+    for operand in expand_call.args:
+        assert isinstance(operand, ir.Var)
+        offset, size = ranges[operand.name_hint]
+        assert expanded_addr + expanded_bytes <= offset or offset + size <= expanded_addr
+    pto = codegen.PTOCodegen().generate(lowered)
+    assert "pto.tcolexpand " in pto
+    assert f"pto.t{op} " in pto
+    assert f"pto.tcolexpand{op} " not in pto
+
+
+def test_reversed_matching_single_row_binary_keeps_matrix_allocation():
+    @pl.program
+    class SingleValidRow:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            a: pl.Tensor[[16, 64], pl.FP32],
+            s: pl.Tensor[[1, 64], pl.FP32],
+            out: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
+        ) -> pl.Tensor[[16, 64], pl.FP32]:
+            matrix = pl.tile.load(a, [0, 0], [16, 64], [1, 64], target_memory=pl.Mem.Vec)
+            scale = pl.tile.load(s, [0, 0], [1, 64], target_memory=pl.Mem.Vec)
+            result = pl.tile.add(scale, matrix)
+            return pl.tile.store(result, [0, 0], out)
+
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=False):
+        lowered = ir.PassManager.get_strategy().run_passes(SingleValidRow)
+    function = next(iter(lowered.functions.values()))
+    assert isinstance(function.body, ir.SeqStmts)
+    [binary] = [
+        stmt
+        for stmt in function.body.stmts
+        if isinstance(stmt, ir.AssignStmt)
+        and isinstance(stmt.value, ir.Call)
+        and stmt.value.op.name == ir.get_op("tile.add").name
+    ]
+    binary_call = binary.value
+    assert isinstance(binary_call, ir.Call)
+    scale, _ = binary_call.args
+    assert isinstance(scale, ir.Var)
+    ranges = _collect_allocated_tile_ranges(lowered)
+    scale_addr, scale_bytes = ranges[scale.name_hint]
+    result_addr, result_bytes = ranges[binary.var.name_hint]
+    assert result_bytes == 16 * 64 * 4
+    assert result_addr + result_bytes <= scale_addr or scale_addr + scale_bytes <= result_addr
+    pto = codegen.PTOCodegen().generate(lowered)
+    assert "pto.tadd " in pto and "pto.tcolexpandadd " not in pto
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

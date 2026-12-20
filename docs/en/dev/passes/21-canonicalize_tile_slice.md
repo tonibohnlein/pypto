@@ -50,6 +50,15 @@ initializer cannot be materialized using the A5 ND-only Vec-to-Vec extract.
 
 **When to use**: Always, as part of the default tile-stage pipeline. The pass also handles full-rank packed FP4 ND slices with explicit valid extents.
 
+## NormalizeColumnBroadcasts
+
+Ascend runs this pass immediately before `CanonicalizeTileSlice`. It converts
+implicit column add, multiply and matrix-minus-row subtraction to matrix-first
+`tile.col_expand_*` when the matrix valid region matches the result and the
+row covers all valid result columns. The standalone expansion used by the
+[ordered fallback](22-infer_tile_memory_space.md#lowerorderedcolumnbroadcasts)
+has its own validity requirements.
+
 ## API
 
 | C++ | Python | Level |

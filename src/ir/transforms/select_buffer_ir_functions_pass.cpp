@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "pypto/backend/ascend/ascend_buffer_ir_spec.h"
+#include "pypto/backend/ascend/ascend_capabilities.h"
 #include "pypto/backend/ascend/ascend_cross_core_plan.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
@@ -85,8 +86,9 @@ bool HasDynamicSlot(const ExprPtr& expr) {
 // is interpreted as an unsupported capability: malformed selected IR must fail.
 class BufferKernelSupport : public IRVisitor {
  public:
-  explicit BufferKernelSupport(const FunctionPtr& function)
-      : addressed_(GetFunctionMemoryPlanner(function) != MemoryPlanner::PtoAS),
+  explicit BufferKernelSupport(const FunctionPtr& function, const backend::Backend* target)
+      : target_(target),
+        addressed_(GetFunctionMemoryPlanner(function) != MemoryPlanner::PtoAS),
         core_(function->func_type_),
         lane_returns_(cross_core_pipe::TerminalPeerLaneReturns(function)),
         return_types_(function->return_types_),
@@ -617,6 +619,11 @@ class BufferKernelSupport : public IRVisitor {
       for (const auto& arg : call->args_) supported &= !views_.IsWindow(arg);
     } else if (const auto* axis_recipe = backend::FindLogicalBufferAxisRecipe(call->op_->name_)) {
       supported &= backend::SupportsLogicalBufferAxis(*axis_recipe, call);
+      if (supported && axis_recipe->axis == 0 && !axis_recipe->reduction && target_) {
+        const auto matrix = backend::StaticLogicalBufferDescriptor(call->args_[0]->GetType());
+        const auto dst = backend::StaticLogicalBufferDescriptor(call->GetType());
+        supported = backend::SupportsAscendBufferColumnBroadcast(*target_, *matrix, *dst);
+      }
       // Native axis recipes below are dense allocations. A slice retains a
       // different physical pitch and needs its own reduction/broadcast recipe.
       for (const auto& arg : call->args_) supported &= !views_.IsWindow(arg);
@@ -1002,6 +1009,7 @@ class BufferKernelSupport : public IRVisitor {
   // Greatest common divisor of allocation sizes (bytes) per memory space.
   std::unordered_map<MemorySpace, uint64_t> allocation_granularity_;
   std::unordered_map<MemorySpace, uint64_t> slot_alignments_;
+  const backend::Backend* target_;
   bool addressed_;
   Region* region_ = nullptr;
   const Var* peer_address_ = nullptr;
@@ -1032,11 +1040,11 @@ FunctionPtr SelectBufferFunction(const FunctionPtr& function, bool device_helper
       function->HasAttr(kAttrBufferIrSelected)) {
     return function;
   }
-  BufferKernelSupport support(function);
   const auto* context = PassContext::Current();
   const auto* backend =
       context ? context->TryGetBackend()
               : (backend::BackendConfig::IsConfigured() ? backend::BackendConfig::GetBackend() : nullptr);
+  BufferKernelSupport support(function, backend);
   const auto* buffer_ir = backend ? backend->GetExtension<backend::AscendBufferIrSpec>() : nullptr;
   support.supported = !device_helper && (!context || context->GetEnableBufferIR()) && buffer_ir != nullptr &&
                       buffer_ir->supports_selection;

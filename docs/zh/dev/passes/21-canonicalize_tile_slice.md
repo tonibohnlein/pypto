@@ -45,6 +45,13 @@ transpose view、交换轴的向量 reshape 及降低秩的列 slice 保留相�
 
 **何时使用**：一律在默认 tile 阶段流水线中运行。也处理带有显式有效范围、保留完整秩的打包 FP4 ND 切片。
 
+## NormalizeColumnBroadcasts
+
+Ascend 在 `CanonicalizeTileSlice` 之前运行本 Pass。矩阵的有效区域与结果一致且行操作数覆盖结果的
+所有有效列时，本 Pass 会将隐式列广播加法、乘法和矩阵减行转换为矩阵作为第一个操作数的
+`tile.col_expand_*`。[保留操作数顺序的回退路径](22-infer_tile_memory_space.md#lowerorderedcolumnbroadcasts)
+所用的独立展开指令有自己的有效范围要求。
+
 ## API
 
 | C++ | Python | 层级 |

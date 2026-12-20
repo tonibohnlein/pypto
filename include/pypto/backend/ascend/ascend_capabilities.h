@@ -13,6 +13,7 @@
 #define PYPTO_BACKEND_ASCEND_ASCEND_CAPABILITIES_H_
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -52,6 +53,12 @@ OpSupportResult CheckAscendMatmulSupport(const Backend& backend, CubeOpFamily fa
                                          size_t lhs_index, size_t rhs_index);
 OpSupportResult CheckAscendAtomicSupport(const Backend& backend, const ir::CallPtr& call, size_t dest_index);
 OpSupportResult CheckAscendIntraBlockSupport(const Backend& backend, const ir::CallPtr& call);
+/// A2/A3 column-expand normal mode encodes the repeat and block strides in uint8_t.
+bool FitsA2ColumnBroadcastRepeat(int64_t valid_rows, int64_t matrix_cols, int64_t dst_cols, DataType dtype);
+
+/// Buffer axis recipes emit static validity, which can select normal mode on A2/A3.
+bool SupportsAscendBufferColumnBroadcast(const Backend& backend, const ir::BufferType& matrix,
+                                         const ir::BufferType& dst);
 void RegisterAscendFrontendOpSupport(Backend& backend);
 
 }  // namespace pypto::backend

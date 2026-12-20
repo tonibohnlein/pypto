@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -375,6 +376,23 @@ void RegisterAscendFrontendOpSupport(Backend& backend) {
                            "tile.aic_gather", "tensor.aiv_shard", "tensor.aic_gather"}) {
     backend.RegisterOpSupportRule(name, [](const auto&) { return Supported(); });
   }
+}
+
+bool FitsA2ColumnBroadcastRepeat(int64_t valid_rows, int64_t matrix_cols, int64_t dst_cols, DataType dtype) {
+  constexpr auto kMaxRepeat = std::numeric_limits<uint8_t>::max();
+  constexpr int64_t kBlockBytes = 32;
+  const int64_t block_elems = kBlockBytes / static_cast<int64_t>(dtype.GetByte());
+  return valid_rows <= kMaxRepeat && matrix_cols / block_elems <= kMaxRepeat &&
+         dst_cols / block_elems <= kMaxRepeat;
+}
+
+bool SupportsAscendBufferColumnBroadcast(const Backend& backend, const ir::BufferType& matrix,
+                                         const ir::BufferType& dst) {
+  const auto* target = backend.GetExtension<AscendTargetSpec>();
+  if (!target || target->target != AscendPtoTarget::kA2A3) return true;
+  const bool normal = dst.shape_[0] == 1 || dst.valid_shape_[1] == dst.shape_[1];
+  return !normal ||
+         FitsA2ColumnBroadcastRepeat(dst.valid_shape_[0], matrix.shape_[1], dst.shape_[1], dst.dtype_);
 }
 
 }  // namespace pypto::backend

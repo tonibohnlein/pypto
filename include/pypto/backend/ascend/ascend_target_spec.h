@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_pto_ops.h"
 #include "pypto/backend/common/op_rules.h"
 #include "pypto/core/dtype.h"
 
@@ -74,6 +75,7 @@ struct AscendMemorySpec {
 };
 
 struct AscendTargetSpec {
+  AscendPtoTarget target;
   AscendToolchainSpec toolchain;
   AscendKernelAbiSpec kernel_abi;
   AscendMemorySpec memory;

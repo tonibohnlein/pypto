@@ -60,11 +60,12 @@ enum class OpIRStage : uint8_t { Functional, Buffer };
 
 /// Logical element access of an operation, independent of its instruction,
 /// physical layout and allocation constraints.
-enum class PointwiseIndexing : uint8_t { Broadcast, ColumnExpand };
+enum class PointwiseIndexing : uint8_t { Broadcast, ColumnExpand, Identity };
 
 struct PointwiseAccess {
   ObjectKind scalar_op;  ///< The corresponding scalar IR arithmetic.
   PointwiseIndexing indexing;
+  std::vector<size_t> scalar_args = {};  ///< Scalar values in original argument order.
 };
 
 struct TransferAccess {
@@ -132,11 +133,11 @@ struct OpMemorySpaceSpec {
 /**
  * @brief Evidence available to analyses of an operation's physical accesses.
  *
- * Unknown is deliberately the default. Functional means every tile operand is
- * read and every tile-typed SSA result is written, with no hidden tile
- * workspace or mutation; range-sensitive analyses must still prove that an
- * access covers the whole allocation. NoAccess marks declarations and
- * zero-copy metadata operations that execute no memory access.
+ * Unknown is deliberately the default. Functional describes Tile data reads
+ * and SSA result writes. Declared workspace and argument effects still apply.
+ * Range-sensitive analyses must prove coverage, and the backend must account
+ * for additional workspace introduced by its lowering. NoAccess marks
+ * declarations and zero-copy metadata operations with no memory access.
  */
 enum class ExecutionMemoryAccessEvidence : uint8_t {
   Unknown,

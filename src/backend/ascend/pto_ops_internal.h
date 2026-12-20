@@ -62,6 +62,9 @@ void RegisterElementwiseOps(Backend& backend, AscendPtoTarget target,
                             const std::unordered_set<std::string>& exclude_ops);
 /// Membership in the direct two-operand emission family for materialized operands.
 [[nodiscard]] bool HasSimpleBinaryLowering(std::string_view op_name);
+/// Proves that the audited instruction's default traversal fits its one Tile input.
+[[nodiscard]] bool HasBoundedSingleTileRead(std::string_view op_name, AscendPtoTarget target,
+                                            const ir::TileTypePtr& input, uint64_t bytes);
 void RegisterMemoryOps(Backend& backend, AscendPtoTarget target,
                        const std::unordered_set<std::string>& exclude_ops);
 void RegisterDataMoveOps(Backend& backend, AscendPtoTarget target,

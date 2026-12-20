@@ -33,6 +33,7 @@
 #include "pypto/core/logging.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
+#include "pypto/ir/layout_access.h"
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/memref.h"
 #include "pypto/ir/op_registry.h"
@@ -129,14 +130,7 @@ static std::shared_ptr<TileType> MakePackedPredicateTileType(
   return std::make_shared<TileType>(mask_shape, DataType::UINT8, std::nullopt, tile_view);
 }
 
-/// Build the result of a broadcast tile-binary operation.
-///
-/// The physical shape comes from `BroadcastShapes`; valid_shape and layout are
-/// inherited from the left operand.
-///
-/// TODO(YunjiQin): this assumes both operands carry the same valid_shape. A
-/// broadcast whose operands have different valid extents (e.g. after
-/// broadcasting) is not modelled yet.
+/// Construct a fresh result using the selected operand's valid shape and layout.
 static TypePtr MakeBroadcastTileType(const std::vector<ExprPtr>& shape, DataType dtype,
                                      const TileTypePtr& prototype) {
   TileView tile_view;
@@ -229,6 +223,24 @@ TypePtr DeduceTileOpElementwiseBinaryType(const std::vector<ExprPtr>& args,
                                   << FormatShape(tile_type1->shape_) << " and "
                                   << FormatShape(tile_type2->shape_);
 
+  // These operators share the ordered pointwise contract in the registry.
+  // The row supplies columns only. Retain the matrix domain and its layout,
+  // and require the row to cover that domain.
+  const auto& logical_access = OpRegistry::GetInstance().GetEntry(op_name).GetLogicalAccess();
+  if (logical_access && std::holds_alternative<PointwiseAccess>(*logical_access)) {
+    if (const auto row = FindColumnBroadcastOperand(tile_type1, tile_type2)) {
+      const auto& matrix_type = *row == 0 ? tile_type2 : tile_type1;
+      const auto& row_type = *row == 0 ? tile_type1 : tile_type2;
+      const auto matrix_valid = GetValidShape(matrix_type);
+      const auto row_valid = GetValidShape(row_type);
+      CHECK_SPAN(ProveValidExtentEqual(row_valid[0], row_type->shape_[0]) != ProofResult::kFalse &&
+                     ProveValidExtentLessEqual(matrix_valid[1], row_valid[1]) != ProofResult::kFalse,
+                 args[*row]->span_)
+          << op_name << " broadcast row valid_shape " << FormatShape(row_valid)
+          << " must cover the matrix valid_shape " << FormatShape(matrix_valid);
+      return MakeBroadcastTileType(broadcast_result.shape, *result_dtype, matrix_type);
+    }
+  }
   return MakeBroadcastTileType(broadcast_result.shape, *result_dtype, tile_type1);
 }
 
@@ -621,6 +633,7 @@ REGISTER_OP("tile.div")
 REGISTER_OP("tile.sub")
     .set_op_category("TileOp")
     .functional_execution_memory_access()
+    .set_logical_access(PointwiseAccess{ObjectKind::Sub, PointwiseIndexing::Broadcast})
     .set_description("Element-wise subtraction of two tiles with broadcasting")
     .add_argument("lhs", "Left-hand side tile (TileType)")
     .add_argument("rhs", "Right-hand side tile (TileType)")
@@ -762,6 +775,7 @@ REGISTER_OP("tile.fmod")
 
 REGISTER_OP("tile.muls")
     .set_op_category("TileOp")
+    .set_logical_access(PointwiseAccess{ObjectKind::Mul, PointwiseIndexing::Identity, {1}})
     .functional_execution_memory_access()
     .set_description("Element-wise multiplication of tile and scalar")
     .add_argument("lhs", "Tile (TileType)")

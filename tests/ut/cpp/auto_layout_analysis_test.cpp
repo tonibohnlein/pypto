@@ -385,7 +385,7 @@ void TestPointwiseAccesses() {
       ir::VarPtr lhs;
       ir::VarPtr rhs;
       std::optional<ir::ObjectKind> action;
-      std::array<al::Projection, 2> projections;
+      std::vector<std::optional<al::Projection>> projections;
       bool requires_disjoint_rhs = false;
     };
     const std::vector<Case> cases{
@@ -400,7 +400,10 @@ void TestPointwiseAccesses() {
         {"tile.col_expand_mul", a, bad_rows, std::nullopt, {}, true},
         {"tile.col_expand_mul", a, bad_valid, std::nullopt, {}, true},
         {"tile.mul", a, bad_valid, std::nullopt, {}},
-        {"tile.sub", a, a, std::nullopt, {}},
+        {"tile.sub", a, s, ir::ObjectKind::Sub, {dense, row}},
+        {"tile.sub", s, a, ir::ObjectKind::Sub, {row, dense}},
+        {"tile.col_expand_sub", a, s, ir::ObjectKind::Sub, {dense, row}, true},
+        {"tile.div", a, a, std::nullopt, {}},
     };
     std::vector<ir::StmtPtr> statements;
     for (const auto& item : cases) {
@@ -430,8 +433,7 @@ void TestPointwiseAccesses() {
       const auto& pointwise = std::get<al::PointwiseSiteAccess>(*site.access);
       assert(pointwise.scalar_op == item.action && pointwise.inputs == item.projections);
       const auto& output = graph.tensors[site.results.at(0)].descriptor;
-      const auto& expected_rows = item.lhs == s ? one : valid_rows;
-      assert(ir::ValidExtentsEqual(ir::GetValidShape(output), {expected_rows, valid_columns}));
+      assert(ir::ValidExtentsEqual(ir::GetValidShape(output), {valid_rows, valid_columns}));
     }
   }
 }
@@ -468,13 +470,13 @@ void TestTransferAccesses() {
                                           {move_first, move_second, pinned, back, arithmetic, missing,
                                            wrong_call, wrong_assignment, returned})}));
 
-  for (const auto& stmt : {move_first, move_second, back}) {
+  for (const auto& stmt : {move_first, move_second, pinned, back}) {
     const auto id = SiteFor(graph, stmt);
     const auto& site = graph.sites[id];
     assert(!graph.IsFixed(id) && site.access && std::holds_alternative<al::TransferSiteAccess>(*site.access));
     assert(site.uses.size() == 1 && site.uses[0].forbids_output_alias);
   }
-  for (const auto& stmt : {pinned, arithmetic, missing, wrong_call, wrong_assignment}) {
+  for (const auto& stmt : {arithmetic, missing, wrong_call, wrong_assignment}) {
     const auto id = SiteFor(graph, stmt);
     assert(graph.IsFixed(id) && !graph.sites[id].access);
   }

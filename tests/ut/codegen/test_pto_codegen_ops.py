@@ -2602,6 +2602,208 @@ class Window:
         assert "arith.maxsi" in mlir, f"Expected arith.maxsi clamp for dynamic store offset, got:\n{mlir}"
 
 
+@pytest.mark.parametrize("arch", [BackendType.Ascend910, BackendType.Ascend950])
+@pytest.mark.parametrize(
+    ("op", "dtype", "instruction"),
+    [
+        (op, dtype, f"TCOLEXPAND{op.removeprefix('col_expand_').upper()}")
+        for op in ("col_expand_add", "col_expand_mul", "col_expand_sub")
+        for dtype in ("FP16", "FP32", "BF16")
+    ]
+    + [("abs", dtype, "TABS") for dtype in ("FP32", "BF16")]
+    + [("neg", dtype, "TNEG") for dtype in ("FP16", "FP32", "BF16")],
+)
+def test_typed_pointwise_native_instruction(arch, op, dtype, instruction, tmp_path):
+    target = backend.get_backend_instance(arch)
+    name = f"tile.{op}"
+    scalar_type = getattr(DataType, dtype)
+    span = ir.Span.unknown()
+    matrix = ir.Var("matrix", ir.TileType([32, 128], scalar_type), span)
+    row = ir.Var("row", ir.TileType([1, 128], scalar_type), span)
+    column = op.startswith("col_expand_")
+    call = ir.Call(ir.get_op(name), [matrix, row] if column else [matrix], {}, matrix.type, span)
+    supported = dtype != "BF16" or ((column or op == "neg") and arch == BackendType.Ascend950)
+    expected = backend.OpSupportStatus.Supported if supported else backend.OpSupportStatus.Unsupported
+    assert target.check_op_support(name).supported
+    assert target.check_op_support(call).status == expected
+
+    row_argument = ", row" if column else ""
+    source = pl.parse_program(f"""\
+@pl.program
+class NativePointwise:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        x: pl.Tensor[[32, 128], pl.{dtype}],
+        s: pl.Tensor[[1, 128], pl.{dtype}],
+        out: pl.Out[pl.Tensor[[32, 128], pl.{dtype}]],
+    ) -> pl.Tensor[[32, 128], pl.{dtype}]:
+        matrix = pl.tile.load(x, [0, 0], [32, 128], target_memory=pl.Mem.Vec)
+        row = pl.tile.load(s, [0, 0], [1, 128], target_memory=pl.Mem.Vec)
+        value = pl.tile.{op}(matrix{row_argument})
+        return pl.tile.store(value, [0, 0], out)
+""")
+    if not supported:
+        assert target.check_op_support(call).reason
+        with pytest.raises(pypto.Error, match=rf"tile\.{op}"):
+            passes.verify_backend_capabilities(target)(source)
+        return
+
+    backend.reset_for_testing()
+    backend.set_backend_type(arch)
+    with passes.PassContext([], enable_buffer_ir=False):
+        optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(source)
+        pto = codegen.PTOCodegen().generate(optimized)
+    assert f"pto.{instruction.lower()} " in pto
+    ptoas = find_ptoas_binary()
+    if ptoas:
+        check_ptoas_version(ptoas)
+        path = tmp_path / "pointwise.pto"
+        output = tmp_path / "pointwise.cpp"
+        path.write_text(pto)
+        pto_arch = "a5" if arch == BackendType.Ascend950 else "a3"
+        pto_backend._run_ptoas(str(path), str(output), [f"--pto-arch={pto_arch}", "--pto-level=level3"])
+        assert instruction in output.read_text()
+
+
+def test_typed_column_mode_and_destination():
+    target = backend.get_backend_instance(BackendType.Ascend910)
+    span = ir.Span.unknown()
+    op = ir.get_op("tile.col_expand_add")
+    matrix = ir.Var("matrix", ir.TileType([256, 128], DataType.FP16), span)
+    row = ir.Var("row", ir.TileType([1, 128], DataType.FP16), span)
+    call = ir.Call(op, [matrix, row], {}, matrix.type, span)
+    assert target.check_op_support(call).status == backend.OpSupportStatus.Unknown
+    narrowed = ir.TileType([256, 128], DataType.FP16, tile_view=ir.TileView(valid_shape=[255, 128]))
+    assert (
+        target.check_op_support(ir.Call(op, [matrix, row], {}, narrowed, span)).status
+        == backend.OpSupportStatus.Unsupported
+    )
+
+
+@pytest.mark.parametrize(("op", "supported"), [("tile.add", True), ("tile.sub", True), ("tile.mul", False)])
+@pytest.mark.parametrize("dtype", [DataType.INT8, DataType.UINT8])
+def test_a5_native_binary_byte_integer_support(op, supported, dtype):
+    target = backend.get_backend_instance(BackendType.Ascend950)
+    span = ir.Span.unknown()
+    value = ir.Var("input", ir.TileType([32, 128], dtype), span)
+    call = ir.Call(ir.get_op(op), [value, value], {}, value.type, span)
+    assert target.check_op_support(call).supported == supported
+
+
+def _column_pointwise_program(
+    op: str, dtype: str = "FP16", matrix_cols: int = 64, row_cols: int = 128
+) -> ir.Program:
+    return pl.parse_program(f"""\
+@pl.program
+class ColumnPointwise:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        x: pl.Tensor[[16, 128], pl.{dtype}],
+        s: pl.Tensor[[1, 128], pl.{dtype}],
+        out: pl.Out[pl.Tensor[[16, 128], pl.{dtype}]],
+    ) -> pl.Tensor[[16, 128], pl.{dtype}]:
+        matrix = pl.tile.load(x, [0, 0], [16, 128], [16, {matrix_cols}], target_memory=pl.Mem.Vec)
+        row = pl.tile.load(s, [0, 0], [1, 128], [1, {row_cols}], target_memory=pl.Mem.Vec)
+        value = pl.tile.{op}(matrix, row)
+        return pl.tile.store(value, [0, 0], out)
+""")
+
+
+@pytest.mark.parametrize("arch", [BackendType.Ascend910, BackendType.Ascend950])
+@pytest.mark.parametrize("op", ["col_expand_mul", "mul"])
+@pytest.mark.parametrize("enable_buffer_ir", [False, True], ids=["tile", "default"])
+def test_fused_column_multiply_accepts_wider_valid_row(arch, op, enable_buffer_ir, tmp_path):
+    backend.reset_for_testing()
+    backend.set_backend_type(arch)
+    with passes.PassContext([], enable_buffer_ir=enable_buffer_ir):
+        program = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(
+            _column_pointwise_program(op)
+        )
+        pto = codegen.PTOCodegen().generate(program)
+    assert "pto.tcolexpandmul " in pto
+    assert "pto.tcolexpand " not in pto
+    if find_ptoas_binary():
+        source = tmp_path / "column.pto"
+        output = tmp_path / "column.cpp"
+        source.write_text(pto)
+        pto_arch = "a5" if arch == BackendType.Ascend950 else "a3"
+        pto_backend._run_ptoas(str(source), str(output), [f"--pto-arch={pto_arch}", "--pto-level=level3"])
+        assert "TCOLEXPANDMUL" in output.read_text()
+
+
+@pytest.mark.parametrize("arch", [BackendType.Ascend910, BackendType.Ascend950])
+@pytest.mark.parametrize(
+    ("op", "row_cols", "diagnostic"),
+    [
+        ("col_expand_mul", 32, "requires a single valid row covering"),
+        ("mul", 32, "must cover the matrix valid_shape"),
+        ("col_expand", 128, "requires a single valid row covering"),
+    ],
+)
+def test_column_valid_row_rejected(arch, op, row_cols, diagnostic):
+    backend.reset_for_testing()
+    backend.set_backend_type(arch)
+    with pytest.raises((ValueError, InvalidOperationError), match=diagnostic):
+        program = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(
+            _column_pointwise_program(op, row_cols=row_cols)
+        )
+        codegen.PTOCodegen().generate(program)
+
+
+@pytest.mark.parametrize("arch", [BackendType.Ascend910, BackendType.Ascend950])
+@pytest.mark.parametrize("op", ["add", "sub", "mul", "col_expand_add", "col_expand_sub", "col_expand_mul"])
+@pytest.mark.parametrize("dtype", [DataType.INT8, DataType.UINT8, DataType.INT64, DataType.UINT64])
+def test_column_arithmetic_dtype_support(arch, op, dtype):
+    target = backend.get_backend_instance(arch)
+    span = ir.Span.unknown()
+    matrix = ir.Var("matrix", ir.TileType([16, 128], dtype), span)
+    row = ir.Var("row", ir.TileType([1, 128], dtype), span)
+    call = ir.Call(ir.get_op(f"tile.{op}"), [matrix, row], {}, matrix.type, span)
+    supported = (
+        arch == BackendType.Ascend950 and dtype in (DataType.INT8, DataType.UINT8) and not op.endswith("mul")
+    )
+    expected = backend.OpSupportStatus.Supported if supported else backend.OpSupportStatus.Unsupported
+    assert target.check_op_support(call).status == expected
+
+
+@pytest.mark.parametrize(
+    ("arch", "dtype", "supported"),
+    [
+        (arch, dtype, True)
+        for arch in (BackendType.Ascend910, BackendType.Ascend950)
+        for dtype in (DataType.INT8, DataType.UINT8, DataType.BF16)
+    ]
+    + [
+        (BackendType.Ascend950, dtype, False)
+        for dtype in (DataType.FP8E4M3FN, DataType.FP8E5M2, DataType.HF8)
+    ],
+)
+def test_standalone_column_expansion_dtype_support(arch, dtype, supported):
+    target = backend.get_backend_instance(arch)
+    span = ir.Span.unknown()
+    matrix = ir.Var("matrix", ir.TileType([16, 128], dtype), span)
+    row = ir.Var("row", ir.TileType([1, 128], dtype), span)
+    call = ir.Call(ir.get_op("tile.col_expand"), [matrix, row], {}, matrix.type, span)
+    expected = backend.OpSupportStatus.Supported if supported else backend.OpSupportStatus.Unsupported
+    assert target.check_op_support(call).status == expected
+
+
+@pytest.mark.parametrize("dtype", [DataType.INT64, DataType.UINT64])
+@pytest.mark.parametrize("op", ["abs", "neg", "muls", "add", "sub", "mul"])
+def test_a5_64_bit_native_pointwise_not_available_in_ptoas(op, dtype):
+    target = backend.get_backend_instance(BackendType.Ascend950)
+    span = ir.Span.unknown()
+    value = ir.Var("input", ir.TileType([16, 128], dtype), span)
+    if op == "muls":
+        operands = [value, ir.ConstInt(2, dtype, span)]
+    elif op in ("abs", "neg"):
+        operands = [value]
+    else:
+        operands = [value, value]
+    call = ir.Call(ir.get_op(f"tile.{op}"), operands, {}, value.type, span)
+    assert target.check_op_support(call).status == backend.OpSupportStatus.Unsupported
+
+
 class TestBroadcastOpsCodegen:
     """Tests for broadcast (expand) operations PTO code generation."""
 
@@ -2617,6 +2819,108 @@ class TestBroadcastOpsCodegen:
         assert funcs, "Program has no functions"
         single = ir.Program([funcs[0]], funcs[0].name, optimized.span)
         return codegen_instance.generate(single)
+
+    def test_ascend910_rejects_bf16_native_add(self):
+        @pl.program
+        class Prog:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(self, x: pl.Tensor[[32, 128], pl.BF16], out: pl.Out[pl.Tensor[[32, 128], pl.BF16]]):
+                tile = pl.tile.load(x, [0, 0], [32, 128], target_memory=pl.Mem.Vec)
+                result = pl.tile.add(tile, tile)
+                return pl.tile.store(result, [0, 0], out)
+
+        with pytest.raises(ValueError, match=r"tile\.add has no native PTO instruction for bfloat16"):
+            self._generate_mlir(Prog)
+
+    @pytest.mark.parametrize(("rows", "cols"), [(256, 16), (16, 4096)])
+    def test_col_expand_910_count_mode(self, rows, cols):
+        program = pl.parse_program(f"""\
+import pypto.language as pl
+
+@pl.program
+class CountMode:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        x: pl.Tensor[[{rows}, {cols}], pl.FP16],
+        s: pl.Tensor[[1, {cols}], pl.FP16],
+        out: pl.Out[pl.Tensor[[{rows}, {cols}], pl.FP16]],
+    ) -> pl.Tensor[[{rows}, {cols}], pl.FP16]:
+        matrix = pl.tile.load(x, [0, 0], [{rows}, {cols}], target_memory=pl.Mem.Vec)
+        row = pl.tile.load(s, [0, 0], [1, {cols}], target_memory=pl.Mem.Vec)
+        result = pl.tile.add(row, matrix)
+        return pl.tile.store(result, [0, 0], out)
+""")
+        pto = self._generate_mlir(program)
+        [arithmetic] = [line for line in pto.splitlines() if "pto.tcolexpandadd " in line]
+        assert f"rows={rows}, cols={cols}, v_row=?, v_col=?" in arithmetic.split(" outs(", 1)[1]
+
+    @pytest.mark.parametrize(
+        ("matrix_shape", "row_shape", "row_valid", "instruction", "diagnostic"),
+        [
+            ((16, 32), (1, 32), (1, 32), "tcolexpandadd", None),
+            ((16, 32), (16, 32), (16, 32), "tadd", None),
+            ((16, 32), (1, 32), (1, 16), None, "must cover the matrix valid_shape"),
+            ((16, 1), (1, 32), (1, 32), None, "requires compatible shapes"),
+        ],
+    )
+    def test_implicit_column_broadcast_validity(
+        self, matrix_shape, row_shape, row_valid, instruction, diagnostic
+    ):
+        matrix_valid = matrix_shape if matrix_shape == row_shape else (15, matrix_shape[1])
+        program_source = f"""\
+import pypto.language as pl
+
+@pl.program
+class Validity:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        x: pl.Tensor[{list(matrix_shape)}, pl.FP16],
+        s: pl.Tensor[{list(row_shape)}, pl.FP16],
+        out: pl.Out[pl.Tensor[[16, 32], pl.FP16]],
+    ) -> pl.Tensor[[16, 32], pl.FP16]:
+        matrix = pl.tile.load(x, [0, 0], {list(matrix_shape)}, {list(matrix_valid)})
+        row = pl.tile.load(s, [0, 0], {list(row_shape)}, {list(row_valid)})
+        result = pl.tile.add(row, matrix)
+        return pl.tile.store(result, [0, 0], out)
+"""
+        if diagnostic is not None:
+            with pytest.raises((ValueError, InvalidOperationError), match=diagnostic):
+                self._generate_mlir(pl.parse_program(program_source))
+        else:
+            program = pl.parse_program(program_source)
+            fn = next(iter(program.functions.values()))
+            assert isinstance(fn.body, ir.SeqStmts)
+            [result] = [
+                stmt.var
+                for stmt in fn.body.stmts
+                if isinstance(stmt, ir.AssignStmt) and stmt.var.name_hint == "result"
+            ]
+            assert isinstance(result.type, ir.TileType)
+            valid_rows, valid_cols = result.type.get_effective_tile_view().valid_shape
+            assert isinstance(valid_rows, ir.ConstInt) and isinstance(valid_cols, ir.ConstInt)
+            assert (valid_rows.value, valid_cols.value) == (15 if instruction == "tcolexpandadd" else 16, 32)
+            pto = self._generate_mlir(program)
+            assert f"pto.{instruction} " in pto
+
+    @pytest.mark.parametrize("op", ["add", "mul"])
+    def test_tensor_column_broadcast_uses_column_instruction(self, op):
+        program = pl.parse_program(f"""\
+import pypto.language as pl
+
+@pl.program
+class TensorBroadcast:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        x: pl.Tensor[[16, 32], pl.FP16],
+        s: pl.Tensor[[1, 32], pl.FP16],
+        out: pl.Out[pl.Tensor[[16, 32], pl.FP16]],
+    ) -> pl.Tensor[[16, 32], pl.FP16]:
+        result = pl.tensor.{op}(s, x)
+        return pl.assemble(out, result, [0, 0])
+""")
+        pto = self._generate_mlir(program)
+        assert f"pto.tcolexpand{op} " in pto
+        assert f"pto.t{op} " not in pto
 
     def test_col_expand_mul_codegen(self):
         """tile.col_expand_mul(tile[M,N], col_vec[1,N]) should generate pto.tcolexpandmul."""
@@ -6642,11 +6946,13 @@ class TestTensorAssembleAtomicCodegen:
         ],
     )
     def test_assemble_store_atomic_type(self, dtype, atomic, backend_type):
+        source_dtype = pl.FP16 if dtype == pl.FP32 else pl.FP32
+
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
-            def kernel(self, x: pl.Tensor[[16, 16], dtype], out: pl.Tensor[[16, 16], dtype]):
-                y = pl.add(x, x)
+            def kernel(self, x: pl.Tensor[[16, 16], source_dtype], out: pl.Tensor[[16, 16], dtype]):
+                y = pl.cast(x, dtype)
                 out = pl.assemble(out, y, [0, 0], atomic=atomic)
                 return out
 

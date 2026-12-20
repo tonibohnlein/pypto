@@ -16,6 +16,7 @@
 #include "pypto/ir/transforms/ir_property.h"
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/passes.h"
+#include "src/backend/ascend/ordinary_column_broadcast.h"
 
 namespace pypto::backend {
 
@@ -39,8 +40,10 @@ void PopulateAscendLoweringPasses(const Backend&, ir::PassPipeline& pipeline,
   // AutoTileMatmulL0 may FIXPIPE-fold already-native f32→bf16/f16.
   pipeline.AddPass(ir::pass::LegalizeTileCast());
   pipeline.AddPass(ir::pass::AutoTileMatmulL0());
+  pipeline.AddPass(NormalizeColumnBroadcasts());
   pipeline.AddPass(ir::pass::CanonicalizeTileSlice());
   pipeline.AddPass(ir::pass::InferTileMemorySpace());
+  pipeline.AddPass(LowerOrderedColumnBroadcasts());
   pipeline.AddPass(ir::pass::InsertMxScaleAddr());
   pipeline.AddPass(ir::pass::ResolveBackendOpLayouts());
   // Preserve explicit AIV regions and localize boundary valid extents.

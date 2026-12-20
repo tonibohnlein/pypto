@@ -284,6 +284,7 @@ TypePtr DeduceTileCastType(const std::vector<ExprPtr>& args,
 
 REGISTER_OP("tile.neg")
     .set_op_category("TileOp")
+    .set_logical_access(PointwiseAccess{ObjectKind::Neg, PointwiseIndexing::Identity})
     .functional_execution_memory_access()
     .set_description("Negation of a tile (element-wise)")
     .add_argument("tile", "Input tile (TileType)")
@@ -429,6 +430,7 @@ REGISTER_OP("tile.log")
 
 REGISTER_OP("tile.abs")
     .set_op_category("TileOp")
+    .set_logical_access(PointwiseAccess{ObjectKind::Abs, PointwiseIndexing::Identity})
     .functional_execution_memory_access()
     .set_description("Absolute value of a tile (element-wise)")
     .add_argument("tile", "Input tile (TileType)")

@@ -181,16 +181,19 @@ class MixedSlotValidShapes:
     def kernel(
         self,
         a: pl.Tensor[[64, 64], pl.FP32],
-        output: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
-    ) -> pl.Tensor[[64, 64], pl.FP32]:
+        full_out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
+        partial_out: pl.Out[pl.Tensor[[32, 64], pl.FP32]],
+    ) -> tuple[pl.Tensor[[64, 64], pl.FP32], pl.Tensor[[32, 64], pl.FP32]]:
         t0: pl.Tile[[64, 64], pl.FP32, MIXED_VALID[0], pl.Mem.Vec] = pl.load(
             a, [0, 0], [64, 64], valid_shape=[64, 64], target_memory=pl.MemorySpace.Vec
         )
         t1: pl.Tile[[64, 64], pl.FP32, MIXED_VALID[1], pl.Mem.Vec] = pl.load(
             a, [0, 0], [64, 64], valid_shape=[32, 64], target_memory=pl.MemorySpace.Vec
         )
-        t2: pl.Tile[[64, 64], pl.FP32] = pl.add(t0, t1)
-        return pl.store(t2, [0, 0], output)
+        # Both loads precede the first store, so the slots must remain co-live.
+        full = pl.store(t0, [0, 0], full_out)
+        partial = pl.store(t1, [0, 0], partial_out)
+        return full, partial
 
 
 @pl.program
@@ -1150,6 +1153,25 @@ class TestUnsupportedShapesAreLoud:
         """None of these are errors in themselves — only ptoas cannot describe them."""
         mlir = _codegen(program, passes.MemoryPlanner.PYPTO)
         assert _lines(mlir, "pto.alloc_tile"), f"expected the ordinary alloc path:\n{mlir}"
+
+
+@pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
+def test_native_add_rejects_mismatched_valid_shapes(backend_type):
+    @pl.program
+    class MismatchedAdd:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            a: pl.Tensor[[64, 64], pl.FP32],
+            out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
+        ) -> pl.Tensor[[64, 64], pl.FP32]:
+            full = pl.tile.load(a, [0, 0], [64, 64], target_memory=pl.Mem.Vec)
+            partial = pl.tile.load(a, [0, 0], [64, 64], valid_shape=[32, 64], target_memory=pl.Mem.Vec)
+            result = pl.tile.add(full, partial)
+            return pl.tile.store(result, [0, 0], out)
+
+    with pytest.raises(ValueError, match=r"tile\.add requires matching valid shapes for native arithmetic"):
+        _codegen(MismatchedAdd, passes.MemoryPlanner.PYPTO, backend_type)
 
 
 class TestSlotGeometrySurvivesInitMemRef:

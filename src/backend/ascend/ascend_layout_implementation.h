@@ -13,12 +13,14 @@
 #define PYPTO_SRC_BACKEND_ASCEND_ASCEND_LAYOUT_IMPLEMENTATION_H_
 
 #include "pypto/backend/common/layout_implementation.h"
+#include "src/backend/ascend/layout_pricing.h"
 
 namespace pypto::backend {
 
 class Backend;
 
-[[nodiscard]] LayoutImplementation MakeAscendLayoutImplementation(const Backend& backend);
+[[nodiscard]] LayoutImplementation MakeAscendLayoutImplementation(const Backend& backend,
+                                                                  A5LayoutPricing pricing = {});
 
 }  // namespace pypto::backend
 

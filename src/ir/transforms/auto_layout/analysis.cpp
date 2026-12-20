@@ -11,7 +11,6 @@
 
 #include "src/ir/transforms/auto_layout/analysis.h"
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -58,67 +57,6 @@ std::optional<int> SplitAxis(SplitMode mode) {
   return split_axis::SplitDimension(mode);
 }
 
-constexpr Projection kIdentity{Index::Row, Index::Column};
-constexpr Projection kColumnExpansion{Index::Zero, Index::Column};
-
-bool IsElementTile(const TileTypePtr& type) {
-  // Packed carriers and MX scale tiles need their own access semantics.
-  return type && type->shape_.size() == 2 &&
-         (!type->tile_view_ || type->tile_view_->valid_shape.empty() ||
-          type->tile_view_->valid_shape.size() == 2) &&
-         !type->dtype_.IsPackedFp4() && !tile_view_semantics::IsMxScaleView(*type);
-}
-
-bool ProvedEqual(const ExprPtr& lhs, const ExprPtr& rhs) {
-  return ProveValidExtentEqual(lhs, rhs) == ProofResult::kTrue;
-}
-
-std::optional<PointwiseSiteAccess> ResolvePointwise(const PointwiseAccess& access, const Call& call,
-                                                    const TileTypePtr& result) {
-  if (call.args_.size() != 2 || !call.kwargs_.empty()) return std::nullopt;
-  const std::array inputs{As<TileType>(call.args_[0]->GetType()), As<TileType>(call.args_[1]->GetType())};
-  if (!IsElementTile(inputs[0]) || !IsElementTile(inputs[1]) ||
-      PromoteDataTypes(inputs[0]->dtype_, inputs[1]->dtype_) != result->dtype_) {
-    return std::nullopt;
-  }
-
-  const auto one = std::make_shared<ConstInt>(1, DataType::INDEX, call.span_);
-  const std::array valid{GetValidShape(inputs[0]), GetValidShape(inputs[1])};
-  const auto output_valid = GetValidShape(result);
-  PointwiseSiteAccess resolved{access.scalar_op, {kIdentity, kIdentity}};
-  if (access.indexing == PointwiseIndexing::ColumnExpand) {
-    // The explicit operation promises this projection even when type
-    // deduction could not prove the singleton or its coverage.
-    if (!ValidExtentsEqual(inputs[0]->shape_, result->shape_) || !ValidExtentsEqual(valid[0], output_valid) ||
-        !ProvedEqual(inputs[1]->shape_[0], one) || !ProvedEqual(inputs[1]->shape_[1], result->shape_[1]) ||
-        !ProvedEqual(valid[1][0], one) || !ProvedEqual(valid[1][1], output_valid[1])) {
-      return std::nullopt;
-    }
-    resolved.inputs[1] = kColumnExpansion;
-  } else {
-    const auto shape = BroadcastShapes(inputs[0]->shape_, inputs[1]->shape_);
-    if (!shape.success || !ValidExtentsEqual(shape.shape, result->shape_) ||
-        !BroadcastValidRegionsAgree(*inputs[0], *inputs[1])) {
-      return std::nullopt;
-    }
-  }
-
-  for (size_t slot = 0; slot < inputs.size(); ++slot) {
-    for (size_t axis = 0; axis < kIdentity.size(); ++axis) {
-      if (ProvedEqual(inputs[slot]->shape_[axis], one)) {
-        if (!ProvedEqual(valid[slot][axis], one)) return std::nullopt;
-        resolved.inputs[slot][axis] = Index::Zero;
-      } else if (!ProvedEqual(inputs[slot]->shape_[axis], result->shape_[axis]) ||
-                 ProveValidExtentLessEqual(output_valid[axis], valid[slot][axis]) != ProofResult::kTrue) {
-        // The result can have a narrower valid domain, for example when
-        // inference takes the valid rows from the left broadcast operand.
-        return std::nullopt;
-      }
-    }
-  }
-  return resolved;
-}
-
 std::optional<SiteAccess> ResolveAccess(const OpRegistryEntry& entry, const Call& call,
                                         const TileTypePtr& result) {
   const auto& semantics = entry.GetLogicalAccess();
@@ -127,7 +65,7 @@ std::optional<SiteAccess> ResolveAccess(const OpRegistryEntry& entry, const Call
     return std::nullopt;
   }
   if (const auto pointwise = std::get_if<PointwiseAccess>(&*semantics)) {
-    if (auto access = ResolvePointwise(*pointwise, call, result)) return SiteAccess{*access};
+    if (auto access = ResolvePointwiseAccess(*pointwise, call, result)) return SiteAccess{*access};
     return std::nullopt;
   }
   const auto& transfer = std::get<TransferAccess>(*semantics);
@@ -372,6 +310,8 @@ class Analyzer final : public IRVisitor {
       if (entry) {
         for (auto& use : site.uses) {
           if (use.kind == UseKind::Argument && use.tensor) {
+            use.workspace = entry->IsWorkspaceArg(use.slot) && use.operand == call->args_[use.slot];
+            use.fixed |= use.workspace;
             use.forbids_output_alias =
                 !entry->IsInplaceSafe() || entry->ForbidOutputAliasArgs().count(use.slot);
           }
@@ -464,6 +404,7 @@ class Analyzer final : public IRVisitor {
   }
 
   void RecordOperand(const ExprPtr& expr, UseKind kind, size_t slot) {
+    if (!expr) return;
     const auto saved_kind = kind_;
     const auto saved_slot = slot_;
     kind_ = kind;

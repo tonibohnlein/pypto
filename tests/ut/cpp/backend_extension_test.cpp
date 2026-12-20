@@ -9,6 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
+#include <algorithm>
 #include <any>
 #include <array>
 #include <cassert>
@@ -17,6 +18,7 @@
 #include <exception>
 #include <initializer_list>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -51,6 +53,7 @@
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/memory_space.h"
+#include "pypto/ir/memref.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/program.h"
 #include "pypto/ir/scalar_expr.h"
@@ -62,6 +65,8 @@
 #include "pypto/ir/verifier/backend_capabilities.h"
 #include "pypto/ir/verifier/verifier.h"
 #include "pypto/sync/resource_catalog.h"
+#include "src/backend/ascend/layout_pricing.h"
+#include "src/backend/ascend/vec_nz_geometry.h"
 
 namespace {
 
@@ -278,6 +283,262 @@ ir::CallPtr Call(const std::string& op, std::vector<ir::ExprPtr> args, Kwargs kw
                                     std::move(kwargs), std::move(result), ir::Span::unknown());
 }
 
+ir::TileTypePtr NzModel(int64_t rows, int64_t cols, DataType dtype,
+                        ir::MemorySpace space = ir::MemorySpace::Mat,
+                        std::optional<ir::TileView> view = std::nullopt,
+                        std::optional<ir::MemRefPtr> memory = std::nullopt) {
+  return std::make_shared<ir::TileType>(std::vector<int64_t>{rows, cols}, dtype, std::move(memory),
+                                        std::move(view), space);
+}
+
+ir::VarPtr NzOperand(const ir::TileTypePtr& type) {
+  return std::make_shared<ir::Var>("operand", type, ir::Span::unknown());
+}
+
+ir::CallPtr NzPack(const ir::TileTypePtr& source, const ir::TileTypePtr& destination) {
+  return Call("tile.move", {NzOperand(source)},
+              {{"target_memory", ir::MemorySpace::Vec},
+               {"blayout", ir::TileLayout::col_major},
+               {"slayout", ir::TileLayout::row_major}},
+              destination);
+}
+
+ir::CallPtr NzPush(const ir::TileTypePtr& source, int split = 0) {
+  return Call("tile.tpush_to_aic", {NzOperand(source)}, {{"split", split}});
+}
+
+void TestVecNzGeometry() {
+  const auto& a5 = b::Backend950::Instance();
+  const auto& a2 = b::Backend910::Instance();
+  using ir::CompactMode;
+  using ir::MemorySpace;
+  const std::array dtypes{std::pair{DataType::BF16, int64_t{16}}, std::pair{DataType::FP32, int64_t{8}},
+                          std::pair{DataType::FP8E4M3FN, int64_t{32}}};
+  for (const auto& [dtype, panel_columns] : dtypes) {
+    for (const int64_t panel_count : {1, 2, 8, 9}) {
+      for (const auto compact : {CompactMode::null, CompactMode::row_plus_one}) {
+        const int64_t rows = 32;
+        const int64_t columns = panel_count * panel_columns;
+        const bool padded = compact == CompactMode::row_plus_one;
+        const auto matrix = NzModel(rows, columns, dtype);
+        const auto packed = b::MakeVecNzTile(matrix, compact);
+        const auto geometry = b::GetVecNzGeometry(packed);
+        assert(geometry);
+        assert(geometry->representation.space == MemorySpace::Vec &&
+               geometry->representation.block == ir::TileLayout::col_major &&
+               geometry->representation.scatter == ir::TileLayout::row_major &&
+               geometry->representation.fractal == 512 && geometry->representation.pitch_bytes == 0 &&
+               geometry->representation.compact == compact);
+        const uint64_t byte_width = 32 / panel_columns;
+        const uint64_t payload = rows * panel_count * 32;
+        const uint64_t footprint = payload + (padded ? panel_count * 32 : 0);
+        assert(geometry->rows == rows && geometry->columns == static_cast<uint64_t>(columns));
+        assert(geometry->panel_columns == static_cast<uint64_t>(panel_columns));
+        assert(geometry->panels == static_cast<uint64_t>(panel_count));
+        assert(geometry->register_chunks == (panel_count == 9 ? 2 : 1));
+        assert(geometry->logical_bytes == payload && geometry->storage_bytes == footprint);
+        assert(geometry->panel_step_bytes == (rows + int64_t{padded}) * 32);
+        assert(geometry->FitsRegisterStoreFields());
+
+        // Simulate a physical panel walk. Advance an independent cursor
+        // through each live row and every padding row, including the final one.
+        std::vector<int64_t> backing(footprint / byte_width, -1);
+        uint64_t slot = 0;
+        for (int64_t panel = 0; panel < panel_count; ++panel) {
+          for (int64_t row = 0; row < rows; ++row) {
+            for (int64_t col = 0; col < panel_columns; ++col) {
+              const auto logical_col = panel * panel_columns + col;
+              const auto offset = geometry->ElementOffset(row, logical_col);
+              assert(offset && *offset == slot && backing[slot] == -1);
+              backing[slot++] = row * columns + logical_col;
+            }
+          }
+          if (padded) slot += panel_columns;
+        }
+        assert(slot == backing.size());
+        assert(!geometry->ElementOffset(rows, 0) && !geometry->ElementOffset(0, columns));
+        size_t unmodified = 0;
+        std::vector<bool> seen(rows * columns);
+        for (const auto value : backing) {
+          if (value < 0) {
+            ++unmodified;
+          } else {
+            assert(!seen[value]);
+            seen[value] = true;
+          }
+        }
+        assert(unmodified == (footprint - payload) / byte_width);
+        assert(std::all_of(seen.begin(), seen.end(), [](bool present) { return present; }));
+
+        const auto flat = NzModel(rows, columns, dtype, MemorySpace::Vec);
+        const auto pack_call = NzPack(flat, packed);
+        const auto pack = b::DescribeA5VecNzPack(a5, pack_call);
+        assert(pack && pack->reads_within_tile == (panel_count == 8));
+        assert(!b::DescribeA5VecNzPack(a2, pack_call));
+        const auto push_call = NzPush(packed);
+        const auto transfer = b::DescribeA5VecNzTransfer(a5, push_call, matrix);
+        assert(transfer && transfer->source_gap_blocks == uint64_t{padded} &&
+               transfer->destination_gap_blocks == 0);
+        assert(transfer->source.logical_bytes == payload && transfer->source.storage_bytes == footprint);
+        assert(!b::DescribeA5VecNzTransfer(a2, push_call, matrix));
+      }
+    }
+  }
+}
+
+void TestVecNzCapabilityGuards() {
+  const auto& a5 = b::Backend950::Instance();
+  using ir::CompactMode;
+  using ir::MemorySpace;
+  using ir::TileLayout;
+  const auto bf16 = DataType::BF16;
+  const auto mat = NzModel(16, 128, bf16);
+  const auto nz = b::MakeVecNzTile(mat, CompactMode::null);
+  const auto flat = NzModel(16, 128, bf16, MemorySpace::Vec);
+  assert(nz);
+  auto view = ir::tile_view_semantics::GetEffectiveTileView(*nz);
+  assert(!b::GetVecNzGeometry(NzModel(17, 128, bf16, MemorySpace::Vec, view)));
+  assert(!b::GetVecNzGeometry(NzModel(16, 129, bf16, MemorySpace::Vec, view)));
+  auto constant = [](int64_t value) { return ir::MakeIndexConst(value, ir::Span::unknown()); };
+  view.valid_shape = {constant(15), constant(128)};
+  assert(!b::GetVecNzGeometry(NzModel(16, 128, bf16, MemorySpace::Vec, view)));
+  view.valid_shape = {};
+  view.start_offset = constant(32);
+  assert(!b::GetVecNzGeometry(NzModel(16, 128, bf16, MemorySpace::Vec, view)));
+  view.start_offset = nullptr;
+  view.stride = {constant(128), constant(1)};
+  assert(!b::GetVecNzGeometry(NzModel(16, 128, bf16, MemorySpace::Vec, view)));
+  view.stride.clear();
+
+  auto memory_base = std::make_shared<ir::Var>("allocation", ir::GetUnknownType(), ir::Span::unknown());
+  auto backing = std::make_shared<ir::MemRef>(memory_base, constant(2), 4096);
+  assert(!b::GetVecNzGeometry(NzModel(16, 128, bf16, MemorySpace::Vec, view, backing)));
+  backing = std::make_shared<ir::MemRef>(memory_base, constant(32), 4095);
+  assert(!b::GetVecNzGeometry(NzModel(16, 128, bf16, MemorySpace::Vec, view, backing)));
+  backing = std::make_shared<ir::MemRef>(memory_base, constant(32), 4096);
+  const auto nz_bound = NzModel(16, 128, bf16, MemorySpace::Vec, view, backing);
+  assert(b::GetVecNzGeometry(nz_bound));
+  assert(
+      !b::DescribeA5VecNzPack(a5, NzPack(NzModel(16, 128, bf16, MemorySpace::Vec, {}, backing), nz_bound)));
+
+  view.pad = ir::PadValue::zero;
+  assert(!b::GetVecNzGeometry(NzModel(16, 128, bf16, MemorySpace::Vec, view)));
+  assert(!b::DescribeA5VecNzTransfer(a5, NzPush(nz), NzModel(16, 128, bf16, MemorySpace::Mat, view)));
+  assert(!b::DescribeA5VecNzTransfer(a5, NzPush(nz), NzModel(32, 128, bf16)));
+  assert(!b::DescribeA5VecNzTransfer(a5, NzPush(nz), NzModel(16, 128, DataType::FP16)));
+  assert(!b::DescribeA5VecNzTransfer(a5, NzPush(nz, 1), mat));
+  assert(!b::DescribeA5VecNzPack(a5, Call("tile.move", {NzOperand(flat)},
+                                          {{"target_memory", MemorySpace::Vec}, {"pre_relu", true}}, nz)));
+  assert(!b::DescribeA5VecNzPack(
+      a5, Call("tile.move", {NzOperand(flat)},
+               {{"target_memory", MemorySpace::Vec}, {"blayout", TileLayout::row_major}}, nz)));
+
+  const auto fp16 = NzModel(16, 128, DataType::FP16);
+  assert(b::MakeVecNzTile(fp16, CompactMode::null));
+  assert(!b::MakeVecNzTile(fp16, CompactMode::row_plus_one));
+  assert(!b::MakeVecNzTile(NzModel(16, 128, DataType::FP4E2M1X2), CompactMode::null));
+  const auto u8 = NzModel(16, 256, DataType::UINT8);
+  const auto packed_u8 = b::MakeVecNzTile(u8, CompactMode::null);
+  assert(packed_u8);
+  assert(b::DescribeA5VecNzPack(a5, NzPack(NzModel(16, 256, DataType::UINT8, MemorySpace::Vec), packed_u8)));
+  assert(!b::DescribeA5VecNzTransfer(a5, NzPush(packed_u8), u8));
+  const auto e8m0 = NzModel(16, 256, DataType::FP8E8M0);
+  const auto packed_e8m0 = b::MakeVecNzTile(e8m0, CompactMode::null);
+  assert(packed_e8m0);
+  assert(!b::DescribeA5VecNzPack(a5,
+                                 NzPack(NzModel(16, 256, DataType::FP8E8M0, MemorySpace::Vec), packed_e8m0)));
+  assert(b::DescribeA5VecNzTransfer(a5, NzPush(packed_e8m0), e8m0));
+
+  // Exercise each field independently of hardware memory capacity.
+  const auto large_mat = NzModel(32768, 128, bf16);
+  const auto large_nz = b::MakeVecNzTile(large_mat, CompactMode::row_plus_one);
+  assert(large_nz && !b::GetVecNzGeometry(large_nz)->FitsRegisterStoreFields());
+  assert(b::DescribeA5VecNzPack(a5, NzPack(NzModel(32768, 128, bf16, MemorySpace::Vec), large_nz)));
+  assert(b::DescribeA5VecNzTransfer(a5, NzPush(large_nz), large_mat));
+  const auto wide_mat = NzModel(16, 4096 * 8, DataType::FP32);
+  const auto wide_nz = b::MakeVecNzTile(wide_mat, CompactMode::null);
+  assert(wide_nz && !b::DescribeA5VecNzTransfer(a5, NzPush(wide_nz), wide_mat));
+  const auto tall_mat = NzModel(65536, 128, bf16);
+  const auto tall_nz = b::MakeVecNzTile(tall_mat, CompactMode::null);
+  assert(tall_nz && !b::DescribeA5VecNzTransfer(a5, NzPush(tall_nz), tall_mat));
+  assert(!b::DescribeA5VecNzPack(a5, NzPack(NzModel(65536, 128, bf16, MemorySpace::Vec), tall_nz)));
+  const auto giant = std::numeric_limits<int64_t>::max() / 16 * 16;
+  assert(!b::MakeVecNzTile(NzModel(giant, giant, bf16), CompactMode::null));
+}
+
+void TestA5LayoutPricing() {
+  const auto& a5 = b::Backend950::Instance();
+  constexpr uint64_t rows = 32;
+  // Per-invocation coefficient injection: no term shares a value with
+  // another term, so replacing one instruction kind with another is visible.
+  const b::A5VectorRates rates{2, 3, 5, 7, 11, 13, 17, 19, 23, 29};
+  for (const uint64_t panels : {1, 8, 9, 16, 24}) {
+    const auto mat = NzModel(rows, panels * 16, DataType::BF16);
+    const auto flat = NzModel(rows, panels * 16, DataType::BF16, ir::MemorySpace::Vec);
+    const auto packed = b::MakeVecNzTile(mat, ir::CompactMode::null);
+    const auto pack = b::DescribeA5VecNzPack(a5, NzPack(flat, packed));
+    assert(pack);
+    const uint64_t chunks = (panels + 7) / 8;
+    const uint64_t full = panels / 8;
+    const uint64_t tail = panels % 8 != 0;
+    const uint64_t row_chunks = rows * chunks;
+    const auto traversal = b::MakeA5ColumnTraversal(pack->geometry);
+    assert(traversal.full_chunks == full && traversal.tail_columns == (panels % 8) * 16);
+    const auto native = b::CountA5ColumnArithmetic(traversal);
+    assert(native.matrix_loads == row_chunks && native.row_loads == row_chunks && native.gathers == 0);
+    assert(native.arithmetic == row_chunks && native.flat_stores == row_chunks &&
+           native.predicates == row_chunks);
+    assert(native.row_iterations == rows && native.chunk_iterations == row_chunks);
+    const auto native_price = b::PriceA5Vector(native, rates);
+    assert(native_price && native_price->setup_once == 0 &&
+           native_price->recurring_cycles == 2 + 3 * rows + row_chunks * (5 + 7 + 2 * 11 + 17 + 19));
+
+    const auto pack_counts = b::CountA5VecNzPack(*pack);
+    assert(pack_counts.matrix_loads == row_chunks && pack_counts.block_stores == row_chunks &&
+           pack_counts.predicates == chunks && pack_counts.row_loads == 0 && pack_counts.gathers == 0 &&
+           pack_counts.flat_stores == 0 && pack_counts.arithmetic == 0);
+    assert(pack_counts.row_iterations == row_chunks && pack_counts.chunk_iterations == chunks);
+    const auto pack_price = b::PriceA5VecNzPack(*pack, rates);
+    assert(pack_price && pack_price->setup_once == 0 &&
+           pack_price->recurring_cycles == 2 + chunks * (5 + 7) + row_chunks * (3 + 11 + 23));
+
+    const auto direct = b::CountA5DirectColumn(traversal);
+    const uint64_t masks = (full != 0) + tail;
+    assert(direct.predicates == masks && direct.matrix_loads == rows * full && direct.row_loads == full &&
+           direct.gathers == tail * (rows + 1) && direct.index_generations == tail);
+    assert(direct.arithmetic == row_chunks && direct.block_stores == row_chunks && direct.flat_stores == 0);
+    assert(direct.row_iterations == row_chunks && direct.chunk_iterations == full);
+    const auto direct_price = b::PriceA5Vector(direct, rates);
+    assert(direct_price && direct_price->setup_once == 0 &&
+           direct_price->recurring_cycles == 2 + full * 5 + masks * 7 + row_chunks * (3 + 17 + 23) +
+                                                 (rows + 1) * (full * 11 + tail * 13) + tail * 29);
+
+    for (const bool padded : {false, true}) {
+      const auto pitch =
+          b::MakeVecNzTile(mat, padded ? ir::CompactMode::row_plus_one : ir::CompactMode::null);
+      const auto transfer = b::DescribeA5VecNzTransfer(a5, NzPush(pitch), mat);
+      assert(transfer);
+      const auto fifo = b::CountA5VecNzTransfer(*transfer);
+      assert(fifo.payload_bytes == rows * panels * 32 && fifo.bursts == panels &&
+             fifo.blocks == rows * panels && fifo.source_gap_blocks == uint64_t{padded} &&
+             fifo.destination_gap_blocks == 0);
+      assert(b::PriceA5VecNzTransfer(*transfer, {}).has_value() == (!padded || panels == 1));
+      const auto price = b::PriceA5VecNzTransfer(*transfer, b::A5FifoRates{3, 5, 7, 11, 13});
+      assert(price && price->setup_once == 0 &&
+             price->recurring_cycles ==
+                 3 + 5 * panels + 7 * rows * panels + (padded ? 11 * (panels - 1) : 0));
+    }
+
+    for (const auto& coefficient : std::array<std::optional<double>, 5>{
+             std::nullopt, -1.0, std::numeric_limits<double>::infinity(),
+             std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::max()}) {
+      auto invalid = rates;
+      invalid.load = coefficient;
+      assert(!b::PriceA5VecNzPack(*pack, invalid));
+    }
+  }
+}
+
 void ExpectSupport(const b::Backend& backend, const ir::CallPtr& call, bool supported) {
   const auto result = backend.CheckOpSupport(call);
   assert(result.status == (supported ? b::OpSupportStatus::Supported : b::OpSupportStatus::Unsupported));
@@ -374,6 +635,21 @@ void TestSupportAndAliasRules(const b::Backend& backend, bool is_910) {
     assert(backend.CheckOpSupport(op).status == (is_910 ? supported : unsupported));
   }
   assert(backend.CheckOpSupport("buffer.copy").status == supported);
+
+  const auto span = ir::Span::unknown();
+  const auto matrix_type = std::make_shared<ir::TileType>(std::vector<int64_t>{32, 128}, DataType::FP32);
+  const auto matrix = std::make_shared<ir::Var>("matrix", matrix_type, span);
+  const auto row_type = std::make_shared<ir::TileType>(std::vector<int64_t>{1, 128}, DataType::FP32);
+  const auto row = std::make_shared<ir::Var>("row", row_type, span);
+  const auto column = Call("tile.col_expand_add", {matrix, row}, {}, matrix_type);
+  assert(backend.CheckOpSupport(column).status == supported);
+  const auto narrowed =
+      std::make_shared<ir::TileType>(std::vector<int64_t>{32, 128}, DataType::FP32, std::nullopt,
+                                     ir::TileView(std::vector<int64_t>{31, 128}, {}, nullptr));
+  const auto* column_info = backend.GetOpInfo("tile.col_expand_add");
+  assert(column_info && column_info->validate_func);
+  const auto message = ExpectValueError([&] { (*column_info->validate_func)(column, narrowed); });
+  assert(message.find("requires matching valid shapes") != std::string::npos);
 
   const auto src = Tile(DataType::INT32, ir::MemorySpace::Vec);
   const auto scalar = std::make_shared<ir::ConstInt>(0, DataType::INT32, ir::Span::unknown());
@@ -503,6 +779,9 @@ int main() {
   try {
     TestBuiltInBackends();
     TestExtensionRegistration();
+    TestVecNzGeometry();
+    TestVecNzCapabilityGuards();
+    TestA5LayoutPricing();
     using pypto::backend::Backend910;
     using pypto::backend::Backend950;
     using pypto::backend::GetAscend910TargetSpec;

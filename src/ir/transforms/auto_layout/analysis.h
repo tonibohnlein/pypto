@@ -48,6 +48,7 @@ struct TileStorage {
   std::optional<TensorId> alias_of;
   bool fresh = false;
   bool window = false;
+  bool immutable_local = false;  ///< Fresh backing with only local read-only uses.
   std::optional<int64_t> row_bytes;
   std::optional<std::array<int64_t, 2>> offsets;
   // Initialized rectangle from this view's logical origin. It can differ
@@ -83,6 +84,7 @@ struct LayoutUse {
   bool forbids_output_alias = false;  ///< Established by the original operator's allocation contract.
   StorageVersions observed;
   bool initialized = false;
+  bool workspace = false;
 };
 
 struct LayoutTensor {

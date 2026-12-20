@@ -14,6 +14,38 @@ After `FlattenTileNdTo2D` and `InferTileMemorySpace`, every tile op is in 2-D fo
 
 The pass is **backend-driven**: the set of constrained ops and their per-input requirements come from each op's `BackendOpRegistryEntry` (see `set_input_layout` / `set_output_layout` in `pto_ops_elementwise.cpp`). The pass code itself stays backend-agnostic — adding a new constrained op only requires registering its layout spec, not editing this pass.
 
+The typed backend capability query distinguishes a supported PTO instruction
+from a registered operator name. For the audited column add, multiply and
+subtract, and for absolute value and negation, the query checks operand and
+result descriptors. A layout that still requires repair can leave the verdict
+unknown. Codegen checks the assigned destination and the emitted handle's
+validity mode after the layout has been resolved. Implicit column broadcasts
+use the ordinary fused binding when applicable. Reversed subtraction retains
+operand order by expanding its row operand into a separate temporary.
+
+AutoLayout tracks the logical reads of absolute value and negation even when
+their native storage cost is unknown. A fixed unary operation supplies exact
+result bytes and zero workspace only when its dense Vec inputs and output
+already use the native layout, the input is initialized, and the physical
+vector loads fit the allocated input. Layout repair and unproved tail reads
+withhold that evidence.
+
+For tile–scalar multiply, the scalar stays in its original argument slot and
+only the Tile data contributes a layout port. Explicit workspace stays live
+through the operation on its declared backing. When a typed scratch planner
+proves that the supplied workspace covers the ordinary lowering, capacity is
+charged for that allocation once. A missing proof leaves capacity unknown.
+
+The layout model can bind a reader to a shared conversion and then apply a
+private adapter to that binding. Successive adapters for one argument keep
+each intermediate live from its write to its next read. A separately priced
+implementation can also expose the same layouts at the operation boundary.
+
+A transfer can offer a metadata view when the source and result have identical
+physical addressing over the full logical extent. The model requires an owned
+source and local, read-only uses. A selected view extends the source allocation
+through the last use of the result and adds no destination allocation.
+
 **Requirements**:
 
 - Run after `FlattenTileNdTo2D` (assumes 2-D tile ops).

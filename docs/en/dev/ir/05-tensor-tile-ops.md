@@ -150,6 +150,18 @@ re-export them through the existing public modules.
 | **Scatter** | `tile.scatter` | Row-scatter `src` into `dst` at per-row indices (`pto.tscatter` index form; DPS — `dst` is in/out, the result aliases `dst`). `src`/`dst` dtype ∈ {I8, I16, I32, FP16, FP32, BF16}; `indexes` dtype ∈ {I16, I32}; element-size matching rule: 4-byte dst ↔ INT32, 2-byte dst ↔ INT16, 1-byte dst ↔ INT16. |
 | - | `tile.scatter_mask` | Mask-pattern row-scatter: write each `src` row into the mask-marked columns of `dst` (DPS — `dst` is in/out). A PyPTO codegen form lowered to a `pto.tscatter` mask emission — **not** a distinct pto-isa instruction (unlike `tile.gather_mask`). See [Mask patterns](#mask-patterns). |
 
+For `tile.add`, `tile.mul` and `tile.sub` with a rank-2 matrix and a single-row tile of the same width,
+the matrix determines the result's valid region. The row must cover its valid columns.
+Ascend selects matrix-first `tile.col_expand_*` when it can preserve the ordered scalar operation
+and the matrix's valid shape matches the destination. If a permutation is unavailable, the fallback
+expands the row into a fresh Vec tile before arithmetic on full dense inputs. In row-minus-matrix
+subtraction, the expanded row is the left operand.
+
+The fused PTO binding on Ascend910 and Ascend950 accepts a row with a wider valid region.
+Standalone `tile.col_expand` requires the row's valid width to equal the destination's.
+The typed dtype checks follow the current PTOAS binding. Some A5 ISA implementations
+also support 64-bit arithmetic that the pinned PTOAS binding cannot select.
+
 On Ascend950, `quant_mx` and `matmul_mx` may share the same InCore mixed task.
 The compiler transports both quantized data and the FP8E8M0 scale directly over
 V2C while retaining the scale's logical fractal-32 layout.

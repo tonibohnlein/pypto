@@ -2083,15 +2083,6 @@ REGISTER_OP("tile.move")
           call.GetKwarg<MemorySpace>("target_memory") != target->memory_space_) {
         return false;
       }
-      if (source->memory_space_ == target->memory_space_) {
-        // An explicit relayout within one memory space still writes a new
-        // representation of the same values. Same-layout copies stay fixed.
-        const auto from = tile_view_semantics::GetEffectiveTileView(*source);
-        const auto to = tile_view_semantics::GetEffectiveTileView(*target);
-        if (from.blayout == to.blayout && from.slayout == to.slayout && from.fractal == to.fractal) {
-          return false;
-        }
-      }
       // A plain handoff changes storage, while FIXPIPE controls and casts
       // change the value. Layout kwargs describe the destination only.
       return std::all_of(call.kwargs_.begin(), call.kwargs_.end(), [](const auto& kwarg) {

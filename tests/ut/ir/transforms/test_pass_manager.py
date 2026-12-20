@@ -14,8 +14,9 @@ from typing import cast
 
 import pypto.language as pl
 import pytest
-from pypto import DataType, ir, passes
-from pypto.backend import BackendType
+from pypto import DataType, codegen, ir, passes
+from pypto.backend import BackendType, pto_backend
+from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.pypto_core.backend import Backend
 
 TENSOR_ONLY_PASSES = [
@@ -46,8 +47,10 @@ TENSOR_OPTIMIZATION_PASSES = [
     "LegalizeMxScaleTensorViews",
     "LegalizeTileCast",
     "AutoTileMatmulL0",
+    "NormalizeColumnBroadcasts",
     "CanonicalizeTileSlice",
     "InferTileMemorySpace",
+    "LowerOrderedColumnBroadcasts",
     "InsertMxScaleAddr",
     "ResolveBackendOpLayouts",
     "LowerAutoVectorSplit",
@@ -438,7 +441,14 @@ class TestPassManagerDumpIR:
         )
 
 
-def _two_vec_to_mat_transfers(shared_repack: bool) -> ir.Program:
+def _two_vec_to_mat_transfers(
+    shared_repack: bool,
+    *,
+    dtype: str = "BF16",
+    op: str = "mul",
+    reversed_operands: bool = False,
+    size: int = 32,
+) -> ir.Program:
     shared_move = ""
     send_source = "product"
     if shared_repack:
@@ -447,6 +457,7 @@ def _two_vec_to_mat_transfers(shared_repack: bool) -> ir.Program:
             "blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major)\n"
         )
         send_source = "packed"
+    operands = "row, matrix" if reversed_operands else "matrix, row"
     return pl.parse_program(f"""\
 import pypto.language as pl
 
@@ -454,13 +465,13 @@ import pypto.language as pl
 class TwoTransfers:
     @pl.function(type=pl.FunctionType.InCore, level=pl.Level.CHIP_DIE, role=pl.Role.SubWorker)
     def main(
-        a: pl.Tensor[[32, 32], pl.BF16],
-        scale: pl.Tensor[[1, 32], pl.BF16],
-        out: pl.Out[pl.Tensor[[32, 32], pl.FP32]],
-    ) -> pl.Tensor[[32, 32], pl.FP32]:
-        matrix = pl.tile.load(a, [0, 0], [32, 32], [32, 32], target_memory=pl.Mem.Vec)
-        row = pl.tile.load(scale, [0, 0], [1, 32], [1, 32], target_memory=pl.Mem.Vec)
-        product = pl.tile.mul(matrix, row)
+        a: pl.Tensor[[{size}, {size}], pl.{dtype}],
+        scale: pl.Tensor[[1, {size}], pl.{dtype}],
+        out: pl.Out[pl.Tensor[[{size}, {size}], pl.FP32]],
+    ) -> pl.Tensor[[{size}, {size}], pl.FP32]:
+        matrix = pl.tile.load(a, [0, 0], [{size}, {size}], [{size}, {size}], target_memory=pl.Mem.Vec)
+        row = pl.tile.load(scale, [0, 0], [1, {size}], [1, {size}], target_memory=pl.Mem.Vec)
+        product = pl.tile.{op}({operands})
 {shared_move}        lhs_mat = pl.tile.move({send_source}, target_memory=pl.Mem.Mat)
         rhs_mat = pl.tile.move({send_source}, target_memory=pl.Mem.Mat)
         lhs = pl.tile.move(lhs_mat, target_memory=pl.Mem.Left)
@@ -490,6 +501,9 @@ def _pushes(body: ir.SeqStmts) -> list[ir.Call]:
 
 
 @pytest.mark.parametrize(
+    ("op", "reversed_operands"), [("mul", False), ("mul", True), ("add", True), ("sub", False)]
+)
+@pytest.mark.parametrize(
     ("ascend_backend", "shared_repack", "repack_count"),
     [
         pytest.param(BackendType.Ascend950, False, 2, id="a5-per-push-nz"),
@@ -499,14 +513,22 @@ def _pushes(body: ir.SeqStmts) -> list[ir.Call]:
     indirect=["ascend_backend"],
 )
 def test_two_vec_to_mat_transfers(
-    ascend_backend: BackendType, shared_repack: bool, repack_count: int
+    ascend_backend: BackendType, shared_repack: bool, repack_count: int, op: str, reversed_operands: bool
 ) -> None:
     """Track logical transfers, layout conversions, and physical reuse independently."""
+    dtype = "FP16" if ascend_backend == BackendType.Ascend910 else "BF16"
+    program = _two_vec_to_mat_transfers(
+        shared_repack, dtype=dtype, op=op, reversed_operands=reversed_operands
+    )
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO):
-        lowered = ir.PassManager.get_strategy().run_passes(_two_vec_to_mat_transfers(shared_repack))
+        lowered = ir.PassManager.get_strategy().run_passes(program)
 
     [aic] = [fn.body for fn in lowered.functions.values() if fn.func_type == ir.FunctionType.AIC]
-    [aiv] = [fn.body for fn in lowered.functions.values() if fn.func_type == ir.FunctionType.AIV]
+    [aiv_fn] = [fn for fn in lowered.functions.values() if fn.func_type == ir.FunctionType.AIV]
+    aiv = aiv_fn.body
+    pto = codegen.PTOCodegen().generate(ir.Program([aiv_fn], aiv_fn.name, lowered.span))
+    assert f"pto.tcolexpand{op} " in pto
+    assert f"pto.t{op} " not in pto
     assert isinstance(aic, ir.SeqStmts)
     assert isinstance(aiv, ir.SeqStmts)
 
@@ -530,10 +552,10 @@ def test_two_vec_to_mat_transfers(
         branches = (aiv,)
 
     for lane, branch in enumerate(branches):
-        [(product, mul)] = _assignments(branch, "tile.mul")
+        [(product, arithmetic)] = _assignments(branch, f"tile.col_expand_{op}")
         (matrix, _), (row, _) = _assignments(branch, "tile.load" if lane == 0 else "tile.create")
-        assert mul.args[0].same_as(matrix)
-        assert mul.args[1].same_as(row)
+        assert arithmetic.args[0].same_as(matrix)
+        assert arithmetic.args[1].same_as(row)
         repacks = _assignments(branch, "tile.move")
         pushes = _pushes(branch)
         assert len(repacks) == repack_count
@@ -565,6 +587,160 @@ def test_two_vec_to_mat_transfers(
             sources = (product, product)
         for push, source in zip(pushes, sources, strict=True):
             assert push.args[0].same_as(source)
+
+
+def _place_shared_nz_move(program: ir.Program, compact: ir.CompactMode) -> ir.Program:
+    [function] = program.functions.values()
+    assert isinstance(function.body, ir.SeqStmts)
+    [(product, _)] = _assignments(function.body, "tile.col_expand_mul")
+    assert isinstance(product.type, ir.TileType)
+    packed_type = ir.TileType(
+        product.type.shape,
+        product.type.dtype,
+        tile_view=ir.TileView(
+            blayout=ir.TileLayout.col_major, slayout=ir.TileLayout.row_major, compact=compact
+        ),
+        memory_space=ir.MemorySpace.Vec,
+    )
+    packed = ir.Var("packed", packed_type, product.span)
+    move = ir.get_op("tile.move")
+    pack = ir.Call(
+        move,
+        [product],
+        {
+            "target_memory": ir.MemorySpace.Vec,
+            "blayout": ir.TileLayout.col_major,
+            "slayout": ir.TileLayout.row_major,
+        },
+        packed_type,
+        product.span,
+    )
+    statements: list[ir.Stmt] = []
+    replaced = 0
+    for stmt in function.body.stmts:
+        if not isinstance(stmt, ir.AssignStmt):
+            statements.append(stmt)
+            continue
+        if stmt.var.same_as(product):
+            statements.extend([stmt, ir.AssignStmt(packed, pack, stmt.span)])
+        elif (
+            isinstance(stmt.value, ir.Call)
+            and stmt.value.op.name == move.name
+            and stmt.value.args[0].same_as(product)
+        ):
+            call = stmt.value
+            statements.append(
+                ir.AssignStmt(stmt.var, ir.Call(move, [packed], call.kwargs, call.type, call.span), stmt.span)
+            )
+            replaced += 1
+        else:
+            statements.append(stmt)
+    assert replaced == 2
+    rewritten = ir.Function(
+        function.name,
+        list(zip(function.params, function.param_directions, strict=True)),
+        function.return_types,
+        ir.SeqStmts(statements, function.body.span),
+        function.span,
+        type=function.func_type,
+        level=function.level,
+        role=function.role,
+        attrs=function.attrs,
+    )
+    return ir.Program([rewritten], program.name, program.span)
+
+
+def _compile_shared_nz_pair(padded: bool) -> tuple[str, str]:
+    prefix, layout_resolution, suffix = (passes.PassPipeline() for _ in range(3))
+    current = prefix
+    for stage in ir.PassManager.get_strategy().passes:
+        current.add_pass(stage)
+        if stage.get_name() == "InferTileMemorySpace":
+            current = layout_resolution
+        elif stage.get_name() == "ResolveBackendOpLayouts":
+            current = suffix
+
+    compact = ir.CompactMode.row_plus_one if padded else ir.CompactMode.null
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=False):
+        front = prefix.run(_two_vec_to_mat_transfers(False, size=128))
+        shared_front = _place_shared_nz_move(front, compact)
+        [before_fn] = shared_front.functions.values()
+        assert isinstance(before_fn.body, ir.SeqStmts)
+        [before] = [var for var, _ in _assignments(before_fn.body, "tile.move") if var.name_hint == "packed"]
+        private = suffix.run(layout_resolution.run(front))
+        shared_layout = layout_resolution.run(shared_front)
+        [function] = shared_layout.functions.values()
+        assert isinstance(function.body, ir.SeqStmts)
+        [(packed, pack)] = [
+            (var, call) for var, call in _assignments(function.body, "tile.move") if var.name_hint == "packed"
+        ]
+        assert isinstance(packed.type, ir.TileType) and isinstance(pack.type, ir.TileType)
+        assert ir.structural_equal(before.type, packed.type)
+        assert ir.structural_equal(packed.type, pack.type)
+        assert packed.type.get_effective_tile_view().compact == compact
+        shared = suffix.run(shared_layout)
+
+    emitted: list[str] = []
+    for lowered, shared_route in [(private, False), (shared, True)]:
+        [aiv] = [fn for fn in lowered.functions.values() if fn.func_type == ir.FunctionType.AIV]
+        [aic] = [fn for fn in lowered.functions.values() if fn.func_type == ir.FunctionType.AIC]
+        assert isinstance(aiv.body, ir.SeqStmts)
+        moves = _assignments(aiv.body, "tile.move")
+        pushes = _pushes(aiv.body)
+        assert len(moves) == (1 if shared_route else 2) and len(pushes) == 2
+        for index, push in enumerate(pushes):
+            packed, _ = moves[0 if shared_route else index]
+            assert push.args[0].same_as(packed) and isinstance(packed.type, ir.TileType)
+            ref = packed.type.memref
+            assert ref is not None and isinstance(ref.byte_offset_, ir.ConstInt)
+            assert ref.byte_offset_.value % 32 == 0
+            assert ref.size_ == 128 * 128 * 2 + (256 if shared_route and padded else 0)
+        aic_pto = codegen.PTOCodegen().generate(
+            ir.Program([aic], aic.name, lowered.span), emit_source_loc=False
+        )
+        [reservation] = [line for line in aic_pto.splitlines() if "pto.reserve_buffer" in line]
+        assert "size = 65536," in reservation
+        aiv_pto = codegen.PTOCodegen().generate(
+            ir.Program([aiv], aiv.name, lowered.span), emit_source_loc=False
+        )
+        assert aiv_pto.count("pto.tmov ") == len(moves)
+        transfer_lines = [line for line in aiv_pto.splitlines() if "pto.tpush_to_aic(" in line]
+        assert len(transfer_lines) == 2
+        assert all(
+            ("{split = 0}" in line and ("compact=2" in line) == (shared_route and padded))
+            for line in transfer_lines
+        )
+        emitted.append(
+            codegen.PTOCodegen().generate(
+                ir.Program([aic, aiv], lowered.name, lowered.span), emit_source_loc=False
+            )
+        )
+    return emitted[0], emitted[1]
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("padded", [False, True], ids=["plain", "row_plus_one"])
+def test_shared_nz_materialized_after_memory_inference(ascend_backend: BackendType, padded: bool) -> None:
+    assert ascend_backend == BackendType.Ascend950
+    _compile_shared_nz_pair(padded)
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("padded", [False, True], ids=["plain", "row_plus_one"])
+def test_shared_nz_materialized_after_memory_inference_ptoas(
+    ascend_backend: BackendType, padded: bool, tmp_path
+) -> None:
+    assert ascend_backend == BackendType.Ascend950
+    if find_ptoas_binary() is None:
+        pytest.skip("PTOAS is not available")
+    private, shared = _compile_shared_nz_pair(padded)
+    for pto, name in [(private, "private"), (shared, "shared")]:
+        cpp = pto_backend._compile_pto_module(pto, name, str(tmp_path))
+        # Both programs retain the Mat-to-Left and Mat-to-Right moves.
+        assert cpp.count("TMOV(") == (4 if name == "private" else 3)
+        assert cpp.count("TPUSH<") == 2
+        assert ("CompactMode::RowPlusOne" in cpp) == (name == "shared" and padded)
 
 
 if __name__ == "__main__":

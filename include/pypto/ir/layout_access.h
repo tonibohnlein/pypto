@@ -13,23 +13,52 @@
 #define PYPTO_IR_LAYOUT_ACCESS_H_
 
 #include <array>
+#include <cstddef>
+#include <optional>
 #include <variant>
+#include <vector>
 
 #include "pypto/ir/core.h"
+#include "pypto/ir/expr.h"
+#include "pypto/ir/type.h"
 
-namespace pypto::ir::auto_layout {
+namespace pypto::ir {
+
+struct PointwiseAccess;
+
+namespace auto_layout {
 
 enum class Index { Row, Column, Zero };
 using Projection = std::array<Index, 2>;
 
 struct PointwiseSiteAccess {
   ObjectKind scalar_op;
-  std::array<Projection, 2> inputs;  ///< Indexed by original call argument slot.
+  // Original argument slots. Scalars and workspace have no element projection.
+  std::vector<std::optional<Projection>> inputs;
 };
 
 struct TransferSiteAccess {};  ///< Preserves logical indices and element values.
 using SiteAccess = std::variant<PointwiseSiteAccess, TransferSiteAccess>;
 
-}  // namespace pypto::ir::auto_layout
+inline bool ReadsDataArgument(const SiteAccess& access, size_t slot) {
+  if (const auto* pointwise = std::get_if<PointwiseSiteAccess>(&access)) {
+    return slot < pointwise->inputs.size() && pointwise->inputs[slot].has_value();
+  }
+  return slot == 0;
+}
+
+}  // namespace auto_layout
+
+/// The operand slot of [1, N] in a rank-2 [M, N] / [1, N] broadcast.
+std::optional<size_t> FindColumnBroadcastOperand(const TileTypePtr& lhs, const TileTypePtr& rhs);
+
+/// Prove the ordered inputs cover the actual result descriptor.
+std::optional<auto_layout::PointwiseSiteAccess> ResolvePointwiseAccess(const PointwiseAccess& access,
+                                                                       const Call& call,
+                                                                       const TileTypePtr& result);
+
+bool IsElementTile(const TileTypePtr& type);
+
+}  // namespace pypto::ir
 
 #endif  // PYPTO_IR_LAYOUT_ACCESS_H_

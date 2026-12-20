@@ -919,6 +919,95 @@ def kernel(row_offset: pl.Scalar[pl.INDEX]):
     assert "CompactMode::RowPlusOne" in cpp
 
 
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("cols", [16, 48, 128, 144])
+def test_mixed_direct_nz_column_body_emits_bounded_register_io(cols, tmp_path):
+    compiler = find_ptoas_binary()
+    if compiler is None:
+        pytest.skip("PTOAS is not available")
+    full, tail = divmod(cols, 128)
+    full_body = ""
+    if full:
+        full_body = f"""
+        mask = pl.reg.full_mask(lanes=128)
+        for chunk in pl.hardware_loop({full}):
+            scale = pl.reg.load(row, chunk * 128, lanes=128)
+            for i in pl.hardware_loop({cols}):
+                matrix = pl.reg.load(data, i * {cols} + chunk * 128, lanes=128)
+                value = pl.reg.mul(matrix, scale, mask)
+                written = pl.reg.store(dst, i * 16 + chunk * {128 * cols}, value, mask, block_stride={cols})
+"""
+    tail_body = ""
+    if tail:
+        tail_body = f"""
+        mask_tail = pl.reg.active_mask({tail}, lanes={tail})
+        indices = pl.reg.index_gen(0, lanes={tail}, dtype=pl.UINT16)
+        scale_tail = pl.reg.gather(row, indices, mask_tail, base_offset={128 * full})
+        for i in pl.hardware_loop({cols}):
+            matrix_tail = pl.reg.gather(data, indices, mask_tail, base_offset=i * {cols} + {128 * full})
+            value_tail = pl.reg.mul(matrix_tail, scale_tail, mask_tail)
+            written_tail = pl.reg.store(
+                dst, i * 16 + {128 * full * cols}, value_tail, mask_tail, block_stride={cols}
+            )
+"""
+    function = pl.parse(f"""
+@pl.function(type=pl.FunctionType.InCore)
+def kernel(a: pl.Tensor[[{cols}, {cols}], pl.BF16], s: pl.Tensor[[1, {cols}], pl.BF16],
+           out: pl.Out[pl.Tensor[[{cols}, {cols}], pl.FP32]]) -> pl.Tensor[[{cols}, {cols}], pl.FP32]:
+    data: pl.Tile[[{cols}, {cols}], pl.BF16, pl.Mem.Vec, pl.TileView(stride=[{cols}, 1])] = pl.tile.load(
+        a, [0, 0], [{cols}, {cols}], target_memory=pl.Mem.Vec)
+    row: pl.Tile[[1, {cols}], pl.BF16, pl.Mem.Vec, pl.TileView(stride=[{cols}, 1])] = pl.tile.load(
+        s, [0, 0], [1, {cols}], target_memory=pl.Mem.Vec)
+    dst: pl.Tile[
+        [{cols}, {cols}], pl.BF16, pl.Mem.Vec,
+        pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major),
+    ] = pl.tile.create([{cols}, {cols}], pl.BF16, target_memory=pl.Mem.Vec)
+    with pl.reg_scope():{full_body}{tail_body}
+    lhs_mat = pl.tile.move(dst, target_memory=pl.Mem.Mat)
+    rhs_mat = pl.tile.move(dst, target_memory=pl.Mem.Mat)
+    lhs = pl.tile.move(lhs_mat, target_memory=pl.Mem.Left)
+    rhs = pl.tile.move(rhs_mat, target_memory=pl.Mem.Right)
+    return pl.tile.store(pl.tile.matmul(lhs, rhs), [0, 0], out)
+""")
+    assert isinstance(function, ir.Function)
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=False):
+        optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(
+            ir.Program([function], "DirectNzColumn", SPAN)
+        )
+    kernels = [
+        fn
+        for fn in optimized.functions.values()
+        if fn.func_type in (ir.FunctionType.AIC, ir.FunctionType.AIV, ir.FunctionType.VF)
+    ]
+    bundle = codegen.PTOCodegen().generate_bundle(
+        ir.Program(kernels, "DirectNzDevices", SPAN), emit_tile_addr=True, emit_source_loc=False
+    )
+    [helper] = bundle.helpers
+    assert helper.source.count("pto.vmi.vstore") == bool(full) + bool(tail)
+    assert helper.source.count("pto.vmi.vgather") == (2 if tail else 0)
+    assert f"arith.constant {cols} : i16" in helper.source
+    if tail:
+        assert f"!pto.vmi.vreg<{tail}xbf16>" in helper.source
+        assert f"!pto.vmi.mask<{tail}xpred>" in helper.source
+    native = _compile_native_register_source(helper.source, tmp_path)
+    assert "pto.vsstb" in native
+    assert bundle.caller_source.count("pto.tpush_to_aic(") == 2
+    assert bundle.caller_source.count("pto.tmov ") == 2  # Mat-to-Left and Mat-to-Right only.
+    path = tmp_path / "direct_caller.pto"
+    output = tmp_path / "direct_caller.cpp"
+    path.write_text(bundle.caller_source)
+    completed = subprocess.run(
+        [compiler, str(path), "--pto-arch=a5", "--pto-level=level3", "-o", str(output)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    cpp = output.read_text()
+    assert cpp.count("TPUSH<") == 2 and cpp.count("TMOV(") == 2
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
 

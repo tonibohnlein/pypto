@@ -454,6 +454,9 @@ class PTOCodegen : public CodegenBase {
    */
   std::shared_ptr<const ir::TileType> GetCurrentResultTileType() const;
 
+  /// Whether the result handle encodes ValidCol statically equal to physical Cols.
+  [[nodiscard]] std::optional<bool> GetCurrentResultHasStaticFullColumns() const;
+
   /**
    * @brief Get tile_buf type string directly from a TileType
    *
@@ -582,7 +585,8 @@ class PTOCodegen : public CodegenBase {
    */
   void SetCurrentResultBuf(const std::string& buf);
   void RegisterTileBufType(const std::string& ssa_name, const std::string& type_string,
-                           const std::shared_ptr<const ir::TileType>& tile_type = nullptr);
+                           const std::shared_ptr<const ir::TileType>& tile_type = nullptr,
+                           bool view_validity = false);
   std::string GetSSATileBufType(const std::string& ssa_name) const;
   /// Record `ssa_name` as a tile *view* — the result of a `pto.subview` or a
   /// `pto.treshape`, which reinterprets another handle's bytes.

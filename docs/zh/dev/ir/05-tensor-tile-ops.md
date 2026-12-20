@@ -136,6 +136,17 @@ DSL 的 `_tile_common.py` 保存 `store` 和 `mscatter` 共用的张量类型参
 | **散布** | `tile.scatter` | 按行索引把 `src` 散布到 `dst`（`pto.tscatter` 索引形式；DPS：`dst` 为 in/out，结果别名为 `dst`）。`src` / `dst` dtype ∈ {I8, I16, I32, FP16, FP32, BF16}；`indexes` dtype ∈ {I16, I32}；元素宽度匹配规则：4 字节 dst ↔ INT32，2 字节 dst ↔ INT16，1 字节 dst ↔ INT16。 |
 | - | `tile.scatter_mask` | 按掩码模式把 `src` 行写入 `dst` 中由掩码选中的列（DPS：`dst` 为 in/out）。这是 PyPTO codegen 层形式，下降为 `pto.tscatter` 掩码发射 —— **并非**独立的 pto-isa 指令（与 `tile.gather_mask` 不同）。掩码语义见[掩码模式](#掩码模式)。 |
 
+对于相同宽度的二维矩阵和单行 Tile，`tile.add`、`tile.mul` 与 `tile.sub` 的结果有效区域
+由矩阵决定，单行输入必须覆盖矩阵的有效列。若能保留标量运算语义且矩阵与目标的有效
+形状一致，Ascend 选择矩阵在前的 `tile.col_expand_*`。若不能交换输入，则对完整且连续的
+输入先将单行展开到新 Vec Tile，再按原顺序执行二元运算。
+单行减矩阵时，展开后的单行仍是左操作数。
+
+Ascend910 和 Ascend950 的融合 PTO 指令允许行操作数的有效区域更宽。
+独立的 `tile.col_expand` 要求行的有效宽度等于目标的有效宽度。
+带类型的支持检查以当前 PTOAS 绑定为准。A5 ISA 的某些实现也支持 64 位算术，
+但锁定版本的 PTOAS 无法为这些算子选择相应实现。
+
 在 Ascend950 上，`quant_mx` 与 `matmul_mx` 可以放在同一个 InCore mixed task
 中。编译器会把量化数据与 FP8E8M0 scale 直接经 V2C 传递，同时保留 scale
 的逻辑 fractal-32 布局。

@@ -183,6 +183,33 @@ class PhysicalShapes:
     assert "pto.tadd" in text and "pto.tstore" in text
 
 
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910], indirect=True)
+@pytest.mark.parametrize(("rows", "cols", "selected"), [(255, 16, True), (256, 16, False), (16, 2048, False)])
+def test_column_arithmetic_respects_910_buffer_repeat_limits(rows, cols, selected):
+    program = pl.parse_program(f"""
+@pl.program
+class Columns:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        self,
+        x: pl.Tensor[[{rows}, {cols}], pl.FP32],
+        scale: pl.Tensor[[1, {cols}], pl.FP32],
+        out: pl.Out[pl.Tensor[[{rows}, {cols}], pl.FP32]],
+    ) -> pl.Tensor[[{rows}, {cols}], pl.FP32]:
+        matrix = pl.tile.load(x, [0, 0], [{rows}, {cols}])
+        row = pl.tile.load(scale, [0, 0], [1, {cols}])
+        value = pl.tile.add(row, matrix)
+        return pl.store(value, [0, 0], out)
+""")
+    lowered = _lower(program, passes.MemoryPlanner.PTOAS, True)
+    assert _kernel(lowered).ir_stage == (
+        ir.FunctionIRStage.Buffer if selected else ir.FunctionIRStage.Functional
+    )
+    pto = codegen.PTOCodegen().generate(lowered, emit_tile_addr=False, emit_source_loc=False)
+    [arithmetic] = [line for line in pto.splitlines() if "pto.tcolexpandadd " in line]
+    assert ("v_col=?" not in arithmetic.split(" outs(", 1)[1]) == selected
+
+
 @pytest.mark.parametrize("planner", _PLANNERS)
 @pytest.mark.parametrize("dtype", ["FP16", "INT32", "BF16"])
 @pytest.mark.parametrize("operation", ["add", "mul"])
