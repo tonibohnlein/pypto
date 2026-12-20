@@ -70,14 +70,17 @@ AllocationPlan BuildDsaAllocationPlan(const FunctionPtr& func) {
   const auto& intervals = plan.intervals;
 
   // Pair-producing analyses are indexed by pipeline group, statement point,
-  // or MemRef base. Their cost is O(N log N + E log E), where E is the number
-  // of hard relations materialized in the DSA problem.
-  std::map<std::pair<size_t, size_t>, std::set<AllocationSeparationReason>> separation_reasons;
-  auto add_separation = [&separation_reasons](size_t first, size_t second,
-                                              AllocationSeparationReason reason) {
+  // or MemRef base. Their cost is O(N log N + E log E), where E counts
+  // candidate relation occurrences, including the products of stage buckets
+  // for every owner of a nested pipeline pair.
+  struct SeparationFacts {
+    std::set<AllocationSeparationReason> reasons;
+    std::set<PipelineStageOwner> owners;
+  };
+  std::map<std::pair<size_t, size_t>, SeparationFacts> separations;
+  auto add_separation = [&separations](size_t first, size_t second, AllocationSeparationReason reason) {
     if (first == second) return;
-    if (second < first) std::swap(first, second);
-    separation_reasons[{first, second}].insert(reason);
+    separations[std::minmax(first, second)].reasons.insert(reason);
   };
 
   std::unordered_map<const Var*, size_t> base_to_index;
@@ -113,15 +116,21 @@ AllocationPlan BuildDsaAllocationPlan(const FunctionPtr& func) {
       group_members[{interval.memory_space, group}][stage].push_back(index);
     }
   }
-  for (const auto& [group, members_by_stage] : group_members) {
-    static_cast<void>(group);
+  for (const auto& [key, members_by_stage] : group_members) {
+    plan.pipeline_depths[key.first].emplace(key.second, members_by_stage.size());
+    // Ordinals count observed buckets in this space, so holes in the stage labels
+    // do not increase the distance. A pair can be owned by more than one group.
     for (auto first_bucket = members_by_stage.begin(); first_bucket != members_by_stage.end();
          ++first_bucket) {
+      size_t distance = 1;
       for (auto second_bucket = std::next(first_bucket); second_bucket != members_by_stage.end();
-           ++second_bucket) {
+           ++second_bucket, ++distance) {
         for (size_t first : first_bucket->second) {
           for (size_t second : second_bucket->second) {
-            add_separation(first, second, AllocationSeparationReason::PipelineStage);
+            if (first == second) continue;
+            auto& separation = separations[std::minmax(first, second)];
+            separation.reasons.insert(AllocationSeparationReason::PipelineStage);
+            separation.owners.emplace(key.second, distance);
           }
         }
       }
@@ -221,10 +230,12 @@ AllocationPlan BuildDsaAllocationPlan(const FunctionPtr& func) {
     }
   }
 
-  plan.separations.reserve(separation_reasons.size());
-  for (const auto& [indices, reasons] : separation_reasons) {
-    plan.separations.push_back({indices.first, indices.second,
-                                std::vector<AllocationSeparationReason>(reasons.begin(), reasons.end())});
+  plan.separations.reserve(separations.size());
+  for (const auto& [indices, facts] : separations) {
+    plan.separations.push_back({indices.first,
+                                indices.second,
+                                {facts.reasons.begin(), facts.reasons.end()},
+                                {facts.owners.begin(), facts.owners.end()}});
   }
   return plan;
 }

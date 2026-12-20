@@ -262,14 +262,59 @@ void TestPenaltyFreeRetryRanksAllRecoveredPlacements() {
   Require(result.diagnostics.size() == 1, "report the retry once even when a later order improves it");
 }
 
-void TestCapacityNoFit() {
-  auto problem = MakeProblem(128, {{0, 64, 32, {0, 4}}, {1, 64, 32, {0, 4}}, {2, 64, 32, {0, 4}}});
+dsa::DsaResult RequireCapacityProof(const dsa::DsaProblem& problem) {
+  const auto result = dsa::CanonicalGreedySolver({0, 0, 0}).Solve(problem);
+  Require(result.status == dsa::SolveStatus::kNoFit && !result.solution && result.capacity_conflict,
+          "the capacity bound must prove infeasibility with no backtracking budget");
+  Require(result.statistics.orders_evaluated == 0 && result.statistics.candidate_offsets_evaluated == 0 &&
+              !result.statistics.exact_fallback_used && result.statistics.exact_candidates_evaluated == 0,
+          "a capacity proof must bypass placement search");
+  return result;
+}
 
-  const dsa::DsaResult result = dsa::CanonicalGreedySolver().Solve(problem);
-  Require(result.status == dsa::SolveStatus::kNoFit && !result.solution.has_value(),
-          "three co-live 64-byte buffers cannot fit in 128 bytes");
-  Require(result.statistics.exact_fallback_used && result.statistics.exact_search_complete,
-          "kNoFit must be backed by a complete exact search");
+void TestCapacityNoFit() {
+  RequireCapacityProof(MakeProblem(128, {{0, 64, 32, {0, 4}}, {1, 64, 32, {0, 4}}, {2, 64, 32, {0, 4}}}));
+  const auto max = std::numeric_limits<uint64_t>::max();
+  const auto overflow = RequireCapacityProof(MakeProblem(max, {{0, max, 1, {0, 1}}, {1, 1, 1, {0, 1}}}));
+  Require(*overflow.capacity_conflict == std::vector<dsa::BufferId>{0, 1},
+          "the witness includes the vertex that would overflow an unsigned size sum");
+
+  // The reservations consume six bytes in total. Soft and in-place pairs
+  // may still share all four remaining bytes.
+  auto fits = MakeProblem(10, {{0, 4, 1, {0, 1}}, {1, 4, 1, {1, 2}}}, {{0, 4}, {2, 6}});
+  Require(fits.AddReusePenalty({0, 1, 1}) && fits.AddSameBaseOrDisjoint({0, 1}), "valid relations");
+  Require(dsa::CanonicalGreedySolver().Solve(fits).status == dsa::SolveStatus::kFeasible,
+          "the lower bound must count reserved bytes only once and allow equality");
+  RequireCapacityProof(MakeProblem(10, {{0, 5, 1, {0, 1}}}, {{0, 4}, {2, 6}}));
+
+  // Shuffled sparse IDs and duplicate hard relations must not create extra
+  // neighbor counts or leak internal node indices into the witness.
+  auto sparse = MakeProblem(7, {{35, 2, 1, {0, 1}}, {91, 4, 1, {1, 2}}, {8, 3, 1, {2, 3}}});
+  Require(sparse.AddSeparation({91, 8}) && sparse.AddSeparation({91, 35}) && sparse.AddSeparation({35, 91}),
+          "valid sparse-ID relations");
+  const auto feasible = dsa::CanonicalGreedySolver().Solve(sparse);
+  Require(feasible.status == dsa::SolveStatus::kFeasible && !feasible.capacity_conflict,
+          "two leaves may share storage");
+  Require(sparse.AddSeparation({8, 35}), "valid final clique edge");
+  Require(*RequireCapacityProof(sparse).capacity_conflict == std::vector<dsa::BufferId>{91, 8, 35},
+          "the witness returns stable buffer identities including the final vertex");
+}
+
+void TestInconclusiveCapacityBound() {
+  // Every clique of this odd cycle fits, but two addresses cannot color the cycle.
+  auto problem = MakeProblem(
+      2, {{0, 1, 1, {0, 1}}, {1, 1, 1, {1, 2}}, {2, 1, 1, {2, 3}}, {3, 1, 1, {3, 4}}, {4, 1, 1, {4, 5}}});
+  for (dsa::BufferId i = 0; i < 5; ++i) {
+    Require(problem.AddSeparation({i, (i + 1) % 5}), "valid cycle edge");
+  }
+  const auto bounded = dsa::CanonicalGreedySolver({0, 0, 0}).Solve(problem);
+  Require(bounded.status == dsa::SolveStatus::kSearchExhausted && !bounded.capacity_conflict &&
+              bounded.statistics.exact_candidates_evaluated == 0,
+          "an inconclusive bound cannot prove no fit");
+  const auto result = dsa::CanonicalGreedySolver().Solve(problem);
+  Require(result.status == dsa::SolveStatus::kNoFit && !result.solution && !result.capacity_conflict &&
+              result.statistics.exact_fallback_used && result.statistics.exact_search_complete,
+          "exact search must still prove infeasibility when the clique bound is inconclusive");
 }
 
 void TestAlignmentAndReservedRanges() {
@@ -373,9 +418,7 @@ void TestPipelineOnlyRelaxation() {
   Require(strict.AddSeparation({0, 1}), "valid separations");
   Require(strict.AddSeparation({0, 2}), "valid separations");
 
-  const dsa::DsaResult strict_result = dsa::CanonicalGreedySolver().Solve(strict);
-  Require(strict_result.status == dsa::SolveStatus::kNoFit,
-          "three pairwise-separated buffers cannot fit in two slots");
+  RequireCapacityProof(strict);
 
   const dsa::DsaProblem relaxed = strict.RelaxSeparationsToPenalties({{0, 1}}, 1).value();
   Require(relaxed.Separations().size() == 1 && relaxed.Separations()[0].first == 0 &&
@@ -393,6 +436,11 @@ void TestPipelineOnlyRelaxation() {
       "the selected fallback activates exactly the relaxed pair");
   Require(dsa::ValidateSolution(relaxed, RequireSolution(relaxed_result, "expected solution")).empty(),
           "the relaxed placement must retain every non-pipeline hard constraint");
+
+  // A third co-live buffer leaves the space infeasible even after relaxation.
+  Require(strict.AddBuffer({3, 64, 32, {0, 5}}), "valid co-live buffer");
+  RequireCapacityProof(strict);
+  RequireCapacityProof(strict.RelaxSeparationsToPenalties({{0, 1}}, 1).value());
 }
 
 void TestRelaxedPairCanRemainInactive() {
@@ -593,6 +641,7 @@ int main() {
     TestOnlyReuseEdgesRankLayouts();
     TestReusePenaltyContributions();
     TestCapacityNoFit();
+    TestInconclusiveCapacityBound();
     TestPenaltyFreeRetryPreservesGeometryOrders();
     TestPenaltyFreeRetryRanksAllRecoveredPlacements();
     TestAlignmentAndReservedRanges();
