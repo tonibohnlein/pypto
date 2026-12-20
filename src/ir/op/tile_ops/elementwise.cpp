@@ -1754,6 +1754,7 @@ REGISTER_OP("tile.select")
 
 REGISTER_OP("tile.fillpad")
     .set_op_category("TileOp")
+    .functional_execution_memory_access()
     .set_description("Fill destination tile with source tile data and pad remaining elements")
     .add_argument("tile", "Input tile (TileType)")
     .set_input_memory(0, MemorySpace::Vec)

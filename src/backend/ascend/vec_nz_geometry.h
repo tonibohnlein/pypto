@@ -44,10 +44,13 @@ struct VecNzGeometry {
 };
 
 /// Read a canonical full NZ descriptor and check its physical allocation size.
-[[nodiscard]] std::optional<VecNzGeometry> GetVecNzGeometry(const ir::TileTypePtr& tile);
+/// allow_pad applies only when the full logical payload has been proved.
+[[nodiscard]] std::optional<VecNzGeometry> GetVecNzGeometry(const ir::TileTypePtr& tile,
+                                                            bool allow_pad = false);
 
 /// Construct the specified canonical Vec NZ descriptor for a full model tile.
-[[nodiscard]] ir::TileTypePtr MakeVecNzTile(const ir::TileTypePtr& model, ir::CompactMode compact);
+[[nodiscard]] ir::TileTypePtr MakeVecNzTile(const ir::TileTypePtr& model, ir::CompactMode compact,
+                                            bool allow_pad = false);
 
 struct VecNzPack {
   VecNzGeometry geometry;
@@ -57,7 +60,8 @@ struct VecNzPack {
 };
 
 /// Check the actual Vec-to-Vec TMOV candidate, including its input descriptor.
-[[nodiscard]] std::optional<VecNzPack> DescribeA5VecNzPack(const Backend& backend, const ir::CallPtr& move);
+[[nodiscard]] std::optional<VecNzPack> DescribeA5VecNzPack(const Backend& backend, const ir::CallPtr& move,
+                                                           bool allow_pad = false);
 
 struct VecNzTransfer {
   VecNzGeometry source;
@@ -68,7 +72,8 @@ struct VecNzTransfer {
 /// Check one actual unsplit full Vec NZ -> Mat FIFO insert before narrowing its fields.
 [[nodiscard]] std::optional<VecNzTransfer> DescribeA5VecNzTransfer(const Backend& backend,
                                                                    const ir::CallPtr& push,
-                                                                   const ir::TileTypePtr& destination);
+                                                                   const ir::TileTypePtr& destination,
+                                                                   bool allow_pad = false);
 
 }  // namespace pypto::backend
 

@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <numeric>
 #include <optional>
@@ -108,9 +109,12 @@ bool CompleteRecipe(const Recipe& recipe) {
       (recipe.output.borrowed && recipe.output.alias_argument)) {
     return false;
   }
-  return std::all_of(recipe.temporaries->begin(), recipe.temporaries->end(), [&](const Temporary& tmp) {
-    return tmp.first_action <= tmp.last_action && tmp.last_action < recipe.actions.size();
-  });
+  return std::all_of(recipe.temporaries->begin(), recipe.temporaries->end(),
+                     [&](const Temporary& tmp) {
+                       return tmp.first_action <= tmp.last_action && tmp.last_action < recipe.actions.size();
+                     }) &&
+         std::none_of(recipe.actions.begin(), std::prev(recipe.actions.end()),
+                      [](const Work& action) { return action.borrowed_receipt.has_value(); });
 }
 
 bool ImplementationRecipe(const SiteAccess& access, const Offer& offer,
@@ -119,6 +123,23 @@ bool ImplementationRecipe(const SiteAccess& access, const Offer& offer,
   const auto& actions = offer.recipe.actions;
   const auto& main = actions.back();
   if (main.argument || main.execution_layout) return false;
+  if (main.lowering == Lowering::DirectFlatTransfer) {
+    const auto& output = offer.recipe.output;
+    const bool receipt_is_mat =
+        output.borrowed
+            ? offer.output.space == MemorySpace::Mat && !main.borrowed_receipt
+            : (offer.output.space == MemorySpace::Left || offer.output.space == MemorySpace::Right) &&
+                  main.borrowed_receipt == MemorySpace::Mat;
+    return !offer.declared && main.kind == WorkKind::Transfer && !main.scalar_op && !main.vf &&
+           !main.repack && actions.size() == 1 && offer.recipe.temporaries->empty() &&
+           !output.alias_argument && receipt_is_mat && std::holds_alternative<TransferSiteAccess>(access) &&
+           offer.inputs.size() == 1 && offer.inputs.front().native &&
+           offer.inputs.front().layout.space == MemorySpace::Vec;
+  }
+  if (main.borrowed_receipt && (main.kind != WorkKind::Transfer || main.lowering != Lowering::KeepOriginal ||
+                                offer.recipe.output.borrowed || offer.recipe.output.alias_argument)) {
+    return false;
+  }
   if (const auto alias = offer.recipe.output.alias_argument) {
     return !offer.declared && actions.size() == 1 && offer.recipe.temporaries->empty() && !main.vf &&
            !main.scalar_op && main.kind == WorkKind::View && main.lowering == Lowering::Explicit &&
@@ -186,7 +207,7 @@ bool ConversionRecipe(const Recipe& recipe, const Representation& from, const Re
   }
   const auto& action = recipe.actions.front();
   if (action.argument || action.execution_layout || action.scalar_op || action.vf ||
-      action.lowering != Lowering::Explicit) {
+      action.borrowed_receipt || action.lowering != Lowering::Explicit) {
     return false;
   }
   return action.kind == WorkKind::Repack || (action.kind == WorkKind::ByteCopy && from.SameAddressing(to));
@@ -267,12 +288,12 @@ class InstanceBuilder {
                                    function->ir_stage_ == FunctionIRStage::Buffer;
       const bool addressed = pass_context && entries == 1 && !selected_buffer &&
                              GetFunctionMemoryPlanner(function) == MemoryPlanner::PyPTO;
-      const bool buffer_may_select = pass_context && pass_context->GetEnableBufferIR() &&
-                                     function->GetAttr<bool>(kAttrBufferIrSelected, true);
+      const bool buffer_may_select =
+          pass_context && pass_context->GetEnableBufferIR() && !function->HasAttr(kAttrBufferIrSelected);
       contexts_.push_back(
           {function->func_type_, axis,
            function->GetAttr<bool>(kAttrSplitAiv, false) || split_functions.count(function.get()) != 0,
-           addressed, buffer_may_select});
+           addressed, buffer_may_select, selected_buffer});
     }
     stable_alias_sources_.resize(analysis.tensors.size());
     readable_.resize(analysis.tensors.size());
@@ -314,7 +335,9 @@ class InstanceBuilder {
     return static_cast<uint16_t>(layouts.size() - 1);
   }
 
-  std::optional<PricedRecipe> WeightRecipe(Recipe recipe, uint64_t executions) const {
+  std::optional<PricedRecipe> WeightRecipe(Recipe recipe, const LayoutRegion& region) const {
+    const auto executions = region.PricingExecutions();
+    if (!executions) return std::nullopt;
     std::vector<double> weighted;
     weighted.reserve(recipe.actions.size());
     for (const auto& action : recipe.actions) {
@@ -322,7 +345,11 @@ class InstanceBuilder {
       const auto [setup, recurring] = *action.estimate;
       if (!std::isfinite(setup) || setup < 0 || !std::isfinite(recurring) || recurring < 0)
         return std::nullopt;
-      const double cost = setup + static_cast<double>(executions) * recurring;
+      // A relative score is valid only for recurring work reached on the
+      // same predicate. Without an absolute count setup cannot be traded
+      // against a recurring cost difference.
+      if (!region.executions && setup != 0) return std::nullopt;
+      const double cost = setup + static_cast<double>(*executions) * recurring;
       if (!std::isfinite(cost)) return std::nullopt;
       weighted.push_back(cost);
     }
@@ -340,9 +367,9 @@ class InstanceBuilder {
 
   bool Readable(const LayoutUse& use) const { return LogicalReadCurrent(use) && readable_[*use.tensor]; }
 
-  bool FullCoverage(TensorId id) const {
+  bool FullCoverage(TensorId id, bool allow_dynamic = false) const {
     const auto& value = instance_.analysis_.tensors[id];
-    return facts_[id] && !value.storage.initialized.empty() &&
+    return (facts_[id] || allow_dynamic) && !value.storage.initialized.empty() &&
            ValidExtentsEqual(value.storage.initialized, GetValidShape(value.descriptor));
   }
 
@@ -354,7 +381,7 @@ class InstanceBuilder {
     // A bounded, isolated author-pinned root can certify an unchanged
     // writer. It remains ineligible for output-layout changes.
     const auto& memref = storage.memref;
-    if (!memref || !memref->is_pinned_ || memref->slot_count_ != 1 ||
+    if (!facts_[id] || !memref || !memref->is_pinned_ || memref->slot_count_ != 1 ||
         transform_utils::EvalConstInt(memref->byte_offset_) != 0) {
       return false;
     }
@@ -383,7 +410,9 @@ class InstanceBuilder {
       const auto& input = facts.inputs[use.slot].tensor;
       port_for_slot[use.slot] = i;
       if (port.layout.space != input->declared.space) return false;
-      if (use.fixed || !Readable(use)) {
+      const auto& source_site = graph.sites[graph.tensors[*use.tensor].defined_at];
+      const bool fixed_port = use.fixed || source_site.interval_start != site.interval_start;
+      if (fixed_port || !Readable(use)) {
         if (!offer.declared || !(port.layout == input->declared) || offer.recipe.actions.empty() ||
             offer.recipe.actions.back().lowering != Lowering::KeepOriginal) {
           return false;
@@ -391,7 +420,7 @@ class InstanceBuilder {
         // An authored ordinary adapter can still describe existing work.
         // Unproved data can use only the original layout, and stale or fixed
         // occurrences cannot drive an independently modeled adapter.
-        if ((use.fixed || !LogicalReadCurrent(use)) &&
+        if ((fixed_port || !LogicalReadCurrent(use)) &&
             std::any_of(offer.recipe.actions.begin(), offer.recipe.actions.end(),
                         [&](const Work& action) { return action.argument == use.slot; })) {
           return false;
@@ -402,6 +431,14 @@ class InstanceBuilder {
     if (!ImplementationRecipe(*site.access, offer, port_for_slot)) return false;
     if (offer.recipe.output.alias_argument && !AliasLegal(pending, facts, offer)) return false;
     const auto& main = offer.recipe.actions.back();
+    if (main.lowering == Lowering::DirectFlatTransfer) {
+      const auto slot = site.uses[pending.ports.front().occurrence].slot;
+      if (!IsOp(As<Call>(site.invocation), "tile.move") || slot != 0 ||
+          !(offer.output == facts.output->declared) ||
+          !(offer.inputs.front().layout == facts.inputs[slot].tensor->declared)) {
+        return false;
+      }
+    }
     if (main.vf) {
       for (size_t i = 0; i < offer.inputs.size(); ++i) {
         const auto slot = site.uses[pending.ports[i].occurrence].slot;
@@ -490,15 +527,18 @@ class InstanceBuilder {
     if (site.results.size() == 1 && graph.tensors[site.results.front()].field.empty()) {
       output = static_cast<ValueId>(site.results.front());
       facts.output = facts_[*output];
-      facts.load_initialized = site.load_coverage && !graph.tensors[*output].storage.initialized.empty();
+      const bool loaded = site.load_coverage && !graph.tensors[*output].storage.initialized.empty();
+      facts.load_initialized = loaded && !site.retained_load;
+      facts.retained_load_initialized = loaded && site.retained_load;
     }
     facts.inputs.resize(call->args_.size());
-    for (const auto& use : site.uses) {
+    for (size_t occurrence = 0; occurrence < site.uses.size(); ++occurrence) {
+      const auto& use = site.uses[occurrence];
       if (use.kind == UseKind::Argument && use.tensor && use.slot < call->args_.size() &&
           use.operand == call->args_[use.slot] && As<TileType>(use.operand->GetType())) {
         const auto& definition = graph.sites[graph.tensors[*use.tensor].defined_at];
         facts.inputs[use.slot] = {facts_[*use.tensor], As<Call>(definition.invocation), Readable(use),
-                                  LogicalReadCurrent(use)};
+                                  LogicalReadCurrent(use), HasCurrentFullPadding(graph, {id, occurrence})};
       }
     }
     auto description = target_.DescribeOperation(call, result, facts);
@@ -506,6 +546,13 @@ class InstanceBuilder {
     if (observed) {
       *observed = {description.ordinary, description.offers.size(), 0, instance_.fixed_scratch_unknown_[id],
                    facts.context};
+    }
+    if (output && IsOp(call, "tile.set_validshape")) {
+      const auto& storage = graph.tensors[*output].storage;
+      if (storage.full_padding && storage.alias_of && readable_[*storage.alias_of] && FullCoverage(*output)) {
+        readable_[*output] = true;
+        if (observed) observed->readable_result = true;
+      }
     }
     if (output) {
       const auto& storage = graph.tensors[*output].storage;
@@ -531,8 +578,9 @@ class InstanceBuilder {
     }
 
     const auto publish_readable = [&](bool ordinary_proof) {
-      if (!output || !FullCoverage(*output) || !OwnsWriteDestination(*output) || !ordinary_proof ||
-          description.ordinary.output.borrowed || description.ordinary.output.alias_argument) {
+      if (!output || !FullCoverage(*output, facts.retained_load_initialized || facts.load_initialized) ||
+          !OwnsWriteDestination(*output) || !ordinary_proof || description.ordinary.output.borrowed ||
+          description.ordinary.output.alias_argument) {
         return;
       }
       if (site.access) {
@@ -541,13 +589,15 @@ class InstanceBuilder {
         }
         // FullCoverage already incorporates logical workspace disjointness
         // from storage analysis. Only physical data provenance is new here.
-      } else if (!facts.load_initialized) {
+      } else if (!facts.load_initialized && !facts.retained_load_initialized &&
+                 !graph.tensors[*output].storage.full_padding) {
         return;
       }
       readable_[*output] = true;
       if (observed) observed->readable_result = true;
     };
-    const auto executions = graph.regions[site.region].executions;
+    const auto& region = graph.regions[site.region];
+    const auto executions = region.PricingExecutions();
     if (!site.access || graph.IsFixed(id) || !output || !facts.output || !executions || *executions == 0) {
       // Keep the first gate in collection order. Evidence from the query and
       // unresolved input/result descriptors is available independently.
@@ -591,6 +641,12 @@ class InstanceBuilder {
     bool declared_recipe_proof = false;
     bool retained_ordinary_proved = true;
     const auto& ordinary = description.ordinary.output;
+    const auto& users = graph.tensors[*output].users;
+    const bool escapes = std::any_of(users.begin(), users.end(), [&](UseId user) {
+      const auto& reader = graph.sites[user.site];
+      return reader.region != site.region || reader.interval_start != site.interval_start ||
+             reader.uses[user.occurrence].kind == UseKind::Yield;
+    });
     for (auto& offer : description.offers) {
       if (!offer.declared && (!offer.recipe.proves_valid_access ||
                               std::any_of(pending.ports.begin(), pending.ports.end(),
@@ -602,7 +658,9 @@ class InstanceBuilder {
       const bool conflicts_with_ordinary =
           offer.declared && ((ordinary.borrowed && !offered.borrowed) ||
                              (ordinary.bytes && (ordinary.borrowed || ordinary.bytes != offered.bytes)));
-      if (conflicts_with_ordinary || !OfferLegal(pending, facts, offer)) {
+      // A choice's storage cannot change reservations in another interval,
+      // even if two implementations return the same layout.
+      if ((!offer.declared && escapes) || conflicts_with_ordinary || !OfferLegal(pending, facts, offer)) {
         Note(id, BuildIssue::Offer);
         continue;
       }
@@ -622,7 +680,7 @@ class InstanceBuilder {
         retained_ordinary_proved &=
             declared_recipe_proof || (original && description.ordinary.defines_valid_result);
       }
-      auto recipe = WeightRecipe(std::move(offer.recipe), *executions);
+      auto recipe = WeightRecipe(std::move(offer.recipe), region);
       if (!recipe) {
         Note(id, BuildIssue::Price);
         continue;
@@ -763,8 +821,8 @@ class InstanceBuilder {
             Note(anchor, BuildIssue::Placement, copy, failed_reader, first_failure);
             continue;
           }
-          const auto count = *graph.regions[graph.sites[anchor].region].executions;
-          const Placement placement{anchor, count};
+          const auto& region = graph.regions[graph.sites[anchor].region];
+          const Placement placement{anchor, region.executions};
           const PlacementFacts facts{graph.tensors[value].definition, contexts_[graph.sites[anchor].region]};
           auto recipe = target_.DescribeConversion(*facts_[value], *layouts[from], *layouts[to], facts);
           if (recipe && !recipe->proves_valid_access) {
@@ -775,7 +833,7 @@ class InstanceBuilder {
             Note(anchor, BuildIssue::Conversion, copy);
             continue;
           }
-          auto priced = WeightRecipe(std::move(*recipe), count);
+          auto priced = WeightRecipe(std::move(*recipe), region);
           if (!priced) {
             Note(anchor, BuildIssue::Price, copy);
             continue;

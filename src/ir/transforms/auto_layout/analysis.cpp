@@ -31,6 +31,7 @@
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/base/visitor.h"
+#include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/parent_stmt_analysis.h"
 #include "pypto/ir/transforms/utils/result_alias_utils.h"
 #include "pypto/ir/transforms/utils/split_axis_utils.h"
@@ -99,25 +100,30 @@ std::optional<LoadSiteCoverage> ResolveLoadCoverage(const CallPtr& call, const O
   const auto& source_valid = GetEffectiveTensorValidShape(*source);
   if (valid.size() != 2 || source_valid.size() != 2) return {};
   const auto zero = std::make_shared<ConstInt>(0, DataType::INDEX, call->span_);
+  bool independently_bounded = true;
   for (size_t axis = 0; axis < valid.size(); ++axis) {
     const auto& offset = offsets->elements_[axis];
     const auto zero_offset = ProveValidExtentEqual(offset, zero) == ProofResult::kTrue;
-    // Type deduction may trust an undecidable window precondition. A storage
-    // proof requires nonnegative extents and a provably in-bounds read.
-    if (ProveValidExtentLessEqual(zero, offset) != ProofResult::kTrue ||
-        ProveValidExtentLessEqual(zero, valid[axis]) != ProofResult::kTrue ||
-        ProveValidExtentLessEqual(valid[axis], inferred->shape_[axis]) != ProofResult::kTrue) {
+    // Dynamic window conditions can be preconditions on an authored
+    // load. They are insufficient for moving the load or reading new bytes.
+    const auto valid_nonnegative = ProveValidExtentLessEqual(zero, valid[axis]);
+    const auto within_tile = ProveValidExtentLessEqual(valid[axis], inferred->shape_[axis]);
+    const auto nonnegative = ProveValidExtentLessEqual(zero, offset);
+    if (nonnegative == ProofResult::kFalse || valid_nonnegative == ProofResult::kFalse ||
+        within_tile == ProofResult::kFalse) {
       return {};
     }
+    independently_bounded &= nonnegative == ProofResult::kTrue && valid_nonnegative == ProofResult::kTrue &&
+                             within_tile == ProofResult::kTrue;
     for (const auto* bound : {&source->shape_[axis], &source_valid[axis]}) {
-      if (ProveValidExtentLessEqual(offset, *bound) != ProofResult::kTrue ||
-          ProveValidExtentLessEqual(valid[axis], zero_offset ? *bound : MakeSub(*bound, offset)) !=
-              ProofResult::kTrue) {
-        return {};
-      }
+      const auto in_bounds = ProveValidExtentLessEqual(offset, *bound);
+      const auto covered =
+          ProveValidExtentLessEqual(valid[axis], zero_offset ? *bound : MakeSub(*bound, offset));
+      if (in_bounds == ProofResult::kFalse || covered == ProofResult::kFalse) return {};
+      independently_bounded &= in_bounds == ProofResult::kTrue && covered == ProofResult::kTrue;
     }
   }
-  return LoadSiteCoverage{source_var, std::move(valid)};
+  return LoadSiteCoverage{source_var, std::move(valid), independently_bounded};
 }
 
 class Analyzer final : public IRVisitor {
@@ -125,19 +131,30 @@ class Analyzer final : public IRVisitor {
   LayoutAnalysis Analyze(ProgramPtr program) {
     result_.program = std::move(program);
     VisitProgram(result_.program);
+    return Finish();
+  }
+
+  LayoutAnalysis Analyze(const FunctionPtr& function) {
+    VisitFunction(function);
+    return Finish();
+  }
+
+ private:
+  LayoutAnalysis Finish() {
+    FinalizeRegions();
     detail::AnalyzeStorage(result_);
     return std::move(result_);
   }
 
- private:
   void VisitFunction(const FunctionPtr& function) override {
     // A Var is keyed by identity within one function; neither name hints nor a
     // callee's body determine the identity of a caller's result or use.
     bindings_.clear();
     parents_.BuildMap(function);
     region_ = result_.regions.size();
-    result_.regions.push_back(
-        {function, std::nullopt, SplitAxis(function->GetSplitMode().value_or(SplitMode::None)), 1});
+    result_.regions.push_back({function, std::nullopt,
+                               SplitAxis(function->GetSplitMode().value_or(SplitMode::None)), 1, 1,
+                               std::nullopt, true});
     site_ = NewSite(nullptr, Boundary::Entry);
     DefineResults(function->params_);
     for (const auto& [key, value] : function->attrs_) {
@@ -153,10 +170,10 @@ class Analyzer final : public IRVisitor {
     return id;
   }
 
-  RegionId NewRegion(std::optional<int> split_axis = std::nullopt,
-                     std::optional<uint64_t> executions = std::nullopt) {
+  RegionId NewRegion(RegionRole role, std::optional<int> split_axis = std::nullopt) {
     const auto id = result_.regions.size();
-    result_.regions.push_back({result_.regions[region_].function, site_, split_axis, executions});
+    result_.regions.push_back({result_.regions[region_].function, site_, split_axis, std::nullopt});
+    result_.regions.back().role = role;
     return id;
   }
 
@@ -171,7 +188,7 @@ class Analyzer final : public IRVisitor {
       std::optional<int> axis;
       if (const auto split = As<SplitAivScopeStmt>(parent)) axis = SplitAxis(split->split_);
       if (const auto incore = As<InCoreScopeStmt>(parent)) axis = SplitAxis(incore->split_);
-      region_ = NewRegion(axis);
+      region_ = NewRegion(RegionRole::Scope, axis);
     }
     if (!As<SeqStmts>(stmt)) {
       Boundary boundary = Boundary::Opaque;
@@ -179,9 +196,6 @@ class Analyzer final : public IRVisitor {
       site_ = NewSite(stmt, boundary);
     }
     IRVisitor::VisitStmt(stmt);
-    if (!As<SeqStmts>(stmt) && result_.IsFixed(site_)) {
-      for (auto& use : result_.sites[site_].uses) use.fixed = true;
-    }
     site_ = outer_site;
     region_ = outer_region;
   }
@@ -201,9 +215,11 @@ class Analyzer final : public IRVisitor {
   void VisitStmt_(const IfStmtPtr& stmt) override {
     result_.sites[site_].boundary = Boundary::ControlFlow;
     RecordOperand(stmt->condition_, UseKind::Metadata, 0);
-    VisitControlFlowBody(stmt->then_body_);
-    VisitControlFlowBody(stmt->else_body_);
-    DefineResults(stmt->return_vars_);
+    const auto first = result_.regions.size();
+    VisitBody(stmt->then_body_, RegionRole::Then);
+    const auto after_then = result_.regions.size();
+    VisitBody(stmt->else_body_, RegionRole::Else);
+    FinishControl(stmt, first, stmt->else_body_ ? std::optional<RegionId>{after_then} : std::nullopt);
   }
 
   void VisitLoopStmt_(const LoopStmtPtr& stmt) override {
@@ -212,38 +228,56 @@ class Analyzer final : public IRVisitor {
       RecordOperand(loop->start_, UseKind::Metadata, 0);
       RecordOperand(loop->stop_, UseKind::Metadata, 1);
       RecordOperand(loop->step_, UseKind::Metadata, 2);
+      RecordAttributes(loop->attrs_, 3);
     }
     for (size_t slot = 0; slot < stmt->iter_args_.size(); ++slot) {
       RecordOperand(stmt->iter_args_[slot]->initValue_, UseKind::Value, slot);
     }
-    VisitControlFlowBody(stmt->body_);
-    DefineResults(stmt->return_vars_);
+    const auto first = result_.regions.size();
+    VisitBody(stmt->body_, RegionRole::Loop);
+    FinishControl(stmt, first);
   }
 
-  void VisitControlFlowBody(const ControlFlowBodyPtr& body) override {
+  void VisitBody(const ControlFlowBodyPtr& body, RegionRole role) {
     if (!body) return;
     const RegionId outer_region = region_;
     const SiteId outer_site = site_;
-    const auto loop = As<LoopStmt>(result_.sites[site_].statement);
-    std::optional<uint64_t> executions;
-    if (const auto for_loop = As<ForStmt>(loop)) {
-      const auto trips = transform_utils::EvalConstTripCount(for_loop);
-      const auto outer_trips = result_.regions[region_].executions;
-      if (trips == 0 || outer_trips == 0) {
-        executions = 0;
-      } else if (trips && *trips > 0 && outer_trips && *outer_trips <= UINT64_MAX / *trips) {
-        executions = *outer_trips * static_cast<uint64_t>(*trips);
+    const auto control = result_.sites[site_].statement;
+    const auto loop = As<LoopStmt>(control);
+    region_ = NewRegion(role);
+    auto& region = result_.regions[region_];
+    // With dynamic bounds a counted loop is only admitted when its stride
+    // still proves progression. Count saturation remains wholly unpriced.
+    if (const auto counted = As<ForStmt>(loop)) {
+      const auto step = transform_utils::EvalConstInt(counted->step_);
+      const auto trips = transform_utils::EvalConstTripCount(counted);
+      if (trips && *trips < INT64_MAX && step && *step != 0) {
+        region.local_executions = static_cast<uint64_t>(*trips);
       }
+      const bool serial =
+          counted->kind_ == ForKind::Sequential ||
+          (counted->kind_ == ForKind::Pipeline && counted->GetAttr<int>(kPipelineStagesAttr, 0) == 1);
+      region.allows_local_choices =
+          serial && !counted->HasAttr(kSoftwarePipelineSlotsAttr) && step && *step != 0 && trips != INT64_MAX;
+    } else if (const auto conditional = As<WhileStmt>(loop)) {
+      const auto literal = As<ConstBool>(conditional->condition_);
+      if (literal && !literal->value_) region.local_executions = 0;
+      region.allows_local_choices = true;
+    } else if (const auto branch = As<IfStmt>(control)) {
+      const auto literal = As<ConstBool>(branch->condition_);
+      if (literal) region.local_executions = literal->value_ == (role == RegionRole::Then) ? 1 : 0;
+      region.allows_local_choices = true;
     }
-    region_ = NewRegion(std::nullopt, executions);
     if (loop) {
-      site_ = NewSite(nullptr, Boundary::Entry);
-      DefineResults(loop->iter_args_);
+      site_ = NewSite(nullptr, Boundary::LoopEntry);
+      DefineLoopPorts(loop->iter_args_, loop->iter_args_);
       // The while predicate observes the current carried values. Its uses
       // belong to the loop's entry region, whereas init operands are outside.
       if (const auto while_loop = As<WhileStmt>(loop)) {
         RecordOperand(while_loop->condition_, UseKind::Metadata, 0);
       }
+    } else {
+      site_ = NewSite(nullptr, Boundary::BranchEntry);
     }
     VisitStmt(body->stmts_);
     if (!body->yield_values_.empty()) {
@@ -252,6 +286,105 @@ class Analyzer final : public IRVisitor {
     }
     site_ = outer_site;
     region_ = outer_region;
+  }
+
+  template <class Control>
+  void FinishControl(const Control& stmt, RegionId first, std::optional<RegionId> second = std::nullopt) {
+    const auto exit = NewSite(nullptr, Boundary::ControlExit);
+    result_.regions[first].exit_site = exit;
+    if (second) result_.regions[*second].exit_site = exit;
+    const auto owner = site_;
+    site_ = exit;
+    if (const auto loop = As<LoopStmt>(StmtPtr(stmt))) {
+      DefineLoopPorts(stmt->return_vars_, loop->iter_args_);
+    } else if (const auto branch = As<IfStmt>(StmtPtr(stmt))) {
+      DefineResults(branch->return_vars_);
+      for (const auto result : result_.sites[exit].results) {
+        auto& tensor = result_.tensors[result];
+        auto& sources = tensor.branch_sources.emplace();
+        for (const auto& arm : {branch->then_body_, branch->else_body_}) {
+          ExprPtr backing;
+          const auto* binding = FindBinding(arm->yield_values_[tensor.result_slot], backing);
+          if (!tensor.field.empty() || !binding || !binding->tile) {
+            sources.clear();
+            break;
+          }
+          sources.push_back(*binding->tile);
+        }
+      }
+    }
+    site_ = owner;
+  }
+
+  void FinalizeRegions() {
+    std::vector<bool> jumps(result_.regions.size());
+    std::vector<bool> returns(result_.regions.size());
+    std::vector<bool> nonreturning(result_.regions.size());
+    std::vector<bool> nonreturning_exit(result_.sites.size());
+    for (const auto& site : result_.sites) {
+      if (site.boundary == Boundary::Return) returns[site.region] = true;
+      if (As<BreakStmt>(site.statement) || As<ContinueStmt>(site.statement)) jumps[site.region] = true;
+    }
+    // Fold escapes and possible non-return through the region tree once.
+    // A child cannot be counted as covering the suffix after its own exit.
+    for (RegionId id = result_.regions.size(); id-- > 0;) {
+      auto& region = result_.regions[id];
+      if (!region.enclosing_site) continue;
+      const auto& owner = result_.sites[*region.enclosing_site];
+      region.allows_local_choices &= !jumps[id] && !returns[id];
+      const bool inactive = region.local_executions == 0;
+      if (!inactive && jumps[id] && region.role != RegionRole::Loop) jumps[owner.region] = true;
+      if (!inactive && returns[id]) returns[owner.region] = true;
+      const bool may_not_return = nonreturning[id] || returns[id] || As<WhileStmt>(owner.statement);
+      if (!inactive && may_not_return) {
+        nonreturning[owner.region] = true;
+        if (region.exit_site) nonreturning_exit[*region.exit_site] = true;
+      }
+    }
+    for (RegionId id = 0; id < result_.regions.size(); ++id) {
+      auto& region = result_.regions[id];
+      if (!region.enclosing_site) continue;
+      const auto& outer = result_.regions[result_.sites[*region.enclosing_site].region];
+      region.allows_local_choices &= outer.allows_local_choices && !outer.split_axis;
+      if (outer.executions == 0 || region.local_executions == 0) {
+        region.executions = 0;
+      } else if (region.local_executions && !nonreturning[id] && !jumps[id] && !returns[id]) {
+        const auto outer_count = outer.PricingExecutions();
+        if (outer_count && *outer_count <= UINT64_MAX / *region.local_executions) {
+          auto& count = outer.executions ? region.executions : region.relative_executions;
+          count = *outer_count * *region.local_executions;
+        }
+      } else if (region.allows_local_choices) {
+        // A dynamic predicate creates a new count. The first local unit is
+        // one visit to the body, with no assumed absolute frequency.
+        region.relative_executions = 1;
+      }
+    }
+    std::vector<SiteId> interval(result_.regions.size());
+    std::vector<bool> blocked(result_.regions.size());
+    for (SiteId id = 0; id < result_.sites.size(); ++id) {
+      auto& site = result_.sites[id];
+      auto& region = result_.regions[site.region];
+      if (site.boundary == Boundary::Entry || site.boundary == Boundary::LoopEntry ||
+          site.boundary == Boundary::BranchEntry || site.boundary == Boundary::ControlExit) {
+        interval[site.region] = id;
+      }
+      if (region.enclosing_site && result_.sites[*region.enclosing_site].blocked_suffix) {
+        region.allows_local_choices = false;
+        blocked[site.region] = true;
+      }
+      site.blocked_suffix = blocked[site.region] || nonreturning_exit[id];
+      blocked[site.region] = site.blocked_suffix;
+      site.interval_start = interval[site.region];
+      if (result_.IsFixed(id)) {
+        for (auto& use : site.uses) use.fixed = true;
+      }
+      if (site.boundary == Boundary::ControlFlow || site.boundary == Boundary::Scope ||
+          site.boundary == Boundary::Call || site.boundary == Boundary::Submit ||
+          site.boundary == Boundary::Return || site.opaque_execution || As<InlineStmt>(site.statement)) {
+        interval[site.region] = id + 1;
+      }
+    }
   }
 
   void VisitStmt_(const SimtLaunchStmtPtr& stmt) override {
@@ -316,6 +449,18 @@ class Analyzer final : public IRVisitor {
       ForEachAttrExpr(attrs[i].second, [this, slot = i + offset](const ExprPtr& expr) {
         RecordOperand(expr, UseKind::Metadata, slot);
       });
+    }
+  }
+
+  template <class Vars>
+  void DefineLoopPorts(const Vars& vars, const std::vector<IterArgPtr>& args) {
+    for (size_t slot = 0; slot < vars.size(); ++slot) {
+      Define(vars[slot], slot);
+      if (slot >= args.size() || !As<TileType>(vars[slot]->GetType())) continue;
+      const auto init = AsVarLike(args[slot]->initValue_);
+      const auto binding = bindings_.find(init.get());
+      if (binding == bindings_.end() || !binding->second.tile) continue;
+      result_.tensors[*bindings_.at(vars[slot].get()).tile].carry_init = binding->second.tile;
     }
   }
 
@@ -441,14 +586,8 @@ class Analyzer final : public IRVisitor {
       site.boundary = Boundary::Opaque;
     }
     const auto occurrence = site.uses.size();
-    site.uses.push_back({kind_,
-                         slot_,
-                         expr,
-                         tensor,
-                         result_.IsFixed(site_) || crossing || kind_ == UseKind::Metadata,
-                         false,
-                         {},
-                         false});
+    site.uses.push_back(
+        {kind_, slot_, expr, tensor, crossing || kind_ == UseKind::Metadata, false, {}, false});
     if (tensor) result_.tensors[*tensor].users.push_back({site_, occurrence});
   }
 
@@ -466,10 +605,12 @@ class Analyzer final : public IRVisitor {
 bool LayoutAnalysis::IsFixed(SiteId id) const {
   const auto& site = sites.at(id);
   const auto& region = regions[site.region];
-  return site.boundary != Boundary::None || region.enclosing_site.has_value() ||
+  return site.boundary != Boundary::None || site.blocked_suffix || !region.allows_local_choices ||
          region.split_axis.has_value();
 }
 
 LayoutAnalysis AnalyzeLayout(ProgramPtr program) { return Analyzer{}.Analyze(std::move(program)); }
+
+LayoutAnalysis AnalyzeLayoutFunction(const FunctionPtr& function) { return Analyzer{}.Analyze(function); }
 
 }  // namespace pypto::ir::auto_layout

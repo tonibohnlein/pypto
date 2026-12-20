@@ -318,7 +318,7 @@ zero origin and implicit panel pitch. Rows must be a multiple of 16 and
 columns a multiple of `B = 32 / element_bytes`. Use a 32-byte aligned physical
 element offset. A row starts at `row * B` and uses `block_stride=rows`, or
 `rows + 1` for RowPlusOne. The latter reserves one extra block per panel
-and supports BF16, FP32 and FP8E4M3FN. For a [16, 256] FP8E4M3FN Tile,
+and supports FP16, BF16, FP32 and FP8E4M3FN. For a [16, 256] FP8E4M3FN Tile,
 `reg.store(nz, row * 32, value, block_stride=17)` writes 256 lanes across
 eight panels in a 4352-byte allocation.
 

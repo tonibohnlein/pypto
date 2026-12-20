@@ -29,6 +29,7 @@
 
 #include "pypto/backend/ascend/910/backend_910.h"
 #include "pypto/backend/ascend/950/backend_950.h"
+#include "pypto/backend/ascend/ascend_cross_core_plan.h"
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/backend/common/lowering_options.h"
 #include "pypto/codegen/pto/pto_codegen.h"
@@ -44,6 +45,8 @@
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/passes.h"
+#include "pypto/ir/transforms/utils/attrs.h"
+#include "pypto/ir/transforms/utils/cross_core_pipe.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/vf_helpers.h"
@@ -51,6 +54,7 @@
 #include "src/ir/transforms/auto_layout/bind.h"
 #include "src/ir/transforms/auto_layout/capacity.h"
 #include "src/ir/transforms/auto_layout/instance.h"
+#include "src/ir/transforms/auto_layout/materialize.h"
 #include "src/ir/transforms/auto_layout/problem.h"
 #include "src/ir/transforms/auto_layout/solver.h"
 
@@ -679,6 +683,7 @@ struct FixedOperations {
   bool skip_product = false;
   const char* scalar_operation = nullptr;
   bool producer_on_row = false;
+  bool direct_l0 = false;
 };
 
 LoadedFixture MakeLoadedFixture(LoadCase kind = LoadCase::Ordinary, int64_t size = 32,
@@ -764,15 +769,15 @@ LoadedFixture MakeLoadedFixture(LoadCase kind = LoadCase::Ordinary, int64_t size
   const auto move = [&](std::string name, const ir::VarPtr& source, ir::MemorySpace space) {
     return bind(std::move(name), registry.Create("tile.move", {source}, {{"target_memory", space}}, kSpan));
   };
-  const auto lhs_mat = move("lhs_mat", send, ir::MemorySpace::Mat);
+  const auto lhs_mat = move("lhs_mat", send, fixed.direct_l0 ? ir::MemorySpace::Left : ir::MemorySpace::Mat);
   const auto rhs_mat =
       rhs_gm
           ? bind("rhs_mat", registry.Create("tile.load",
                                             {rhs_gm, pair(0, 0), pair(size, size / 4), pair(size, size / 4)},
                                             {{"target_memory", ir::MemorySpace::Mat}}, kSpan))
-          : move("rhs_mat", send, ir::MemorySpace::Mat);
-  const auto lhs = move("lhs", lhs_mat, ir::MemorySpace::Left);
-  const auto rhs = move("rhs", rhs_mat, ir::MemorySpace::Right);
+          : move("rhs_mat", send, fixed.direct_l0 ? ir::MemorySpace::Right : ir::MemorySpace::Mat);
+  const auto lhs = fixed.direct_l0 ? lhs_mat : move("lhs", lhs_mat, ir::MemorySpace::Left);
+  const auto rhs = fixed.direct_l0 ? rhs_mat : move("rhs", rhs_mat, ir::MemorySpace::Right);
   const auto result = bind("result", registry.Create("tile.matmul", {lhs, rhs}, kSpan));
   const auto stored = bind("stored", registry.Create("tile.store", {result, pair(0, 0), out}, kSpan));
   body.push_back(std::make_shared<ir::ReturnStmt>(std::vector<ir::ExprPtr>{stored}, kSpan));
@@ -1546,6 +1551,38 @@ al::CapacityReport Capacity(const al::SelectedPlan& plan, al::RegionId region, i
   return al::CheckCapacity(plan.MemoryRegions({{region, space, capacity}}).front());
 }
 
+void TestAutomaticC2VReserve() {
+  namespace pipe = ir::cross_core_pipe;
+  const auto fixture = MakeFixture();
+  auto function = ir::MutableCopy(fixture.program->GetFunction("fanout"));
+  const auto& target = backend::Backend950::Instance();
+  pipe::CrossCorePipeMetadata metadata;
+  pipe::RecordObservedSlotSize(metadata.v2c, 4096);
+  assert(pipe::TryGetAutomaticVecReserve(*function, metadata, target) == 0);
+
+  metadata.c2v.has_ops = true;
+  assert(!pipe::TryGetAutomaticVecReserve(*function, metadata, target));
+  pipe::RecordObservedSlotSize(metadata.c2v, 2048);
+  // The larger V2C payload sizes the common pipe, including the C2V ring.
+  assert(pipe::TryGetAutomaticVecReserve(*function, metadata, target) == 8192);
+  function->attrs_.emplace_back("slot_num", 3);
+  assert(pipe::TryGetAutomaticVecReserve(*function, metadata, target) == 12288);
+
+  al::SelectedPlan plan;
+  plan.region_events = {1};
+  const auto vec = ir::MemorySpace::Vec;
+  plan.storage = {{0, vec, std::nullopt, 0, 0, {}, true, true}, {0, vec, 256, 0, 0, {}}};
+  const auto check = [&](uint64_t capacity, std::optional<uint64_t> reservation) {
+    return al::CheckCapacity(plan.MemoryRegions({{0, vec, capacity, reservation}}).front());
+  };
+  assert(check(8448, 8192).peak == 8448);
+  assert(check(8448, 8192).error == al::SolveError::None);
+  assert(check(8447, 8192).error == al::SolveError::FixedCapacity);
+  assert(check(8448, std::nullopt).error == al::SolveError::InvalidLifetime);
+  plan.storage.front().automatic_c2v_receipt = false;
+  assert(check(8448, 8192).error == al::SolveError::InvalidLifetime);
+}
+
 void TestResolvedCapacity() {
   const auto fixture = MakeFixture();
   constexpr al::RegionId region = 0;
@@ -1802,6 +1839,669 @@ void CheckAscendFanout(const backend::Backend& target, const LoadedFixture& fixt
          al::SolveError::InvalidLifetime);
 }
 
+ir::ForStmtPtr WrapLayoutLoop(std::vector<ir::StmtPtr> statements, int64_t start, int64_t stop, int64_t step,
+                              ir::ForKind kind = ir::ForKind::Sequential) {
+  const auto body =
+      std::make_shared<ir::ControlFlowBody>(std::move(statements), std::vector<ir::ExprPtr>{}, kSpan);
+  return std::make_shared<ir::ForStmt>(Var("i", std::make_shared<ir::ScalarType>(DataType::INDEX)),
+                                       ir::MakeIndexConst(start, kSpan), ir::MakeIndexConst(stop, kSpan),
+                                       ir::MakeIndexConst(step, kSpan), std::vector<ir::IterArgPtr>{}, body,
+                                       std::vector<ir::VarPtr>{}, kSpan, kind);
+}
+
+void TestA5FlatTransferGeometry() {
+  const auto& a5 = backend::Backend950::Instance();
+  const auto& a2a3 = backend::Backend910::Instance();
+  const auto tile = [](int64_t cols, ir::MemorySpace space, bool full = true, bool canonical = true) {
+    const std::vector<ir::ExprPtr> shape{ir::MakeIndexConst(16, kSpan), ir::MakeIndexConst(cols, kSpan)};
+    auto view = ir::tile_view_semantics::GetImplicitTileView(shape, space);
+    view.pad = ir::PadValue::zero;
+    if (!full) view.valid_shape[1] = ir::MakeIndexConst(cols - 1, kSpan);
+    if (!canonical) {
+      view.blayout = ir::TileLayout::row_major;
+      view.slayout = ir::TileLayout::none_box;
+    }
+    return std::make_shared<ir::TileType>(shape, DataType::BF16, std::nullopt, view, space);
+  };
+  const auto push = [](const ir::TileTypePtr& source, int split = 0) {
+    return ir::OpRegistry::GetInstance().Create("tile.tpush_to_aic", {Var("source", source)},
+                                                {{"split", split}}, kSpan);
+  };
+  const auto flat = tile(16, ir::MemorySpace::Vec);
+  const auto mat = tile(16, ir::MemorySpace::Mat);
+  // A BF16 row fills one 32-byte panel. Every row therefore occupies the
+  // same bytes under flat ND addressing and the single NZ panel.
+  assert(backend::CanA5TransferFlatPanel(a5, push(flat), mat));
+  assert(!backend::CanA5TransferFlatPanel(a2a3, push(flat), mat));
+  assert(!backend::CanA5TransferFlatPanel(a5, push(flat, 1), mat));
+  assert(!backend::CanA5TransferFlatPanel(a5, push(tile(16, ir::MemorySpace::Vec, false)), mat));
+  assert(!backend::CanA5TransferFlatPanel(a5, push(flat), tile(16, ir::MemorySpace::Mat, true, false)));
+  assert(!backend::CanA5TransferFlatPanel(a5, push(tile(32, ir::MemorySpace::Vec)),
+                                          tile(32, ir::MemorySpace::Mat)));
+}
+
+void TestAscendNestedStaticFanout() {
+  const auto& target = backend::Backend950::Instance();
+  const auto fixture =
+      MakeLoadedFixture(LoadCase::Ordinary, 128, ir::SplitMode::None, "tile.col_expand_mul", DataType::FP32);
+  const auto original = fixture.program->GetFunction("loaded_fanout");
+  const auto& statements = ir::As<ir::SeqStmts>(original->body_)->stmts_;
+  // Keep two real GM loads and the three coupled sites in the same loop body.
+  const std::vector<ir::StmtPtr> fanout(statements.begin(), statements.begin() + 5);
+  const auto program = [&](std::vector<ir::StmtPtr> body) {
+    auto function = ir::MutableCopy(original);
+    function->return_types_.clear();
+    function->body_ = std::make_shared<ir::SeqStmts>(std::move(body), kSpan);
+    return std::make_shared<ir::Program>(std::vector<ir::FunctionPtr>{function}, "nested_fanout", kSpan);
+  };
+  const auto build = [&](std::vector<ir::StmtPtr> body) {
+    return al::BuildLayoutInstance(al::AnalyzeLayout(program(std::move(body))), target);
+  };
+  const auto nest = [&](std::vector<ir::StmtPtr> body) {
+    return WrapLayoutLoop({WrapLayoutLoop(std::move(body), 0, 3, 1)}, 0, 2, 1);
+  };
+  constexpr al::RegionId kDomain = 0;
+  constexpr auto kVec = ir::MemorySpace::Vec;
+  const auto vec_capacity = target.GetMemSize(kVec);
+  for (bool buffer : {false, true}) {
+    ir::PassContext context({}, ir::VerificationLevel::Basic, ir::DiagnosticPhase::PrePipeline, {},
+                            ir::MemoryPlanner::PyPTO, false, ir::kDefaultRuntimeKind, buffer);
+    context.EnterContext();
+    const auto flat = build(fanout);
+    const auto nested = build({nest(fanout)});
+    const auto& graph = nested.Analysis();
+    const auto product = graph.tensors[FindValue(graph, fixture.product)].defined_at;
+    const auto region = graph.sites[product].region;
+    assert(graph.regions[region].executions == 6 && !graph.IsFixed(product));
+    for (const auto* instance : {&flat, &nested}) {
+      const auto& ops = instance->Numeric().operations;
+      assert(instance->Baseline() && ops.size() == 3);
+      assert(ops[0].choices.size() == 3);
+      assert(ops[1].choices.size() == 3 && ops[2].choices.size() == 3);
+    }
+    auto unpriced_gap = backend::A5LayoutPricing{};
+    unpriced_gap.fifo.source_gap.reset();
+    const auto unpriced = al::BuildLayoutInstance(
+        al::AnalyzeLayout(graph.program), backend::MakeAscendLayoutImplementation(target, unpriced_gap));
+    const auto& alternatives = unpriced.Numeric().operations;
+    assert(alternatives.size() == 3 && alternatives[0].choices.size() == 3 &&
+           alternatives[1].choices.size() == 2 && alternatives[2].choices.size() == 2);
+    const auto& choices = flat.Numeric().operations;
+    for (uint16_t producer = 0; producer < choices[0].choices.size(); ++producer) {
+      for (uint16_t first = 0; first < choices[1].choices.size(); ++first) {
+        for (uint16_t second = 0; second < choices[2].choices.size(); ++second) {
+          const al::Assignment assignment{producer, first, second};
+          const auto flat_plan = flat.Resolve(assignment);
+          const auto nested_plan = nested.Resolve(assignment);
+          assert(flat_plan.error == nested_plan.error);
+          if (nested_plan.error != al::SolveError::None) continue;
+          assert(nested_plan.unknown_scratch.empty());
+          const auto peak = Capacity(nested_plan, kDomain, kVec, vec_capacity);
+          assert(peak.error == al::SolveError::None);
+          assert(peak.peak == Capacity(flat_plan, kDomain, kVec, vec_capacity).peak);
+          assert(Capacity(nested_plan, kDomain, kVec, peak.peak).error == al::SolveError::None);
+          const auto below = Capacity(nested_plan, kDomain, kVec, peak.peak - 1).error;
+          assert(below == al::SolveError::Capacity || below == al::SolveError::FixedCapacity);
+          assert(nested_plan.copies.size() == flat_plan.copies.size());
+        }
+      }
+    }
+    const auto shared = nested.Resolve({0, 1, 1});
+    assert(shared.error == al::SolveError::None && shared.copies.size() == 1 &&
+           shared.copies.front().users.size() == 2);
+    const auto ordinary = al::MaterializeLayout(nested, nested.Resolve(*nested.Baseline()), target);
+    assert(ordinary && *ordinary == graph.program);
+    const auto ordinary_outer = ir::As<ir::ForStmt>(
+        ir::As<ir::SeqStmts>(graph.program->GetFunction("loaded_fanout")->body_)->stmts_.front());
+    const auto inner = [&](const ir::ProgramPtr& program) {
+      const auto root = ir::As<ir::SeqStmts>(program->GetFunction("loaded_fanout")->body_);
+      assert(root && root->stmts_.size() == 1);
+      const auto outer = ir::As<ir::ForStmt>(root->stmts_.front());
+      assert(outer && outer->loop_var_ == ordinary_outer->loop_var_ && outer->stop_ == ordinary_outer->stop_);
+      assert(outer->body_->stmts_->stmts_.size() == 1);
+      const auto loop = ir::As<ir::ForStmt>(outer->body_->stmts_->stmts_.front());
+      const auto original = ir::As<ir::ForStmt>(ordinary_outer->body_->stmts_->stmts_.front());
+      assert(loop && loop->loop_var_ == original->loop_var_ && loop->stop_ == original->stop_ &&
+             loop->hardware_loop_policy_ == original->hardware_loop_policy_);
+      return loop->body_->stmts_->stmts_;
+    };
+    const auto packed = al::MaterializeLayout(nested, shared, target);
+    assert(packed && (*packed)->functions_.size() == 1);
+    const auto packed_body = inner(*packed);
+    assert(packed_body.size() == 6);
+    const auto call_at = [](const auto& statements, size_t index) {
+      const auto assignment = ir::As<ir::AssignStmt>(statements.at(index));
+      assert(assignment);
+      const auto call = ir::As<ir::Call>(assignment->value_);
+      assert(call);
+      return call;
+    };
+    const auto pack_var = ir::As<ir::AssignStmt>(packed_body[3])->var_;
+    assert(ir::IsOp(call_at(packed_body, 3), "tile.move") &&
+           call_at(packed_body, 3)->args_.front() == fixture.product);
+    assert(call_at(packed_body, 4)->args_.front() == pack_var &&
+           call_at(packed_body, 5)->args_.front() == pack_var);
+    auto inconsistent = shared;
+    ++*inconsistent.storage[shared.copies.front().backing].bytes;
+    assert(!al::MaterializeLayout(nested, inconsistent, target));
+    assert(inner(graph.program).size() == 5);
+
+    if (!buffer) {
+      // The same inner block can create its NZ destination directly. Both
+      // readers must use that SSA result without an intervening conversion.
+      const auto direct = nested.Resolve({1, 1, 1});
+      assert(direct.error == al::SolveError::None && direct.copies.empty());
+      const auto result = al::MaterializeLayout(nested, direct, target);
+      assert(result && (*result)->functions_.size() == 2);
+      const auto body = inner(*result);
+      assert(body.size() == 6 && ir::IsOp(call_at(body, 2), "tile.create"));
+      const auto invocation = call_at(body, 3);
+      const auto helper = ir::As<ir::GlobalVar>(invocation->op_);
+      const auto produced = ir::As<ir::AssignStmt>(body[3])->var_;
+      assert(helper && (*result)->GetFunction(helper->name_)->func_type_ == ir::FunctionType::VF);
+      assert(invocation->args_[0] == fixture.matrix && invocation->args_[1] == fixture.row);
+      assert(invocation->args_.back() == ir::As<ir::AssignStmt>(body[2])->var_);
+      assert(call_at(body, 4)->args_.front() == produced && call_at(body, 5)->args_.front() == produced);
+    }
+    const auto limits = al::LayoutMemoryLimits(nested, target);
+    assert(limits.size() == 1 && limits.front().region == kDomain && limits.front().space == kVec &&
+           limits.front().bytes == vec_capacity);
+    const al::Assignment padded_choices{2, 2, 2};
+    const auto solved_production = al::SolveLayout(nested, target);
+    assert(solved_production.Feasible() && solved_production.choices == padded_choices);
+    const auto plain = nested.Resolve({1, 1, 1});
+    const auto padded = nested.Resolve(padded_choices);
+    assert(plain.error == al::SolveError::None && padded.error == al::SolveError::None);
+    const auto plain_peak = Capacity(plain, kDomain, kVec, vec_capacity).peak;
+    const auto padded_peak = Capacity(padded, kDomain, kVec, vec_capacity).peak;
+    assert(padded_peak == plain_peak + 512);
+    assert(Capacity(plain, kDomain, kVec, plain_peak).error == al::SolveError::None);
+    assert(Capacity(padded, kDomain, kVec, plain_peak).error == al::SolveError::Capacity);
+
+    const auto& binding = nested.Copies()[shared.copies.front().binding];
+    assert(binding.placement.executions == 6);
+    for (size_t step = 0; step < binding.recipe.recipe.actions.size(); ++step) {
+      const auto& estimate = *binding.recipe.recipe.actions[step].estimate;
+      assert(binding.recipe.weighted_cycles[step] == estimate.setup_once + 6 * estimate.recurring_cycles);
+    }
+    for (const auto& site : nested.Sites()) {
+      for (const auto& recipe : site.choices) {
+        for (size_t step = 0; step < recipe.recipe.actions.size(); ++step) {
+          const auto& estimate = *recipe.recipe.actions[step].estimate;
+          assert(recipe.weighted_cycles[step] == estimate.setup_once + 6 * estimate.recurring_cycles);
+        }
+      }
+    }
+    const auto capacity = [&](const al::Assignment& assignment) {
+      return nested.Resolve(assignment).MemoryRegions({{kDomain, kVec, vec_capacity}});
+    };
+    const auto solved = al::SolveWithCapacity(nested.Numeric(), capacity, {}, al::Algorithm::Treewidth,
+                                              std::nullopt, nested.Baseline());
+    assert(solved.Feasible());
+    context.ExitContext();
+  }
+
+  ir::PassContext context({}, ir::VerificationLevel::Basic, ir::DiagnosticPhase::PrePipeline, {},
+                          ir::MemoryPlanner::PyPTO, false, ir::kDefaultRuntimeKind, false);
+  context.EnterContext();
+  const auto count = [&](const al::LayoutInstance& instance) {
+    const auto& graph = instance.Analysis();
+    return graph.regions[graph.sites[graph.tensors[FindValue(graph, fixture.product)].defined_at].region]
+        .executions;
+  };
+  const auto one = build({WrapLayoutLoop(fanout, 4, 2, -2)});
+  assert(count(one) == 1 && one.Numeric().operations.front().choices.size() == 3);
+  const auto zero = build({WrapLayoutLoop(fanout, 2, 4, -2)});
+  assert(count(zero) == 0 && zero.Numeric().operations.empty() && zero.Baseline());
+  const auto zero_plan = zero.Resolve(*zero.Baseline());
+  const auto zero_backing = zero_plan.tensor_backings[FindValue(zero.Analysis(), fixture.product)];
+  assert(zero_backing && zero_plan.storage[*zero_backing].bytes == 128 * 128 * 4);
+
+  const auto overflow = build(
+      {WrapLayoutLoop({WrapLayoutLoop(fanout, 0, 3, 1)}, 0, std::numeric_limits<int64_t>::max() - 1, 1)});
+  assert(!count(overflow) && overflow.Numeric().operations.empty());
+  const auto parallel =
+      build({WrapLayoutLoop({WrapLayoutLoop(fanout, 0, 3, 1)}, 0, 2, 1, ir::ForKind::Parallel)});
+  assert(count(parallel) == 6 && parallel.Numeric().operations.empty());
+  auto escaped = fanout;
+  escaped.insert(escaped.begin() + 3, std::make_shared<ir::ContinueStmt>(kSpan));
+  assert(build({nest(escaped)}).Numeric().operations.empty());
+
+  const auto& registry = ir::OpRegistry::GetInstance();
+  const auto extent = [](int64_t row, int64_t col) {
+    return std::make_shared<ir::MakeTuple>(
+        std::vector<ir::ExprPtr>{ir::MakeIndexConst(row, kSpan), ir::MakeIndexConst(col, kSpan)}, kSpan);
+  };
+  // A write through the imported InOut handle makes its previous
+  // iteration's value ineligible for the original-read-only proof.
+  auto gm_modified = fanout;
+  const auto store =
+      registry.Create("tile.store", {fixture.product, extent(0, 0), original->params_[0]}, kSpan);
+  gm_modified.push_back(std::make_shared<ir::EvalStmt>(store, kSpan));
+  auto writes_input = ir::MutableCopy(program({nest(gm_modified)})->GetFunction("loaded_fanout"));
+  writes_input->param_directions_[0] = ir::ParamDirection::InOut;
+  const auto dirty =
+      al::BuildLayoutInstance(al::AnalyzeLayout(std::make_shared<ir::Program>(
+                                  std::vector<ir::FunctionPtr>{writes_input}, "interfering_write", kSpan)),
+                              target);
+  assert(dirty.Analysis().tensors[FindValue(dirty.Analysis(), fixture.matrix)].storage.initialized.empty());
+  assert(dirty.Copies().empty());
+
+  const auto load_row = ir::As<ir::AssignStmt>(fanout[1])->value_;
+  const auto captured = Var("captured", load_row->GetType());
+  const auto alias = Var("read_capture", load_row->GetType());
+  auto live_body = fanout;
+  live_body.insert(live_body.begin(), std::make_shared<ir::AssignStmt>(alias, captured, kSpan));
+  const auto outer_live =
+      build({std::make_shared<ir::AssignStmt>(captured, load_row, kSpan), nest(live_body)});
+  const auto live_plan = outer_live.Resolve(*outer_live.Baseline());
+  const auto& live_graph = outer_live.Analysis();
+  const auto& backing = live_plan.storage[*live_plan.tensor_backings[FindValue(live_graph, captured)]];
+  assert(live_plan.error == al::SolveError::None && backing.region == kDomain && backing.bytes == 512);
+  assert(live_plan.events.back().anchor == live_graph.regions[1].exit_site &&
+         backing.last == live_plan.events.back().time);
+  const auto one_plan = one.Resolve(*one.Baseline());
+  const auto live_peak = Capacity(live_plan, kDomain, kVec, vec_capacity);
+  assert(live_peak.error == al::SolveError::None &&
+         live_peak.peak == Capacity(one_plan, kDomain, kVec, vec_capacity).peak + 512);
+
+  // A dead explicit allocation still occupies the pool at its reservation,
+  // even under a statically zero-trip loop.
+  const auto create = registry.Create("tile.create", {extent(1, 128)},
+                                      {{"target_memory", kVec}, {"dtype", DataType::FP32}}, kSpan);
+  const auto type = ir::As<ir::TileType>(create->GetType());
+  const auto pin =
+      std::make_shared<ir::MemRef>(Var("pin", ir::GetPtrType()), 0, vec_capacity + 1, kSpan, true);
+  const auto pinned = Var(
+      "dead_pin", std::make_shared<ir::TileType>(type->shape_, type->dtype_, pin, type->tile_view_, kVec));
+  const auto over = build(
+      {WrapLayoutLoop({std::make_shared<ir::AssignStmt>(pinned, create, kSpan)}, 0, 0, 1), nest(fanout)});
+  assert(Capacity(over.Resolve(*over.Baseline()), kDomain, kVec, vec_capacity).error ==
+         al::SolveError::FixedCapacity);
+
+  auto stale_body = fanout;
+  const auto refine = registry.Create(
+      "tile.set_validshape",
+      {fixture.product, ir::MakeIndexConst(128, kSpan), ir::MakeIndexConst(128, kSpan)}, kSpan);
+  stale_body.insert(stale_body.begin() + 4, std::make_shared<ir::EvalStmt>(refine, kSpan));
+  const auto stale = build({nest(stale_body)});
+  const auto& stale_graph = stale.Analysis();
+  const auto value = FindValue(stale_graph, fixture.product);
+  const auto second = stale_graph.tensors[FindValue(stale_graph, fixture.mat[1])].defined_at;
+  assert(stale_graph.CheckPlacement(value, stale_graph.tensors[value].defined_at, {second, 0}) ==
+         al::PlacementFailure::Descriptor);
+  assert(stale.Resolve({0, 1, 1}).error != al::SolveError::None);
+
+  const auto matrix_type = ir::As<ir::TileType>(fixture.matrix->GetType());
+  const auto conflict =
+      Var("conflicting", std::make_shared<ir::TileType>(matrix_type->shape_, matrix_type->dtype_, pin,
+                                                        matrix_type->tile_view_, kVec));
+  const auto conflicting_move =
+      registry.Create("tile.move", {conflict}, {{"target_memory", ir::MemorySpace::Mat}}, kSpan);
+  auto conflicting_body = fanout;
+  const auto conflicting_use = Var("conflicting_use", conflicting_move->GetType());
+  conflicting_body.push_back(std::make_shared<ir::AssignStmt>(conflict, fixture.matrix, kSpan));
+  conflicting_body.push_back(std::make_shared<ir::AssignStmt>(conflicting_use, conflicting_move, kSpan));
+  const auto aliased = build({nest(conflicting_body)});
+  const auto& alias_graph = aliased.Analysis();
+  const auto bad = FindValue(alias_graph, conflict);
+  const auto reader = alias_graph.tensors[FindValue(alias_graph, conflicting_use)].defined_at;
+  assert(alias_graph.CheckPlacement(bad, alias_graph.tensors[bad].defined_at, {reader, 0}) ==
+         al::PlacementFailure::UnknownStorage);
+  context.ExitContext();
+}
+
+void TestAscendMixedRegions() {
+  const auto& target = backend::Backend950::Instance();
+  ir::PassContext context({}, ir::VerificationLevel::Basic, ir::DiagnosticPhase::PrePipeline, {},
+                          ir::MemoryPlanner::PyPTO, false, ir::kDefaultRuntimeKind, false);
+  context.EnterContext();
+  const auto type = std::make_shared<ir::ScalarType>(DataType::BOOL);
+  const auto predicate = Var("predicate", type);
+  const auto bound = Var("bound", std::make_shared<ir::ScalarType>(DataType::INDEX));
+  const auto no = std::make_shared<ir::ConstBool>(false, kSpan);
+  const auto yes = std::make_shared<ir::ConstBool>(true, kSpan);
+  const auto fixture = [] {
+    return MakeLoadedFixture(LoadCase::Ordinary, 128, ir::SplitMode::None, "tile.col_expand_mul",
+                             DataType::FP32);
+  };
+  const auto first = fixture();
+  const auto second = fixture();
+  const auto suffix = fixture();
+  const auto fanout = [](const LoadedFixture& fixture) {
+    const auto fn = fixture.program->GetFunction("loaded_fanout");
+    const auto& stmts = ir::As<ir::SeqStmts>(fn->body_)->stmts_;
+    return std::vector<ir::StmtPtr>(stmts.begin(), stmts.begin() + 5);
+  };
+  const auto body = [](std::vector<ir::StmtPtr> statements = {}, std::vector<ir::ExprPtr> yields = {}) {
+    return std::make_shared<ir::ControlFlowBody>(std::move(statements), std::move(yields), kSpan);
+  };
+  const auto branch = [&](const ir::ExprPtr& condition, std::vector<ir::StmtPtr> then_stmts,
+                          std::vector<ir::StmtPtr> else_stmts = {}) {
+    return std::make_shared<ir::IfStmt>(condition, body(std::move(then_stmts)), body(std::move(else_stmts)),
+                                        std::vector<ir::VarPtr>{}, kSpan);
+  };
+  const auto program = [&](std::vector<ir::StmtPtr> stmts) {
+    auto fn = ir::MutableCopy(first.program->GetFunction("loaded_fanout"));
+    for (const auto* fixture : {&second, &suffix}) {
+      const auto other = fixture->program->GetFunction("loaded_fanout");
+      fn->params_.insert(fn->params_.end(), other->params_.begin(), other->params_.end());
+      fn->param_directions_.insert(fn->param_directions_.end(), other->param_directions_.begin(),
+                                   other->param_directions_.end());
+    }
+    fn->params_.insert(fn->params_.end(), {predicate, bound});
+    fn->param_directions_.insert(fn->param_directions_.end(), 2, ir::ParamDirection::In);
+    fn->return_types_.clear();
+    fn->body_ = std::make_shared<ir::SeqStmts>(std::move(stmts), kSpan);
+    return std::make_shared<ir::Program>(std::vector<ir::FunctionPtr>{fn}, "mixed_regions", kSpan);
+  };
+  const auto analyze = [&](std::vector<ir::StmtPtr> stmts) {
+    return al::AnalyzeLayout(program(std::move(stmts)));
+  };
+  const auto build = [&](std::vector<ir::StmtPtr> stmts) {
+    return al::BuildLayoutInstance(analyze(std::move(stmts)), target);
+  };
+  const auto producer = [](const al::LayoutInstance& instance, const LoadedFixture& fixture) {
+    const auto& graph = instance.Analysis();
+    return graph.tensors[FindValue(graph, fixture.product)].defined_at;
+  };
+  const auto& statements = fanout(first);
+  auto pipeline = ir::MutableCopy(WrapLayoutLoop(statements, 0, 2048, 1, ir::ForKind::Pipeline));
+  pipeline->attrs_ = {{ir::kPipelineStagesAttr, 1}};
+  const auto while_body = [&](const ir::ExprPtr& initial, std::vector<ir::StmtPtr> stmts) {
+    const ir::IterArgPtr iter = std::make_shared<ir::IterArg>("keep_going", type, initial, kSpan);
+    return std::make_shared<ir::WhileStmt>(iter, std::vector{iter}, body(std::move(stmts), {no}),
+                                           std::vector{Var("done", type)}, kSpan);
+  };
+  auto mixed_body = std::vector<ir::StmtPtr>{
+      WrapLayoutLoop({branch(predicate, {while_body(predicate, {pipeline})}, fanout(second))}, 0, 2, 1)};
+  const auto mixed = build(mixed_body);
+  const auto suffix_body = fanout(suffix);
+  mixed_body.insert(mixed_body.end(), suffix_body.begin(), suffix_body.end());
+  const auto with_suffix = build(std::move(mixed_body));
+  const auto& graph = mixed.Analysis();
+  const auto nested = producer(mixed, first);
+  const auto sibling = producer(mixed, second);
+  const auto after_while = producer(with_suffix, suffix);
+  const auto& region = graph.regions[graph.sites[nested].region];
+  assert(!region.executions && region.local_executions == 2048 && region.relative_executions == 2048);
+  assert(!graph.IsFixed(nested) && !graph.IsFixed(sibling));
+  assert(with_suffix.Analysis().IsFixed(after_while) && with_suffix.Numeric().operations.size() == 6);
+  const auto& numeric = mixed.Numeric().operations;
+  assert(mixed.Baseline() && numeric.size() == 6);
+  for (const auto& operation : numeric) assert(operation.choices.size() == 3);
+  const auto selected = mixed.Resolve({0, 1, 1, 0, 1, 1});
+  assert(selected.error == al::SolveError::None);
+  assert(selected.unknown_scratch.empty() && selected.copies.size() == 2);
+  for (const auto& copy : selected.copies) {
+    const auto& priced = mixed.Copies()[copy.binding];
+    const auto factor = priced.placement.after == nested ? 2048 : 1;
+    assert(!priced.placement.executions && copy.users.size() == 2);
+    assert(priced.recipe.weighted_cycles[0] ==
+           factor * priced.recipe.recipe.actions[0].estimate->recurring_cycles);
+    const auto branch_region = graph.sites[priced.placement.after].region;
+    for (const auto& user : copy.users) assert(graph.sites[user.site].region == branch_region);
+  }
+  constexpr auto vec = ir::MemorySpace::Vec;
+  const auto limit = target.GetMemSize(vec);
+  const auto twin = build(statements);
+  const auto peak = Capacity(selected, 0, vec, limit);
+  assert(peak.error == al::SolveError::None &&
+         peak.peak == Capacity(twin.Resolve({0, 1, 1}), 0, vec, limit).peak);
+  assert(Capacity(selected, 0, vec, peak.peak - 1).error == al::SolveError::Capacity);
+
+  const auto disabled = std::make_shared<ir::WhileStmt>(no, std::vector<ir::IterArgPtr>{}, body(statements),
+                                                        std::vector<ir::VarPtr>{}, kSpan);
+  const auto unreachable = build({disabled});
+  const auto& unreachable_graph = unreachable.Analysis();
+  assert(unreachable_graph.regions[unreachable_graph.sites[producer(unreachable, first)].region].executions ==
+         0);
+  assert(unreachable.Numeric().operations.empty());
+
+  auto dynamic = ir::MutableCopy(WrapLayoutLoop({branch(yes, statements)}, 0, 1, 1));
+  dynamic->stop_ = bound;
+  const auto dynamic_body = branch(predicate, {dynamic});
+  const auto dynamic_instance = build({dynamic_body});
+  const auto& dynamic_graph = dynamic_instance.Analysis();
+  const auto& dynamic_region =
+      dynamic_graph.regions[dynamic_graph.sites[producer(dynamic_instance, first)].region];
+  assert(!dynamic_region.executions && dynamic_region.relative_executions == 1);
+  assert(dynamic_instance.Numeric().operations.size() == 3);
+
+  for (int depth : {7, 96}) {
+    auto deep = statements;
+    for (int level = 0; level < depth; ++level) {
+      deep = level % 2 == 0 ? std::vector<ir::StmtPtr>{branch(yes, std::move(deep))}
+                            : std::vector<ir::StmtPtr>{WrapLayoutLoop(std::move(deep), 0, 1, 1)};
+    }
+    const auto instance = build({branch(predicate, std::move(deep))});
+    const auto& graph = instance.Analysis();
+    const auto& region = graph.regions[graph.sites[producer(instance, first)].region];
+    assert(!region.executions && region.relative_executions == 1 &&
+           instance.Numeric().operations.size() == 3);
+  }
+
+  auto overlapping = ir::MutableCopy(ir::ForStmtPtr(pipeline));
+  overlapping->attrs_ = {{ir::kPipelineStagesAttr, 2}};
+  assert(build({branch(predicate, {overlapping})}).Numeric().operations.empty());
+  overlapping->kind_ = ir::ForKind::Sequential;
+  overlapping->attrs_ = {{ir::kSoftwarePipelineSlotsAttr, 2}};
+  assert(build({branch(predicate, {overlapping})}).Numeric().operations.empty());
+
+  // A known setup cost is comparable in the straight-line twin. The
+  // dynamic choice cannot exchange it against unknown recurring savings.
+  auto setup = backend::MakeAscendLayoutImplementation(target);
+  const auto describe = setup.DescribeOperation;
+  setup.DescribeOperation = [&](const ir::CallPtr& call, const ir::VarPtr& var, const auto& facts) {
+    auto description = describe(call, var, facts);
+    for (auto& offer : description.offers) {
+      if (ir::IsOp(call, "tile.col_expand_mul") && !offer.declared) {
+        offer.recipe.actions.back().estimate->setup_once = 10;
+      }
+    }
+    return description;
+  };
+  const auto with_setup = al::BuildLayoutInstance(analyze({dynamic_body}), setup);
+  assert(with_setup.Numeric().operations.front().choices.size() == 1 &&
+         HasIssue(with_setup, al::BuildIssue::Price));
+  assert(al::BuildLayoutInstance(analyze(statements), setup).Numeric().operations.front().choices.size() ==
+         3);
+  const auto& registry = ir::OpRegistry::GetInstance();
+  const auto zero = ir::MakeIndexConst(0, kSpan);
+  const auto origin = std::make_shared<ir::MakeTuple>(std::vector<ir::ExprPtr>{zero, zero}, kSpan);
+  const auto out = first.program->GetFunction("loaded_fanout")->params_[2];
+  const auto store = registry.Create("tile.store", {first.product, origin, out}, kSpan);
+  auto dirty_arm = statements;
+  dirty_arm.push_back(std::make_shared<ir::EvalStmt>(store, kSpan));
+  const auto independent = build({branch(predicate, dirty_arm, fanout(second))});
+  assert(independent.Numeric().operations.size() == 6);
+  const auto repeated = build({WrapLayoutLoop({branch(predicate, dirty_arm, fanout(second))}, 0, 2, 1)});
+  assert(repeated.Copies().size() == 4);
+
+  const auto prefix = fanout(suffix)[1];
+  const auto row = suffix.row;
+  const auto joined_first = Var("joined_first", row->GetType());
+  const auto joined_second = Var("joined_second", row->GetType());
+  const auto joined =
+      std::make_shared<ir::IfStmt>(predicate, body(statements, {row, row}), body(fanout(second), {row, row}),
+                                   std::vector{joined_first, joined_second}, kSpan);
+  const auto yields = build({prefix, joined});
+  const auto& yield_graph = yields.Analysis();
+  const auto yield_plan = yields.Resolve(*yields.Baseline());
+  assert(yield_plan.error == al::SolveError::None);
+  const auto row_id = FindValue(yield_graph, row);
+  const auto row_backing = yield_plan.tensor_backings[row_id];
+  assert(row_backing && yield_plan.tensor_backings[FindValue(yield_graph, joined_first)] == row_backing &&
+         yield_plan.tensor_backings[FindValue(yield_graph, joined_second)] == row_backing);
+  const auto& users = yield_graph.tensors[row_id].users;
+  assert(users.size() == 4);
+  for (size_t i = 0; i < users.size(); ++i) {
+    const auto& use = yield_graph.sites[users[i].site].uses[users[i].occurrence];
+    assert(use.kind == al::UseKind::Yield && use.slot == i % 2 && use.fixed);
+  }
+  const auto yield_peak = Capacity(yield_plan, 0, vec, limit);
+  const auto single_peak = Capacity(twin.Resolve(*twin.Baseline()), 0, vec, limit);
+  assert(yield_peak.error == al::SolveError::None && yield_peak.peak == single_peak.peak + 512);
+  context.ExitContext();
+}
+
+void TestAscendRetainedLoadAndCast() {
+  const auto& target = backend::Backend950::Instance();
+  ir::PassContext context({}, ir::VerificationLevel::Basic, ir::DiagnosticPhase::PrePipeline, {},
+                          ir::MemoryPlanner::PyPTO);
+  context.EnterContext();
+  const auto fixture =
+      MakeLoadedFixture(LoadCase::Offset, 128, ir::SplitMode::None, "tile.col_expand_mul", DataType::FP16);
+  const auto original = fixture.program->GetFunction("loaded_fanout");
+  const auto& statements = ir::As<ir::SeqStmts>(original->body_)->stmts_;
+  const auto& registry = ir::OpRegistry::GetInstance();
+  const auto offset = Var("runtime_row", std::make_shared<ir::ScalarType>(DataType::INDEX));
+  const auto scale = Var(
+      "scale", std::make_shared<ir::TensorType>(std::vector<int64_t>{1, 128}, DataType::FP32, std::nullopt));
+  const auto row = ir::As<ir::AssignStmt>(statements[1]);
+  const auto old_row_load = ir::As<ir::Call>(row->value_);
+  const ir::CallPtr row_load = registry.Create(
+      "tile.load", {scale, old_row_load->args_[1], old_row_load->args_[2], old_row_load->args_[3]},
+      old_row_load->kwargs_, kSpan);
+  const auto fp32 = Var("fp32_scale", row_load->GetType());
+  auto load = ir::MutableCopy(ir::As<ir::Call>(ir::As<ir::AssignStmt>(statements[0])->value_));
+  const auto zero = ir::MakeIndexConst(0, kSpan);
+  load->args_[1] = std::make_shared<ir::MakeTuple>(std::vector<ir::ExprPtr>{offset, zero}, kSpan);
+  backend::A5LayoutPricing prices;
+  prices.fifo.source_gap = 0;
+  const auto provider = backend::MakeAscendLayoutImplementation(target, prices);
+  for (const auto& [mode, saturation] : {std::pair{1, 0}, std::pair{5, 0}, std::pair{1, 1}}) {
+    const auto cast = registry.Create(
+        "tile.cast", {fp32},
+        {{"target_type", DataType::FP16}, {"mode", mode}, {"saturation_mode", saturation}}, kSpan);
+    std::vector<ir::StmtPtr> body{std::make_shared<ir::AssignStmt>(fixture.matrix, load, kSpan),
+                                  std::make_shared<ir::AssignStmt>(fp32, row_load, kSpan),
+                                  std::make_shared<ir::AssignStmt>(fixture.row, cast, kSpan)};
+    body.insert(body.end(), statements.begin() + 2, statements.begin() + 5);
+    auto fn = ir::MutableCopy(original);
+    fn->params_.insert(fn->params_.end(), {offset, scale});
+    fn->param_directions_.insert(fn->param_directions_.end(), 2, ir::ParamDirection::In);
+    fn->return_types_.clear();
+    fn->body_ =
+        std::make_shared<ir::SeqStmts>(std::vector<ir::StmtPtr>{WrapLayoutLoop(body, 0, 2, 1)}, kSpan);
+    const auto program =
+        std::make_shared<ir::Program>(std::vector<ir::FunctionPtr>{fn}, "retained_load", kSpan);
+    const auto instance = al::BuildLayoutInstance(al::AnalyzeLayout(program), provider, true);
+    const auto& graph = instance.Analysis();
+    const auto site_for = [&](const ir::VarPtr& var) {
+      return graph.tensors[FindValue(graph, var)].defined_at;
+    };
+    const auto read = site_for(fixture.matrix);
+    const auto converted = site_for(fixture.row);
+    assert(graph.sites[read].retained_load && !graph.sites[read].load_coverage->independently_bounded);
+    assert(instance.SiteEvidence()[read].readable_result);
+    const auto eligible = mode == 1 && saturation == 0;
+    assert(instance.SiteEvidence()[converted].readable_result == eligible);
+    if (eligible) {
+      const auto& ops = instance.Numeric().operations;
+      assert(ops.size() == 3 && ops[0].choices.size() == 3 && ops[1].choices.size() == 3 &&
+             ops[2].choices.size() == 3);
+      const auto padded = instance.Resolve({2, 2, 2});
+      assert(padded.error == al::SolveError::None && padded.unknown_scratch.empty() && padded.copies.empty());
+      const auto rebuilt = al::MaterializeLayout(instance, padded, target);
+      assert(rebuilt);
+      const auto top = ir::As<ir::SeqStmts>((*rebuilt)->GetFunction("loaded_fanout")->body_);
+      const auto loop = ir::As<ir::ForStmt>(top->stmts_.front());
+      // Placement changes the producer's representation but never duplicates
+      // or changes the authored load or cast.
+      assert(loop->body_->stmts_->stmts_[0] == body[0]);
+      assert(loop->body_->stmts_->stmts_[2] == body[2]);
+    } else {
+      assert(instance.Copies().empty());
+    }
+  }
+  context.ExitContext();
+}
+
+void TestAscendDirectFlatPadding() {
+  const auto& target = backend::Backend950::Instance();
+  ir::PassContext context({}, ir::VerificationLevel::Basic, ir::DiagnosticPhase::PrePipeline, {},
+                          ir::MemoryPlanner::PyPTO);
+  context.EnterContext();
+  const auto& registry = ir::OpRegistry::GetInstance();
+  const auto input = Var("panel_source", std::make_shared<ir::TensorType>(std::vector<int64_t>{128, 128},
+                                                                          DataType::BF16, std::nullopt));
+  const auto index = std::make_shared<ir::ScalarType>(DataType::INDEX);
+  const auto offset = Var("window_row", index);
+  const auto valid_rows = Var("valid_rows", index);
+  const auto bound = Var("outer_bound", index);
+  const auto tuple = [](ir::ExprPtr row, ir::ExprPtr col) {
+    return std::make_shared<ir::MakeTuple>(std::vector{std::move(row), std::move(col)}, kSpan);
+  };
+  const auto extent = [](int64_t value) { return ir::MakeIndexConst(value, kSpan); };
+  enum class Case { FullPadding, MissingPadding, StaleDescriptor, MultiPanel };
+  for (const auto& [test, valid_cols] :
+       {std::pair{Case::FullPadding, 1}, std::pair{Case::FullPadding, 7}, std::pair{Case::MissingPadding, 7},
+        std::pair{Case::StaleDescriptor, 7}, std::pair{Case::MultiPanel, 7}}) {
+    const int64_t width = test == Case::MultiPanel ? 32 : 16;
+    std::vector<ir::StmtPtr> statements;
+    const auto bind = [&](const char* name, const ir::CallPtr& call) {
+      const auto var = Var(name, call->GetType());
+      statements.push_back(std::make_shared<ir::AssignStmt>(var, call, kSpan));
+      return var;
+    };
+    const auto load =
+        bind("source", registry.Create("tile.load",
+                                       {input, tuple(offset, extent(0)), tuple(extent(16), extent(width)),
+                                        tuple(valid_rows, extent(valid_cols))},
+                                       {{"target_memory", ir::MemorySpace::Vec}}, kSpan));
+    const auto pad = test == Case::MissingPadding
+                         ? load
+                         : bind("filled", registry.Create("tile.fillpad", {load},
+                                                          {{"pad_value", ir::PadValue::zero}}, kSpan));
+    const auto whole =
+        bind("whole", registry.Create("tile.set_validshape", {pad, extent(16), extent(width)}, kSpan));
+    if (test == Case::StaleDescriptor) {
+      bind("new_descriptor",
+           registry.Create("tile.set_validshape", {whole, extent(8), extent(width)}, kSpan));
+    }
+    for (const auto space : {ir::MemorySpace::Mat, ir::MemorySpace::Left}) {
+      bind("receipt", registry.Create("tile.move", {whole}, {{"target_memory", space}}, kSpan));
+    }
+    auto stage = ir::MutableCopy(WrapLayoutLoop(std::move(statements), 0, 2048, 1, ir::ForKind::Pipeline));
+    stage->attrs_ = {{ir::kPipelineStagesAttr, 1}};
+    auto outer = ir::MutableCopy(WrapLayoutLoop({stage}, 0, 1, 1));
+    outer->stop_ = bound;
+    const auto function = std::make_shared<ir::Function>(
+        "padded_panel", std::vector{input, offset, valid_rows, bound}, std::vector(4, ir::ParamDirection::In),
+        std::vector<ir::TypePtr>{}, outer, kSpan, ir::FunctionType::InCore);
+    const auto program =
+        std::make_shared<ir::Program>(std::vector<ir::FunctionPtr>{function}, "padded_panel", kSpan);
+    const auto instance = al::BuildLayoutInstance(al::AnalyzeLayout(program), target, true);
+    size_t direct = 0;
+    for (const auto& binding : instance.Sites()) {
+      for (const auto& choice : binding.choices) {
+        direct += choice.recipe.actions.back().lowering == bl::Lowering::DirectFlatTransfer;
+      }
+    }
+    assert(direct == (test == Case::FullPadding ? 2 : 0));
+    if (test != Case::FullPadding) continue;
+    assert(instance.Baseline() && instance.Sites().size() == 2);
+    const auto baseline = instance.Resolve(*instance.Baseline());
+    const auto outcome = al::SolveLayout(instance, target);
+    assert(outcome.Feasible() && outcome.choices == al::Assignment({1, 1}));
+    const auto selected = instance.Resolve(outcome.choices);
+    assert(selected.error == al::SolveError::None && selected.unknown_scratch.empty());
+    assert(std::count_if(baseline.events.begin(), baseline.events.end(),
+                         [](const auto& event) { return event.work == al::WorkKind::Repack; }) == 2);
+    assert(std::none_of(selected.events.begin(), selected.events.end(),
+                        [](const auto& event) { return event.work == al::WorkKind::Repack; }));
+    for (const auto& binding : instance.Sites()) {
+      const auto& graph = instance.Analysis();
+      const auto& region = graph.regions[graph.sites[binding.site].region];
+      assert(!region.executions && region.relative_executions == 2048);
+      assert(al::HasCurrentFullPadding(graph, binding.ports.front()));
+    }
+    assert(al::MaterializeLayout(instance, selected, target));
+  }
+  context.ExitContext();
+}
+
 void TestAscendFixedUnaryAndMatLoad() {
   const auto& target = backend::Backend950::Instance();
   ir::PassContext context({}, ir::VerificationLevel::Basic, ir::DiagnosticPhase::PrePipeline, {},
@@ -1819,8 +2519,8 @@ void TestAscendFixedUnaryAndMatLoad() {
         const auto& graph = instance.Analysis();
         const auto& choices = instance.Numeric().operations;
         assert(choices.size() == (load_rhs ? 2 : 3));
-        assert(choices.front().choices.size() == (dtype == DataType::FP16 ? 2 : 3));
-        assert(instance.Copies().size() == 1);
+        assert(choices.front().choices.size() == 3);
+        assert(instance.Copies().size() == 2);
 
         const auto selected = instance.Resolve(*instance.Baseline());
         assert(selected.error == al::SolveError::None && selected.unknown_scratch.empty());
@@ -1863,7 +2563,7 @@ void TestAscendFixedUnaryAndMatLoad() {
         MakeLoadedFixture(LoadCase::Ordinary, 128, ir::SplitMode::None, "tile.mul", DataType::FP32, false,
                           {{"tile.abs", "tile.neg"}, !skip_product, false, skip_product});
     const auto instance = al::BuildLayoutInstance(al::AnalyzeLayout(fixture.program), target);
-    assert(instance.Baseline() && instance.Copies().size() == 1);
+    assert(instance.Baseline() && instance.Copies().size() == 2);
     const auto choices = instance.Numeric().operations.size();
     assert(choices == (skip_product ? 2 : 3));
     al::Assignment shared(choices, 1);
@@ -1936,7 +2636,7 @@ void TestAscendFixedScalarProducer() {
     const auto fixture = MakeLoadedFixture(LoadCase::Ordinary, 128, ir::SplitMode::None, "tile.mul",
                                            DataType::FP32, false, {{}, false, rhs, false, "tile.muls"});
     const auto instance = al::BuildLayoutInstance(al::AnalyzeLayout(fixture.program), target);
-    assert(instance.Baseline() && instance.Copies().size() == 1);
+    assert(instance.Baseline() && instance.Copies().size() == 2);
     const auto& ops = instance.Numeric().operations;
     assert(ops.size() == (rhs ? 2 : 3) && ops.front().choices.size() == 3);
     const auto resolved = instance.Resolve(*instance.Baseline());
@@ -2103,7 +2803,7 @@ void TestAscendRecipePricing() {
   const auto packed_region = region(prepacked.send);
   graph.regions[flat_region].executions = 5;
   graph.regions[packed_region].executions = 3;
-  constexpr double pack = 1 + 128 + 1 + 1 + 128 + 128;
+  constexpr double pack = 1 + 128 + 1 + 1 + 128 + 128 + 128 * (8 - 1);
   constexpr double transfer = 1 + 8 + 128 * 8;
   const auto instance = al::BuildLayoutInstance(graph, target);
   assert(instance.Baseline() && instance.Numeric().operations.size() == 4);
@@ -2137,6 +2837,9 @@ void TestAscendRecipePricing() {
 
 void TestAscendSharedPacks() {
   const auto& target = backend::Backend950::Instance();
+  auto unpriced_gap = backend::A5LayoutPricing{};
+  unpriced_gap.fifo.source_gap.reset();
+  const auto plain_only = backend::MakeAscendLayoutImplementation(target, unpriced_gap);
   for (size_t readers : {1, 2, 3}) {
     // Retain real initialized loads, and give their product a flat side
     // return in addition to the requested number of FIFO consumers.
@@ -2158,7 +2861,7 @@ void TestAscendSharedPacks() {
     function->body_ = std::make_shared<ir::SeqStmts>(std::move(body), kSpan);
     const auto program =
         std::make_shared<ir::Program>(std::vector<ir::FunctionPtr>{function}, "shared_side", kSpan);
-    const auto instance = al::BuildLayoutInstance(al::AnalyzeLayout(program), target);
+    const auto instance = al::BuildLayoutInstance(al::AnalyzeLayout(program), plain_only);
     assert(instance.Baseline() && instance.Copies().size() == 1 &&
            instance.Numeric().operations.size() == readers);
     const auto& graph = instance.Analysis();
@@ -2403,7 +3106,10 @@ void TestAscendDirectWriter() {
       auto prospective = facts;
       prospective.context.buffer_may_select = true;
       const auto retained = provider.DescribeOperation(original, result, prospective);
-      assert(retained.offers.size() == 1 && !retained.offers.front().recipe.actions.back().vf);
+      assert(retained.offers.size() == direct.size() + 1);
+      assert(std::count_if(retained.offers.begin(), retained.offers.end(), [](const auto& offer) {
+               return offer.recipe.actions.back().vf != nullptr;
+             }) == static_cast<ptrdiff_t>(direct.size()));
     }
     if (width == 128) {
       const auto excludes_vf = [](const al::LayoutInstance& candidate) {
@@ -2520,6 +3226,127 @@ void TestAscendDirectWriter() {
              bundle.caller_source.find("pto.tpush_to_aic", push + 1) != std::string::npos);
     }
   }
+  context.ExitContext();
+  backend::BackendConfig::ResetForTesting();
+}
+
+void TestAscendCubeDelivery() {
+  backend::BackendConfig::ResetForTesting();
+  backend::BackendConfig::SetBackendType(backend::BackendType::Ascend950);
+  const auto& target = backend::Backend950::Instance();
+  ir::PassContext context({}, ir::VerificationLevel::Basic, ir::DiagnosticPhase::PrePipeline, {},
+                          ir::MemoryPlanner::PyPTO);
+  context.EnterContext();
+  FixedOperations direct;
+  direct.direct_l0 = true;
+  const auto fixture = MakeLoadedFixture(LoadCase::Ordinary, 128, ir::SplitMode::None, "tile.col_expand_mul",
+                                         DataType::BF16, false, direct);
+  backend::A5LayoutPricing pricing;
+  pricing.fifo.source_gap = 1;
+  const auto provider = backend::MakeAscendLayoutImplementation(target, pricing);
+  const auto instance = al::BuildLayoutInstance(al::AnalyzeLayout(fixture.program), provider);
+  const auto& graph = instance.Analysis();
+  assert(instance.Baseline() && instance.Numeric().operations.size() == 3);
+  const auto output = [&](size_t i) { return FindValue(graph, fixture.mat[i]); };
+  for (bool packed : {false, true}) {
+    al::Assignment choices = *instance.Baseline();
+    if (packed) {
+      // Both transfers consume the padded producer; there should be no
+      // separate Vec repack, and both final Cube allocations still exist.
+      for (size_t op = 0; op < choices.size(); ++op) {
+        const auto& row = instance.Numeric().operations[op];
+        const auto choice = std::find_if(row.choices.begin(), row.choices.end(), [&](const auto& item) {
+          const auto tensor = op == 0 ? row.output : item.inputs.front().value;
+          const auto layout = op == 0 ? item.output_layout : item.inputs.front().layout;
+          return instance.Layouts(tensor)[layout]->compact == ir::CompactMode::row_plus_one;
+        });
+        assert(choice != row.choices.end());
+        choices[op] = static_cast<uint16_t>(choice - row.choices.begin());
+      }
+    }
+    const auto resolved = instance.Resolve(choices);
+    assert(resolved.error == al::SolveError::None && resolved.unknown_scratch.empty() &&
+           resolved.copies.empty());
+    assert(std::count_if(resolved.storage.begin(), resolved.storage.end(), [](const auto& buffer) {
+             return buffer.space == ir::MemorySpace::Mat && buffer.borrowed && !buffer.bytes;
+           }) == 2);
+    for (size_t i = 0; i < fixture.mat.size(); ++i) {
+      const auto id = output(i);
+      const auto expected = i == 0 ? ir::MemorySpace::Left : ir::MemorySpace::Right;
+      const auto& storage = resolved.storage[*resolved.tensor_backings[id]];
+      assert(storage.space == expected && storage.bytes == 128 * 128 * 2 && !storage.borrowed);
+    }
+    assert(Capacity(resolved, 0, ir::MemorySpace::Mat, 1 << 20).error == al::SolveError::InvalidLifetime);
+    const auto limits = al::LayoutMemoryLimits(instance, target);
+    assert(limits.size() == 1 && limits.front().space == ir::MemorySpace::Vec);
+    assert(al::SolveLayout(instance, target).Feasible());
+    const auto rewritten = al::MaterializeLayout(instance, resolved, target);
+    assert(rewritten);
+    const auto split = ir::pass::ExpandMixedKernel()(*rewritten);
+    const auto aic = split->GetFunction("loaded_fanout_aic");
+    const auto aiv = split->GetFunction("loaded_fanout_aiv");
+    assert(aic && aiv);
+    const auto& vec = ir::As<ir::SeqStmts>(aiv->body_)->stmts_;
+    const auto& cube = ir::As<ir::SeqStmts>(aic->body_)->stmts_;
+    size_t pushes = 0;
+    size_t vec_moves = 0;
+    for (const auto& stmt : vec) {
+      if (const auto assign = ir::As<ir::AssignStmt>(stmt)) {
+        vec_moves += ir::IsOp(ir::As<ir::Call>(assign->value_), "tile.move");
+      }
+      const auto eval = ir::As<ir::EvalStmt>(stmt);
+      const auto call = eval ? ir::As<ir::Call>(eval->expr_) : nullptr;
+      if (!ir::IsOp(call, "tile.tpush_to_aic")) continue;
+      ++pushes;
+      const auto source = ir::As<ir::TileType>(call->args_[0]->GetType());
+      const auto view = ir::tile_view_semantics::GetEffectiveTileView(*source);
+      assert(view.compact == (packed ? ir::CompactMode::row_plus_one : ir::CompactMode::null));
+    }
+    assert(pushes == 2 && vec_moves == (packed ? 0 : 2));
+    size_t cube_moves = 0;
+    for (const auto& stmt : cube) {
+      const auto assign = ir::As<ir::AssignStmt>(stmt);
+      const auto call = assign ? ir::As<ir::Call>(assign->value_) : nullptr;
+      if (!ir::IsOp(call, "tile.move")) continue;
+      const auto destination = ir::As<ir::TileType>(assign->var_->GetType());
+      const bool right = destination->memory_space_ == ir::MemorySpace::Right;
+      if (!right && destination->memory_space_ != ir::MemorySpace::Left) continue;
+      ++cube_moves;
+      const auto source = ir::As<ir::TileType>(call->args_[0]->GetType());
+      assert(source->memory_space_ == ir::MemorySpace::Mat);
+      const auto view = ir::tile_view_semantics::GetEffectiveTileView(*destination);
+      assert(view.blayout == (right ? ir::TileLayout::row_major : ir::TileLayout::col_major));
+      assert(view.slayout == (right ? ir::TileLayout::col_major : ir::TileLayout::row_major));
+    }
+    assert(cube_moves == 2);
+  }
+
+  const auto split = MakeLoadedFixture(LoadCase::Ordinary, 128, ir::SplitMode::UpDown, "tile.col_expand_mul",
+                                       DataType::BF16, false, direct);
+  const auto fixed = al::BuildLayoutInstance(al::AnalyzeLayout(split.program), provider);
+  assert(
+      std::none_of(fixed.Numeric().operations.begin(), fixed.Numeric().operations.end(), [&](const auto& op) {
+        return op.output == FindValue(fixed.Analysis(), split.mat[0]) ||
+               op.output == FindValue(fixed.Analysis(), split.mat[1]);
+      }));
+  auto changed = ir::MutableCopy(fixture.program->GetFunction("loaded_fanout"));
+  const auto& original = ir::As<ir::SeqStmts>(changed->body_)->stmts_;
+  std::vector<ir::StmtPtr> changed_body(original.begin(), original.begin() + 3);
+  const auto move = ir::OpRegistry::GetInstance().Create("tile.move", {fixture.product},
+                                                         {{"target_memory", ir::MemorySpace::Right},
+                                                          {"blayout", ir::TileLayout::col_major},
+                                                          {"slayout", ir::TileLayout::row_major}},
+                                                         kSpan);
+  const auto incompatible = Var("non_native_right", move->GetType());
+  changed_body.push_back(std::make_shared<ir::AssignStmt>(incompatible, move, kSpan));
+  changed->body_ = std::make_shared<ir::SeqStmts>(std::move(changed_body), kSpan);
+  changed->return_types_.clear();
+  const auto altered = al::BuildLayoutInstance(al::AnalyzeLayout(std::make_shared<ir::Program>(
+                                                   std::vector<ir::FunctionPtr>{changed}, "altered", kSpan)),
+                                               provider);
+  assert(
+      std::none_of(altered.Numeric().operations.begin(), altered.Numeric().operations.end(),
+                   [&](const auto& op) { return op.output == FindValue(altered.Analysis(), incompatible); }));
   context.ExitContext();
   backend::BackendConfig::ResetForTesting();
 }
@@ -2840,8 +3667,9 @@ void TestAscendProviderFanoutAndPrototypeSize() {
                                    {{matrix, nullptr, true}, {row, nullptr, true}},
                                    {ir::FunctionType::InCore, std::nullopt, false, true, false}};
     const auto description = provider.DescribeOperation(call, result, facts);
-    assert(description.offers.size() == 2);  // FP16 allows only the canonical plain pitch.
-    const auto& writer = description.offers.back().recipe.actions.front().vf;
+    assert(description.offers.size() == 3);
+    assert(description.offers.back().output.compact == ir::CompactMode::row_plus_one);
+    const auto& writer = description.offers[1].recipe.actions.front().vf;
     assert(writer && type);
     BodySize size;
     size.VisitStmt(writer->body_);
@@ -3752,11 +4580,17 @@ int main(int argc, char** argv) {
   TestSourceSelectiveBuild();
   TestLateBoundaryIsLocal();
   TestResolvedPhysicalFanout();
+  TestAutomaticC2VReserve();
   TestResolvedCapacity();
   TestEqualPeaksAtDifferentEvents();
   TestUnknownCapacityAndMalformedRecipes();
   TestOrdinaryStorageEvidence();
   TestAscendLayoutImplementation();
+  TestA5FlatTransferGeometry();
+  TestAscendNestedStaticFanout();
+  TestAscendMixedRegions();
+  TestAscendRetainedLoadAndCast();
+  TestAscendDirectFlatPadding();
   TestAscendFixedUnaryAndMatLoad();
   TestAscendFixedUnaryReadBounds();
   TestAscendFixedScalarProducer();
@@ -3765,6 +4599,7 @@ int main(int argc, char** argv) {
   TestAscendRecipePricing();
   TestAscendSharedPacks();
   TestAscendDirectWriter();
+  TestAscendCubeDelivery();
   TestAscendRealProviderOracle();
   TestAscendProviderFanoutAndPrototypeSize();
   TestIndependentLayoutBackend();

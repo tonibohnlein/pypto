@@ -39,6 +39,7 @@ struct A5VectorCounts {
   uint64_t flat_stores = 0;
   uint64_t block_stores = 0;
   uint64_t index_generations = 0;
+  uint64_t unstaggered_panel_addresses = 0;
 };
 
 struct A5FifoCounts {
@@ -51,13 +52,12 @@ struct A5FifoCounts {
 
 [[nodiscard]] A5VectorCounts CountA5ColumnArithmetic(const A5ColumnTraversal& traversal);
 [[nodiscard]] A5VectorCounts CountA5VecNzPack(const VecNzPack& pack);
-[[nodiscard]] A5VectorCounts CountA5DirectColumn(const A5ColumnTraversal& traversal);
+[[nodiscard]] A5VectorCounts CountA5DirectColumn(const VecNzGeometry& geometry);
 [[nodiscard]] A5FifoCounts CountA5VecNzTransfer(const VecNzTransfer& transfer);
 
-// Issue-proxy version 1. A unit coefficient assigns one provisional cycle to
-// each counted issue, loop iteration, or invocation. This is an analytical
-// hypothesis for comparing validated paths, with no measured throughput or
-// latency. Address/control lowering, dependencies and stalls need calibration.
+// A unit coefficient assigns one provisional cycle to each counted issue,
+// loop iteration, invocation, or address proxy. The coefficients compare
+// validated paths without measured instruction latency or throughput.
 struct A5VectorRates {
   std::optional<double> invocation = 1;
   std::optional<double> row_loop = 1;
@@ -69,16 +69,18 @@ struct A5VectorRates {
   std::optional<double> flat_store = 1;
   std::optional<double> block_store = 1;
   std::optional<double> index_generation = 1;
+  // Proxy for repeated panel addresses in a store with an unstaggered
+  // pitch. The count describes address placement within the same store.
+  std::optional<double> unstaggered_panel_address = 1;
 };
 
 struct A5FifoRates {
   std::optional<double> invocation = 1;
   std::optional<double> burst = 1;
   std::optional<double> block = 1;
-  // Pitched transfers have no established relative cost. A test or a
-  // calibrated profile can supply these terms. Omission excludes comparisons
-  // which have a nonzero gap.
-  std::optional<double> source_gap;
+  // The unsplit transfer does not copy source-gap blocks. An explicit
+  // profile may charge a gap term or leave it unpriced.
+  std::optional<double> source_gap = 0;
   std::optional<double> destination_gap;
 };
 

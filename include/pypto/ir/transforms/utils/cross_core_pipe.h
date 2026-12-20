@@ -32,6 +32,9 @@
 #include "pypto/ir/type.h"
 
 namespace pypto {
+namespace backend {
+class Backend;
+}
 namespace ir {
 namespace cross_core_pipe {
 
@@ -137,6 +140,16 @@ int GetPtoasImplicitSlotNum(int dir_mask);
 /// Verify setup dominance and the shared layout of caller-owned GM FIFOs in each Group.
 void ValidateGmFifoContracts(const ProgramPtr& program);
 std::optional<int64_t> GetCommonSlotSizeBytes(const CrossCorePipeMetadata& metadata);
+
+/// Ordinary unsplit Acc-to-Vec moves of this form receive directly into the
+/// local Vec ring, with neither a separate tile allocation nor an adapter.
+bool IsFullFlatAccToVec(const TileType& source, const TileType& destination);
+
+/// Allocator floor for the automatically generated C2V ring. The caller
+/// must prove these are the complete, unchanged unsplit pipe endpoints.
+std::optional<uint64_t> TryGetAutomaticVecReserve(const Function& function,
+                                                  const CrossCorePipeMetadata& metadata,
+                                                  const backend::Backend& backend);
 std::string BuildPipeBufferName(const std::string& func_name, core_affinity::PipeDirection direction);
 
 CallPtr CreateSystemOpCall(const std::string& op_name,

@@ -22,7 +22,7 @@ and the existing parameter/return contracts.
 - **Property Tracking**: Passes declare required, produced, and invalidated properties
 - **Instrumentation**: PassContext holds PassInstruments that run before/after each pass
 - **Runtime Verification**: VerificationInstrument checks properties against actual IR
-- **Strategy-based Pipelines**: Pre-configured optimization levels (`Default`)
+- **Strategy-based Pipelines**: Pre-configured strategies (`Default` and `AutoLayout`)
 - **Immutable Transformations**: Return new IR nodes, don't modify in place
 
 ## IRProperty System
@@ -137,6 +137,7 @@ struct PassProperties {
 | AutoTileMatmulL0 | SSAForm, SplitIncoreOrch, IncoreTileOps, TileOps2D, NormalizedStmtStructure | SSAForm, SplitIncoreOrch, IncoreTileOps, TileOps2D, NormalizedStmtStructure | — |
 | CanonicalizeTileSlice | SSAForm, SplitIncoreOrch, IncoreTileOps, TileOps2D, NormalizedStmtStructure | SSAForm, SplitIncoreOrch, IncoreTileOps, TileOps2D, NormalizedStmtStructure | — |
 | InferTileMemorySpace | SSAForm, IncoreTileOps, SplitIncoreOrch, NormalizedStmtStructure | SSAForm, TileMemoryInferred, NormalizedStmtStructure, AivSplitValid, AccToGmStoreValid | AivSplitValid |
+| AutoLayout | SSAForm, IncoreTileOps, SplitIncoreOrch, NormalizedStmtStructure, TileMemoryInferred | SSAForm, NormalizedStmtStructure, TileMemoryInferred | — |
 | InsertMxScaleAddr | SSAForm, IncoreTileOps, SplitIncoreOrch, NormalizedStmtStructure, TileMemoryInferred | SSAForm, IncoreTileOps, SplitIncoreOrch, NormalizedStmtStructure, TileMemoryInferred | — |
 | ResolveBackendOpLayouts | SSAForm, IncoreTileOps, SplitIncoreOrch, TileOps2D | SSAForm, IncoreTileOps, SplitIncoreOrch, TileOps2D, NormalizedStmtStructure | — |
 | LowerAutoVectorSplit | SSAForm, IncoreTileOps, SplitIncoreOrch, TileOps2D, TileMemoryInferred, NormalizedStmtStructure, AivSplitValid | SSAForm, IncoreTileOps, SplitIncoreOrch, TileOps2D, TileMemoryInferred, NormalizedStmtStructure, AivSplitLoweredValid | AivSplitValid |
@@ -174,7 +175,7 @@ struct PassProperties {
 | InsertCommFence | SplitIncoreOrch | — | — |
 | MaterializeValidShapeSymbols | — | — | — |
 
-The table lists every registered pass, in `Default`-strategy execution order. Update the row
+The table lists registered passes in pipeline order, including optional passes. Update the row
 here whenever you add a pass or change its declaration.
 
 Most `PassProperties` constants live in `include/pypto/ir/transforms/pass_properties.h`, but that
@@ -502,6 +503,9 @@ The `Default` pipeline starts with
 for `InlineFunctions` on TMR and preserves them for outlining and boundary
 legalization on HBG. The scope outliners for SIMT and registers run before
 `InlineFunctions`.
+
+The `AutoLayout` strategy inserts [AutoLayout](22-auto_layout.md) between
+`InferTileMemorySpace` and `LowerOrderedColumnBroadcasts`.
 
 The PTO-oriented tile stage of `Default` is:
 

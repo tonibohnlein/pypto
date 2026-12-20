@@ -69,7 +69,7 @@ target_include_directories(pypto_native_objects PUBLIC
 )
 # Public PyPTO headers include backtrace.h and msgpack.hpp. Propagate both
 # include directories to the nanobind module and native test consumers.
-target_link_libraries(pypto_native_objects PUBLIC libbacktrace msgpackc-cxx)
+target_link_libraries(pypto_native_objects PUBLIC libbacktrace msgpackc-cxx pypto_auto_layout_solver)
 
 # Handle installation based on build mode
 if(SKBUILD_MODE)

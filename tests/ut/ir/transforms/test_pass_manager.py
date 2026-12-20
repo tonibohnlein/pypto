@@ -115,6 +115,15 @@ class TestPassManagerBasics:
         assert pm.strategy == ir.OptimizationStrategy.Default
         assert pm.pass_names == TENSOR_OPTIMIZATION_PASSES
 
+    def test_auto_layout_strategy_inserts_only_auto_layout(self):
+        default = ir.PassManager.get_strategy(ir.OptimizationStrategy.Default)
+        enabled = ir.PassManager.get_strategy(ir.OptimizationStrategy.AutoLayout)
+        pos = default.pass_names.index("InferTileMemorySpace") + 1
+        assert "AutoLayout" not in default.pass_names
+        assert enabled.pass_names == [*default.pass_names[:pos], "AutoLayout", *default.pass_names[pos:]]
+        assert enabled.pass_names[pos + 1] == "LowerOrderedColumnBroadcasts"
+        assert passes.auto_layout().get_name() == "AutoLayout"
+
     def test_pass_manager_rejects_unknown_strategy(self):
         """An unsupported strategy value raises instead of silently running Default."""
         with pytest.raises(ValueError, match="Unsupported optimization strategy"):
@@ -230,6 +239,17 @@ class TestPassManagerWithProgram:
         func_names = [func.name for func in result.functions.values()]
         assert "func1" in func_names
         assert "func2" in func_names
+
+    def test_auto_layout_keeps_program_without_tile_choices(self):
+        span = ir.Span.unknown()
+        dtype = ir.ScalarType(DataType.INT64)
+        x = ir.Var("x", dtype, span)
+        z = ir.Var("z", dtype, span)
+        func = ir.Function("no_layout_choices", [x], [], ir.AssignStmt(z, x, span), span)
+        program = ir.Program([func], "auto_layout_fallback", span)
+        default = ir.PassManager.get_strategy(ir.OptimizationStrategy.Default)
+        enabled = ir.PassManager.get_strategy(ir.OptimizationStrategy.AutoLayout)
+        ir.assert_structural_equal(enabled.run_passes(program), default.run_passes(program))
 
     def test_run_passes_on_single_function_program(self):
         """Test running PassManager on a Program with a single function."""

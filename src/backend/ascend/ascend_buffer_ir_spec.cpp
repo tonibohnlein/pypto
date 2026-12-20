@@ -11,12 +11,19 @@
 
 #include "pypto/backend/ascend/ascend_buffer_ir_spec.h"
 
+#include "pypto/backend/common/backend.h"
+
 namespace pypto::backend {
 
 const AscendBufferIrSpec& GetAscend910BufferIrSpec() {
   static const AscendBufferIrSpec spec{/*supports_selection=*/true,
                                        /*supports_conversion_and_indexed_ops=*/true};
   return spec;
+}
+
+bool SupportsAscendBufferIRSelection(const Backend* backend) {
+  const auto* extension = backend ? backend->GetExtension<AscendBufferIrSpec>() : nullptr;
+  return extension && extension->supports_selection;
 }
 
 }  // namespace pypto::backend

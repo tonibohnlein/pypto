@@ -20,7 +20,7 @@
 
 namespace pypto::backend {
 
-void PopulateAscendLoweringPasses(const Backend&, ir::PassPipeline& pipeline,
+void PopulateAscendLoweringPasses(const Backend& backend, ir::PassPipeline& pipeline,
                                   const BackendLoweringOptions& options) {
   pipeline.AddPass(ir::pass::LowerCompositeOps());
   pipeline.AddPass(ir::pass::FlattenTileNdTo2D());
@@ -43,6 +43,7 @@ void PopulateAscendLoweringPasses(const Backend&, ir::PassPipeline& pipeline,
   pipeline.AddPass(NormalizeColumnBroadcasts());
   pipeline.AddPass(ir::pass::CanonicalizeTileSlice());
   pipeline.AddPass(ir::pass::InferTileMemorySpace());
+  if (options.enable_auto_layout) pipeline.AddPass(ir::pass::AutoLayout(&backend));
   pipeline.AddPass(LowerOrderedColumnBroadcasts());
   pipeline.AddPass(ir::pass::InsertMxScaleAddr());
   pipeline.AddPass(ir::pass::ResolveBackendOpLayouts());

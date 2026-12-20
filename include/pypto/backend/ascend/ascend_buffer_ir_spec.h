@@ -14,12 +14,15 @@
 
 namespace pypto::backend {
 
+class Backend;
+
 struct AscendBufferIrSpec {
   bool supports_selection = false;
   bool supports_conversion_and_indexed_ops = false;
 };
 
 [[nodiscard]] const AscendBufferIrSpec& GetAscend910BufferIrSpec();
+[[nodiscard]] bool SupportsAscendBufferIRSelection(const Backend* backend);
 
 }  // namespace pypto::backend
 

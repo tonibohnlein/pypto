@@ -16,10 +16,13 @@
 #include <vector>
 
 #include "pypto/core/dtype.h"
+#include "pypto/ir/expr.h"
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/type.h"
 
 namespace pypto::backend {
+
+class Backend;
 
 struct AscendCrossCoreSpec {
   /// Reserve GM storage for cross-core transport slots.
@@ -61,6 +64,11 @@ inline constexpr int kMaxA5NZInsertPanels = 4095;
 [[nodiscard]] ir::TileView BuildAscendCrossCoreTransferView(const AscendCrossCoreSpec& spec,
                                                             ir::MemorySpace dest_ms,
                                                             const ir::TileView& original_view);
+
+/// Validate the byte mapping of an unsplit flat Vec push into its actual
+/// canonical Mat receipt. Callers establish current payload initialization.
+[[nodiscard]] bool CanA5TransferFlatPanel(const Backend& backend, const ir::CallPtr& push,
+                                          const ir::TileTypePtr& mat_receipt);
 
 }  // namespace pypto::backend
 

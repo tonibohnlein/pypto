@@ -23,6 +23,7 @@
 #include <variant>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_buffer_ir_spec.h"
 #include "pypto/backend/ascend/ascend_reg_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/buffer_axis_recipes.h"
@@ -298,7 +299,7 @@ std::optional<layout::OperationDescription> DescribeA5ColumnPointwise(const Back
        facts.context.function_type != ir::FunctionType::AIV)) {
     return description;
   }
-  if (facts.context.buffer_may_select && !ordered) {
+  if (facts.context.buffer_may_select && SupportsAscendBufferIRSelection(&backend) && !ordered) {
     // The ordered path includes tile.col_expand, which has no Buffer recipe.
     // For fused arithmetic, preserve prospective Buffer selection if the
     // actual matrix-first native form has a supported Buffer recipe.
@@ -311,10 +312,9 @@ std::optional<layout::OperationDescription> DescribeA5ColumnPointwise(const Back
     const auto* recipe = FindLogicalBufferAxisRecipe(instruction->fused_op);
     if (recipe && SupportsLogicalBufferAxis(*recipe, native)) return description;
   }
-  const auto direct_price = PriceA5Vector(CountA5DirectColumn(traversal), pricing.vector);
-  if (!direct_price) return description;
-
   const auto add_direct = [&](const TileTypePtr& type, const VecNzGeometry& geometry) {
+    const auto direct_price = PriceA5Vector(CountA5DirectColumn(geometry), pricing.vector);
+    if (!direct_price) return;
     const auto writer =
         BuildDirectWriter(backend, *instruction, geometry, traversal, scale_slot, inputs, type, call->span_);
     if (!writer) return;

@@ -31,7 +31,20 @@ using SiteId = size_t;
 using TensorId = size_t;
 using RegionId = size_t;
 
-enum class Boundary { None, Entry, Return, ControlFlow, Scope, Call, Submit, Tuple, Opaque };
+enum class Boundary {
+  None,
+  Entry,
+  LoopEntry,
+  BranchEntry,
+  Return,
+  ControlFlow,
+  ControlExit,
+  Scope,
+  Call,
+  Submit,
+  Tuple,
+  Opaque
+};
 enum class UseKind { Argument, Dependency, Value, Yield, Metadata };
 
 struct StorageVersions {
@@ -48,6 +61,7 @@ struct TileStorage {
   std::optional<TensorId> alias_of;
   bool fresh = false;
   bool window = false;
+  bool full_padding = false;     ///< Full payload proof from its current padding producer.
   bool immutable_local = false;  ///< Fresh backing with only local read-only uses.
   std::optional<int64_t> row_bytes;
   std::optional<std::array<int64_t, 2>> offsets;
@@ -98,7 +112,14 @@ struct LayoutTensor {
   ExprPtr declared_alias;
   std::vector<UseId> users;
   TileStorage storage;
+  // Direct Tile carries and their results keep the init value's allocation.
+  std::optional<TensorId> carry_init = std::nullopt;
+  // A branch result refers to the source in whichever arm ran. An empty
+  // engaged vector means one of the original sources has unproved ownership.
+  std::optional<std::vector<TensorId>> branch_sources = std::nullopt;
 };
+
+enum class RegionRole { Function, Scope, Loop, Then, Else };
 
 struct LayoutRegion {
   FunctionPtr function;
@@ -106,16 +127,29 @@ struct LayoutRegion {
   // The declared partition dimension, when this is a split execution scope.
   std::optional<int> split_axis;
   std::optional<uint64_t> executions;
+  std::optional<uint64_t> local_executions = std::nullopt;
+  // The parent-region event after the original structured statement's bodies.
+  std::optional<SiteId> exit_site = std::nullopt;
+  bool allows_local_choices = false;
+  RegionRole role = RegionRole::Function;
+  // Exact recurring-work multiplier per occurrence of an unknown predicate.
+  // Absent for arithmetic overflow or an unmodeled bound.
+  std::optional<uint64_t> relative_executions = std::nullopt;
+
+  [[nodiscard]] std::optional<uint64_t> PricingExecutions() const {
+    return executions ? executions : relative_executions;
+  }
 };
 
 struct LoadSiteCoverage {
   VarPtr source;
   std::vector<ExprPtr> valid;
+  bool independently_bounded = false;
 };
 
 struct LayoutSite {
   RegionId region;
-  // Null at function and loop-body entry. Yield sites use the original body.
+  // Null at function and structured body entry. Yield sites use the original body.
   StmtPtr statement;
   StmtPtr parent_statement;
   ExprPtr invocation;
@@ -127,6 +161,9 @@ struct LayoutSite {
   // A direct load covers these inferred extents if its GM source is initialized.
   std::optional<LoadSiteCoverage> load_coverage = std::nullopt;
   AccessFailure access_failure = AccessFailure::None;
+  bool retained_load = false;   ///< Ordinary result coverage, without a proof for a new GM read.
+  bool blocked_suffix = false;  ///< A preceding control may not return to this site.
+  SiteId interval_start = 0;    ///< First site with the same execution predicate in this region.
 };
 
 struct LayoutAnalysis {
@@ -145,6 +182,8 @@ struct LayoutAnalysis {
 };
 
 [[nodiscard]] LayoutAnalysis AnalyzeLayout(ProgramPtr program);
+[[nodiscard]] LayoutAnalysis AnalyzeLayoutFunction(const FunctionPtr& function);
+[[nodiscard]] bool HasCurrentFullPadding(const LayoutAnalysis& analysis, UseId reader);
 
 }  // namespace pypto::ir::auto_layout
 

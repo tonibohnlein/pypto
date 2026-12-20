@@ -706,6 +706,9 @@ void BindPass(nb::module_& m) {
              "The dead tile.slice is then dropped, unifying Mat->Left/Right on pto.textract.");
   passes.def("infer_tile_memory_space", &pass::InferTileMemorySpace,
              "Create a pass that infers memory_space for TileType variables in InCore functions");
+  passes.def(
+      "auto_layout", [] { return pass::AutoLayout(); },
+      "Materialize a target-proved, capacity-checked Tile layout after memory inference.");
   passes.def("insert_mx_scale_addr", &pass::InsertMxScaleAddr,
              "Create a pass that inserts tile.tget_scale_addr before MX matmul consumers\n\n"
              "Requires InferTileMemorySpace first so Left/LeftScale and Right/RightScale\n"

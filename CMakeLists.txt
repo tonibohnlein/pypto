@@ -248,6 +248,13 @@ set(PYPTO_SOURCES
     src/ir/transforms/ctrl_flow_transform_pass.cpp
     src/ir/transforms/flatten_call_expr_pass.cpp
     src/ir/transforms/infer_tile_memory_space_pass.cpp
+    src/ir/transforms/auto_layout/analysis.cpp
+    src/ir/transforms/auto_layout/auto_layout_pass.cpp
+    src/ir/transforms/auto_layout/bind.cpp
+    src/ir/transforms/auto_layout/instance.cpp
+    src/ir/transforms/auto_layout/materialize.cpp
+    src/ir/transforms/auto_layout/resolve.cpp
+    src/ir/transforms/auto_layout/storage.cpp
     src/ir/transforms/insert_mx_scale_addr_pass.cpp
     src/ir/transforms/loop_invariant_mat_residency.cpp
     src/ir/transforms/inline_functions_pass.cpp
@@ -328,7 +335,6 @@ set(PYPTO_SOURCES
     src/ir/transforms/utils/narrow_loop_carry.cpp
     src/ir/transforms/utils/buffer_root_collector.cpp
     src/ir/transforms/utils/core_affinity.cpp
-    src/ir/transforms/auto_layout/bind.cpp
     src/ir/transforms/utils/core_side_ops.cpp
     src/ir/transforms/utils/cross_core_pipe.cpp
     src/ir/transforms/utils/deep_clone_utils.cpp
@@ -503,6 +509,17 @@ set(PYPTO_SOURCES
     src/backend/common/sync_resources.cpp
     src/sync/resource_catalog.cpp
 )
+
+# Build the numeric solver independently of IR and target implementations.
+add_library(pypto_auto_layout_solver STATIC
+    src/ir/transforms/auto_layout/problem.cpp
+    src/ir/transforms/auto_layout/capacity.cpp
+    src/ir/transforms/auto_layout/solver.cpp
+    src/ir/transforms/auto_layout/local_search.cpp
+    src/ir/transforms/auto_layout/treewidth.cpp
+)
+target_include_directories(pypto_auto_layout_solver PUBLIC ${CMAKE_SOURCE_DIR})
+set_target_properties(pypto_auto_layout_solver PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 # Include Python bindings
 add_subdirectory(python/bindings)

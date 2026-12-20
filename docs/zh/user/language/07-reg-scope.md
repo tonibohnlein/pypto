@@ -256,7 +256,7 @@ Tile 和寄存器均保留 FP8E8M0 类型。
 直接 load 和 store 支持全量有效的二维 Vec NZ 视图，要求 512 字节分形、零起点和隐式面板间距。
 行数须为 16 的倍数，列数须为 `B = 32 / element_bytes` 的倍数。物理元素偏移须按 32 字节对齐。
 跨面板访问同一行时，起点为 `row * B`，普通 NZ 使用 `block_stride=rows`，
-RowPlusOne 使用 `rows + 1`。后者每个面板额外分配一个块，支持 BF16、FP32 和 FP8E4M3FN。
+RowPlusOne 使用 `rows + 1`。后者每个面板额外分配一个块，支持 FP16、BF16、FP32 和 FP8E4M3FN。
 对于 [16, 256] 的 FP8E4M3FN Tile，`reg.store(nz, row * 32, value, block_stride=17)`
 在 4352 字节的存储中跨八个面板写入 256 个元素。
 

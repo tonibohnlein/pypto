@@ -109,9 +109,19 @@ std::optional<PointwiseSiteAccess> ResolvePointwiseAccess(const PointwiseAccess&
                                                           const TileTypePtr& result) {
   const auto* entry = LookupOpEntry(call.op_);
   const auto declared = As<TileType>(call.GetType());
+  const bool cast = entry && IsOp(call.op_, "tile.cast");
+  // Only the unchanged ordinary cast has a one-to-one element access.
+  // Explicit scratch, packed layouts and compact destinations have their own
+  // lowering and do not inherit this identity proof.
+  const bool ordinary_cast =
+      cast && call.args_.size() == 1 &&
+      std::all_of(call.kwargs_.begin(), call.kwargs_.end(), [](const auto& kwarg) {
+        return kwarg.first == "target_type" || kwarg.first == "mode" || kwarg.first == "saturation_mode";
+      });
   if (!entry || !IsElementTile(result) || !IsElementTile(declared) ||
-      call.args_.size() != entry->GetArgumentCount() || !call.kwargs_.empty() || !call.attrs_.empty() ||
-      declared->dtype_ != result->dtype_ ||
+      (cast ? !ordinary_cast : call.args_.size() != entry->GetArgumentCount() || !call.kwargs_.empty()) ||
+      !call.attrs_.empty() || declared->dtype_ != result->dtype_ ||
+      (cast && call.GetKwarg<DataType>("target_type", declared->dtype_) != declared->dtype_) ||
       (declared->memory_space_ && declared->memory_space_ != result->memory_space_) ||
       !ValidExtentsEqual(declared->shape_, result->shape_) ||
       !ValidExtentsEqual(GetValidShape(declared), GetValidShape(result))) {
@@ -146,7 +156,7 @@ std::optional<PointwiseSiteAccess> ResolvePointwiseAccess(const PointwiseAccess&
   if (access.indexing == PointwiseIndexing::Identity) {
     if (data.size() != 1) return std::nullopt;
     const auto input = As<TileType>(call.args_[data.front()]->GetType());
-    if (input->dtype_ != result->dtype_ || !ValidExtentsEqual(input->shape_, result->shape_) ||
+    if ((!cast && input->dtype_ != result->dtype_) || !ValidExtentsEqual(input->shape_, result->shape_) ||
         !ValidExtentsEqual(GetValidShape(input), GetValidShape(result))) {
       return std::nullopt;
     }

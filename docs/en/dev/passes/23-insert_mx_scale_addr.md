@@ -21,7 +21,7 @@ address operations accept the resolved `(LeftScale, Left)` and
 `(RightScale, Right)` pairs for FP8E4M3FN, FP8E5M2, or packed FP4 payloads. The new
 operations are available through the IR builder for pass dumps and parsing.
 
-**Pipeline position**: Immediately after [`InferTileMemorySpace`](22-infer_tile_memory_space.md), before [`ResolveBackendOpLayouts`](24-resolve_backend_op_layouts.md).
+**Pipeline position**: After [`InferTileMemorySpace`](22-infer_tile_memory_space.md), before [`ResolveBackendOpLayouts`](24-resolve_backend_op_layouts.md).
 
 **Requirements**: `SSAForm`, `IncoreTileOps`, `SplitIncoreOrch`, `NormalizedStmtStructure`, `TileMemoryInferred`.
 

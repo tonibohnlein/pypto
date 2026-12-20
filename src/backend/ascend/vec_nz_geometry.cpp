@@ -40,14 +40,15 @@ using ir::TileTypePtr;
 
 constexpr uint64_t kNzFractalBytes = 512;
 
-std::optional<std::array<uint64_t, 2>> FullShape(const TileTypePtr& tile) {
+std::optional<std::array<uint64_t, 2>> FullShape(const TileTypePtr& tile, bool allow_pad = false) {
   if (!tile || tile->shape_.size() != 2) return std::nullopt;
   const auto logical = view::GetEffectiveTileView(*tile);
   const auto rows = As<ir::ConstInt>(tile->shape_[0]);
   const auto cols = As<ir::ConstInt>(tile->shape_[1]);
   if (!rows || !cols || rows->value_ <= 0 || cols->value_ <= 0 || !logical.stride.empty() ||
       (logical.start_offset && !ir::IsConstValue(logical.start_offset, 0)) ||
-      logical.pad != ir::PadValue::null || !ir::ValidExtentsEqual(logical.valid_shape, tile->shape_)) {
+      (!allow_pad && logical.pad != ir::PadValue::null) ||
+      !ir::ValidExtentsEqual(logical.valid_shape, tile->shape_)) {
     return std::nullopt;
   }
   return std::array{static_cast<uint64_t>(rows->value_), static_cast<uint64_t>(cols->value_)};
@@ -96,8 +97,8 @@ bool VecNzGeometry::FitsRegisterStoreFields() const {
          storage_bytes / (kA5NzBlockBytes / panel_columns) - 1 <= kMaxElementOffset;
 }
 
-std::optional<VecNzGeometry> GetVecNzGeometry(const TileTypePtr& tile) {
-  const auto shape = FullShape(tile);
+std::optional<VecNzGeometry> GetVecNzGeometry(const TileTypePtr& tile, bool allow_pad) {
+  const auto shape = FullShape(tile, allow_pad);
   if (!shape || tile->memory_space_ != MemorySpace::Vec) return std::nullopt;
   const auto layout = view::GetEffectiveTileView(*tile);
   const auto storage_bits = ir::storage_size::GetStorageBitWidth(tile->dtype_);
@@ -135,11 +136,12 @@ std::optional<VecNzGeometry> GetVecNzGeometry(const TileTypePtr& tile) {
       storage_bytes};
 }
 
-TileTypePtr MakeVecNzTile(const TileTypePtr& model, CompactMode compact) {
-  const auto shape = FullShape(model);
+TileTypePtr MakeVecNzTile(const TileTypePtr& model, CompactMode compact, bool allow_pad) {
+  const auto shape = FullShape(model, allow_pad);
   if (!shape || (compact != CompactMode::null && compact != CompactMode::row_plus_one)) return {};
   auto layout = view::GetImplicitTileView(model->shape_, MemorySpace::Mat);
   layout.compact = compact;
+  if (allow_pad) layout.pad = view::GetEffectiveTileView(*model).pad;
   if (compact == CompactMode::row_plus_one) {
     const auto box = view::GetBoxedTileAlignment(layout, model->dtype_);
     if (!view::SupportsVecNzRowPlusOneDtype(model->dtype_) || !box || (*shape)[0] % box->rows != 0 ||
@@ -149,10 +151,11 @@ TileTypePtr MakeVecNzTile(const TileTypePtr& model, CompactMode compact) {
   }
   const auto tile =
       std::make_shared<TileType>(model->shape_, model->dtype_, std::nullopt, layout, MemorySpace::Vec);
-  return GetVecNzGeometry(tile) ? tile : nullptr;
+  return GetVecNzGeometry(tile, allow_pad) ? tile : nullptr;
 }
 
-std::optional<VecNzPack> DescribeA5VecNzPack(const Backend& backend, const ir::CallPtr& move) {
+std::optional<VecNzPack> DescribeA5VecNzPack(const Backend& backend, const ir::CallPtr& move,
+                                             bool allow_pad) {
   const auto* cross_core = backend.GetExtension<AscendCrossCoreSpec>();
   if (!cross_core || !cross_core->requires_vto_c_fractal_adapt || !ir::IsOp(move, "tile.move") ||
       move->args_.size() != 1 ||
@@ -166,8 +169,8 @@ std::optional<VecNzPack> DescribeA5VecNzPack(const Backend& backend, const ir::C
   if (!access || !access->preserves_elements || !access->preserves_elements(*move)) return std::nullopt;
   const auto source = As<TileType>(move->args_[0]->GetType());
   const auto destination = As<TileType>(move->GetType());
-  const auto nz = GetVecNzGeometry(destination);
-  const auto shape = FullShape(source);
+  const auto nz = GetVecNzGeometry(destination, allow_pad);
+  const auto shape = FullShape(source, allow_pad);
   if (!nz || !shape || source->memory_space_ != MemorySpace::Vec || source->dtype_ != destination->dtype_ ||
       *shape != std::array{nz->rows, nz->columns} || !SupportsA5Nd2NzDtype(source->dtype_)) {
     return std::nullopt;
@@ -194,7 +197,7 @@ std::optional<VecNzPack> DescribeA5VecNzPack(const Backend& backend, const ir::C
 }
 
 std::optional<VecNzTransfer> DescribeA5VecNzTransfer(const Backend& backend, const ir::CallPtr& push,
-                                                     const TileTypePtr& destination) {
+                                                     const TileTypePtr& destination, bool allow_pad) {
   const auto* cross_core = backend.GetExtension<AscendCrossCoreSpec>();
   if (!cross_core || !cross_core->requires_vto_c_fractal_adapt || !ir::IsOp(push, "tile.tpush_to_aic") ||
       push->args_.size() != 1 || push->GetKwarg<int>("split", -1) != 0 ||
@@ -202,8 +205,8 @@ std::optional<VecNzTransfer> DescribeA5VecNzTransfer(const Backend& backend, con
     return std::nullopt;
   }
   const auto source = As<TileType>(push->args_[0]->GetType());
-  const auto nz = GetVecNzGeometry(source);
-  const auto shape = FullShape(destination);
+  const auto nz = GetVecNzGeometry(source, allow_pad);
+  const auto shape = FullShape(destination, allow_pad);
   if (!nz || !shape || destination->memory_space_ != MemorySpace::Mat ||
       source->dtype_ != destination->dtype_ || *shape != std::array{nz->rows, nz->columns} ||
       !SupportsA5NzInsertDtype(source->dtype_)) {
@@ -224,6 +227,47 @@ std::optional<VecNzTransfer> DescribeA5VecNzTransfer(const Backend& backend, con
     return std::nullopt;
   }
   return VecNzTransfer{*nz, nz->panel_rows - nz->rows, 0};
+}
+
+bool CanA5TransferFlatPanel(const Backend& backend, const ir::CallPtr& push, const TileTypePtr& mat_receipt) {
+  const auto* cross_core = backend.GetExtension<AscendCrossCoreSpec>();
+  if (!cross_core || !cross_core->requires_vto_c_fractal_adapt || cross_core->requires_gm_pipe_buffer ||
+      !ir::IsOp(push, "tile.tpush_to_aic") || push->args_.size() != 1 ||
+      push->GetKwarg<int>("split", -1) != 0 || push->GetKwarg<int>("lane_stride", 0) != 0) {
+    return false;
+  }
+
+  const auto source = As<TileType>(push->args_.front()->GetType());
+  const auto shape = FullShape(source, /*allow_pad=*/true);
+  const auto receipt_shape = FullShape(mat_receipt, /*allow_pad=*/true);
+  if (!shape || shape != receipt_shape || source->memory_space_ != MemorySpace::Vec ||
+      mat_receipt->memory_space_ != MemorySpace::Mat || source->dtype_ != mat_receipt->dtype_ ||
+      !SupportsA5NzInsertDtype(source->dtype_)) {
+    return false;
+  }
+
+  const auto flat = view::GetEffectiveTileView(*source);
+  const auto nz = view::GetEffectiveTileView(*mat_receipt);
+  const auto [rows, cols] = *shape;
+  const auto bits = ir::storage_size::GetStorageBitWidth(source->dtype_);
+  // PTO-ISA 0beeffdd dispatches an unsplit row-major TPUSH through
+  // TInsertNDImpl. For full equal-width boxes it copies one contiguous
+  // burst. An NZ receipt has exactly the same row order for a single
+  // 32-byte panel. Its number of blocks is the u16 burst length.
+  const auto box = view::GetBoxedTileAlignment(nz, mat_receipt->dtype_);
+  if (flat.blayout != TileLayout::row_major || flat.slayout != TileLayout::none_box ||
+      flat.compact != CompactMode::null || !IsCanonicalNz(nz) || nz.compact != CompactMode::null || !box ||
+      cols != static_cast<uint64_t>(box->cols) || rows % box->rows != 0 || bits < 8 ||
+      (kA5NzBlockBytes * 8) % bits != 0 || cols != (kA5NzBlockBytes * 8) / bits ||
+      rows > std::numeric_limits<uint16_t>::max()) {
+    return false;
+  }
+  const auto bytes = rows * kA5NzBlockBytes;
+  return ir::utils::StaticPhysicalAllocationBytes(source, MemorySpace::Vec) == bytes &&
+         ir::utils::StaticPhysicalAllocationBytes(mat_receipt, MemorySpace::Mat) == bytes &&
+         MatchesBacking(source, bytes) && MatchesBacking(mat_receipt, bytes) &&
+         SupportsType(backend, source) && SupportsType(backend, mat_receipt) &&
+         backend.CheckOpSupport(push).status == OpSupportStatus::Supported;
 }
 
 }  // namespace pypto::backend

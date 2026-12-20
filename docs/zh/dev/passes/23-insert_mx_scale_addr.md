@@ -19,7 +19,7 @@ matmul_mx(..., scale, ...)
 支持 FP8E4M3FN、FP8E5M2 与打包 FP4 payload。新增操作可通过 IR builder 构造，
 用于 pass dump 与 IR 解析。
 
-**流水线位置**：紧接在 [`InferTileMemorySpace`](22-infer_tile_memory_space.md) 之后，[`ResolveBackendOpLayouts`](24-resolve_backend_op_layouts.md) 之前。
+**流水线位置**：在 [`InferTileMemorySpace`](22-infer_tile_memory_space.md) 之后，[`ResolveBackendOpLayouts`](24-resolve_backend_op_layouts.md) 之前。
 
 **前置属性**：`SSAForm`、`IncoreTileOps`、`SplitIncoreOrch`、`NormalizedStmtStructure`、`TileMemoryInferred`。
 

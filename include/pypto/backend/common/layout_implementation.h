@@ -72,7 +72,11 @@ struct Estimate {
   double recurring_cycles;
 };
 
-enum class Lowering { Explicit, KeepOriginal };
+enum class Lowering { Explicit, KeepOriginal, DirectFlatTransfer };
+
+// Mark a selected, proved flat Vec transfer on the original tile.move until
+// mixed-kernel lowering revalidates the transport and consumes the marker.
+inline constexpr const char* kAttrDirectFlatTransfer = "auto_layout_direct_flat_transfer";
 struct Work {
   WorkKind kind;
   uint64_t elements;  ///< Logical elements processed.
@@ -92,6 +96,13 @@ struct Work {
   // An explicit pointwise implementation may write its final InOut formal.
   // The binder allocates that destination, then aliases the result to it.
   ir::FunctionPtr vf = nullptr;
+  // A checked explicit conversion can supply a call template with one
+  // source operand. Binding replaces that operand with the selected SSA
+  // value of the same descriptor and retains the frozen result type.
+  ir::CallPtr repack = nullptr;
+  // A transfer can land in a borrowed FIFO receipt before delivering its
+  // owned final result. Its actual reservation belongs to the transport.
+  std::optional<ir::MemorySpace> borrowed_receipt = std::nullopt;
 };
 
 struct Temporary {
@@ -137,7 +148,8 @@ struct ExecutionContext {
   std::optional<int> split_axis;
   bool has_split_aiv = false;
   bool addressed_vf = false;
-  bool buffer_may_select = false;
+  bool buffer_may_select = false;  ///< The function policy permits prospective selection.
+  bool buffer_selected = false;
 };
 
 struct OperandFacts {
@@ -145,6 +157,7 @@ struct OperandFacts {
   ir::CallPtr definition;
   bool initialized = false;  ///< Logical initialization and a proved physical producer at this version.
   bool logical_initialized = false;  ///< Storage analysis alone, for describing unchanged execution.
+  bool full_padding = false;         ///< The unchanged view refers to the current full pad definition.
 };
 
 struct OperationFacts {
@@ -154,6 +167,7 @@ struct OperationFacts {
   std::vector<OperandFacts> inputs;
   ExecutionContext context;
   bool load_initialized = false;
+  bool retained_load_initialized = false;  ///< Only the original GM read at its existing site is proved.
 };
 
 struct PlacementFacts {

@@ -303,7 +303,7 @@ void TestControlFlowAndSubmitBoundaries() {
   }));
   const auto branch_site = SiteFor(graph, branch);
   const auto branch_inner = SiteFor(graph, branch_assign);
-  assert(graph.IsFixed(branch_site) && graph.IsFixed(branch_inner));
+  assert(graph.IsFixed(branch_site) && !graph.IsFixed(branch_inner));
   assert(graph.sites[branch_site].boundary == al::Boundary::ControlFlow);
   assert(graph.regions[graph.sites[branch_inner].region].enclosing_site == branch_site);
   assert(graph.sites[branch_inner].parent_statement == branch_body->stmts_);
@@ -321,7 +321,14 @@ void TestControlFlowAndSubmitBoundaries() {
   assert(graph.CheckPlacement(input_tensor, graph.tensors[input_tensor].defined_at, {branch_inner, 0}) ==
          al::PlacementFailure::Boundary);
   assert(graph.sites[carried_value.users[0].site].uses[0].kind == al::UseKind::Yield);
-  assert(graph.tensors[TensorFor(graph, loop_out)].descriptor == tile);
+  assert(graph.sites[carried_value.defined_at].boundary == al::Boundary::LoopEntry);
+  assert(carried_value.carry_init == TensorFor(graph, join));
+  const auto& result = graph.tensors[TensorFor(graph, loop_out)];
+  const auto& carried_region = graph.regions[graph.sites[carried_value.defined_at].region];
+  assert(result.descriptor == tile && result.carry_init == TensorFor(graph, join));
+  assert(result.defined_at == carried_region.exit_site && result.defined_at > carried_value.users[0].site);
+  assert(graph.sites[result.defined_at].boundary == al::Boundary::ControlExit);
+  assert(graph.sites[result.defined_at].region == loop_site.region);
   const auto& while_carried = graph.tensors[TensorFor(graph, while_carry)];
   assert(while_carried.users.size() == 2);
   const auto& while_condition =
@@ -338,7 +345,7 @@ void TestControlFlowAndSubmitBoundaries() {
   assert(graph.tensors[TensorFor(graph, next, {0})].descriptor == tile);
   const auto split_id = SiteFor(graph, split_assign);
   assert(graph.IsFixed(split_id) && graph.regions[graph.sites[split_id].region].split_axis == 1);
-  assert(!graph.IsFixed(SiteFor(graph, safe)));
+  assert(graph.IsFixed(SiteFor(graph, safe)) && graph.sites[SiteFor(graph, safe)].blocked_suffix);
 }
 
 ir::ExprPtr Extent(int64_t value) { return std::make_shared<ir::ConstInt>(value, DataType::INDEX, kSpan); }
@@ -868,7 +875,7 @@ void AuditPublicTileAccess(bool report) {
   review("pending transfer or window initialization proof",
          {"tile.assemble", "tile.concat", "tile.extract", "tile.extract_into", "tile.load", "tile.store"});
   review("pending numeric conversion and packed storage proof",
-         {"tile.cast", "tile.dequant", "tile.quant", "tile.tmov_x2zz", "tile.tquant_mx_raw"});
+         {"tile.dequant", "tile.quant", "tile.tmov_x2zz", "tile.tquant_mx_raw"});
   review("pending metadata and alias proof", {"tile.reinterpret_view", "tile.reshape", "tile.set_validshape",
                                               "tile.slice", "tile.transpose_view"});
 

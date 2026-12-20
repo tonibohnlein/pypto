@@ -247,7 +247,8 @@ output_dir = compile(
 ```
 
 The `compile()` function automatically applies the selected optimization strategy and invokes the appropriate codegen based on `backend_type`.
-`Default` is the only optimization strategy.
+`Default` is the standard strategy. Select `OptimizationStrategy.AutoLayout`
+to enable [AutoLayout](../passes/22-auto_layout.md).
 
 ### Direct Codegen Access
 

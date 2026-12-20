@@ -28,6 +28,7 @@
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
+#include "pypto/backend/common/layout_implementation.h"
 #include "pypto/core/any_cast.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
@@ -66,6 +67,7 @@
 #include "pypto/ir/transforms/utils/var_collectors.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
+#include "src/ir/transforms/auto_layout/analysis.h"
 #include "src/ir/transforms/expand_mixed_kernel/group_abi.h"
 #include "src/ir/transforms/expand_mixed_kernel/resident_mat.h"
 
@@ -1219,6 +1221,11 @@ StmtPtr AdaptMxV2CPush(const EvalStmtPtr& stmt, const CallPtr& push, const MxV2C
   return SeqStmts::Flatten(std::move(output), stmt->span_);
 }
 
+struct ValidatedFlatPush {
+  TypePtr source;
+  TileTypePtr receipt;
+};
+
 /// Give a hand-written `pl.tpush_to_aic` the same fractal adapter the compiler
 /// inserts for the pipes it builds itself.
 ///
@@ -1245,6 +1252,25 @@ class AdaptManualVtoCPush : public IRMutator {
     auto call = As<Call>(op->expr_);
     if (!call || !IsOp(call, "tile.tpush_to_aic") || call->args_.empty()) {
       return IRMutator::VisitStmt_(op);
+    }
+    // Generated flat pushes have already passed payload validation. The
+    // private token survives the lane clone and is consumed here so the
+    // late adapter doesn't repack the same transfer again.
+    const auto marker = std::find_if(call->attrs_.begin(), call->attrs_.end(), [](const auto& attr) {
+      return attr.first == backend::layout::kAttrDirectFlatTransfer &&
+             std::any_cast<ValidatedFlatPush>(&attr.second);
+    });
+    if (marker != call->attrs_.end()) {
+      const auto& proof = std::any_cast<const ValidatedFlatPush&>(marker->second);
+      auto unmarked_call = MutableCopy(call);
+      unmarked_call->attrs_.erase(unmarked_call->attrs_.begin() + (marker - call->attrs_.begin()));
+      auto unmarked = MutableCopy(op);
+      unmarked->expr_ = unmarked_call;
+      if (structural_equal(call->args_[0]->GetType(), proof.source) &&
+          backend::CanA5TransferFlatPanel(*PassContext::CurrentBackend(), call, proof.receipt)) {
+        return IRMutator::VisitStmt_(EvalStmtPtr(unmarked));
+      }
+      return VisitStmt_(unmarked);
     }
     const ExprPtr& source = call->args_[0];
     // A Tensor push publishes an already-written GM entry; adapting it as a UB
@@ -1312,11 +1338,21 @@ class AdaptManualVtoCPush : public IRMutator {
 // Parameterized Core Body Builder (shared by AIC and AIV)
 // ============================================================================
 
-TypePtr BuildBoundaryTpopType(CoreSide side, const TypePtr& original_type) {
-  auto tt = std::dynamic_pointer_cast<const TileType>(original_type);
-  INTERNAL_CHECK(tt) << "Boundary-generated tpop requires TileType result";
-  return std::make_shared<TileType>(tt->shape_, tt->dtype_, std::nullopt, std::nullopt,
-                                    GetBoundaryTpopMemory(side));
+TileTypePtr BuildBoundaryReceiptType(const backend::AscendCrossCoreSpec& cross_core, CoreSide side,
+                                     const TileTypePtr& shape, bool op_driven, bool mx_scale) {
+  const auto space = GetBoundaryTpopMemory(side);
+  auto view = tile_view_semantics::GetEffectiveTileView(*shape);
+  auto view_space = shape->GetMemorySpace().value_or(space);
+  if (op_driven && !mx_scale) {
+    // The split-reshape op inherits the other lane's layout. Its valid
+    // shape survives, while the receipt starts with the local lane's view.
+    auto local = tile_view_semantics::GetImplicitTileView(shape->shape_, space);
+    local.valid_shape = view.valid_shape;
+    view = std::move(local);
+    view_space = space;
+  }
+  if (!mx_scale) view = backend::BuildAscendCrossCoreTransferView(cross_core, view_space, view);
+  return std::make_shared<TileType>(shape->shape_, shape->dtype_, std::nullopt, std::move(view), space);
 }
 
 bool NeedsPostTpopMove(CoreSide side, const TileType& dest_type) {
@@ -2058,6 +2094,67 @@ void CollectGmCrossLaneSyncs(const std::vector<StmtPtr>& stmts,
   }
 }
 
+bool RequestsDirectFlatTransfer(const Stmt* stmt) {
+  if (!stmt || stmt->GetKind() != ObjectKind::AssignStmt) return false;
+  const auto* assign = static_cast<const AssignStmt*>(stmt);
+  const auto call = As<Call>(assign->value_);
+  if (!IsOp(call, "tile.move")) return false;
+  const auto marker = std::find_if(call->attrs_.begin(), call->attrs_.end(), [](const auto& attr) {
+    return attr.first == backend::layout::kAttrDirectFlatTransfer;
+  });
+  const auto* enabled = marker == call->attrs_.end() ? nullptr : std::any_cast<bool>(&marker->second);
+  return enabled && *enabled;
+}
+
+using ValidatedFlatTransfers = std::unordered_map<const Stmt*, TileTypePtr>;
+
+ValidatedFlatTransfers ValidateDirectFlatTransfers(const FunctionPtr& function,
+                                                   const std::vector<StmtPtr>& statements,
+                                                   const std::map<const Stmt*, CVBoundaryMove>& boundaries,
+                                                   bool had_regions) {
+  if (had_regions || function->GetAttr<bool>(kAttrSplitAiv, false) ||
+      function->GetSplitMode().value_or(SplitMode::None) != SplitMode::None ||
+      std::none_of(boundaries.begin(), boundaries.end(),
+                   [](const auto& entry) { return RequestsDirectFlatTransfer(entry.first); })) {
+    return {};
+  }
+  // A selected marker describes the earlier choice. Recheck payload
+  // versions on the current body once before cloning either lane, since
+  // intervening passes can change which padding or descriptor a move reads.
+  auto current = MutableCopy(function);
+  current->body_ = MakeBody(statements, function->span_);
+  const auto analysis = auto_layout::AnalyzeLayoutFunction(current);
+  const auto& target = *PassContext::CurrentBackend();
+  const auto& cross_core = target.RequireExtension<backend::AscendCrossCoreSpec>();
+  ValidatedFlatTransfers validated;
+  for (auto_layout::SiteId id = 0; id < analysis.sites.size(); ++id) {
+    const auto& site = analysis.sites[id];
+    const auto found = boundaries.find(site.statement.get());
+    if (found == boundaries.end() || !RequestsDirectFlatTransfer(found->first)) continue;
+    const auto& move = found->second;
+    if (move.direction != CVDirection::VECTOR_TO_CUBE || move.op_driven || IsMxScaleBoundary(move)) continue;
+    const auto destination = As<TileType>(move.dest_var->GetType());
+    const auto call = As<Call>(site.invocation);
+    if (!destination || !destination->memory_space_ || !call || call->args_.size() != 1 ||
+        call->args_.front() != move.source_tile) {
+      continue;
+    }
+    const auto receipt = BuildBoundaryReceiptType(cross_core, CoreSide::AIC, destination, /*op_driven=*/false,
+                                                  /*mx_scale=*/false);
+    const auto push = CreateTpush("tile.tpush_to_aic", move.source_tile, site.statement->span_, kSplitNone);
+    if (!backend::CanA5TransferFlatPanel(target, push, receipt)) continue;
+    for (size_t occurrence = 0; occurrence < site.uses.size(); ++occurrence) {
+      const auto& use = site.uses[occurrence];
+      if (use.kind == auto_layout::UseKind::Argument && use.slot == 0 && use.operand == move.source_tile &&
+          auto_layout::HasCurrentFullPadding(analysis, {id, occurrence})) {
+        validated.emplace(found->first, receipt);
+        break;
+      }
+    }
+  }
+  return validated;
+}
+
 /// Build the body for one core side (AIC or AIV), filtering statements by affinity
 /// and replacing CV boundary moves with TPUSH/TPOP ops.
 /// tpop_var_remap collects dest_var and (when source_tile is a Var) source_tile pointers
@@ -2068,6 +2165,7 @@ void CollectGmCrossLaneSyncs(const std::vector<StmtPtr>& stmts,
 std::vector<StmtPtr> BuildCoreBody(CoreSide side, const std::vector<StmtPtr>& stmts,
                                    const std::unordered_map<const Stmt*, CoreAffinity>& stmt_map,
                                    const std::map<const Stmt*, CVBoundaryMove>& boundary_moves,
+                                   const ValidatedFlatTransfers& direct_flat,
                                    std::unordered_map<const Var*, VarPtr>& tpop_var_remap,
                                    std::unordered_set<const Var*>& superseded_tpop_vars,
                                    const std::map<const Stmt*, GmSyncPush>& gm_sync_pushes,
@@ -2105,13 +2203,6 @@ std::vector<StmtPtr> BuildCoreBody(CoreSide side, const std::vector<StmtPtr>& st
       const size_t first_emitted = result.size();
       {
         const auto& bm = bm_it->second;
-        // The cross-core transfer memory FOR THIS SIDE: AIC drains into Mat,
-        // AIV into Vec. An op-driven boundary (aiv_shard / aic_gather) declares
-        // only its CONSUMING lane's space (Vec / Mat respectively, see
-        // cross_core.cpp), so each side's fractal view and tpop type must key
-        // off this transfer memory rather than the op's result memory — which
-        // names the other lane whenever this side is the producer.
-        const MemorySpace xfer_ms = GetBoundaryTpopMemory(side);
         // The transport carries the pto-isa split CODE, not the authored mode:
         // when the two AIV lanes' extents differ by one — an odd physical box,
         // or an odd valid extent inside an even one — the pair takes the ODD
@@ -2137,10 +2228,13 @@ std::vector<StmtPtr> BuildCoreBody(CoreSide side, const std::vector<StmtPtr>& st
         }
         if (bm.direction == push_direction) {
           ExprPtr push_source = bm.source_tile;
+          const auto flat = direct_flat.find(stmt.get());
+          const bool use_direct_flat =
+              op_split == kSplitNone && op_lane_stride == 0 && flat != direct_flat.end();
           // AIV V->C push: insert tile.move (tmov) to adapt the source into
           // the required fractal layout before tpush.
           // On Ascend950 both cross as NZ: Left -> NZ, and Right -> NZ too, because
-          // V2C inserts the Vec tile into the Mat FIFO via TINSERT_IMPL<TInsertMode::NZ>.
+          // V2C inserts the Vec tile into an NZ Mat FIFO.
           // A Right operand does end up ZN, but only after the cube side's own
           // Mat -> Right tile.move, one step past this boundary.
           // On Ascend910: don't need to adapt layout! push/pop will be ub -> gm -> mat, ub -> gm can
@@ -2176,7 +2270,7 @@ std::vector<StmtPtr> BuildCoreBody(CoreSide side, const std::vector<StmtPtr>& st
             const bool already_fractal = source_view.blayout == fractal_view.blayout &&
                                          source_view.slayout == fractal_view.slayout &&
                                          source_view.fractal == fractal_view.fractal;
-            if (!already_fractal) {
+            if (!already_fractal && !use_direct_flat) {
               auto tmov_type = std::make_shared<TileType>(src_type->shape_, src_type->dtype_, std::nullopt,
                                                           fractal_view, MemorySpace::Vec);
               std::string src_name = "tile";
@@ -2191,8 +2285,14 @@ std::vector<StmtPtr> BuildCoreBody(CoreSide side, const std::vector<StmtPtr>& st
               push_source = tmov_var;
             }
           }
-          result.push_back(std::make_shared<EvalStmt>(
-              CreateTpush(push_op, push_source, stmt->span_, op_split, op_lane_stride), stmt->span_));
+          auto push = CreateTpush(push_op, push_source, stmt->span_, op_split, op_lane_stride);
+          if (use_direct_flat) {
+            auto marked = MutableCopy(push);
+            marked->attrs_.emplace_back(backend::layout::kAttrDirectFlatTransfer,
+                                        ValidatedFlatPush{push_source->GetType(), flat->second});
+            push = marked;
+          }
+          result.push_back(std::make_shared<EvalStmt>(push, stmt->span_));
         } else {
           // Op-driven pop: the half/full shape comes from the op result type and
           // the memory from this side's transfer memory; the explicit follow-on
@@ -2202,43 +2302,17 @@ std::vector<StmtPtr> BuildCoreBody(CoreSide side, const std::vector<StmtPtr>& st
           TypePtr shape_source = bm.op_driven ? bm.result_type : bm.dest_var->GetType();
           auto shape_tt = std::dynamic_pointer_cast<const TileType>(shape_source);
           INTERNAL_CHECK_SPAN(shape_tt, stmt->span_) << "Boundary pop requires a TileType result/destination";
-          MemorySpace view_ms;
           bool needs_post_move = false;
-          if (bm.op_driven) {
-            view_ms = xfer_ms;
-          } else {
+          if (!bm.op_driven) {
             INTERNAL_CHECK_SPAN(shape_tt->memory_space_.has_value(), stmt->span_)
                 << "Boundary move destination must have TileType and MemSpace";
-            view_ms = shape_tt->memory_space_.value();  // NOLINT(bugprone-unchecked-optional-access)
             // The MX scale tpop already uses the consumer's final Mat view.
             needs_post_move = !is_mx_scale_boundary && NeedsPostTpopMove(side, *shape_tt);
           }
-          auto tpop_type = BuildBoundaryTpopType(side, shape_source);
-          // Consumer-side transfer view. For op-driven boundaries the cross-core
-          // data lands in a FRESH transfer tile of this side's memory (Vec on
-          // AIV, Mat on AIC) — exactly like a plain move-boundary destination —
-          // so the layout must be the implicit view of the transfer memory, NOT
-          // the split-reshape op result's input-inherited (cube) layout. This is
-          // what SplitVectorKernel's RebuildTpopWithHalvedShape preserves on the
-          // OFF path; keying off the op result here would print a divergent
-          // col_major/row_major Vec tpop. The op deducer's reshaped valid_shape
-          // is kept so per-lane valid extents survive.
-          TileView boundary_view;
-          if (bm.op_driven) {
-            boundary_view = tile_view_semantics::GetImplicitTileView(shape_tt->shape_, view_ms);
-            boundary_view.valid_shape = tile_view_semantics::GetEffectiveTileView(*shape_tt).valid_shape;
-          } else {
-            boundary_view = tile_view_semantics::GetEffectiveTileView(*shape_tt);
-          }
-          // Preserve the logical MX scale view; ordinary boundaries use the transfer view.
-          auto fractal_view = is_mx_scale_boundary ? tile_view_semantics::GetEffectiveTileView(*shape_tt)
-                                                   : backend::BuildAscendCrossCoreTransferView(
-                                                         cross_core, view_ms, boundary_view);
+          const auto tpop_result_type =
+              BuildBoundaryReceiptType(cross_core, side, shape_tt, bm.op_driven, is_mx_scale_boundary);
           std::string tpop_name = needs_post_move ? BuildBoundaryTpopName(side, bm.dest_var->name_hint_)
                                                   : bm.dest_var->name_hint_;
-          auto tt = std::dynamic_pointer_cast<const TileType>(tpop_type);
-          auto tpop_result_type = std::make_shared<TileType>(tt->shape_, tt->dtype_, std::nullopt,
-                                                             fractal_view, tt->memory_space_);
           auto tpop_var = std::make_shared<Var>(tpop_name, tpop_result_type, stmt->span_);
           if (!needs_post_move) {
             tpop_var_remap[bm.dest_var.get()] = tpop_var;
@@ -2312,8 +2386,8 @@ std::vector<StmtPtr> BuildCoreBody(CoreSide side, const std::vector<StmtPtr>& st
       if (auto control = As<ControlFlowStmt>(stmt)) {
         result.push_back(control->MapBodies([&](const ControlFlowBodyPtr& body) {
           return body->WithStmts(BuildCoreBody(side, body->stmts_->stmts_, stmt_map, boundary_moves,
-                                               tpop_var_remap, superseded_tpop_vars, gm_sync_pushes,
-                                               gm_sync_pops));
+                                               direct_flat, tpop_var_remap, superseded_tpop_vars,
+                                               gm_sync_pushes, gm_sync_pops));
         }));
       } else {
         result.push_back(stmt);  // Unknown compound, include as-is
@@ -2689,6 +2763,7 @@ ExpandedKernel ExpandMixedFunction(const FunctionPtr& func, bool create_group, c
 
   std::map<const Stmt*, CVBoundaryMove> boundary_moves;
   CollectCVBoundaryMoves(stmts, boundary_moves, tpop_defs);
+  const auto direct_flat = ValidateDirectFlatTransfers(func, stmts, boundary_moves, had_regions);
 
   // Detect GM-mediated cross-lane store/load dependencies (issue #1433) that
   // CollectCVBoundaryMoves misses, and schedule a tpush/tpop fence for each.
@@ -2717,7 +2792,7 @@ ExpandedKernel ExpandMixedFunction(const FunctionPtr& func, bool create_group, c
 
   // Build AIC body (recursive — handles MIXED compound stmts)
   std::unordered_map<const Var*, VarPtr> aic_tpop_remap;
-  auto aic_stmts = BuildCoreBody(CoreSide::AIC, stmts, stmt_map, boundary_moves, aic_tpop_remap,
+  auto aic_stmts = BuildCoreBody(CoreSide::AIC, stmts, stmt_map, boundary_moves, direct_flat, aic_tpop_remap,
                                  superseded_tpop_vars, gm_sync_pushes, gm_sync_pops);
 
   // Remove ReturnStmt from AIC (AIC doesn't return values)
@@ -2755,7 +2830,7 @@ ExpandedKernel ExpandMixedFunction(const FunctionPtr& func, bool create_group, c
 
   // Build AIV body (recursive — handles MIXED compound stmts)
   std::unordered_map<const Var*, VarPtr> aiv_tpop_remap;
-  auto aiv_stmts = BuildCoreBody(CoreSide::AIV, stmts, stmt_map, boundary_moves, aiv_tpop_remap,
+  auto aiv_stmts = BuildCoreBody(CoreSide::AIV, stmts, stmt_map, boundary_moves, direct_flat, aiv_tpop_remap,
                                  superseded_tpop_vars, gm_sync_pushes, gm_sync_pops);
   // Repair may restore a plain alias used by a loop. Stop at the proven Cube
   // store result: the AIV clone below binds that result to the output parameter.

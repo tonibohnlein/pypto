@@ -391,6 +391,7 @@ REGISTER_OP("tile.rsqrt")
 
 REGISTER_OP("tile.cast")
     .set_op_category("TileOp")
+    .set_logical_access(PointwiseAccess{std::nullopt, PointwiseIndexing::Identity})
     .functional_execution_memory_access()
     .set_description("Cast tile to target data type (element-wise)")
     .add_argument("tile", "Input tile (TileType)")

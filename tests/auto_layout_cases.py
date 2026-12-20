@@ -1,0 +1,91 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+
+
+"""Exercise AutoLayout plans through the C++ probe and the normal lowering suffix."""
+
+import csv
+import subprocess
+from collections import defaultdict
+from pathlib import Path
+
+import pytest
+from pypto import codegen, ir, passes
+
+
+def probe_path() -> Path:
+    path = Path(__file__).resolve().parents[1] / "build/tests/ut/cpp/pypto_auto_layout_instance_test"
+    if not path.is_file():
+        pytest.skip("AutoLayout materialization requires the C++ unit-test build")
+    return path
+
+
+def pipeline(items: tuple[passes.Pass, ...]) -> passes.PassPipeline:
+    pipeline = passes.PassPipeline()
+    for item in items:
+        pipeline.add_pass(item)
+    return pipeline
+
+
+def materialize(
+    probe: Path, source: Path, output: Path, target: str, label: str, *overrides: str, mode: str = "tile"
+) -> tuple[ir.Program, dict[str, list[list[str]]]]:
+    result = subprocess.run(
+        [str(probe), "--materialize", target, str(source), "PyPTO", mode, str(output), label, *overrides],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    rows: dict[str, list[list[str]]] = defaultdict(list)
+    for kind, *columns in csv.reader(result.stdout.splitlines()):
+        rows[kind].append(columns)
+    program = ir.deserialize_from_file(str(output))
+    assert isinstance(program, ir.Program)
+    return program, rows
+
+
+class _VecFootprint(ir.IRVisitor):
+    def __init__(self) -> None:
+        super().__init__()
+        self.high_water = 0
+
+    def visit_assign_stmt(self, op: ir.AssignStmt) -> None:
+        tile = op.var.type
+        if isinstance(tile, ir.TileType) and tile.memory_space == ir.MemorySpace.Vec and tile.memref:
+            offset = tile.memref.byte_offset_
+            assert isinstance(offset, ir.ConstInt)
+            self.high_water = max(self.high_water, offset.value + tile.memref.size_)
+        super().visit_assign_stmt(op)
+
+
+def emit(
+    program: ir.Program, suffix: passes.PassPipeline | None = None
+) -> tuple[codegen.PTOCodegenBundle, int]:
+    lowered = suffix.run(program) if suffix is not None else program
+    properties = passes.IRPropertySet()
+    for prop in (
+        passes.IRProperty.SSAForm,
+        passes.IRProperty.UseAfterDef,
+        passes.IRProperty.AllocatedMemoryAddr,
+    ):
+        properties.insert(prop)
+    passes.verify_properties(properties, lowered, "AutoLayout materialization test")
+    functions = [
+        func
+        for func in lowered.functions.values()
+        if ir.is_incore_type(func.func_type) or func.func_type == ir.FunctionType.VF
+    ]
+    footprint = _VecFootprint()
+    footprint.visit_program(lowered)
+    bundle = codegen.PTOCodegen().generate_bundle(
+        ir.Program(functions, lowered.name, lowered.span), emit_source_loc=False
+    )
+    return bundle, footprint.high_water

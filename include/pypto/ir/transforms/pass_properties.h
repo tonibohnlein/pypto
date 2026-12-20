@@ -367,9 +367,16 @@ inline const PassProperties kInferTileMemorySpaceProperties{
                  IRProperty::AccCompactValid},
     .invalidated = {IRProperty::AivSplitValid}};
 
+// -- Opt-in AutoLayout pass ----------------------------------------------------
+
+inline const PassProperties kAutoLayoutProperties{
+    .required = {IRProperty::SSAForm, IRProperty::IncoreTileOps, IRProperty::SplitIncoreOrch,
+                 IRProperty::NormalizedStmtStructure, IRProperty::TileMemoryInferred},
+    .produced = {IRProperty::SSAForm, IRProperty::NormalizedStmtStructure, IRProperty::TileMemoryInferred}};
+
 // -- Insert MX scale-address binding pass ------------------------------------
 //
-// Runs immediately after InferTileMemorySpace.
+// Runs after InferTileMemorySpace and the optional AutoLayout pass.
 // Requires concrete Left/LeftScale and Right/RightScale spaces so
 // tile.tget_scale_addr can be inserted before each MX matmul consumer.
 // Property-preserving (no new IRProperty).

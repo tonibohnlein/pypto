@@ -240,6 +240,8 @@ void TestOptionalExtensions(const pypto::backend::Backend& backend, bool is_910)
   const auto* urma = backend.GetExtension<b::AscendUrmaSpec>();
   const auto* mx = backend.GetExtension<b::AscendMxSpec>();
   assert((buffer != nullptr) == is_910);
+  assert(b::SupportsAscendBufferIRSelection(&backend) == is_910);
+  assert(!b::SupportsAscendBufferIRSelection(nullptr));
   assert((pipeline != nullptr) == is_910);
   assert((simt != nullptr) == !is_910);
   assert((reg != nullptr) == !is_910);
@@ -437,7 +439,7 @@ void TestVecNzCapabilityGuards() {
 
   const auto fp16 = NzModel(16, 128, DataType::FP16);
   assert(b::MakeVecNzTile(fp16, CompactMode::null));
-  assert(!b::MakeVecNzTile(fp16, CompactMode::row_plus_one));
+  assert(b::MakeVecNzTile(fp16, CompactMode::row_plus_one));
   assert(!b::MakeVecNzTile(NzModel(16, 128, DataType::FP4E2M1X2), CompactMode::null));
   const auto u8 = NzModel(16, 256, DataType::UINT8);
   const auto packed_u8 = b::MakeVecNzTile(u8, CompactMode::null);
@@ -473,7 +475,7 @@ void TestA5LayoutPricing() {
   constexpr uint64_t rows = 32;
   // Per-invocation coefficient injection: no term shares a value with
   // another term, so replacing one instruction kind with another is visible.
-  const b::A5VectorRates rates{2, 3, 5, 7, 11, 13, 17, 19, 23, 29};
+  const b::A5VectorRates rates{2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31};
   for (const uint64_t panels : {1, 8, 9, 16, 24}) {
     const auto mat = NzModel(rows, panels * 16, DataType::BF16);
     const auto flat = NzModel(rows, panels * 16, DataType::BF16, ir::MemorySpace::Vec);
@@ -484,12 +486,13 @@ void TestA5LayoutPricing() {
     const uint64_t full = panels / 8;
     const uint64_t tail = panels % 8 != 0;
     const uint64_t row_chunks = rows * chunks;
+    const uint64_t unstaggered = rows * (panels - chunks);
     const auto traversal = b::MakeA5ColumnTraversal(pack->geometry);
     assert(traversal.full_chunks == full && traversal.tail_columns == (panels % 8) * 16);
     const auto native = b::CountA5ColumnArithmetic(traversal);
     assert(native.matrix_loads == row_chunks && native.row_loads == row_chunks && native.gathers == 0);
     assert(native.arithmetic == row_chunks && native.flat_stores == row_chunks &&
-           native.predicates == row_chunks);
+           native.predicates == row_chunks && native.unstaggered_panel_addresses == 0);
     assert(native.row_iterations == rows && native.chunk_iterations == row_chunks);
     const auto native_price = b::PriceA5Vector(native, rates);
     assert(native_price && native_price->setup_once == 0 &&
@@ -498,22 +501,26 @@ void TestA5LayoutPricing() {
     const auto pack_counts = b::CountA5VecNzPack(*pack);
     assert(pack_counts.matrix_loads == row_chunks && pack_counts.block_stores == row_chunks &&
            pack_counts.predicates == chunks && pack_counts.row_loads == 0 && pack_counts.gathers == 0 &&
-           pack_counts.flat_stores == 0 && pack_counts.arithmetic == 0);
+           pack_counts.flat_stores == 0 && pack_counts.arithmetic == 0 &&
+           pack_counts.unstaggered_panel_addresses == unstaggered);
     assert(pack_counts.row_iterations == row_chunks && pack_counts.chunk_iterations == chunks);
     const auto pack_price = b::PriceA5VecNzPack(*pack, rates);
     assert(pack_price && pack_price->setup_once == 0 &&
-           pack_price->recurring_cycles == 2 + chunks * (5 + 7) + row_chunks * (3 + 11 + 23));
+           pack_price->recurring_cycles ==
+               2 + chunks * (5 + 7) + row_chunks * (3 + 11 + 23) + unstaggered * 31);
 
-    const auto direct = b::CountA5DirectColumn(traversal);
+    const auto direct = b::CountA5DirectColumn(pack->geometry);
     const uint64_t masks = (full != 0) + tail;
     assert(direct.predicates == masks && direct.matrix_loads == rows * full && direct.row_loads == full &&
            direct.gathers == tail * (rows + 1) && direct.index_generations == tail);
     assert(direct.arithmetic == row_chunks && direct.block_stores == row_chunks && direct.flat_stores == 0);
-    assert(direct.row_iterations == row_chunks && direct.chunk_iterations == full);
+    assert(direct.row_iterations == row_chunks && direct.chunk_iterations == full &&
+           direct.unstaggered_panel_addresses == unstaggered);
     const auto direct_price = b::PriceA5Vector(direct, rates);
     assert(direct_price && direct_price->setup_once == 0 &&
            direct_price->recurring_cycles == 2 + full * 5 + masks * 7 + row_chunks * (3 + 17 + 23) +
-                                                 (rows + 1) * (full * 11 + tail * 13) + tail * 29);
+                                                 (rows + 1) * (full * 11 + tail * 13) + tail * 29 +
+                                                 unstaggered * 31);
 
     for (const bool padded : {false, true}) {
       const auto pitch =
@@ -524,7 +531,25 @@ void TestA5LayoutPricing() {
       assert(fifo.payload_bytes == rows * panels * 32 && fifo.bursts == panels &&
              fifo.blocks == rows * panels && fifo.source_gap_blocks == uint64_t{padded} &&
              fifo.destination_gap_blocks == 0);
-      assert(b::PriceA5VecNzTransfer(*transfer, {}).has_value() == (!padded || panels == 1));
+      const auto default_price = b::PriceA5VecNzTransfer(*transfer, {});
+      assert(default_price && default_price->recurring_cycles == 1 + panels + rows * panels);
+      auto no_gap_price = b::A5FifoRates{};
+      no_gap_price.source_gap.reset();
+      assert(b::PriceA5VecNzTransfer(*transfer, no_gap_price).has_value() == (!padded || panels == 1));
+
+      const auto priced_pack = b::DescribeA5VecNzPack(a5, NzPack(flat, pitch));
+      assert(priced_pack);
+      const auto packed_work = b::CountA5VecNzPack(*priced_pack);
+      const auto direct_work = b::CountA5DirectColumn(priced_pack->geometry);
+      assert(packed_work.block_stores == pack_counts.block_stores &&
+             direct_work.block_stores == direct.block_stores);
+      const auto pack_with_pitch = b::PriceA5Vector(packed_work, rates);
+      const auto direct_with_pitch = b::PriceA5Vector(direct_work, rates);
+      const auto displacement = padded ? unstaggered * 31 : 0;
+      assert(pack_with_pitch &&
+             pack_with_pitch->recurring_cycles + displacement == pack_price->recurring_cycles);
+      assert(direct_with_pitch &&
+             direct_with_pitch->recurring_cycles + displacement == direct_price->recurring_cycles);
       const auto price = b::PriceA5VecNzTransfer(*transfer, b::A5FifoRates{3, 5, 7, 11, 13});
       assert(price && price->setup_once == 0 &&
              price->recurring_cycles ==

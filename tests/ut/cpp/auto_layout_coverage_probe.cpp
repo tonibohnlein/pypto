@@ -11,10 +11,14 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
+#include <cmath>
+#include <cstdint>
 #include <exception>
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -29,16 +33,30 @@
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/serialization/deserializer.h"
+#include "pypto/ir/serialization/serializer.h"
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/printer.h"
 #include "src/ir/transforms/auto_layout/instance.h"
+#include "src/ir/transforms/auto_layout/materialize.h"
+#include "src/ir/transforms/auto_layout/search.h"
 
 namespace {
 
 namespace b = pypto::backend;
 namespace ir = pypto::ir;
 namespace al = ir::auto_layout;
+
+class ActiveContext {
+ public:
+  explicit ActiveContext(ir::PassContext& context) : context_(context) { context_.EnterContext(); }
+  ~ActiveContext() { context_.ExitContext(); }
+  ActiveContext(const ActiveContext&) = delete;
+  ActiveContext& operator=(const ActiveContext&) = delete;
+
+ private:
+  ir::PassContext& context_;
+};
 
 template <typename Enum, size_t N>
 const char* Name(Enum value, const char* const (&names)[N]) {
@@ -141,8 +159,9 @@ void ReportSites(const al::LayoutInstance& instance, const b::Backend& target) {
     // The checker flag describes the typed hook on a registered emitter only.
     const auto support =
         builtin ? target.CheckOpSupport(call) : b::OpSupportResult{b::OpSupportStatus::Unknown, ""};
-    const auto boundary = Name(
-        site.boundary, {"", "entry", "return", "control_flow", "scope", "call", "submit", "tuple", "opaque"});
+    const auto boundary =
+        Name(site.boundary, {"", "entry", "loop_entry", "branch_entry", "return", "control_flow",
+                             "control_exit", "scope", "call", "submit", "tuple", "opaque"});
     const auto failure =
         Name(site.access_failure, {"", "undeclared", "non_element_result", "effects", "incompatible_call"});
     const auto& ordinary = evidence.ordinary;
@@ -187,7 +206,14 @@ void ReportSites(const al::LayoutInstance& instance, const b::Backend& target) {
   for (const auto& diagnostic : instance.Diagnostics()) ReportDiagnostic(diagnostic);
 }
 
-std::vector<al::MemoryLimit> MemoryLimits(const al::LayoutInstance& instance, const b::Backend& target) {
+std::vector<al::MemoryLimit> CoverageMemoryLimits(const al::LayoutInstance& instance,
+                                                  const b::Backend& target) {
+  // Keep the wider diagnostic inventory, including domains the pass would
+  // leave alone, and use the production reservation for affected spaces.
+  std::map<std::pair<al::RegionId, ir::MemorySpace>, al::MemoryLimit> affected;
+  for (const auto& limit : al::LayoutMemoryLimits(instance, target)) {
+    affected.emplace(std::pair{limit.region, limit.space}, limit);
+  }
   std::vector<al::MemoryLimit> limits;
   for (al::RegionId region = 0; region < instance.Analysis().regions.size(); ++region) {
     const auto& entry = instance.Analysis().regions[region];
@@ -197,9 +223,15 @@ std::vector<al::MemoryLimit> MemoryLimits(const al::LayoutInstance& instance, co
           ir::MemorySpace::Acc, ir::MemorySpace::Bias, ir::MemorySpace::LeftScale,
           ir::MemorySpace::RightScale, ir::MemorySpace::Scaling}) {
       const auto bytes = target.GetMemSize(space);
-      if (bytes != 0) limits.push_back({region, space, bytes});
+      if (const auto exact = affected.find({region, space}); exact != affected.end()) {
+        limits.push_back(exact->second);
+        affected.erase(exact);
+      } else if (bytes != 0) {
+        limits.push_back({region, space, bytes});
+      }
     }
   }
+  for (const auto& entry : affected) limits.push_back(entry.second);
   return limits;
 }
 
@@ -218,53 +250,165 @@ void ReportCapacity(std::string_view label, const al::SelectedPlan& plan,
   }
 }
 
-void ReportPlans(const al::LayoutInstance& instance, const b::Backend& target) {
-  if (!instance.Baseline()) return;
+void ReportChoices(const al::LayoutInstance& instance, const al::Assignment* selected,
+                   bool include_demands = false) {
   const auto& baseline = *instance.Baseline();
-  const auto limits = MemoryLimits(instance, target);
-  const auto declared = instance.Resolve(baseline);
-  ReportCapacity("declared", declared, limits);
-
-  const auto winner = al::Solve(instance.Numeric(), al::Algorithm::Auto, {}, baseline);
-  Record("solve", Error(winner.error), winner.Feasible(), winner.score.violations,
-         winner.stats.initial_cost_cycles, winner.score.cycles, winner.stats.termination_reason);
-  if (winner.Feasible()) ReportCapacity("probe_selected", instance.Resolve(winner.choices), limits);
   for (size_t i = 0; i < instance.Sites().size(); ++i) {
     const auto& site = instance.Sites()[i];
     for (size_t j = 0; j < site.choices.size(); ++j) {
       const auto& recipe = site.choices[j].recipe;
       const auto& numeric = instance.Numeric().operations[i].choices[j];
-      Record("choice", site.site, j, baseline[i] == j, winner.Feasible() && winner.choices[i] == j,
-             numeric.output_layout, numeric.cost, Number(recipe.output.bytes),
-             Number(recipe.output.alias_argument), recipe.output.borrowed,
-             recipe.temporaries ? std::to_string(recipe.temporaries->size()) : "");
+      Record("choice", site.site, j, baseline[i] == j, selected && (*selected)[i] == j, numeric.output_layout,
+             numeric.cost, Number(recipe.output.bytes), Number(recipe.output.alias_argument),
+             recipe.output.borrowed, recipe.temporaries ? std::to_string(recipe.temporaries->size()) : "");
+      if (include_demands) {
+        for (const auto& input : numeric.inputs) {
+          Record("demand", site.site, j, input.value, input.layout, input.native);
+        }
+      }
       for (size_t step = 0; step < recipe.actions.size(); ++step) {
         const auto& action = recipe.actions[step];
         Record("action", site.site, j, step,
                Name(action.kind, {"pointwise", "transfer", "repack", "copy", "view"}),
-               Name(action.lowering, {"explicit", "keep_original"}), Number(action.argument),
-               action.vf != nullptr, site.choices[j].weighted_cycles[step]);
+               Name(action.lowering, {"explicit", "keep_original", "direct_flat_transfer"}),
+               Number(action.argument), action.vf != nullptr, site.choices[j].weighted_cycles[step]);
       }
     }
   }
   for (const auto& copy : instance.Copies()) {
     Record("copy", copy.conversion.value, copy.conversion.source, copy.conversion.target,
-           copy.placement.after, copy.placement.executions, Number(copy.recipe.recipe.output.bytes));
+           copy.placement.after, Number(copy.placement.executions), Number(copy.recipe.recipe.output.bytes));
   }
+}
+
+void ReportPlans(const al::LayoutInstance& instance, const b::Backend& target) {
+  if (!instance.Baseline()) return;
+  const auto& baseline = *instance.Baseline();
+  const auto limits = CoverageMemoryLimits(instance, target);
+  ReportCapacity("declared", instance.Resolve(baseline), limits);
+
+  const auto winner = al::Solve(instance.Numeric(), al::Algorithm::Auto, {}, baseline);
+  Record("solve", Error(winner.error), winner.Feasible(), winner.score.violations,
+         winner.stats.initial_cost_cycles, winner.score.cycles, winner.stats.termination_reason);
+  if (winner.Feasible()) ReportCapacity("probe_selected", instance.Resolve(winner.choices), limits);
+  ReportChoices(instance, winner.Feasible() ? &winner.choices : nullptr);
+}
+
+size_t ParseIndex(std::string_view text) {
+  size_t value = 0;
+  const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+  if (error != std::errc{} || end != text.data() + text.size()) {
+    throw std::invalid_argument("Invalid site or choice index: " + std::string(text));
+  }
+  return value;
+}
+
+al::Assignment ForceChoices(const al::LayoutInstance& instance, int count, char** overrides) {
+  auto choices = *instance.Baseline();
+  std::vector<std::optional<size_t>> ops(instance.Analysis().sites.size());
+  for (size_t op = 0; op < instance.Sites().size(); ++op) ops[instance.Sites()[op].site] = op;
+  std::vector<bool> seen(choices.size());
+  for (int i = 0; i < count; ++i) {
+    const std::string_view item = overrides[i];
+    const auto separator = item.find('=');
+    if (separator == item.npos) throw std::invalid_argument("Expected SITE=CHOICE");
+    const auto site = ParseIndex(item.substr(0, separator));
+    const auto choice = ParseIndex(item.substr(separator + 1));
+    if (site >= ops.size() || !ops[site]) {
+      throw std::invalid_argument("Site has no selectable binding: " + std::to_string(site));
+    }
+    const auto op = *ops[site];
+    if (seen[op] || choice >= instance.Sites()[op].choices.size() ||
+        choice > std::numeric_limits<uint16_t>::max()) {
+      throw std::invalid_argument("Duplicate site or out-of-range choice: " + std::string(item));
+    }
+    seen[op] = true;
+    choices[op] = static_cast<uint16_t>(choice);
+  }
+  return choices;
+}
+
+al::LayoutSearchScore ScoreAssignment(const al::LayoutInstance& instance, const al::Assignment& choices) {
+  al::detail::IndexedProblem indexed;
+  const auto error = indexed.Build(instance.Numeric());
+  if (error != al::SolveError::None || !indexed.Contains(choices)) {
+    throw std::runtime_error("Invalid numeric problem or assignment");
+  }
+  const auto score = al::detail::IncrementalState(indexed, choices).SearchCost();
+  if (score.violations != 0 || !std::isfinite(score.cycles)) {
+    throw std::runtime_error("Assignment violates numeric layout constraints");
+  }
+  return score;
+}
+
+void Materialize(const al::LayoutInstance& instance, const b::Backend& target, const std::string& output,
+                 std::string_view selection, int override_count, char** overrides) {
+  if (!instance.Baseline()) throw std::runtime_error("Missing declared assignment");
+  const auto& baseline = *instance.Baseline();
+  const auto limits = al::LayoutMemoryLimits(instance, target);
+  auto choices = baseline;
+  if (selection == "solver") {
+    const auto winner = al::SolveLayout(instance, target);
+    if (!winner.Feasible()) {
+      throw std::runtime_error("No feasible solver assignment: " + std::string(Error(winner.error)));
+    }
+    choices = winner.choices;
+  } else if (selection == "forced") {
+    choices = ForceChoices(instance, override_count, overrides);
+  }
+
+  // Resolve proves each read, copy placement and lifetime. Check the numeric
+  // assignment separately because forcing choices bypasses the solver.
+  const auto score = ScoreAssignment(instance, choices);
+  const auto plan = instance.Resolve(choices);
+  if (plan.error != al::SolveError::None) {
+    throw std::runtime_error("Cannot resolve selected assignment: " + std::string(Error(plan.error)));
+  }
+  for (const auto& region : plan.MemoryRegions(limits)) {
+    const auto capacity = al::CheckCapacity(region);
+    if (capacity.error != al::SolveError::None) {
+      throw std::runtime_error("Cannot prove selected assignment capacity: " +
+                               std::string(Error(capacity.error)));
+    }
+  }
+  const auto result = al::MaterializeLayout(instance, plan, target);
+  if (!result || !*result) throw std::runtime_error("Materializer rejected the selected assignment");
+  ir::serialization::SerializeToFile(*result, output);
+
+  Record("selection", selection, score.violations, score.cycles);
+  ReportCapacity(selection, plan, limits);
+  for (const auto& limit : limits) {
+    if (limit.space == ir::MemorySpace::Vec) {
+      Record("reserve_c2v", selection, limit.region, Number(limit.reserved_c2v));
+    }
+  }
+  ReportChoices(instance, &choices, true);
+  for (const auto& copy : plan.copies) Record("selected_copy", copy.binding, copy.backing, copy.users.size());
 }
 
 }  // namespace
 
 int RunAutoLayoutCoverage(int argc, char** argv) {
   try {
-    if (argc < 4 || argc > 6 || std::string_view(argv[1]) != "--coverage") {
+    const std::string_view command = argc > 1 ? argv[1] : "";
+    const bool materialize = command == "--materialize";
+    const bool coverage = command == "--coverage";
+    if (!(materialize && argc >= 8) && !(coverage && argc >= 4 && argc <= 6)) {
       throw std::invalid_argument(
           "Usage: pypto_auto_layout_instance_test --coverage Ascend910|Ascend950 INPUT.msgpack "
-          "[PyPTO|PtoAS|DsaRP] [buffer|tile]");
+          "[PyPTO|PtoAS|DsaRP] [buffer|tile]\n"
+          "       pypto_auto_layout_instance_test --materialize Ascend910|Ascend950 INPUT.msgpack "
+          "PyPTO|PtoAS|DsaRP buffer|tile OUTPUT.msgpack declared|solver|forced [SITE=CHOICE ...]");
     }
     const std::string_view target_name = argv[2];
     const std::string_view planner_name = argc >= 5 ? argv[4] : "PyPTO";
-    const std::string_view mode = argc == 6 ? argv[5] : "buffer";
+    const std::string_view mode = argc >= 6 ? argv[5] : "buffer";
+    const std::string_view selection = materialize ? argv[7] : "";
+    const bool forced = selection == "forced" && argc > 8;
+    const bool unforced = (selection == "declared" || selection == "solver") && argc == 8;
+    if (materialize && !forced && !unforced) {
+      throw std::invalid_argument("Expected declared, solver, or forced with at least one SITE=CHOICE");
+    }
     if (target_name != "Ascend910" && target_name != "Ascend950")
       throw std::invalid_argument("Invalid target");
     if (planner_name != "PyPTO" && planner_name != "PtoAS" && planner_name != "DsaRP") {
@@ -281,16 +425,22 @@ int RunAutoLayoutCoverage(int argc, char** argv) {
     if (!program) throw std::invalid_argument("Expected a post-InferTileMemorySpace Program");
     ir::PassContext context({}, ir::VerificationLevel::Basic, ir::DiagnosticPhase::PrePipeline, {}, planner,
                             false, ir::kDefaultRuntimeKind, mode == "buffer");
-    context.EnterContext();
-    const auto instance = al::BuildLayoutInstance(al::AnalyzeLayout(program), target, true);
-    context.ExitContext();
+    const auto instance = [&] {
+      const ActiveContext active(context);
+      return al::BuildLayoutInstance(al::AnalyzeLayout(program), target, true);
+    }();
 
     std::cout << std::setprecision(std::numeric_limits<double>::max_digits10);
     Record("program", target_name, target.GetTargetName(), planner_name, mode,
            instance.Analysis().sites.size(), instance.Baseline().has_value(), instance.Sites().size(),
            instance.Copies().size());
     ReportSites(instance, target);
-    ReportPlans(instance, target);
+    if (materialize) {
+      const ActiveContext active(context);
+      Materialize(instance, target, argv[6], selection, argc - 8, argv + 8);
+    } else {
+      ReportPlans(instance, target);
+    }
     return 0;
   } catch (const std::exception& error) {
     std::cerr << "AutoLayout coverage probe failed: " << error.what() << '\n';

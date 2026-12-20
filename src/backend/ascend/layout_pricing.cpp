@@ -34,6 +34,17 @@ std::optional<layout::Estimate> Price(
   return layout::Estimate{0, cycles};
 }
 
+uint64_t CountUnstaggeredPanelAddresses(const VecNzGeometry& geometry) {
+  if (geometry.representation.compact != ir::CompactMode::null ||
+      geometry.panels <= geometry.register_chunks) {
+    return 0;
+  }
+  // Each store writes one register chunk of up to eight 32-byte panels.
+  // Count every additional panel address in that store for an unstaggered
+  // pitch. RowPlusOne changes the pitch without adding another store.
+  return geometry.rows * (geometry.panels - geometry.register_chunks);
+}
+
 }  // namespace
 
 A5ColumnTraversal MakeA5ColumnTraversal(const VecNzGeometry& geometry) {
@@ -66,10 +77,12 @@ A5VectorCounts CountA5VecNzPack(const VecNzPack& pack) {
   counts.predicates = chunks;
   counts.matrix_loads = row_chunks;
   counts.block_stores = row_chunks;
+  counts.unstaggered_panel_addresses = CountUnstaggeredPanelAddresses(pack.geometry);
   return counts;
 }
 
-A5VectorCounts CountA5DirectColumn(const A5ColumnTraversal& traversal) {
+A5VectorCounts CountA5DirectColumn(const VecNzGeometry& geometry) {
+  const auto traversal = MakeA5ColumnTraversal(geometry);
   // One outer loop over complete register chunks and a separate bounded
   // tail. The broadcast row is read once per chunk, outside the row loop.
   const bool tail = traversal.tail_columns != 0;
@@ -86,6 +99,7 @@ A5VectorCounts CountA5DirectColumn(const A5ColumnTraversal& traversal) {
   counts.arithmetic = work;
   counts.block_stores = work;
   counts.index_generations = tail;
+  counts.unstaggered_panel_addresses = CountUnstaggeredPanelAddresses(geometry);
   return counts;
 }
 
@@ -106,7 +120,8 @@ std::optional<layout::Estimate> PriceA5Vector(const A5VectorCounts& work, const 
                 {work.arithmetic, rates.arithmetic},
                 {work.flat_stores, rates.flat_store},
                 {work.block_stores, rates.block_store},
-                {work.index_generations, rates.index_generation}});
+                {work.index_generations, rates.index_generation},
+                {work.unstaggered_panel_addresses, rates.unstaggered_panel_address}});
 }
 
 std::optional<layout::Estimate> PriceA5OrderedColumn(const A5ColumnTraversal& traversal,

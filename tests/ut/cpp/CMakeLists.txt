@@ -112,16 +112,6 @@ target_link_libraries(pypto_auto_name_reserve_test PRIVATE libbacktrace)
 target_compile_options(pypto_auto_name_reserve_test PRIVATE -UNDEBUG)
 add_test(NAME pypto_auto_name_reserve_test COMMAND pypto_auto_name_reserve_test)
 
-# Compile the numeric core independently so tests catch IR or target dependencies.
-add_library(pypto_auto_layout_solver STATIC
-    ${CMAKE_SOURCE_DIR}/src/ir/transforms/auto_layout/problem.cpp
-    ${CMAKE_SOURCE_DIR}/src/ir/transforms/auto_layout/capacity.cpp
-    ${CMAKE_SOURCE_DIR}/src/ir/transforms/auto_layout/solver.cpp
-    ${CMAKE_SOURCE_DIR}/src/ir/transforms/auto_layout/local_search.cpp
-    ${CMAKE_SOURCE_DIR}/src/ir/transforms/auto_layout/treewidth.cpp
-)
-target_include_directories(pypto_auto_layout_solver PUBLIC ${CMAKE_SOURCE_DIR})
-
 add_executable(auto_layout_solver ../../benchmarks/auto_layout_solver.cpp)
 target_link_libraries(auto_layout_solver PRIVATE pypto_auto_layout_solver)
 
@@ -130,28 +120,15 @@ target_link_libraries(pypto_auto_layout_solver_test PRIVATE pypto_auto_layout_so
 target_compile_options(pypto_auto_layout_solver_test PRIVATE -UNDEBUG)
 add_test(NAME pypto_auto_layout_solver_test COMMAND pypto_auto_layout_solver_test)
 
-add_library(pypto_auto_layout_analysis_objects OBJECT
-    ${CMAKE_SOURCE_DIR}/src/ir/transforms/auto_layout/analysis.cpp
-    ${CMAKE_SOURCE_DIR}/src/ir/transforms/auto_layout/storage.cpp
-)
-target_include_directories(pypto_auto_layout_analysis_objects PRIVATE ${CMAKE_SOURCE_DIR})
-target_link_libraries(pypto_auto_layout_analysis_objects PRIVATE pypto_native_objects)
-
 add_executable(pypto_auto_layout_instance_test
     auto_layout_instance_test.cpp
     auto_layout_coverage_probe.cpp
-    $<TARGET_OBJECTS:pypto_auto_layout_analysis_objects>
-    ${CMAKE_SOURCE_DIR}/src/ir/transforms/auto_layout/instance.cpp
-    ${CMAKE_SOURCE_DIR}/src/ir/transforms/auto_layout/resolve.cpp
 )
-target_link_libraries(pypto_auto_layout_instance_test PRIVATE pypto_auto_layout_solver pypto_native_objects)
+target_link_libraries(pypto_auto_layout_instance_test PRIVATE pypto_native_objects)
 target_compile_options(pypto_auto_layout_instance_test PRIVATE -UNDEBUG)
 add_test(NAME pypto_auto_layout_instance_test COMMAND pypto_auto_layout_instance_test)
 
-add_executable(pypto_auto_layout_analysis_test
-    auto_layout_analysis_test.cpp
-    $<TARGET_OBJECTS:pypto_auto_layout_analysis_objects>
-)
+add_executable(pypto_auto_layout_analysis_test auto_layout_analysis_test.cpp)
 target_include_directories(pypto_auto_layout_analysis_test PRIVATE ${CMAKE_SOURCE_DIR})
 target_link_libraries(pypto_auto_layout_analysis_test PRIVATE pypto_native_objects)
 target_compile_options(pypto_auto_layout_analysis_test PRIVATE -UNDEBUG)

@@ -210,6 +210,29 @@ class Columns:
     assert ("v_col=?" not in arithmetic.split(" outs(", 1)[1]) == selected
 
 
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("enabled", [None, False])
+def test_column_arithmetic_default_requires_buffer_selection_support(ascend_backend, enabled):
+    @pl.program
+    class Columns:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            x: pl.Tensor[[16, 64], pl.FP32],
+            scale: pl.Tensor[[1, 64], pl.FP32],
+            out: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
+        ) -> pl.Tensor[[16, 64], pl.FP32]:
+            matrix = pl.tile.load(x, [0, 0], [16, 64])
+            row = pl.tile.load(scale, [0, 0], [1, 64])
+            return pl.store(pl.tile.mul(matrix, row), [0, 0], out)
+
+    selected = ascend_backend == BackendType.Ascend910 and enabled is None
+    lowered = _lower(Columns, passes.MemoryPlanner.PYPTO, enabled)
+    assert _kernel(lowered).ir_stage == (
+        ir.FunctionIRStage.Buffer if selected else ir.FunctionIRStage.Functional
+    )
+
+
 @pytest.mark.parametrize("planner", _PLANNERS)
 @pytest.mark.parametrize("dtype", ["FP16", "INT32", "BF16"])
 @pytest.mark.parametrize("operation", ["add", "mul"])

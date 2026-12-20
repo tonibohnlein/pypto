@@ -34,6 +34,7 @@
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
+#include "pypto/ir/memory_allocator_policy.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/program.h"
 #include "pypto/ir/scalar_expr.h"
@@ -446,6 +447,37 @@ std::optional<int64_t> GetCommonSlotSizeBytes(const CrossCorePipeMetadata& metad
     common_slot_size = std::max(common_slot_size.value(), direction->slot_size_bytes.value());
   }
   return common_slot_size;
+}
+
+bool IsFullFlatAccToVec(const TileType& source, const TileType& destination) {
+  const auto from = tile_view_semantics::GetEffectiveTileView(source);
+  const auto to = tile_view_semantics::GetEffectiveTileView(destination);
+  return source.memory_space_ == MemorySpace::Acc && destination.memory_space_ == MemorySpace::Vec &&
+         !destination.memref_ && source.dtype_ == destination.dtype_ &&
+         ValidExtentsEqual(source.shape_, destination.shape_) && from.compact == CompactMode::null &&
+         to.compact == CompactMode::null && to.blayout == TileLayout::row_major &&
+         to.slayout == TileLayout::none_box && ValidExtentsEqual(from.valid_shape, source.shape_) &&
+         ValidExtentsEqual(to.valid_shape, destination.shape_);
+}
+
+std::optional<uint64_t> TryGetAutomaticVecReserve(const Function& function,
+                                                  const CrossCorePipeMetadata& metadata,
+                                                  const backend::Backend& backend) {
+  if (metadata.HasAnySetup()) return std::nullopt;
+  if (!metadata.c2v.has_ops) return uint64_t{0};
+  const auto* spec = backend.GetExtension<backend::AscendCrossCoreSpec>();
+  if (!spec || spec->requires_gm_pipe_buffer || function.HasAttr("local_slot_num")) return std::nullopt;
+
+  // Automatic setup shares one maximum slot size across both directions.
+  // Vec reserves only its consumer ring, with the transport depth on A5.
+  const auto bytes = GetCommonSlotSizeBytes(metadata);
+  const int depth = function.GetAttr<int>("slot_num", kDefaultAutoPipeSlotNum);
+  if (!bytes || *bytes <= 0 || depth <= 0 || *bytes > std::numeric_limits<int>::max() / depth) {
+    return std::nullopt;
+  }
+  const auto policy = backend.CreateMemoryAllocatorPolicy();
+  if (!policy) return std::nullopt;
+  return policy->AlignAddress(static_cast<uint64_t>(*bytes) * depth, MemorySpace::Vec);
 }
 
 std::string BuildPipeBufferName(const std::string& func_name, core_affinity::PipeDirection direction) {

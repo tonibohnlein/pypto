@@ -1045,9 +1045,8 @@ FunctionPtr SelectBufferFunction(const FunctionPtr& function, bool device_helper
       context ? context->TryGetBackend()
               : (backend::BackendConfig::IsConfigured() ? backend::BackendConfig::GetBackend() : nullptr);
   BufferKernelSupport support(function, backend);
-  const auto* buffer_ir = backend ? backend->GetExtension<backend::AscendBufferIrSpec>() : nullptr;
-  support.supported = !device_helper && (!context || context->GetEnableBufferIR()) && buffer_ir != nullptr &&
-                      buffer_ir->supports_selection;
+  support.supported = !device_helper && (!context || context->GetEnableBufferIR()) &&
+                      backend::SupportsAscendBufferIRSelection(backend);
   for (size_t i = 0; i < function->params_.size(); ++i) {
     const auto& param = function->params_[i];
     if (cross_core_pipe::IsGMPipeWorkspaceParameter(*function, i)) {

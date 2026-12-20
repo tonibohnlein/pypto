@@ -42,12 +42,12 @@ using backend::layout::WorkKind;
 
 struct Placement {
   SiteId after;
-  uint64_t executions;
+  std::optional<uint64_t> executions;  ///< Absolute execution count, when proved.
 };
 
 struct PricedRecipe {
   Recipe recipe;
-  std::vector<double> weighted_cycles;
+  std::vector<double> weighted_cycles;  ///< Per unknown predicate occurrence if no absolute count is proved.
 };
 
 struct SiteBinding {
@@ -103,12 +103,16 @@ struct LiveStorage {
   size_t last;  ///< Inclusive, in region-local event positions.
   std::vector<Exclusion> owners;
   bool borrowed = false;
+  // The automatic C2V ring owns this backing; a proved Vec reservation
+  // accounts for it together with every other receipt in that ring.
+  bool automatic_c2v_receipt = false;
 };
 
 struct MemoryLimit {
   RegionId region;
   MemorySpace space;
   uint64_t bytes;
+  std::optional<uint64_t> reserved_c2v = 0;  ///< Absent when the automatic ring floor cannot be proved.
 };
 
 struct SelectedPlan {

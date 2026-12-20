@@ -21,7 +21,7 @@ VF 辅助函数使用同步调用以及现有参数和返回契约。
 - **属性跟踪**：Pass 声明所需、产生和失效的属性
 - **插桩**：PassContext 持有 PassInstrument，在每个 Pass 执行前/后运行
 - **运行时验证**：VerificationInstrument 根据实际 IR 检查属性
-- **基于策略的流水线**：预配置的优化级别（`Default`）
+- **基于策略的流水线**：预配置的策略（`Default` 与 `AutoLayout`）
 - **不可变变换**：返回新的 IR 节点，不就地修改
 
 ## IRProperty 系统
@@ -135,6 +135,7 @@ struct PassProperties {
 | AutoTileMatmulL0 | SSAForm, SplitIncoreOrch, IncoreTileOps, TileOps2D, NormalizedStmtStructure | SSAForm, SplitIncoreOrch, IncoreTileOps, TileOps2D, NormalizedStmtStructure | — |
 | CanonicalizeTileSlice | SSAForm, SplitIncoreOrch, IncoreTileOps, TileOps2D, NormalizedStmtStructure | SSAForm, SplitIncoreOrch, IncoreTileOps, TileOps2D, NormalizedStmtStructure | — |
 | InferTileMemorySpace | SSAForm, IncoreTileOps, SplitIncoreOrch, NormalizedStmtStructure | SSAForm, TileMemoryInferred, NormalizedStmtStructure, AivSplitValid, AccToGmStoreValid | AivSplitValid |
+| AutoLayout | SSAForm, IncoreTileOps, SplitIncoreOrch, NormalizedStmtStructure, TileMemoryInferred | SSAForm, NormalizedStmtStructure, TileMemoryInferred | — |
 | InsertMxScaleAddr | SSAForm, IncoreTileOps, SplitIncoreOrch, NormalizedStmtStructure, TileMemoryInferred | SSAForm, IncoreTileOps, SplitIncoreOrch, NormalizedStmtStructure, TileMemoryInferred | — |
 | ResolveBackendOpLayouts | SSAForm, IncoreTileOps, SplitIncoreOrch, TileOps2D | SSAForm, IncoreTileOps, SplitIncoreOrch, TileOps2D, NormalizedStmtStructure | — |
 | LowerAutoVectorSplit | SSAForm, IncoreTileOps, SplitIncoreOrch, TileOps2D, TileMemoryInferred, NormalizedStmtStructure, AivSplitValid | SSAForm, IncoreTileOps, SplitIncoreOrch, TileOps2D, TileMemoryInferred, NormalizedStmtStructure, AivSplitLoweredValid | AivSplitValid |
@@ -172,7 +173,7 @@ struct PassProperties {
 | InsertCommFence | SplitIncoreOrch | — | — |
 | MaterializeValidShapeSymbols | — | — | — |
 
-本表按 `Default` 策略的执行顺序列出全部已注册 Pass。新增 Pass 或修改属性声明时，请同步更新
+本表按流水线顺序列出已注册的 Pass，包含可选 Pass。新增 Pass 或修改属性声明时，请同步更新
 此处对应的行。
 
 多数 `PassProperties` 常量位于 `include/pypto/ir/transforms/pass_properties.h`，但该头文件并非
@@ -495,6 +496,9 @@ with passes.PassContext([passes.VerificationInstrument(passes.VerificationMode.A
 `Default` 流水线先运行 [LowerGraphForRuntime](01-lower_graph_for_runtime.md)。
 TMR 的 Graph 函数体随后交给 `InlineFunctions`，HBG 的 Graph 保留给作用域提取和
 边界合法化。SIMT 和寄存器作用域的提取均在 `InlineFunctions` 前运行。
+
+`AutoLayout` 策略在 `InferTileMemorySpace` 与 `LowerOrderedColumnBroadcasts`
+之间插入 [AutoLayout](22-auto_layout.md)。
 
 `Default` 的 PTO tile 阶段顺序为：
 

@@ -244,11 +244,13 @@ void BindBackend(nb::module_& m) {
                   "Get singleton instance of 950 backend");
 
   nb::class_<BackendLoweringOptions>(backend_mod, "BackendLoweringOptions")
-      .def(nb::init<ir::MemoryPlanner, bool, bool>(), nb::arg("memory_planner") = ir::MemoryPlanner::PyPTO,
-           nb::arg("enable_buffer_ir") = true, nb::arg("analyze_auto_scopes_for_deps") = false)
+      .def(nb::init<ir::MemoryPlanner, bool, bool, bool>(),
+           nb::arg("memory_planner") = ir::MemoryPlanner::PyPTO, nb::arg("enable_buffer_ir") = true,
+           nb::arg("analyze_auto_scopes_for_deps") = false, nb::arg("enable_auto_layout") = false)
       .def_rw("memory_planner", &BackendLoweringOptions::memory_planner)
       .def_rw("enable_buffer_ir", &BackendLoweringOptions::enable_buffer_ir)
-      .def_rw("analyze_auto_scopes_for_deps", &BackendLoweringOptions::analyze_auto_scopes_for_deps);
+      .def_rw("analyze_auto_scopes_for_deps", &BackendLoweringOptions::analyze_auto_scopes_for_deps)
+      .def_rw("enable_auto_layout", &BackendLoweringOptions::enable_auto_layout);
 
   using backend::AscendTargetSpec;
   nb::class_<AscendTargetSpec>(backend_mod, "AscendTargetSpec")

@@ -789,6 +789,10 @@ Pass CanonicalizeTileSlice();
  */
 Pass InferTileMemorySpace();
 
+/// Select and materialize target-proved Tile layouts after memory inference.
+/// The pipeline backend is used when there is no active backend selection.
+Pass AutoLayout(const backend::Backend* pipeline_backend = nullptr);
+
 /**
  * @brief Insert tile.tget_scale_addr bindings before MX matmul consumers
  *

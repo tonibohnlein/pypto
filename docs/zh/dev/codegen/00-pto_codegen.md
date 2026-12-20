@@ -221,7 +221,8 @@ output_dir = compile(
 ```
 
 `compile()` 函数会自动应用选定的优化策略, 并根据 `backend_type` 调用相应的代码生成器。
-`Default` 是唯一的优化策略。
+`Default` 是常规策略。选择 `OptimizationStrategy.AutoLayout` 可启用
+[AutoLayout](../passes/22-auto_layout.md)。
 
 ### 直接访问代码生成器
 

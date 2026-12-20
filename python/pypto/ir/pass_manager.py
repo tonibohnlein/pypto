@@ -106,6 +106,7 @@ class OptimizationStrategy(Enum):
     """Enumeration of optimization strategies."""
 
     Default = "Default"  # Full tensor-oriented PTO pipeline
+    AutoLayout = "AutoLayout"  # Default pipeline with automatic Tile layout selection
 
 
 class PassDumpLevel(Enum):
@@ -163,7 +164,7 @@ class PassManager:
         strategy: OptimizationStrategy,
     ) -> tuple[PassFactory, ...]:
         """Build the immutable pass-factory recipe for an optimization strategy."""
-        if strategy != OptimizationStrategy.Default:
+        if strategy not in (OptimizationStrategy.Default, OptimizationStrategy.AutoLayout):
             raise ValueError(f"Unsupported optimization strategy: {strategy!r}")
         tensor_prefix_passes: tuple[PassFactory, ...] = (
             passes.lower_graph_for_runtime,
@@ -284,7 +285,10 @@ class PassManager:
         backend.populate_lowering_passes(
             self._pipeline,
             _backend_core.BackendLoweringOptions(
-                self._construction_planner, self._construction_buffer_ir, analyze_auto_scopes_for_deps
+                self._construction_planner,
+                self._construction_buffer_ir,
+                analyze_auto_scopes_for_deps,
+                enable_auto_layout=strategy is OptimizationStrategy.AutoLayout,
             ),
         )
 

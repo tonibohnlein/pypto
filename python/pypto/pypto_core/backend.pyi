@@ -103,11 +103,13 @@ class BackendLoweringOptions:
     memory_planner: MemoryPlanner
     enable_buffer_ir: bool
     analyze_auto_scopes_for_deps: bool
+    enable_auto_layout: bool
     def __init__(
         self,
         memory_planner: MemoryPlanner = ...,
         enable_buffer_ir: bool = True,
         analyze_auto_scopes_for_deps: bool = False,
+        enable_auto_layout: bool = False,
     ) -> None: ...
 
 class AscendTargetSpec:

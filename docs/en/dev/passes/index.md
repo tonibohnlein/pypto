@@ -57,7 +57,9 @@ Keep the English and Chinese documentation synchronized.
 | 19 | [LegalizeTileCast](19-legalize_tile_cast.md) | Expands `tile.cast` pairs the ISA cannot emit as one instruction into the shortest native chain |
 | 20 | [AutoTileMatmulL0](20-auto_tile_matmul_l0.md) | Picks an L0 tile shape `(m, n, k)` from the backend's L0 capacities and tiles matmuls to it |
 | 21 | [NormalizeColumnBroadcasts](21-canonicalize_tile_slice.md#normalizecolumnbroadcasts), [CanonicalizeTileSlice](21-canonicalize_tile_slice.md) | Selects fused column arithmetic, then canonicalizes tile slices |
-| 22 | [InferTileMemorySpace](22-infer_tile_memory_space.md), [LowerOrderedColumnBroadcasts](22-infer_tile_memory_space.md#lowerorderedcolumnbroadcasts) | Legalizes on-chip memory spaces, then expands the row for ordered column arithmetic |
+| 22 | [InferTileMemorySpace](22-infer_tile_memory_space.md) | Legalizes on-chip memory spaces |
+| 22 | [AutoLayout](22-auto_layout.md) (optional) | Selects target-proved Tile layouts within memory budgets |
+| 22 | [LowerOrderedColumnBroadcasts](22-infer_tile_memory_space.md#lowerorderedcolumnbroadcasts) | Expands the row for ordered column arithmetic |
 | 23 | [InsertMxScaleAddr](23-insert_mx_scale_addr.md) | Inserts `tile.tget_scale_addr` before MX matmul consumers after memory spaces are resolved |
 | 24 | [ResolveBackendOpLayouts](24-resolve_backend_op_layouts.md) | Repairs backend-required tile layouts for elementwise ops |
 | 25 | [LowerAutoVectorSplit](25-lower_auto_vector_split.md) | Prepares authored `split_aiv` regions and rejects implicit mixed-kernel splitting |

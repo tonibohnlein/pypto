@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <tuple>
@@ -20,6 +21,7 @@
 #include <vector>
 
 #include "pypto/ir/kind_traits.h"
+#include "pypto/ir/transforms/utils/core_affinity.h"
 #include "src/ir/transforms/auto_layout/instance.h"
 
 namespace pypto::ir::auto_layout {
@@ -80,7 +82,8 @@ class Resolver {
         op_events_(problem_.operations.size()),
         copy_events_(instance_.Copies().size()),
         domains_(graph_.regions.size()),
-        fixed_anchors_(graph_.regions.size()) {
+        fixed_anchors_(graph_.regions.size()),
+        explicit_children_(graph_.regions.size()) {
     plan_.region_events.resize(graph_.regions.size());
     plan_.tensor_backings.resize(graph_.tensors.size());
   }
@@ -94,6 +97,7 @@ class Resolver {
     AllocateTensors();
     ResolveCopies();
     ResolveReaders();
+    ExtendBranchReservations();
     FinishLifetimes();
     return std::move(plan_);
   }
@@ -190,15 +194,16 @@ class Resolver {
   }
 
   void IndexEvents() {
-    std::vector<bool> inactive(graph_.regions.size());
     for (RegionId id = 0; id < graph_.regions.size(); ++id) {
       const auto parent = graph_.regions[id].enclosing_site;
-      inactive[id] = graph_.regions[id].executions == 0;
       if (parent) {
         const auto outer = graph_.sites[*parent].region;
         domains_[id] = domains_[outer];
-        fixed_anchors_[id] = fixed_anchors_[outer].value_or(*parent);
-        inactive[id] = inactive[id] || inactive[outer];
+        if (graph_.regions[id].allows_local_choices) {
+          explicit_children_[outer].push_back(id);
+        } else {
+          fixed_anchors_[id] = fixed_anchors_[outer].value_or(*parent);
+        }
       } else {
         domains_[id] = id;
       }
@@ -206,7 +211,6 @@ class Resolver {
     std::vector<bool> unknown(graph_.regions.size());
     for (SiteId id = 0; id < graph_.sites.size(); ++id) {
       const auto& site = graph_.sites[id];
-      if (inactive[site.region]) continue;
       const auto domain = domains_[site.region];
       if (const auto anchor = fixed_anchors_[site.region]) {
         // Fixed nested execution may touch surrounding storage. Preserve its
@@ -282,6 +286,42 @@ class Resolver {
         Extend(*backing, *event, *op);
         continue;
       }
+      if (const auto init = tensor.carry_init) {
+        const auto& initial = graph_.tensors[*init];
+        const auto backing = plan_.tensor_backings[*init];
+        // The allocator uses the initial value as the carry's storage
+        // carrier. A mismatched explicit binding needs an ownership proof.
+        if (!backing || space != plan_.storage[*backing].space ||
+            (tensor.storage.memref && tensor.storage.memref != initial.storage.memref)) {
+          plan_.error = SolveError::InvalidLifetime;
+          continue;
+        }
+        plan_.tensor_backings[value] = backing;
+        const auto& region = graph_.regions[graph_.sites[tensor.defined_at].region];
+        const auto end = region.exit_site && graph_.sites[tensor.defined_at].boundary == Boundary::LoopEntry
+                             ? site_events_[*region.exit_site]
+                             : event;
+        if (end) Extend(*backing, *end, std::nullopt);
+        continue;
+      }
+
+      if (tensor.branch_sources) {
+        const auto& sources = *tensor.branch_sources;
+        if (sources.empty()) {
+          result.bytes.reset();
+        } else if (const auto first = plan_.tensor_backings[sources.front()];
+                   first &&
+                   std::all_of(sources.begin(), sources.end(),
+                               [&](TensorId source) { return plan_.tensor_backings[source] == first; }) &&
+                   plan_.storage[*first].space == space &&
+                   (!tensor.storage.memref ||
+                    tensor.storage.memref == graph_.tensors[sources.front()].storage.memref)) {
+          plan_.tensor_backings[value] = first;
+          Extend(*first, *event, std::nullopt);
+          continue;
+        }
+      }
+
       const auto& memref = tensor.storage.memref;
       const bool mandatory = memref && (memref->is_pinned_ || memref->slot_count_ > 1);
       auto& map = roots[plan_.events[*event].region];
@@ -297,6 +337,12 @@ class Resolver {
       if (!existing) {
         backing = Allocate(*event, *event, space, result.bytes, op ? OutputOwner(*op) : std::nullopt,
                            mandatory, result.borrowed);
+        if (result.borrowed && !result.bytes && space == MemorySpace::Vec) {
+          const auto call = As<Call>(graph_.sites[tensor.defined_at].invocation);
+          plan_.storage[*backing].automatic_c2v_receipt =
+              call &&
+              core_affinity::ClassifyMoveDirection(call) == core_affinity::CVDirection::CUBE_TO_VECTOR;
+        }
         if (root) map.emplace(root.get(), *backing);
       } else {
         backing = existing;
@@ -313,6 +359,14 @@ class Resolver {
         lifetime_[*backing].mandatory |= mandatory;
         // A fixed in-place definition still observes this allocation here.
         Extend(*backing, *event, std::nullopt);
+      }
+      if (tensor.branch_sources) {
+        for (const auto source : *tensor.branch_sources) {
+          const auto source_backing = plan_.tensor_backings[source];
+          if (source_backing && source_backing != backing) {
+            branch_reservations_.emplace_back(*source_backing, *backing);
+          }
+        }
       }
       if (op && !result.borrowed) plan_.events[*event].write = *backing;
     }
@@ -406,6 +460,18 @@ class Resolver {
     return std::nullopt;
   }
 
+  std::optional<EventId> CaptureEnd(RegionId defining_region, SiteId reader) const {
+    const auto& children = explicit_children_[defining_region];
+    // Child bodies occupy contiguous site ranges. Only the first loop
+    // entered from the defining region can re-execute the captured read.
+    const auto next = std::upper_bound(
+        children.begin(), children.end(), reader,
+        [&](SiteId site, RegionId child) { return site < *graph_.regions[child].enclosing_site; });
+    if (next == children.begin()) return std::nullopt;
+    const auto exit = *graph_.regions[*std::prev(next)].exit_site;
+    return reader < exit ? site_events_[exit] : std::nullopt;
+  }
+
   void RecordUse(const Route& route, EventId event, std::optional<Exclusion> owner) {
     const auto backing =
         route.copy ? std::optional{plan_.copies[*route.copy].backing} : plan_.tensor_backings[route.value];
@@ -422,7 +488,10 @@ class Resolver {
     if (route.copy) {
       Extend(*backing, event, std::nullopt);
     } else {
-      ExtendValue(route.value, *backing, event, owner);
+      const auto& value = graph_.tensors[route.value];
+      const auto defining_region = graph_.sites[value.defined_at].region;
+      const auto end = CaptureEnd(defining_region, route.use.site);
+      ExtendValue(route.value, *backing, end.value_or(event), owner);
     }
   }
 
@@ -440,6 +509,9 @@ class Resolver {
         const auto owner =
             problem_.operations[*op].choices.size() > 1 ? std::optional<Exclusion>{*op} : std::nullopt;
         const auto results = Temporaries(recipe, events, owner);
+        if (const auto receipt = recipe.actions.back().borrowed_receipt) {
+          Allocate(*main, *main, *receipt, std::nullopt, std::nullopt, false, true);
+        }
         std::vector<std::optional<BufferId>> adapted(call->args_.size());
         for (size_t step = 0; step + 1 < events.size(); ++step) {
           const auto slot = *recipe.actions[step].argument;
@@ -460,6 +532,24 @@ class Resolver {
       // Boundary uses preserve the original backing even when they are on
       // a modeled statement (for example, metadata outside a port binding).
       for (; i < routes_[id].size(); ++i) RecordUse(routes_[id][i], *main, std::nullopt);
+    }
+  }
+
+  void ExtendBranchReservations() {
+    // Different branch-local sources may own a result after the join.
+    // Keep their reservations separate until ownership and physical reuse
+    // are proved. Reverse definition order also handles nested branch results.
+    for (auto edge = branch_reservations_.rbegin(); edge != branch_reservations_.rend(); ++edge) {
+      const auto [source, result] = *edge;
+      auto& input = plan_.storage[source];
+      const auto& output = plan_.storage[result];
+      if (input.region != output.region || input.first > output.last) {
+        plan_.error = SolveError::InvalidLifetime;
+      } else if (output.last >= input.last) {
+        input.last = output.last;
+        lifetime_[source].fixed_end = true;
+        lifetime_[source].end.clear();
+      }
     }
   }
 
@@ -499,7 +589,9 @@ class Resolver {
   std::vector<std::vector<EventId>> copy_events_;
   std::vector<RegionId> domains_;
   std::vector<std::optional<SiteId>> fixed_anchors_;
+  std::vector<std::vector<RegionId>> explicit_children_;
   std::vector<LifetimeOwners> lifetime_;
+  std::vector<std::pair<BufferId, BufferId>> branch_reservations_;
 };
 
 }  // namespace
@@ -518,19 +610,23 @@ std::vector<MemoryRegion> SelectedPlan::MemoryRegions(const std::vector<MemoryLi
   std::vector<bool> checked(region_events.size());
   std::vector<MemoryRegion> memory;
   for (const auto& limit : limits) {
-    if (limit.region >= region_events.size() || region_events[limit.region] == 0 ||
+    if (!limit.reserved_c2v || limit.region >= region_events.size() || region_events[limit.region] == 0 ||
         std::binary_search(unknown_scratch.begin(), unknown_scratch.end(), limit.region) ||
         !indexes.emplace(std::pair{limit.region, limit.space}, memory.size()).second) {
       return invalid();
     }
     checked[limit.region] = true;
-    memory.push_back({limit.bytes, 0, std::vector<uint64_t>(region_events[limit.region]), {}});
+    // The ring is present during every event. MemoryRegion::mandatory is a
+    // separate peak bound, so the additive floor belongs on the timeline.
+    memory.push_back(
+        {limit.bytes, 0, std::vector<uint64_t>(region_events[limit.region], *limit.reserved_c2v), {}});
   }
   for (const auto& allocation : storage) {
     if (!checked[allocation.region]) continue;
     if (!allocation.space) return invalid();
     const auto found = indexes.find({allocation.region, *allocation.space});
     if (found == indexes.end()) continue;
+    if (allocation.automatic_c2v_receipt && *limits[found->second].reserved_c2v != 0) continue;
     if (!allocation.bytes) return invalid();
     memory[found->second].allocations.push_back(
         {allocation.first, allocation.last, *allocation.bytes, 0, allocation.owners});

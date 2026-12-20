@@ -54,7 +54,8 @@ struct BoxedTileAlignment {
 
 /// Element types with a native canonical Vec NZ RowPlusOne descriptor.
 inline bool SupportsVecNzRowPlusOneDtype(DataType dtype) {
-  return dtype == DataType::BF16 || dtype == DataType::FP32 || dtype == DataType::FP8E4M3FN;
+  return dtype == DataType::FP16 || dtype == DataType::BF16 || dtype == DataType::FP32 ||
+         dtype == DataType::FP8E4M3FN;
 }
 
 /// Return the physical shape granularity imposed by a boxed TileView.

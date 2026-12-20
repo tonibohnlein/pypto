@@ -708,6 +708,9 @@ def infer_tile_memory_space() -> Pass:
     consumed before the pass returns.
     """
 
+def auto_layout() -> Pass:
+    """Materialize a target-proved, capacity-checked Tile layout after memory inference."""
+
 def insert_mx_scale_addr() -> Pass:
     """Insert ``tile.tget_scale_addr`` before MX matmul consumers.
 
@@ -1242,6 +1245,7 @@ __all__ = [
     "auto_tile_matmul_l0",
     "canonicalize_tile_slice",
     "infer_tile_memory_space",
+    "auto_layout",
     "insert_mx_scale_addr",
     "materialize_tensor_strides",
     "resolve_backend_op_layouts",
