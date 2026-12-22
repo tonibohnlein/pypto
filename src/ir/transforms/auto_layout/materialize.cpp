@@ -545,18 +545,21 @@ std::vector<MemoryLimit> LayoutMemoryLimits(const LayoutInstance& instance, cons
 }
 
 LayoutSolverResult SolveLayout(const LayoutInstance& instance, const backend::Backend& backend) {
+  return SolveLayout(instance, instance.Numeric(), LayoutMemoryLimits(instance, backend));
+}
+
+LayoutSolverResult SolveLayout(const LayoutInstance& instance, const Problem& problem,
+                               const std::vector<MemoryLimit>& limits, LayoutSolverConfig config) {
   if (!instance.Baseline()) {
     LayoutSolverResult result;
     result.error = SolveError::InvalidAssignment;
     return result;
   }
-  const auto limits = LayoutMemoryLimits(instance, backend);
   const auto memory = [&](const Assignment& choices) {
     return instance.Resolve(choices).MemoryRegions(limits);
   };
-  LayoutSolverConfig config;
   config.collect_treewidth_stats = false;
-  return SolveWithCapacity(instance.Numeric(), memory, config, Algorithm::Auto, instance.Baseline(),
+  return SolveWithCapacity(problem, memory, config, Algorithm::Auto, instance.Baseline(),
                            instance.Baseline());
 }
 

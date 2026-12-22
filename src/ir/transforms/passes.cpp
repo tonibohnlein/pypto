@@ -243,7 +243,9 @@ ProgramPtr PassPipeline::Run(const ProgramPtr& program) const {
 
   // Cache produced properties. Pass::operator() separately checks ABI preservation.
   // Level comes from active PassContext, or env-var default if no context.
-  auto* ctx = PassContext::Current();
+  // A silent preflight can carry pipeline controls even when the transforms
+  // must observe a null semantic context.
+  auto* ctx = PassContext::current_;
   VerificationLevel level = ctx ? ctx->GetVerificationLevel() : GetDefaultVerificationLevel();
   const bool should_verify = level != VerificationLevel::None;
   IRPropertySet verified;

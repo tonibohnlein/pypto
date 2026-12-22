@@ -27,6 +27,11 @@ namespace pypto::ir::auto_layout {
 
 [[nodiscard]] LayoutSolverResult SolveLayout(const LayoutInstance& instance, const backend::Backend& backend);
 
+// A restricted problem must retain the instance's original IDs so its assignments can be resolved.
+[[nodiscard]] LayoutSolverResult SolveLayout(const LayoutInstance& instance, const Problem& problem,
+                                             const std::vector<MemoryLimit>& limits,
+                                             LayoutSolverConfig config = {});
+
 /// Rebuild the instance's snapshot from a capacity-validated selection.
 /// An unbound action or inconsistent physical binding rejects the entire
 /// replacement. Ordinary assignments return the original program.

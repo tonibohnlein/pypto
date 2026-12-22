@@ -15,6 +15,7 @@
 #include <iterator>
 #include <map>
 #include <optional>
+#include <set>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
@@ -627,6 +628,32 @@ class Resolver {
 
 SelectedPlan LayoutInstance::Resolve(const Assignment& selected) const {
   return Resolver(*this, fixed_storage_, fixed_scratch_unknown_).Run(selected);
+}
+
+std::optional<Exclusion> LayoutInstance::UniqueChangedStorageOwner(const SelectedPlan& plan, RegionId region,
+                                                                   MemorySpace space) const {
+  if (!Baseline() || plan.error != SolveError::None) return std::nullopt;
+  const auto ordinary = Resolve(*Baseline());
+  if (ordinary.error != SolveError::None) return std::nullopt;
+
+  std::set<CopyKey> ordinary_copies;
+  for (const auto& copy : ordinary.copies) {
+    ordinary_copies.insert(Key(Copies()[copy.binding].conversion));
+  }
+  std::optional<Exclusion> changed;
+  for (const auto& storage : plan.storage) {
+    if (storage.region != region || storage.space != space || storage.borrowed) continue;
+    for (const auto& owner : storage.owners) {
+      if (const auto* op = std::get_if<OpId>(&owner)) {
+        if (plan.choices[*op] == ordinary.choices[*op]) continue;
+      } else if (ordinary_copies.count(Key(std::get<Conversion>(owner)))) {
+        continue;
+      }
+      if (changed && !SameOwner(*changed, owner)) return std::nullopt;
+      changed = owner;
+    }
+  }
+  return changed;
 }
 
 std::vector<MemoryRegion> SelectedPlan::MemoryRegions(const std::vector<MemoryLimit>& limits) const {

@@ -62,6 +62,7 @@
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/verifier/verifier.h"
+#include "src/ir/transforms/allocation_capacity_error.h"
 
 namespace pypto {
 namespace ir {
@@ -489,7 +490,7 @@ std::vector<std::pair<const MemRef*, MemRefPtr>> AllocateMemoryAddresses(
     }
 
     // Capacity is checked HERE because this is the only place the number is exact.
-    // The footprint is built from each buffer'strue reserved size, so it counts a
+    // The footprint is built from each buffer's true reserved size, so it counts a
     // declared allocation's unbound slots and does not depend on any tile's address
     // being constant. Reconstructing it downstream from the addressed tiles cannot
     // do either: a slot nobody binds leaves no MemRef to see, and a runtime slot
@@ -497,9 +498,14 @@ std::vector<std::pair<const MemRef*, MemRefPtr>> AllocateMemoryAddresses(
     if (backend::BackendConfig::IsConfigured()) {
       const uint64_t limit = backend::GetBackend()->GetMemSize(space);
       const uint64_t used = footprint.HighWater();
-      CHECK(limit == 0 || used <= limit)
-          << MemorySpaceToString(space) << " buffer usage (" << used << " bytes) exceeds platform limit ("
-          << limit << " bytes)" << ReservedBytesNote(reserve_resolution, space, func_name);
+      if (limit != 0 && used > limit) {
+        std::ostringstream message;
+        message << MemorySpaceToString(space) << " buffer usage (" << used
+                << " bytes) exceeds platform limit (" << limit << " bytes)"
+                << ReservedBytesNote(reserve_resolution, space, func_name)
+                << "\nCheck failed: limit == 0 || used <= limit at " << __FILE__ << ":" << __LINE__;
+        throw AllocationCapacityError(message.str(), {space, func_name});
+      }
     }
   }
 

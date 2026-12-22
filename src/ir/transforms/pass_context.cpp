@@ -33,6 +33,7 @@
 #include "pypto/ir/transforms/utils/hardware_loop_analysis.h"
 #include "pypto/ir/verifier/diagnostic_check_registry.h"
 #include "pypto/ir/verifier/property_verifier_registry.h"
+#include "src/ir/transforms/scoped_silent_pass_context.h"
 
 namespace pypto {
 namespace ir {
@@ -162,13 +163,15 @@ std::string FindReportOutputDir() {
 
 void EmitDiagnostics(const std::vector<Diagnostic>& diags, const std::string& phase_label) {
   if (diags.empty()) return;
+  const auto* current = PassContext::current_;
+  const bool silent = current && current->suppress_diagnostic_output_;
 
   // PerfHint detail is persisted to `${ReportInstrument.output_dir}/perf_hints.log`
   // only when a ReportInstrument is registered. When that file exists we collapse
   // perf hints to a single console summary that points at it; otherwise (bare
   // PassPipeline, some tools/tests) we keep printing each hint so they don't go
   // dark. Regular warnings always print in full.
-  const std::string dir = FindReportOutputDir();
+  const std::string dir = silent ? std::string{} : FindReportOutputDir();
   const std::string perf_log_path = dir.empty() ? std::string{} : dir + "/perf_hints.log";
 
   // Single pre-scan: count perf hints and collect their distinct source sites,
@@ -189,6 +192,7 @@ void EmitDiagnostics(const std::vector<Diagnostic>& diags, const std::string& ph
   for (const auto& d : diags) {
     INTERNAL_CHECK_SPAN(d.severity != DiagnosticSeverity::Error, d.span)
         << "Error severity must not flow through DiagnosticInstrument: " << d.rule_name;
+    if (silent) continue;
     if (d.severity == DiagnosticSeverity::PerfHint && summarize_perf_hints) continue;
     const std::string line = FormatDiagnosticLine(d, phase_label);
     if (d.severity == DiagnosticSeverity::Warning) {
@@ -328,6 +332,22 @@ PassContext::PassContext(std::vector<PassInstrumentPtr> instruments, Verificatio
       << "enable_software_pipeline does not support enable_buffer_ir=True";
 }
 
+ScopedSilentPassContext::ScopedSilentPassContext(const PassContext* outer)
+    : context_({}, outer ? outer->GetVerificationLevel() : GetDefaultVerificationLevel(),
+               DiagnosticPhase::None, {}, outer ? outer->GetMemoryPlanner() : MemoryPlanner::PyPTO,
+               outer && outer->GetEnablePyptoL0cDoubleBuffer(),
+               outer ? outer->GetRuntime() : kDefaultRuntimeKind, !outer || outer->GetEnableBufferIR(),
+               outer && outer->GetEnableSoftwarePipeline(), false,
+               outer ? outer->GetSyncStrategy() : AutoSyncStrategy::Event) {
+  // A bare PassPipeline can have no active context. Preserve that absence
+  // for transforms that distinguish it from explicitly configured defaults.
+  context_.instrumentation_only_ = outer == nullptr;
+  context_.EnterContext();
+  context_.suppress_diagnostic_output_ = true;
+}
+
+ScopedSilentPassContext::~ScopedSilentPassContext() { context_.ExitContext(); }
+
 VerificationLevel PassContext::GetVerificationLevel() const { return verification_level_; }
 
 AutoSyncStrategy PassContext::GetSyncStrategy() const { return sync_strategy_; }
@@ -350,6 +370,8 @@ const std::vector<PassInstrumentPtr>& PassContext::GetInstruments() const { retu
 
 void PassContext::EnterContext() {
   previous_ = current_;
+  // Per-function contexts inherit the preflight's diagnostic policy on each entry.
+  suppress_diagnostic_output_ = previous_ && previous_->suppress_diagnostic_output_;
   current_ = this;
 }
 
@@ -358,6 +380,7 @@ void PassContext::ExitContext() {
       << "PassContext::ExitContext called out of order or without a matching EnterContext";
   current_ = previous_;
   previous_ = nullptr;
+  suppress_diagnostic_output_ = false;
 }
 
 void PassContext::RunBeforePass(const Pass& pass, const ProgramPtr& program) {
@@ -381,7 +404,9 @@ void PassContext::RunAfterPipeline(const ProgramPtr& program) {
   }
 }
 
-PassContext* PassContext::Current() { return current_; }
+PassContext* PassContext::Current() {
+  return current_ && !current_->instrumentation_only_ ? current_ : nullptr;
+}
 
 const backend::Backend* PassContext::CurrentBackend() {
   const auto* ctx = Current();

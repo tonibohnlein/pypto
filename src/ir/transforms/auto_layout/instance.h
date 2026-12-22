@@ -215,6 +215,11 @@ class LayoutInstance {
   [[nodiscard]] const std::vector<SiteBuildEvidence>& SiteEvidence() const { return site_evidence_; }
   [[nodiscard]] SelectedPlan Resolve(const Assignment& selected) const;
 
+  // An overflow can exclude a choice only when a single changed owner
+  // accounts for all changed owned storage in that space and domain.
+  [[nodiscard]] std::optional<Exclusion> UniqueChangedStorageOwner(const SelectedPlan& plan, RegionId region,
+                                                                   MemorySpace space) const;
+
  private:
   friend class InstanceBuilder;
   LayoutAnalysis analysis_;

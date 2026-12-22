@@ -11,39 +11,25 @@
 
 #include "pypto/backend/ascend/ascend_lowering_passes.h"
 
+#include <optional>
+
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/lowering_options.h"
 #include "pypto/ir/transforms/ir_property.h"
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/passes.h"
 #include "src/backend/ascend/ordinary_column_broadcast.h"
+#include "src/ir/transforms/allocation_capacity_error.h"
+#include "src/ir/transforms/auto_layout/auto_layout_pass.h"
+#include "src/ir/transforms/scoped_silent_pass_context.h"
 
 namespace pypto::backend {
 
-void PopulateAscendLoweringPasses(const Backend& backend, ir::PassPipeline& pipeline,
-                                  const BackendLoweringOptions& options) {
-  pipeline.AddPass(ir::pass::LowerCompositeOps());
-  pipeline.AddPass(ir::pass::FlattenTileNdTo2D());
-  // Rewrite `pl.NZ` tensors into pto-isa's blocked rank-5 form and
-  // retarget their tile.load coordinates. Runs immediately after
-  // FlattenTileNdTo2D so the destination tile is already the logical 2D
-  // operand: blocking a still-ND-rank tile would leave a tile.load whose
-  // annotation and argument ranks cannot both be printed. Flatten skips
-  // its ND2NZ window collapse for NZ sources so the logical window is
-  // still intact here.
-  pipeline.AddPass(ir::pass::BlockNzTensorViews());
-  // PTOAS v0.74 packs logical MX views. Keep alignment/offset proofs
-  // in IR, but leave tensor shapes and windows in logical rank-2 form.
-  pipeline.AddPass(ir::pass::LegalizeMxScaleTensorViews());
-  // Expand non-native tile.cast (src,dst) pairs into shortest native
-  // cast chains (e.g. A5 INT32→FP16 → INT32→FP32→FP16) before
-  // AutoTileMatmulL0 may FIXPIPE-fold already-native f32→bf16/f16.
-  pipeline.AddPass(ir::pass::LegalizeTileCast());
-  pipeline.AddPass(ir::pass::AutoTileMatmulL0());
-  pipeline.AddPass(NormalizeColumnBroadcasts());
-  pipeline.AddPass(ir::pass::CanonicalizeTileSlice());
-  pipeline.AddPass(ir::pass::InferTileMemorySpace());
-  if (options.enable_auto_layout) pipeline.AddPass(ir::pass::AutoLayout(&backend));
+namespace {
+
+// Keep the speculative and normal paths identical through physical allocation.
+ir::PassPipeline BuildAllocationPipeline(const BackendLoweringOptions& options) {
+  ir::PassPipeline pipeline;
   pipeline.AddPass(LowerOrderedColumnBroadcasts());
   pipeline.AddPass(ir::pass::InsertMxScaleAddr());
   pipeline.AddPass(ir::pass::ResolveBackendOpLayouts());
@@ -89,7 +75,60 @@ void PopulateAscendLoweringPasses(const Backend& backend, ir::PassPipeline& pipe
   if (options.enable_buffer_ir) pipeline.AddPass(ir::pass::VerifyTileStorage());
   if (options.memory_planner != ir::MemoryPlanner::PtoAS) {
     pipeline.AddPass(ir::pass::AllocateMemoryAddr());
-    if (options.enable_buffer_ir) pipeline.AddPass(ir::pass::VerifyTileStorage(true));
+  }
+  return pipeline;
+}
+
+std::optional<ir::AllocationCapacityFailure> PreflightAllocation(const ir::PassPipeline& allocation_pipeline,
+                                                                 const ir::ProgramPtr& candidate) {
+  const ir::ScopedSilentPassContext context(ir::PassContext::Current());
+  try {
+    (void)allocation_pipeline.Run(candidate);
+  } catch (const ir::AllocationCapacityError& error) {
+    return error.GetFailure();
+  }
+  return std::nullopt;
+}
+
+}  // namespace
+
+void PopulateAscendLoweringPasses(const Backend& backend, ir::PassPipeline& pipeline,
+                                  const BackendLoweringOptions& options) {
+  pipeline.AddPass(ir::pass::LowerCompositeOps());
+  pipeline.AddPass(ir::pass::FlattenTileNdTo2D());
+  // Rewrite `pl.NZ` tensors into pto-isa's blocked rank-5 form and
+  // retarget their tile.load coordinates. Runs immediately after
+  // FlattenTileNdTo2D so the destination tile is already the logical 2D
+  // operand: blocking a still-ND-rank tile would leave a tile.load whose
+  // annotation and argument ranks cannot both be printed. Flatten skips
+  // its ND2NZ window collapse for NZ sources so the logical window is
+  // still intact here.
+  pipeline.AddPass(ir::pass::BlockNzTensorViews());
+  // PTOAS v0.74 packs logical MX views. Keep alignment/offset proofs
+  // in IR, but leave tensor shapes and windows in logical rank-2 form.
+  pipeline.AddPass(ir::pass::LegalizeMxScaleTensorViews());
+  // Expand non-native tile.cast (src,dst) pairs into shortest native
+  // cast chains (e.g. A5 INT32→FP16 → INT32→FP32→FP16) before
+  // AutoTileMatmulL0 may FIXPIPE-fold already-native f32→bf16/f16.
+  pipeline.AddPass(ir::pass::LegalizeTileCast());
+  pipeline.AddPass(ir::pass::AutoTileMatmulL0());
+  pipeline.AddPass(NormalizeColumnBroadcasts());
+  pipeline.AddPass(ir::pass::CanonicalizeTileSlice());
+  pipeline.AddPass(ir::pass::InferTileMemorySpace());
+  const auto allocation_pipeline = BuildAllocationPipeline(options);
+  if (options.enable_auto_layout) {
+    if (options.memory_planner == ir::MemoryPlanner::PyPTO) {
+      pipeline.AddPass(
+          ir::pass::AutoLayoutWithPreflight(&backend, [allocation_pipeline](const ir::ProgramPtr& candidate) {
+            return PreflightAllocation(allocation_pipeline, candidate);
+          }));
+    } else {
+      pipeline.AddPass(ir::pass::AutoLayout(&backend));
+    }
+  }
+  for (const auto& pass : allocation_pipeline.GetPasses()) pipeline.AddPass(pass);
+  if (options.memory_planner != ir::MemoryPlanner::PtoAS && options.enable_buffer_ir) {
+    pipeline.AddPass(ir::pass::VerifyTileStorage(true));
   }
   pipeline.AddPass(ir::pass::FoldNoOpReshape());
   pipeline.AddPass(ir::pass::FuseCreateAssembleToSlice());

@@ -427,6 +427,12 @@ class PassContext {
   }
 
  private:
+  friend class PassPipeline;
+  friend class ScopedSilentPassContext;
+  friend void EmitDiagnostics(const std::vector<Diagnostic>& diags, const std::string& phase_label);
+
+  bool suppress_diagnostic_output_ = false;
+  bool instrumentation_only_ = false;
   bool report_hardware_loops_ = false;
   std::vector<HardwareLoopQualification> hardware_loop_reports_;
   std::vector<PassInstrumentPtr> instruments_;

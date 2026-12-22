@@ -56,3 +56,16 @@ assignment, and a verified replacement IR. The pass retains the ordinary
 program if any of those checks fail or if the backend exposes no applicable
 choice. Tile and Buffer IR selection still follows the active planner and
 backend support.
+
+In the Ascend pipeline with the PyPTO memory planner, each changed candidate
+also runs through the production lowering and physical address allocator before
+`AutoLayout` publishes it. This checks the actual footprint after lowering,
+including reuse slots, alignment, and FIFO reservations. If the allocator
+reports that a memory space exceeds its capacity and the plan identifies a
+single changed storage owner in that space and allocation domain, the solver
+may retry once. It excludes that operation choice or shared conversion and
+uses the remaining evaluation budget. An ambiguous owner, an exhausted budget,
+or a retry that cannot produce a verified, physically feasible change leaves
+the ordinary IR in place. Other lowering errors propagate. The preflight emits no pass
+callbacks, dumps, reports, or diagnostics. Calling `passes.auto_layout()` as a
+standalone pass runs only layout selection and materialization.

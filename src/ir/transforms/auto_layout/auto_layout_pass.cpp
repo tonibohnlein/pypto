@@ -9,7 +9,12 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
+#include "src/ir/transforms/auto_layout/auto_layout_pass.h"
+
 #include <algorithm>
+#include <cstdint>
+#include <optional>
+#include <utility>
 
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
@@ -21,10 +26,56 @@
 #include "src/ir/transforms/auto_layout/materialize.h"
 
 namespace pypto::ir::pass {
+namespace {
 
-Pass AutoLayout(const backend::Backend* pipeline_backend) {
+using namespace auto_layout;
+
+std::optional<RegionId> FailedDomain(const LayoutAnalysis& graph, const AllocationCapacityFailure& failure) {
+  std::optional<RegionId> sole_kernel;
+  bool multiple_kernels = false;
+  for (RegionId id = 0; id < graph.regions.size(); ++id) {
+    const auto& region = graph.regions[id];
+    if (region.enclosing_site || !IsInCoreType(region.function->func_type_)) continue;
+    if (region.function->name_ == failure.function) return id;
+    multiple_kernels |= sole_kernel.has_value();
+    sole_kernel = id;
+  }
+  // Mixed lowering may give a kernel a new name. If the input has several
+  // allocation domains and the failing name does not identify one, decline.
+  return multiple_kernels ? std::nullopt : sole_kernel;
+}
+
+void ExcludePhysicalOverflow(Problem& restricted, const Exclusion& owner, const Assignment& choices) {
+  if (const auto* op = std::get_if<OpId>(&owner)) {
+    restricted.operations[*op].choices[choices[*op]].incompatible = true;
+  } else {
+    const auto [value, source, target] = std::get<Conversion>(owner);
+    auto& numeric = restricted.values[value];
+    if (numeric.forbidden_targets.empty()) numeric.forbidden_targets.resize(numeric.boundary_counts.size());
+    numeric.forbidden_targets[source] |= uint64_t{1} << target;
+  }
+}
+
+std::optional<ProgramPtr> BuildVerifiedCandidate(const LayoutInstance& instance, const SelectedPlan& plan,
+                                                 const backend::Backend& backend) {
+  const auto replacement = MaterializeLayout(instance, plan, backend);
+  if (!replacement) return std::nullopt;
+
+  // Physical feasibility and rebuilt SSA invariants are separate checks.
+  const auto diagnostics =
+      PropertyVerifierRegistry::GetInstance().VerifyProperties(kAutoLayoutProperties.produced, *replacement);
+  if (std::any_of(diagnostics.begin(), diagnostics.end(),
+                  [](const auto& diagnostic) { return diagnostic.severity == DiagnosticSeverity::Error; })) {
+    return std::nullopt;
+  }
+  return replacement;
+}
+
+}  // namespace
+
+Pass AutoLayoutWithPreflight(const backend::Backend* pipeline_backend, LayoutPreflight preflight) {
   return CreateProgramPass(
-      [pipeline_backend](const ProgramPtr& program) -> ProgramPtr {
+      [pipeline_backend, preflight = std::move(preflight)](const ProgramPtr& program) -> ProgramPtr {
         const auto* context = PassContext::Current();
         const auto* target = context ? context->TryGetBackend() : nullptr;
         if (!target) target = pipeline_backend;
@@ -38,26 +89,41 @@ Pass AutoLayout(const backend::Backend* pipeline_backend) {
                                       [](const auto& op) { return op.choices.size() > 1; })) {
           return program;
         }
-        const auto selection = auto_layout::SolveLayout(instance, *target);
+        const auto limits = LayoutMemoryLimits(instance, *target);
+        LayoutSolverConfig config;
+        const auto selection = SolveLayout(instance, instance.Numeric(), limits, config);
         if (!selection.Feasible() || selection.choices == *ordinary) return program;
 
         const auto plan = instance.Resolve(selection.choices);
-        const auto replacement = auto_layout::MaterializeLayout(instance, plan, *target);
+        const auto replacement = BuildVerifiedCandidate(instance, plan, *target);
         if (!replacement) return program;
+        if (!preflight) return *replacement;
+        const auto failure = preflight(*replacement);
+        if (!failure) return *replacement;
 
-        // The selected physical plan and the rebuilt SSA program have
-        // different invariants. Check the completed replacement while the
-        // ordinary program is still available for atomic fallback.
-        const auto diagnostics = PropertyVerifierRegistry::GetInstance().VerifyProperties(
-            kAutoLayoutProperties.produced, *replacement);
-        if (std::any_of(diagnostics.begin(), diagnostics.end(), [](const auto& diagnostic) {
-              return diagnostic.severity == DiagnosticSeverity::Error;
-            })) {
+        // Keep the original IDs and declared assignment. An ambiguous failure
+        // provides no constraint we can add safely, so use the original IR.
+        config.max_evaluations -= selection.stats.evaluated_moves;
+        if (config.max_evaluations <= 0) return program;
+        const auto domain = FailedDomain(instance.Analysis(), *failure);
+        if (!domain) return program;
+        const auto owner = instance.UniqueChangedStorageOwner(plan, *domain, failure->space);
+        if (!owner) return program;
+        auto restricted = instance.Numeric();
+        ExcludePhysicalOverflow(restricted, *owner, selection.choices);
+        const auto retry = SolveLayout(instance, restricted, limits, config);
+        if (!retry.Feasible() || retry.choices == *ordinary || retry.choices == selection.choices) {
           return program;
         }
-        return *replacement;
+        const auto alternative = BuildVerifiedCandidate(instance, instance.Resolve(retry.choices), *target);
+        if (!alternative || preflight(*alternative)) return program;
+        return *alternative;
       },
       "AutoLayout", kAutoLayoutProperties);
+}
+
+Pass AutoLayout(const backend::Backend* pipeline_backend) {
+  return AutoLayoutWithPreflight(pipeline_backend, {});
 }
 
 }  // namespace pypto::ir::pass
