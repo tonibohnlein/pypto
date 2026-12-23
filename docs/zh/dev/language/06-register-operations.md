@@ -512,7 +512,8 @@ a, b = pl.reg.dintlv(interleaved_lo, interleaved_hi, mask)
 索引按**元素**计数，相对于 Tile view 的起点。8/16 位 Tile 元素使用 UINT16
 offsets，32 位 Tile 元素使用 UINT32 offsets，与 PTOAS 的物理索引路径保持一致。
 gather 将 INT8/UINT8 源数据分别零扩展为 INT16/UINT16，其余结果保持 Tile dtype。
-scatter 的值必须匹配 Tile dtype。已有的连续 Vec Tile 几何约束仍然适用。
+scatter 的值必须匹配 Tile dtype。两种操作都支持连续行主序的二维 Vec Tile，
+即使省略默认视图也可以。不支持分块布局或行间存在间隙的视图。
 
 调用者负责保证活动索引不越界，且 gather 读取的元素已初始化。活动 scatter 索引
 必须互不相同。非活动 lane 不访问内存；scatter 保留所有未写入元素，也不扩大

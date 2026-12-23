@@ -19,6 +19,7 @@ import pypto.language as pl
 import pytest
 from pypto import LogLevel, get_log_level, ir, passes, set_log_level
 from pypto.backend import BackendType
+from pypto.ir.instruments import make_roundtrip_instrument
 from pypto.ir.pass_manager import PassManager
 
 
@@ -142,9 +143,9 @@ def test_multiple_storage_owners_keep_ordinary_layout(tmp_path: Path, held_rows:
         if pass_obj.get_name() == "AutoLayout":
             before_layout.append(program)
 
-    # The default test text roundtrip drops empty TileView metadata from
-    # generated VF parameters. Verify the lowered PTO with the compile context.
-    with passes.PassContext([passes.CallbackInstrument(before_pass=record_before)]):
+    # Direct NZ helpers must roundtrip with implicit input views and an explicit NZ destination.
+    capture = passes.CallbackInstrument(before_pass=record_before)
+    with passes.PassContext([capture, make_roundtrip_instrument()]):
         ir.compile(
             _broadcast_matmul(held_rows, "mul", repetitions=2),
             output_dir=str(tmp_path),
@@ -154,7 +155,7 @@ def test_multiple_storage_owners_keep_ordinary_layout(tmp_path: Path, held_rows:
             skip_ptoas=True,
         )
     (snapshot,) = before_layout
-    with passes.PassContext([]):
+    with passes.PassContext([make_roundtrip_instrument()]):
         selected = passes.auto_layout()(snapshot)
     assert sum(function.func_type == ir.FunctionType.VF for function in selected.functions.values()) == 2
     assert len(_vec_repacks(_pto_source(tmp_path))) == repacks

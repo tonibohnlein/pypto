@@ -293,12 +293,14 @@ TileTypePtr Memory(const Args& args, int64_t lanes, bool read, bool linear_desti
         }
       }
     }
-  } else {
-    // Stream destinations have already proved their effective (possibly
-    // implicit) layout above; ordinary register accesses retain their contract.
-    CHECK(linear_destination || t->shape_.size() == 1 ||
-          (direct != DirectAccess::None && t->shape_.size() == 2))
-        << "2D register memory access requires an explicit contiguous View";
+  } else if (!linear_destination && t->shape_.size() != 1) {
+    CHECK(t->shape_.size() == 2) << "Register memory requires a one- or two-dimensional Tile";
+    if (direct == DirectAccess::None) {
+      // TileType elides a default view. Indexed accesses still require flat row-major storage.
+      const auto layout = tile_view_semantics::GetImplicitTileLayout(t->shape_, t->memory_space_);
+      CHECK(layout.blayout == TileLayout::row_major && layout.slayout == TileLayout::none_box)
+          << "Register memory requires a contiguous row-major View";
+    }
   }
   if (t->memref_ && !(*t->memref_)->is_pinned_ && offset_const) {
     // A View may be smaller than its allocation, but its base offset still

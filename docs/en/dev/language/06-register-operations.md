@@ -730,8 +730,9 @@ as the value/result and mask. Indices count **elements**, relative to the Tile
 view origin. Use UINT16 offsets for 8/16-bit Tile elements and UINT32 offsets
 for 32-bit Tile elements, matching the PTOAS physical indexed paths. INT8/UINT8
 gather sources are zero-extended to INT16/UINT16 respectively. Other gather results retain the
-Tile dtype. Scatter values must match the Tile dtype. The existing contiguous
-Vec Tile geometry restrictions still apply.
+Tile dtype. Scatter values must match the Tile dtype. Both operations accept
+contiguous row-major 2D Vec tiles even when the default view is implicit.
+Boxed layouts and gaps between rows are unsupported.
 
 The caller must ensure active indexed addresses are in bounds and gather reads
 initialized elements. Active scatter indices must be pairwise distinct.

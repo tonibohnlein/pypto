@@ -33,7 +33,6 @@
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/tile_view_semantics.h"
-#include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/type_inference.h"
 #include "src/backend/ascend/ordinary_column_broadcast.h"
 
@@ -78,12 +77,6 @@ bool FullDenseVec(const TileTypePtr& tile) {
          ir::ValidExtentsEqual(view.valid_shape, tile->shape_);
 }
 
-VarPtr Formal(const std::string& name, const TileTypePtr& type, const Span& span) {
-  auto descriptor = ir::MutableCopy(type);
-  descriptor->tile_view_ = ir::tile_view_semantics::GetEffectiveTileView(*type);
-  return std::make_shared<ir::Var>(name, std::move(descriptor), span);
-}
-
 class DirectWriter {
  public:
   DirectWriter(const Backend& backend, const ColumnInstruction& instruction, const VecNzGeometry& geometry,
@@ -97,8 +90,10 @@ class DirectWriter {
         span_(span),
         dtype_(destination->dtype_),
         lanes_(kA5VectorRegisterBytes / dtype_.GetByte()),
-        formals_{Formal("lhs", inputs[0], span), Formal("rhs", inputs[1], span),
-                 Formal("destination", destination, span)} {}
+        // Reuse canonical types so implicit input views stay absent and the NZ pitch stays explicit.
+        formals_{std::make_shared<ir::Var>("lhs", inputs[0], span),
+                 std::make_shared<ir::Var>("rhs", inputs[1], span),
+                 std::make_shared<ir::Var>("destination", destination, span)} {}
 
   FunctionPtr Build() {
     std::vector<StmtPtr> scope;

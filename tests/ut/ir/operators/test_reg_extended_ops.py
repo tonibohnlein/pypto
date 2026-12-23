@@ -153,6 +153,33 @@ def test_scatter_alias_and_effect():
     assert effect["target"] is dst and effect["mask"] is m
 
 
+def test_indexed_memory_accepts_implicit_dense_2d_view():
+    # TileType folds an explicit default view into the same representation as an omitted view.
+    dense = ir.TileType([16, 64], DataType.FP32, tile_view=ir.TileView(), memory_space=ir.MemorySpace.Vec)
+    assert dense.tile_view is None
+    src = ir.Var("src", dense, SPAN)
+    indices, m = vec(DataType.UINT32), mask()
+    values = pl.reg.gather(src, indices, m)
+    result = pl.reg.scatter(src, indices, values, m).unwrap()
+    ir.assert_structural_equal(result.type, dense)
+
+
+@pytest.mark.parametrize(
+    "shape,view",
+    [
+        ([64, 1], None),  # Implicit column-major layout.
+        ([16, 64], ir.TileView(blayout=ir.TileLayout.col_major, slayout=ir.TileLayout.row_major)),
+        ([16, 64], ir.TileView(stride=[80, 1])),
+    ],
+)
+def test_indexed_memory_rejects_non_dense_or_non_row_major_tiles(shape, view):
+    src = ir.Var(
+        "src", ir.TileType(shape, DataType.FP32, tile_view=view, memory_space=ir.MemorySpace.Vec), SPAN
+    )
+    with pytest.raises(ValueError, match="contiguous"):
+        pl.reg.gather(src, vec(DataType.UINT32), mask())
+
+
 def test_indexed_memory_rejects_invalid_contracts():
     with pytest.raises(ValueError, match="UINT16/UINT32"):
         pl.reg.gather(tile(), vec(DataType.INT32), mask())
