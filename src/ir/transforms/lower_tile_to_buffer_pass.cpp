@@ -1454,7 +1454,7 @@ class TileToBufferMutator : public IRMutator {
     // already fixed in the MemRefs (AllocateMemoryAddr strips it; PTOAS keeps
     // it). Pipeline origins only support diagnostics. Verified preload
     // bindings become explicit Buffer allocations and slot handles.
-    auto attrs = StripAttr(StripAttr(call->attrs_, kPipelineMembershipAttr), kPipelineOriginsAttr);
+    auto attrs = op_predicates::BufferCallAttributes(*call);
     if (GetSoftwareSlotBinding(call) != SoftwareSlotBinding::None && result) {
       const auto tile = As<TileType>(result->GetType());
       const auto slot = storage_.slots.find(tile.get());

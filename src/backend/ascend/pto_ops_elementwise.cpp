@@ -1404,36 +1404,26 @@ static const SimpleOpEntry* FindSimpleOp(std::string_view name) {
   return it == index.end() ? nullptr : it->second;
 }
 
-static bool HasDenseBoundedDomain(const Backend& backend, const ir::TileTypePtr& type,
-                                  const layout::TensorFacts& facts, AscendPtoTarget target,
-                                  bool row_operand) {
-  if (!type || type->memref_ || !facts.fresh || facts.valid != facts.shape) return false;
+static bool HasDensePointwiseDomain(const ir::TileTypePtr& type, const layout::TensorFacts& facts,
+                                    AscendPtoTarget target) {
+  if (!type || type->memref_ || !facts.fresh) return false;
   const auto view = ir::tile_view_semantics::GetEffectiveTileView(*type);
   const auto native = ir::tile_view_semantics::GetImplicitTileView(type->shape_, ir::MemorySpace::Vec);
   if (view.fractal != native.fractal || !view.stride.empty() || view.start_offset) return false;
-  const auto bytes = ir::utils::StaticPhysicalAllocationBytes(type, ir::MemorySpace::Vec, backend);
-  const auto element_bytes = type->dtype_.GetByte();
-  const auto [height, width] = facts.shape;
-  if (!bytes || !element_bytes || element_bytes > 4 || !height || !width ||
-      width > *bytes / element_bytes / height) {
-    return false;
-  }
-  constexpr uint64_t kRegisterBytes = 256;
-  // The audited A5 kernels can issue a complete vlds on a masked tail.
-  // Full register widths make every read lie in the initialized row.
-  // Bound the flat traversal as well as the nested row/chunk loops.
-  if (width % (kRegisterBytes / element_bytes) != 0) return false;
+  const auto [rows, columns] = facts.valid;
   if (target == AscendPtoTarget::kA5) {
-    return *bytes / kRegisterBytes <= std::numeric_limits<uint16_t>::max();
+    // Bound both flat register repeats and the row loop of the ordinary
+    // native implementation. Its predicates define only the valid elements.
+    constexpr uint64_t kRegisterBytes = 256;
+    constexpr uint64_t kMaxRepeats = std::numeric_limits<uint16_t>::max();
+    const auto max_elements = kMaxRepeats * kRegisterBytes / type->dtype_.GetByte();
+    return rows <= kMaxRepeats && (rows == 0 || columns <= max_elements / rows);
   }
-  // The A2/A3 case uses full repeats. A column row is read from the same
-  // register-width blocks for every destination row.
-  return FitsA2ColumnBroadcastRepeat(row_operand ? 1 : static_cast<int64_t>(height),
-                                     static_cast<int64_t>(width), static_cast<int64_t>(width), type->dtype_);
+  const auto pitch = static_cast<int64_t>(facts.shape[1]);
+  return FitsA2ColumnBroadcastRepeat(static_cast<int64_t>(rows), pitch, pitch, type->dtype_);
 }
 
-std::optional<SimplePointwiseBinding> DescribeSimplePointwiseBinding(const Backend& backend,
-                                                                     AscendPtoTarget target,
+std::optional<SimplePointwiseBinding> DescribeSimplePointwiseBinding(AscendPtoTarget target,
                                                                      const ir::CallPtr& call,
                                                                      const ir::TileTypePtr& result,
                                                                      const layout::OperationFacts& facts) {
@@ -1445,8 +1435,9 @@ std::optional<SimplePointwiseBinding> DescribeSimplePointwiseBinding(const Backe
           OpSupportStatus::Supported) {
     return std::nullopt;
   }
-  // These descriptor entries have an audited full-domain traversal. New
-  // checked instructions must prove their own physical reads and writes.
+  // These native bindings write all elements under the valid-shape predicate.
+  // Register-width tail loads in some ordinary instructions do not prove a
+  // safe read for a replacement or a conversion.
   const bool binary = entry->checked == PointwiseInstruction::kAddSub ||
                       entry->checked == PointwiseInstruction::kMul ||
                       IsColumnBinaryInstruction(entry->checked);
@@ -1456,20 +1447,15 @@ std::optional<SimplePointwiseBinding> DescribeSimplePointwiseBinding(const Backe
                       entry->checked == PointwiseInstruction::kNeg ||
                       entry->checked == PointwiseInstruction::kExp || IsScalarInstruction(entry->checked);
   if (!binary && !single) return std::nullopt;
-  bool bounded = HasDenseBoundedDomain(backend, result, *facts.output, target, false);
+  bool defines_result = HasDensePointwiseDomain(result, *facts.output, target);
   for (size_t slot = 0; slot < access->inputs.size(); ++slot) {
     const auto& projection = access->inputs[slot];
     if (!projection) continue;
     const auto& operand = facts.inputs[slot];
     const auto type = As<ir::TileType>(call->args_[slot]->GetType());
-    const bool row = (*projection)[0] == ir::Index::Zero && (*projection)[1] == ir::Index::Column;
-    bounded &= operand.initialized && operand.tensor &&
-               HasDenseBoundedDomain(backend, type, *operand.tensor, target, row);
+    defines_result &= operand.tensor && HasDensePointwiseDomain(type, *operand.tensor, target);
   }
-  // Keep the previously audited single-input scratch boundary when the
-  // actual operand is unproven. Typed binary scratch evidence is independent.
-  if (single && !bounded) return std::nullopt;
-  return SimplePointwiseBinding{bounded};
+  return SimplePointwiseBinding{defines_result};
 }
 
 void RegisterElementwiseOps(Backend& backend, AscendPtoTarget pto_target,

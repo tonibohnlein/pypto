@@ -23,13 +23,17 @@ validity mode after the layout has been resolved. Implicit column broadcasts
 use the ordinary fused binding when applicable. Reversed subtraction retains
 operand order by expanding its row operand into a separate temporary.
 
+For the direct A5 writer, the same binary arithmetic can take two matrix
+operands or one matrix and one broadcast row. Both forms use the same NZ
+store. The ordinary equal-shape and fused broadcast estimates count the
+native Tile instructions independently of the register writer.
+
 AutoLayout tracks the logical reads of absolute value, negation, exponential,
-and tile–scalar addition, subtraction and multiplication. Its fixed native Vec
-proof covers dense, initialized tiles with complete register-width rows and
-an audited typed instruction. Layout repair, unproved tails and prospective
-Buffer lowering withhold the physical proof. The exponential declaration
-carries no scalar substitute. These operators keep their original calls and
-can supply initialized results to a downstream layout choice.
+and tile–scalar addition, subtraction and multiplication. A checked native Vec
+instruction can define the valid result of an unchanged call even when a row
+ends in a partial register chunk. The proof requires initialized data at the
+current storage versions and an applicable native binding. The exponential
+declaration carries no scalar substitute.
 
 A scalar stays in its original argument slot and only the Tile data
 contributes a layout port. Explicit workspace stays live
@@ -43,22 +47,35 @@ result inference separately. An implementation that replaces arithmetic needs
 a proved scalar operation. An implementation retaining the original call
 preserves its operands and attributes.
 
-Before introducing a read, AutoLayout requires both logical initialization and
-physical evidence that the producer wrote the full valid region of the current
-storage version. Every selectable implementation must establish bounded reads
-and complete writes for its own binding. A copy also needs its own proof.
-Exact allocation bytes, scratch and estimated cycles are independent facts.
-An unproved alternative leaves the original layout demand in place.
+Valid-result evidence covers the declared valid elements. A replacement must
+prove that its actual read footprint is bounded within initialized data and
+that it writes the complete valid result. A shared copy also requires a
+placement in the same execution interval that dominates each reader and
+preserves the storage version. Exact allocation bytes, scratch and estimated
+cycles are independent facts.
 
-The layout model can bind a reader to a shared conversion and then apply a
-private adapter to that binding. Successive adapters for one argument keep
-each intermediate live from its write to its next read. A separately priced
-implementation can also expose the same layouts at the operation boundary.
+The backend supplies a closed register function for a destination writer.
+An inserted copy can use a typed one-input call or a closed one-input writer.
+AutoLayout checks these bindings before comparing costs. A retained call uses
+its original result storage and any existing borrowed receipt. A typed
+retained-call template can carry a backend hint with the same call and source.
+Final binding checks the selected operands and storage against the plan. A
+captured borrowed result keeps its original SSA backing and fixed readers.
+
+An ordinary recipe can account for private adapters already executed by the
+original lowering. Each intermediate stays live through its next use.
 
 A transfer can offer a metadata view when the source and result have identical
 physical addressing over the full logical extent. The model requires an owned
 source and local, read-only uses. A selected view extends the source allocation
 through the last use of the result and adds no destination allocation.
+
+For a rank-two axis swap, AutoLayout checks `address_out(i,j) == address_in(j,i)`
+over the full valid domain before binding a typed view. The A5 Tile path can
+swap canonical dense Vec ND and DN descriptors. A selected view inherits the
+actual source backing through any earlier selected views. Fixed readers keep
+their required layouts. Only a private transpose temporary inserted by
+`FlattenTileNdTo2D` can be discarded along with the physical operation.
 
 **Requirements**:
 

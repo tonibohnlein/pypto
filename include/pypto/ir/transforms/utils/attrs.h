@@ -31,6 +31,9 @@ namespace ir {
 /// deliberately do not carry it.
 inline constexpr const char* kCompilerTensorToTileMatBridgeAttr = "__compiler_tensor_to_tile_mat_bridge";
 
+/// FlattenTileNdTo2D supplied the optional temporary for this transpose.
+inline constexpr const char* kCompilerTransposeTemporaryAttr = "__compiler_transpose_temporary";
+
 /// Tensor row operations keep logical vector shapes through arithmetic and control flow.
 inline constexpr const char* kTensorRowQuantVectorsAttr = "__compiler_tensor_row_quant_vectors";
 

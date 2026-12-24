@@ -77,7 +77,9 @@ struct TransferAccess {
   bool (*preserves_elements)(const Call&);
 };
 
-using LogicalAccess = std::variant<PointwiseAccess, TransferAccess>;
+struct AxisSwapAccess {};  ///< Source followed by the two axis indices and optional temporary.
+
+using LogicalAccess = std::variant<PointwiseAccess, TransferAccess, AxisSwapAccess>;
 
 /// Access to buffer data or descriptor metadata. None is explicit: an
 /// unclassified buffer argument must never silently become a read-only one.

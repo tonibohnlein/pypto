@@ -14,19 +14,20 @@
 
 #include <cstdint>
 #include <optional>
+#include <vector>
 
 #include "pypto/backend/common/layout_implementation.h"
 #include "src/backend/ascend/vec_nz_geometry.h"
 
 namespace pypto::backend {
 
-struct A5ColumnTraversal {
+struct A5PointwiseTraversal {
   uint64_t rows;
   uint64_t full_chunks;
   uint64_t tail_columns;
 };
 
-[[nodiscard]] A5ColumnTraversal MakeA5ColumnTraversal(const VecNzGeometry& geometry);
+[[nodiscard]] A5PointwiseTraversal MakeA5PointwiseTraversal(const VecNzGeometry& geometry);
 
 struct A5VectorCounts {
   uint64_t row_iterations = 0;
@@ -40,6 +41,7 @@ struct A5VectorCounts {
   uint64_t block_stores = 0;
   uint64_t index_generations = 0;
   uint64_t unstaggered_panel_addresses = 0;
+  uint64_t scatters = 0;
 };
 
 struct A5FifoCounts {
@@ -50,9 +52,13 @@ struct A5FifoCounts {
   uint64_t destination_gap_blocks;
 };
 
-[[nodiscard]] A5VectorCounts CountA5ColumnArithmetic(const A5ColumnTraversal& traversal);
+[[nodiscard]] A5VectorCounts CountA5ColumnArithmetic(const A5PointwiseTraversal& traversal);
+[[nodiscard]] A5VectorCounts CountA5BinaryArithmetic(const A5PointwiseTraversal& traversal);
 [[nodiscard]] A5VectorCounts CountA5VecNzPack(const VecNzPack& pack);
-[[nodiscard]] A5VectorCounts CountA5DirectColumn(const VecNzGeometry& geometry);
+[[nodiscard]] A5VectorCounts CountA5DirectPointwise(const VecNzGeometry& geometry,
+                                                    const A5PointwiseTraversal& traversal,
+                                                    const std::vector<bool>& broadcast_rows,
+                                                    bool arithmetic = true);
 [[nodiscard]] A5FifoCounts CountA5VecNzTransfer(const VecNzTransfer& transfer);
 
 // A unit coefficient assigns one provisional cycle to each counted issue,
@@ -72,6 +78,7 @@ struct A5VectorRates {
   // Proxy for repeated panel addresses in a store with an unstaggered
   // pitch. The count describes address placement within the same store.
   std::optional<double> unstaggered_panel_address = 1;
+  std::optional<double> scatter = 1;
 };
 
 struct A5FifoRates {
@@ -91,8 +98,11 @@ struct A5LayoutPricing {
 
 [[nodiscard]] std::optional<layout::Estimate> PriceA5Vector(const A5VectorCounts& work,
                                                             const A5VectorRates& rates);
-[[nodiscard]] std::optional<layout::Estimate> PriceA5OrderedColumn(const A5ColumnTraversal& traversal,
+[[nodiscard]] std::optional<layout::Estimate> PriceA5OrderedColumn(const A5PointwiseTraversal& traversal,
                                                                    const A5VectorRates& rates);
+[[nodiscard]] std::optional<layout::Estimate> PriceA5Transpose(uint64_t rows, uint64_t columns,
+                                                               uint64_t element_bytes,
+                                                               const A5VectorRates& rates);
 [[nodiscard]] std::optional<layout::Estimate> PriceA5VecNzPack(const VecNzPack& pack,
                                                                const A5VectorRates& rates);
 [[nodiscard]] std::optional<layout::Estimate> PriceA5VecNzTransfer(const VecNzTransfer& transfer,

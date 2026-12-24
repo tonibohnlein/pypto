@@ -31,6 +31,7 @@
 #include "pypto/core/logging.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
+#include "pypto/ir/layout_access.h"
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/reinterpret_view_semantics.h"
@@ -47,22 +48,6 @@ namespace {
 // ============================================================================
 // Helper Functions (file-local)
 // ============================================================================
-
-/**
- * @brief Normalize axis index to handle negative indexing
- *
- * @param axis The axis index (can be negative)
- * @param ndim The number of dimensions
- * @return The normalized axis index
- */
-int NormalizeAxis(int axis, size_t ndim) {
-  if (axis < 0) {
-    axis += static_cast<int>(ndim);
-  }
-  CHECK(axis >= 0 && axis < static_cast<int>(ndim))
-      << "Axis " << axis << " is out of range for " << ndim << "D tile";
-  return axis;
-}
 
 /**
  * @brief Compute the product of shape dimensions (for static shapes)
@@ -489,17 +474,11 @@ TypePtr DeduceTileTransposeType(const std::vector<ExprPtr>& args,
         << " tmp rank=" << tmp_type->shape_.size();
   }
 
-  auto axis1_const = As<ConstInt>(args[1]);
-  CHECK(axis1_const) << "tile.transpose requires second argument (axis1) to be a ConstInt";
-
-  auto axis2_const = As<ConstInt>(args[2]);
-  CHECK(axis2_const) << "tile.transpose requires third argument (axis2) to be a ConstInt";
-
-  int axis1 = NormalizeAxis(static_cast<int>(axis1_const->value_), ndim);
-  int axis2 = NormalizeAxis(static_cast<int>(axis2_const->value_), ndim);
-
-  CHECK(axis1 != axis2) << "tile.transpose: axis1 and axis2 must be different, but got axis1=" << axis1
-                        << ", axis2=" << axis2;
+  CHECK(As<ConstInt>(args[1])) << "tile.transpose requires second argument (axis1) to be a ConstInt";
+  CHECK(As<ConstInt>(args[2])) << "tile.transpose requires third argument (axis2) to be a ConstInt";
+  const auto axes = ResolveAxisSwap(args[1], args[2], ndim);
+  CHECK(axes) << "tile.transpose: axis1 and axis2 must be different and in range for a " << ndim << "D tile";
+  const auto [axis1, axis2] = *axes;
   CHECK_SPAN(!input_type->dtype_.IsPackedFp4(), args[0]->span_)
       << "tile.transpose does not support FP4E2M1X2/FP4E1M2X2; PTOAS ttrans has no packed FP4 lowering";
 
@@ -631,6 +610,7 @@ REGISTER_OP("tile.transpose")
     // buffer, and InitMemRef never inherits the input's buffer for it.
     .set_output_memory_inherit_input()
     .not_inplace_safe()
+    .set_logical_access(AxisSwapAccess{})
     // NOT declared lane-invariant. DeduceTileTransposeType validates the tmp's
     // dtype and rank but not its extents, so type deduction is blind here and
     // leaving the argument undeclared is what makes automatic AIV splitting

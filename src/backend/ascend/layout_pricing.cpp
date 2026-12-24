@@ -11,6 +11,7 @@
 
 #include "src/backend/ascend/layout_pricing.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <initializer_list>
@@ -47,23 +48,31 @@ uint64_t CountUnstaggeredPanelAddresses(const VecNzGeometry& geometry) {
 
 }  // namespace
 
-A5ColumnTraversal MakeA5ColumnTraversal(const VecNzGeometry& geometry) {
+A5PointwiseTraversal MakeA5PointwiseTraversal(const VecNzGeometry& geometry) {
   return {geometry.rows, geometry.panels / kA5NzPanelsPerRegister,
           (geometry.panels % kA5NzPanelsPerRegister) * geometry.panel_columns};
 }
 
-A5VectorCounts CountA5ColumnArithmetic(const A5ColumnTraversal& traversal) {
-  // TColExpandBinOp.hpp, A5 2D arithmetic paths at PTO-ISA 0beeffdd.
-  // Both address-update forms issue the same vector work before optimization.
+A5VectorCounts CountA5BinaryArithmetic(const A5PointwiseTraversal& traversal) {
+  // Tile emission uses dynamic valid columns, so TBinOp.hpp selects the
+  // default 2D NoPostUpdate traversal. Both matrix loads run in the inner loop.
   const auto row_chunks = traversal.rows * (traversal.full_chunks + (traversal.tail_columns != 0));
   A5VectorCounts counts;
   counts.row_iterations = traversal.rows;
   counts.chunk_iterations = row_chunks;
   counts.predicates = row_chunks;
-  counts.matrix_loads = row_chunks;
-  counts.row_loads = row_chunks;
+  counts.matrix_loads = 2 * row_chunks;
   counts.arithmetic = row_chunks;
   counts.flat_stores = row_chunks;
+  return counts;
+}
+
+A5VectorCounts CountA5ColumnArithmetic(const A5PointwiseTraversal& traversal) {
+  // Both A5 2D paths in TColExpandBinOp.hpp issue the same work. The
+  // singleton operand is reloaded for each row of each register chunk.
+  auto counts = CountA5BinaryArithmetic(traversal);
+  counts.matrix_loads /= 2;
+  counts.row_loads = counts.matrix_loads;
   return counts;
 }
 
@@ -81,22 +90,25 @@ A5VectorCounts CountA5VecNzPack(const VecNzPack& pack) {
   return counts;
 }
 
-A5VectorCounts CountA5DirectColumn(const VecNzGeometry& geometry) {
-  const auto traversal = MakeA5ColumnTraversal(geometry);
+A5VectorCounts CountA5DirectPointwise(const VecNzGeometry& geometry, const A5PointwiseTraversal& traversal,
+                                      const std::vector<bool>& broadcast_rows, bool arithmetic) {
   // One outer loop over complete register chunks and a separate bounded
-  // tail. The broadcast row is read once per chunk, outside the row loop.
+  // tail. Each broadcast input is read once per chunk, outside the row loop.
   const bool tail = traversal.tail_columns != 0;
   const bool full = traversal.full_chunks != 0;
   const auto full_work = traversal.rows * traversal.full_chunks;
   const auto work = full_work + (tail ? traversal.rows : 0);
+  const auto row_inputs =
+      static_cast<uint64_t>(std::count(broadcast_rows.begin(), broadcast_rows.end(), true));
+  const auto matrix_inputs = broadcast_rows.size() - row_inputs;
   A5VectorCounts counts;
   counts.row_iterations = work;
   counts.chunk_iterations = traversal.full_chunks;
   counts.predicates = static_cast<uint64_t>(full) + tail;
-  counts.matrix_loads = full_work;
-  counts.row_loads = traversal.full_chunks;
-  counts.gathers = tail ? traversal.rows + 1 : 0;
-  counts.arithmetic = work;
+  counts.matrix_loads = full_work * matrix_inputs;
+  counts.row_loads = traversal.full_chunks * row_inputs;
+  counts.gathers = tail ? traversal.rows * matrix_inputs + row_inputs : 0;
+  counts.arithmetic = arithmetic ? work : 0;
   counts.block_stores = work;
   counts.index_generations = tail;
   counts.unstaggered_panel_addresses = CountUnstaggeredPanelAddresses(geometry);
@@ -117,6 +129,7 @@ std::optional<layout::Estimate> PriceA5Vector(const A5VectorCounts& work, const 
                 {work.matrix_loads, rates.load},
                 {work.row_loads, rates.load},
                 {work.gathers, rates.gather},
+                {work.scatters, rates.scatter},
                 {work.arithmetic, rates.arithmetic},
                 {work.flat_stores, rates.flat_store},
                 {work.block_stores, rates.block_store},
@@ -124,12 +137,34 @@ std::optional<layout::Estimate> PriceA5Vector(const A5VectorCounts& work, const 
                 {work.unstaggered_panel_addresses, rates.unstaggered_panel_address}});
 }
 
-std::optional<layout::Estimate> PriceA5OrderedColumn(const A5ColumnTraversal& traversal,
+std::optional<layout::Estimate> PriceA5Transpose(uint64_t rows, uint64_t columns, uint64_t element_bytes,
+                                                 const A5VectorRates& rates) {
+  // A5 TTransTile selects row-wise load/scatter for a wide input and
+  // column-wise gather/store otherwise. B8 uses the half-register path.
+  const bool scatter = rows < columns;
+  const uint64_t lanes = 256 / std::max<uint64_t>(element_bytes, 2);
+  const auto outer = scatter ? rows : columns;
+  const auto inner = scatter ? columns : rows;
+  const auto chunks = outer * ((inner + lanes - 1) / lanes);
+  A5VectorCounts counts;
+  counts.row_iterations = outer;
+  counts.chunk_iterations = chunks - outer;  // The last chunk is outside the inner loop.
+  counts.predicates = 2;
+  counts.index_generations = chunks;
+  counts.arithmetic = 3 * chunks;  // clamp, scale and offset the indices
+  counts.matrix_loads = scatter ? chunks : 0;
+  counts.scatters = scatter ? chunks : 0;
+  counts.gathers = scatter ? 0 : chunks;
+  counts.flat_stores = scatter ? 0 : chunks;
+  return PriceA5Vector(counts, rates);
+}
+
+std::optional<layout::Estimate> PriceA5OrderedColumn(const A5PointwiseTraversal& traversal,
                                                      const A5VectorRates& rates) {
-  if (traversal.tail_columns != 0) return std::nullopt;
   // Default A5 TColExpand.hpp uses PostUpdate. It loads the scale and
-  // creates a predicate once per chunk around the row store loop.
-  const auto chunks = traversal.full_chunks;
+  // creates a predicate once per chunk around the row store loop, including
+  // the last masked chunk.
+  const auto chunks = traversal.full_chunks + (traversal.tail_columns != 0);
   const auto row_chunks = traversal.rows * chunks;
   A5VectorCounts expand;
   expand.row_iterations = row_chunks;
@@ -137,18 +172,8 @@ std::optional<layout::Estimate> PriceA5OrderedColumn(const A5ColumnTraversal& tr
   expand.row_loads = chunks;
   expand.predicates = chunks;
   expand.flat_stores = row_chunks;
-  // Dynamic valid columns in the Tile path select TBinOp.hpp 2D
-  // NoPostUpdate. Both operands now contain a full matrix.
-  A5VectorCounts binary;
-  binary.row_iterations = traversal.rows;
-  binary.chunk_iterations = row_chunks;
-  binary.matrix_loads = 2 * row_chunks;
-  binary.predicates = row_chunks;
-  binary.arithmetic = row_chunks;
-  binary.flat_stores = row_chunks;
-
   const auto first = PriceA5Vector(expand, rates);
-  const auto second = PriceA5Vector(binary, rates);
+  const auto second = PriceA5Vector(CountA5BinaryArithmetic(traversal), rates);
   if (!first || !second || !std::isfinite(first->recurring_cycles + second->recurring_cycles)) {
     return std::nullopt;
   }

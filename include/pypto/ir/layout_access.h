@@ -40,14 +40,28 @@ struct PointwiseSiteAccess {
 };
 
 struct TransferSiteAccess {};  ///< Preserves logical indices and element values.
-using SiteAccess = std::variant<PointwiseSiteAccess, TransferSiteAccess>;
+struct AxisSwapSiteAccess {
+  std::optional<size_t> temporary;
+  bool view_allowed;
+};
+using SiteAccess = std::variant<PointwiseSiteAccess, TransferSiteAccess, AxisSwapSiteAccess>;
 
 inline bool ReadsDataArgument(const SiteAccess& access, size_t slot) {
   if (const auto* pointwise = std::get_if<PointwiseSiteAccess>(&access)) {
     return slot < pointwise->inputs.size() && pointwise->inputs[slot].has_value();
   }
-  return std::holds_alternative<TransferSiteAccess>(access) && slot == 0;
+  return slot == 0;
 }
+
+/// Normalize and validate a pair of distinct constant axes.
+std::optional<std::array<size_t, 2>> ResolveAxisSwap(const ExprPtr& first, const ExprPtr& second,
+                                                     size_t rank);
+
+/// Find temporary storage outside the logical data ports.
+std::optional<size_t> AccessTemporary(const SiteAccess& access);
+
+/// Prove a typed metadata view realizes the original logical access.
+bool ProvesTypedView(const SiteAccess& access, const TileTypePtr& source, const TileTypePtr& result);
 
 struct ColumnBroadcastDomain {
   size_t row_operand;

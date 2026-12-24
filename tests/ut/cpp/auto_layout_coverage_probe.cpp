@@ -110,6 +110,7 @@ std::string Shape(const std::vector<ir::ExprPtr>& extents) {
 std::string Access(const al::LayoutSite& site) {
   if (!site.access) return "";
   if (std::holds_alternative<ir::TransferSiteAccess>(*site.access)) return "transfer";
+  if (std::holds_alternative<ir::AxisSwapSiteAccess>(*site.access)) return "axis_swap";
   const auto* pointwise = std::get_if<ir::PointwiseSiteAccess>(&*site.access);
   if (!pointwise) throw std::logic_error("Unreported site access variant");
   std::string result = "pointwise";
@@ -263,8 +264,8 @@ void ReportCapacity(std::string_view label, const al::SelectedPlan& plan,
   std::map<DomainSpace, size_t> unknown_storage;
   std::map<DomainSpace, size_t> stage_storage;
   for (const auto& allocation : plan.storage) {
-    if (allocation.automatic_c2v_receipt && std::any_of(limits.begin(), limits.end(), [&](const auto& limit) {
-          return limit.CoversAutomaticC2VReceipt(allocation);
+    if (allocation.external_backing && std::any_of(limits.begin(), limits.end(), [&](const auto& limit) {
+          return limit.CoversExternalBacking(allocation);
         })) {
       continue;
     }
@@ -282,7 +283,7 @@ void ReportCapacity(std::string_view label, const al::SelectedPlan& plan,
   // MemoryRegions returns a sentinel for missing evidence. A single limit
   // per query keeps a failure local and never assigns the sentinel's peak.
   for (const auto& limit : limits) {
-    if (!limit.reserved_c2v) {
+    if (!limit.fixed_reservation) {
       Record("memory_unknown", label, limit.region, ir::MemorySpaceToString(limit.space), "c2v_ring", 1);
     }
     const auto memory = plan.MemoryRegions({limit});
@@ -313,7 +314,7 @@ void ReportChoices(const al::LayoutInstance& instance, const al::Assignment* sel
         const auto& action = recipe.actions[step];
         Record("action", site.site, j, step,
                Name(action.kind, {"pointwise", "transfer", "repack", "copy", "view"}),
-               Name(action.lowering, {"explicit", "keep_original", "direct_flat_transfer"}),
+               action.call_template ? "typed_call" : Name(action.lowering, {"explicit", "keep_original"}),
                Number(action.argument), action.vf != nullptr, site.choices[j].weighted_cycles[step]);
       }
     }
@@ -422,7 +423,7 @@ void Materialize(const al::LayoutInstance& instance, const b::Backend& target, c
   ReportCapacity(selection, plan, limits);
   for (const auto& limit : limits) {
     if (limit.space == ir::MemorySpace::Vec) {
-      Record("reserve_c2v", selection, limit.region, Number(limit.reserved_c2v));
+      Record("reserve_c2v", selection, limit.region, Number(limit.fixed_reservation));
     }
   }
   ReportChoices(instance, &choices, true);

@@ -21,7 +21,32 @@
 
 namespace pypto::ir::auto_layout {
 
-struct BoundDirectPointwise {
+enum class OperationBinding { RetainedCall, Alias, TypedView, DestinationWriter };
+
+[[nodiscard]] bool HasLayout(const TypePtr& type, const backend::layout::Representation& layout);
+
+/// The operation must have an executable binding for a change at its site.
+[[nodiscard]] std::optional<OperationBinding> CheckOperationBinding(const backend::layout::Recipe& recipe,
+                                                                    const CallPtr& original,
+                                                                    const VarPtr& result,
+                                                                    const SiteAccess& access);
+
+[[nodiscard]] bool RetainsResultStorage(const backend::layout::Recipe& ordinary,
+                                        const backend::layout::Recipe& candidate);
+
+/// Check the copy's typed call or destination writer against its actual source.
+[[nodiscard]] TileTypePtr CheckCopyBinding(const backend::layout::Recipe& recipe, const ExprPtr& source,
+                                           const backend::layout::Representation& from,
+                                           const backend::layout::Representation& to);
+
+/// Materialize a checked one-source template with its final SSA operand.
+[[nodiscard]] CallPtr BindCallTemplate(const CallPtr& prototype, const ExprPtr& source, const Span& span);
+
+/// Infer and validate an address-preserving view of the selected source.
+[[nodiscard]] CallPtr BindTypedView(const CallPtr& prototype, const ExprPtr& source, const VarPtr& result,
+                                    const SiteAccess& access);
+
+struct BoundDestinationWriter {
   FunctionPtr helper;
   VarPtr result;
   std::vector<StmtPtr> statements;
@@ -33,11 +58,16 @@ struct BoundDirectPointwise {
 
 /// Create the fresh destination and the aliasing VF result. The caller owns
 /// fresh symbol reservation and remapping uses of original_result to result.
-[[nodiscard]] std::optional<BoundDirectPointwise> BindDirectPointwise(const backend::layout::Work& action,
-                                                                      const CallPtr& original,
-                                                                      const VarPtr& original_result,
-                                                                      const std::string& helper_name,
-                                                                      const std::string& destination_name);
+[[nodiscard]] std::optional<BoundDestinationWriter> BindDirectPointwise(const backend::layout::Work& action,
+                                                                        const CallPtr& original,
+                                                                        const VarPtr& original_result,
+                                                                        const std::string& helper_name,
+                                                                        const std::string& destination_name);
+
+/// Bind a copy whose writer and actual operands passed CheckCopyBinding.
+[[nodiscard]] BoundDestinationWriter BindCopyWriter(const FunctionPtr& writer, const ExprPtr& source,
+                                                    const VarPtr& result, const std::string& helper_name,
+                                                    const std::string& destination_name);
 
 }  // namespace pypto::ir::auto_layout
 

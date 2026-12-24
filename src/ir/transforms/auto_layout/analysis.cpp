@@ -413,17 +413,19 @@ class Analyzer final : public IRVisitor {
       RecordAttributes(call->attrs_, 0);
       RecordAttributes(call->kwargs_, call->attrs_.size());
       if (entry) {
+        if (site.boundary == Boundary::None) {
+          site.access = ResolveSiteAccess(*entry, *call, As<TileType>(result_type), site.access_failure);
+          if (!site.access) site.boundary = Boundary::Opaque;
+        }
+        const auto temporary = site.access ? AccessTemporary(*site.access) : std::nullopt;
         for (auto& use : site.uses) {
           if (use.kind == UseKind::Argument && use.tensor) {
-            use.workspace = entry->IsWorkspaceArg(use.slot) && use.operand == call->args_[use.slot];
+            use.workspace = (entry->IsWorkspaceArg(use.slot) || temporary == use.slot) &&
+                            use.operand == call->args_[use.slot];
             use.fixed |= use.workspace;
             use.forbids_output_alias =
                 !entry->IsInplaceSafe() || entry->ForbidOutputAliasArgs().count(use.slot);
           }
-        }
-        if (site.boundary == Boundary::None) {
-          site.access = ResolveSiteAccess(*entry, *call, As<TileType>(result_type), site.access_failure);
-          if (!site.access) site.boundary = Boundary::Opaque;
         }
       }
     } else if (const auto submit = As<Submit>(value)) {
@@ -607,6 +609,24 @@ bool LayoutAnalysis::IsFixed(SiteId id) const {
   const auto& region = regions[site.region];
   return site.boundary != Boundary::None || site.blocked_suffix || !region.allows_local_choices ||
          region.split_axis.has_value();
+}
+
+std::optional<TensorId> FindPrivateTemporary(const LayoutAnalysis& graph, SiteId id) {
+  const auto& site = graph.sites[id];
+  const auto slot = site.access ? AccessTemporary(*site.access) : std::nullopt;
+  if (!slot) return std::nullopt;
+  for (const auto& use : site.uses) {
+    if (!use.workspace || use.slot != *slot || !use.tensor) continue;
+    const auto& temporary = graph.tensors[*use.tensor];
+    const auto& definition = graph.sites[temporary.defined_at];
+    if (temporary.storage.fresh && !temporary.storage.memref && temporary.users.size() == 1 &&
+        temporary.defined_at < id && definition.region == site.region &&
+        definition.interval_start == site.interval_start && As<AssignStmt>(definition.statement) &&
+        IsOp(As<Call>(definition.invocation), "tile.create")) {
+      return use.tensor;
+    }
+  }
+  return std::nullopt;
 }
 
 LayoutAnalysis AnalyzeLayout(ProgramPtr program) { return Analyzer{}.Analyze(std::move(program)); }

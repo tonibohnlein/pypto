@@ -162,11 +162,11 @@ bool NoDataAccess(const OpRegistryEntry* entry) {
   return entry && entry->GetExecutionMemoryAccessEvidence() == ExecutionMemoryAccessEvidence::NoAccess;
 }
 
-bool MayWriteArgument(const OpRegistryEntry& entry, const Call& call, size_t slot) {
+bool MayWriteArgument(const OpRegistryEntry& entry, const Call& call, size_t slot, bool proved_read = false) {
   const bool declared = entry.HasDeclaredArgEffect(slot);
   return entry.IsWorkspaceArg(slot) ||
          (declared && ArgEffectWrites(entry.GetArgEffect(slot, call.kwargs_))) ||
-         (!declared && !Functional(&entry) && !NoDataAccess(&entry));
+         (!declared && !proved_read && !Functional(&entry) && !NoDataAccess(&entry));
 }
 
 bool HasOpaqueEffects(const LayoutSite& site, const CallPtr& call, const OpRegistryEntry* entry) {
@@ -267,8 +267,7 @@ class StorageAnalysis {
       return false;
     }
     const auto latest = Versions(id, region);
-    if (latest.data > storage.versions.data || latest.descriptor > storage.versions.descriptor ||
-        latest.opaque > storage.versions.opaque) {
+    if (!storage.versions.Covers(latest)) {
       return false;
     }
     return std::all_of(tensor.users.begin(), tensor.users.end(), [&](UseId user) {
@@ -276,11 +275,13 @@ class StorageAnalysis {
       const auto& use = site.uses[user.occurrence];
       const auto call = As<Call>(site.invocation);
       const auto* entry = call ? LookupOpEntry(call->op_) : nullptr;
-      if (!Functional(entry) || entry->GetIRStage() != OpIRStage::Functional || entry->GetCrossCoreRole() ||
-          site.opaque_execution || site.region != region || use.kind != UseKind::Argument || use.fixed ||
-          use.workspace || !use.initialized || use.slot >= call->args_.size() ||
-          use.operand != call->args_[use.slot] ||
-          op_predicates::OutputInheritsSourceBuffer(call->op_->name_)) {
+      const bool proved_read = site.access && ReadsDataArgument(*site.access, use.slot);
+      if (!entry || (!proved_read && !Functional(entry) && !entry->HasDeclaredArgEffect(use.slot)) ||
+          entry->GetIRStage() != OpIRStage::Functional || entry->GetCrossCoreRole() ||
+          site.opaque_execution || site.region != region || use.kind != UseKind::Argument || use.workspace ||
+          !use.initialized || use.slot >= call->args_.size() || use.operand != call->args_[use.slot] ||
+          op_predicates::IsBufferAliasingViewOp(call->op_->name_) ||
+          entry->GetOutputReusesInputArg() == use.slot) {
         return false;
       }
       return entry->GetArgEffect(use.slot, call->kwargs_) == ArgEffect::Read;
@@ -352,7 +353,8 @@ class StorageAnalysis {
       const auto assign = As<AssignStmt>(site.statement);
       const bool opaque_control = site.boundary == Boundary::ControlFlow && !structured_headers_[id] &&
                                   (As<LoopStmt>(site.statement) || As<IfStmt>(site.statement));
-      if (opaque_control || HasOpaqueEffects(site, call, entry) || HasUnknownArgumentEffects(entry)) {
+      if (opaque_control || HasOpaqueEffects(site, call, entry) ||
+          (!site.access && HasUnknownArgumentEffects(entry))) {
         gm_changes_[site.region] = true;
         retained_gm_hazards_.insert(fn.get());
       }
@@ -449,7 +451,7 @@ class StorageAnalysis {
           // Without an explicit sub-window MemRef the enclosing byte range
           // remains the conservative interference window.
         } else if (!alias && tensor.field.empty() && site.results.size() == 1 &&
-                   (Functional(entry) || (call && IsOp(call, "tile.create"))) &&
+                   (Functional(entry) || site.access || (call && IsOp(call, "tile.create"))) &&
                    entry->GetIRStage() == OpIRStage::Functional && !entry->GetCrossCoreRole() &&
                    !op_predicates::OutputInheritsSourceBuffer(call->op_->name_)) {
           // The functional result writes a new Tile and no registered
@@ -499,7 +501,7 @@ class StorageAnalysis {
       return;
     }
     if (!entry) return;
-    if (HasUnknownArgumentEffects(entry)) Opaque(id, site.region);
+    if (!site.access && HasUnknownArgumentEffects(entry)) Opaque(id, site.region);
     for (const auto& use : site.uses) {
       if (use.kind != UseKind::Argument) continue;
       if (NoDataAccess(entry) && entry->GetOutputReusesInputArg() == use.slot) {
@@ -510,7 +512,8 @@ class StorageAnalysis {
           Opaque(id, site.region);
         }
       }
-      if (MayWriteArgument(*entry, *call, use.slot)) {
+      const bool proved_read = site.access && ReadsDataArgument(*site.access, use.slot);
+      if (use.workspace || MayWriteArgument(*entry, *call, use.slot, proved_read)) {
         if (use.tensor) {
           Write(*use.tensor, id, false);
         } else if (As<TileType>(use.operand->GetType())) {
@@ -587,9 +590,7 @@ class StorageAnalysis {
       const auto& source = graph_.tensors[*use.tensor];
       const auto before = Versions(*use.tensor, site.region);
       const auto& expected = source.storage.versions;
-      const bool current = graph_.sites[source.defined_at].region == site.region &&
-                           before.data <= expected.data && before.descriptor <= expected.descriptor &&
-                           before.opaque <= expected.opaque;
+      const bool current = graph_.sites[source.defined_at].region == site.region && expected.Covers(before);
       if (current) current_at_[*use.tensor] = id;
       use.initialized =
           !use.workspace && current && Covers(source.storage.initialized, ValidShape(*source.descriptor));
@@ -727,25 +728,22 @@ PlacementFailure LayoutAnalysis::CheckPlacement(TensorId tensor, SiteId after, U
 
 bool HasCurrentFullPadding(const LayoutAnalysis& analysis, UseId reader) {
   const auto& use = analysis.sites.at(reader.site).uses.at(reader.occurrence);
-  if (!use.tensor || !use.initialized) return false;
+  if (!use.tensor) return false;
   const auto& storage = analysis.tensors[*use.tensor].storage;
-  return storage.full_padding && use.observed.data <= storage.versions.data &&
-         use.observed.descriptor <= storage.versions.descriptor &&
-         use.observed.opaque <= storage.versions.opaque;
+  return storage.full_padding && use.HasCurrentInitialization(storage.versions);
 }
 
 CallPtr CurrentIndependentFullLoad(const LayoutAnalysis& analysis, UseId reader) {
   const auto& site = analysis.sites.at(reader.site);
   const auto& use = site.uses.at(reader.occurrence);
-  if (!use.tensor || !use.initialized || use.kind != UseKind::Argument || use.workspace) return nullptr;
+  if (!use.tensor || use.kind != UseKind::Argument || use.workspace) return nullptr;
   const auto& tensor = analysis.tensors[*use.tensor];
   const auto& storage = tensor.storage;
   const auto& producer = analysis.sites[tensor.defined_at];
   if (!producer.load_coverage || !producer.load_coverage->independently_bounded || producer.retained_load ||
       producer.region != site.region || use.operand != tensor.definition || !storage.fresh ||
       storage.root != tensor.definition || storage.memref || storage.window ||
-      use.observed.data > storage.versions.data || use.observed.descriptor > storage.versions.descriptor ||
-      use.observed.opaque > storage.versions.opaque ||
+      !use.HasCurrentInitialization(storage.versions) ||
       !ValidExtentsEqual(storage.initialized, tensor.descriptor->shape_)) {
     return nullptr;
   }

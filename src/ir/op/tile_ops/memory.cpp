@@ -1733,6 +1733,7 @@ REGISTER_OP("tile.store")
     .set_input_memory(3, MemorySpace::Scaling)
     .set_input_memory(4, MemorySpace::Scaling)
     .set_output_reuses_input(2)
+    .set_arg_effect(0, ArgEffect::Read)
     // A plain store overwrites the region it lands on: the untouched remainder
     // is neither loaded nor re-stored, so nothing moves *into* the kernel and
     // the destination is a pure write. An atomic store is not an overwrite at

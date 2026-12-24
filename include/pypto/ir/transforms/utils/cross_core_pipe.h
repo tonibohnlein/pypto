@@ -150,6 +150,25 @@ bool IsFullFlatAccToVec(const TileType& source, const TileType& destination);
 std::optional<uint64_t> TryGetAutomaticVecReserve(const Function& function,
                                                   const CrossCorePipeMetadata& metadata,
                                                   const backend::Backend& backend);
+
+// Ordered sites from the original function, including fixed nested bodies.
+struct PipeSite {
+  StmtPtr statement;
+  ExprPtr invocation;
+  bool opaque_execution;
+};
+
+struct AutomaticPipeReservation {
+  std::optional<uint64_t> bytes;
+  // Only direct receipts proved to use this ring have coverage.
+  std::vector<const Var*> receipts;
+};
+
+[[nodiscard]] AutomaticPipeReservation DescribeAutomaticPipeReservation(const Function& function,
+                                                                        const std::vector<PipeSite>& sites,
+                                                                        const backend::Backend& backend,
+                                                                        MemorySpace space);
+
 std::string BuildPipeBufferName(const std::string& func_name, core_affinity::PipeDirection direction);
 
 CallPtr CreateSystemOpCall(const std::string& op_name,

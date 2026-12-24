@@ -11,6 +11,7 @@
 
 #include "pypto/ir/transforms/utils/op_predicates.h"
 
+#include <any>
 #include <cstddef>
 #include <memory>
 #include <optional>
@@ -22,7 +23,9 @@
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/op_registry.h"
+#include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/type.h"
+#include "pypto/ir/type_inference.h"
 
 namespace pypto {
 namespace ir {
@@ -72,6 +75,37 @@ bool CastRequiresDisjointSource(const CallPtr& call, bool is_a2a3) {
   const auto source_bits = source->dtype_.IsPackedFp4() ? 4 : source->dtype_.GetBit();
   const auto result_bits = result->dtype_.IsPackedFp4() ? 4 : result->dtype_.GetBit();
   return result_bits > source_bits || (is_a2a3 && result_bits < source_bits);
+}
+
+bool HasCompilerTransposeTemporary(const Call& call) {
+  if (!IsOp(call.op_, "tile.transpose") || call.args_.size() != 4 || !call.args_[0] || !call.args_[3]) {
+    return false;
+  }
+  const auto source = As<TileType>(call.args_[0]->GetType());
+  const auto scratch = As<TileType>(call.args_[3]->GetType());
+  if (!source || !scratch || source->shape_.size() != 2 || source->dtype_ != scratch->dtype_ ||
+      !ValidExtentsEqual(source->shape_, scratch->shape_)) {
+    return false;
+  }
+  bool marked = false;
+  for (const auto& [key, value] : call.attrs_) {
+    if (key != kCompilerTransposeTemporaryAttr) continue;
+    const auto* enabled = std::any_cast<bool>(&value);
+    if (marked || !enabled || !*enabled) return false;
+    marked = true;
+  }
+  return marked;
+}
+
+std::vector<std::pair<std::string, std::any>> BufferCallAttributes(const Call& call) {
+  // The transpose temporary still participates in physical lowering. The
+  // provenance only authorized AutoLayout to discard a private allocation.
+  auto attrs = StripAttr(StripAttr(call.attrs_, kPipelineMembershipAttr), kPipelineOriginsAttr);
+  if (attrs.size() == 1 && attrs.front().first == kCompilerTransposeTemporaryAttr &&
+      HasCompilerTransposeTemporary(call)) {
+    attrs.clear();
+  }
+  return attrs;
 }
 
 namespace {

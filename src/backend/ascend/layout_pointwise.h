@@ -18,10 +18,15 @@
 
 namespace pypto::backend {
 
-/// Ordinary and direct implementations of a proved ordered column operation.
-[[nodiscard]] std::optional<layout::OperationDescription> DescribeA5ColumnPointwise(
+/// A single-input copy using the same bounded register traversal as the arithmetic writer.
+[[nodiscard]] std::optional<layout::Work> DescribeA5RegisterNzCopy(
+    const Backend& backend, const ir::TileTypePtr& source, const ir::TileTypePtr& destination,
+    const VecNzGeometry& geometry, const ir::Span& span, const A5VectorRates& rates);
+
+/// Ordinary and direct implementations of binary pointwise arithmetic on dense Vec inputs.
+[[nodiscard]] std::optional<layout::OperationDescription> DescribeA5BinaryPointwise(
     const Backend& backend, const ir::CallPtr& call, const ir::TileTypePtr& result,
-    const layout::OperationFacts& facts, const A5LayoutPricing& pricing);
+    const layout::OperationFacts& facts, const A5LayoutPricing& pricing, bool defines_valid_result);
 
 }  // namespace pypto::backend
 

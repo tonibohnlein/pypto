@@ -23,7 +23,6 @@
 
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/transforms/utils/attrs.h"
-#include "pypto/ir/transforms/utils/core_affinity.h"
 #include "src/ir/transforms/auto_layout/instance.h"
 
 namespace pypto::ir::auto_layout {
@@ -76,6 +75,7 @@ class Resolver {
         site_ops_(graph_.sites.size()),
         producer_(problem_.values.size()),
         view_owners_(problem_.values.size()),
+        omitted_temporaries_(problem_.values.size()),
         layouts_(problem_.values.size()),
         demands_(problem_.values.size()),
         copies_at_(graph_.sites.size()),
@@ -123,14 +123,21 @@ class Resolver {
       if (selected[op] >= operation.choices.size() || producer_[operation.output] || site_ops_[binding.site])
         return false;
       const auto declared = (*instance_.Baseline())[op];
-      if (binding.preserves_captured_receipt && selected[op] != declared &&
+      if (binding.captured_external_backing && selected[op] != declared &&
           (operation.choices[selected[op]].output_layout != 0 ||
-           !SameOriginalMatReceipt(binding.choices[declared].recipe, binding.choices[selected[op]].recipe))) {
+           !RetainsExternalResult(binding.choices[declared].recipe, binding.choices[selected[op]].recipe,
+                                  binding.captured_external_backing))) {
         return false;
       }
       site_ops_[binding.site] = op;
       producer_[operation.output] = op;
       layouts_[operation.output] = SelectedChoice(op).output_layout;
+      const auto& recipe = SelectedRecipe(op).recipe;
+      if (recipe.output.alias_argument && recipe.actions.back().call_template) {
+        if (const auto temporary = FindPrivateTemporary(graph_, binding.site)) {
+          omitted_temporaries_[*temporary] = true;
+        }
+      }
     }
     for (size_t copy = 0; copy < instance_.Copies().size(); ++copy) {
       const auto& binding = instance_.Copies()[copy];
@@ -280,7 +287,7 @@ class Resolver {
     for (ValueId value = 0; value < graph_.tensors.size(); ++value) {
       const auto& tensor = graph_.tensors[value];
       const auto event = site_events_[tensor.defined_at];
-      if (!event) continue;
+      if (!event || omitted_temporaries_[value]) continue;
       auto space = tensor.descriptor->memory_space_;
       auto result = fixed_storage_[value];
       const auto op = producer_[value];
@@ -291,7 +298,11 @@ class Resolver {
       if (result.alias_argument) {
         const auto& route = routes_[tensor.defined_at].front();
         const auto backing = plan_.tensor_backings[route.value];
-        if (!op || route.copy || !backing || plan_.storage[*backing].borrowed) {
+        if (!op || route.copy || !backing || plan_.storage[*backing].borrowed ||
+            plan_.storage[*backing].space != space ||
+            (SelectedRecipe(*op).recipe.actions.front().call_template &&
+             (!plan_.storage[*backing].bytes ||
+              plan_.storage[*backing].bytes != fixed_storage_[value].bytes))) {
           plan_.error = SolveError::InvalidLifetime;
           continue;
         }
@@ -357,11 +368,8 @@ class Resolver {
         // only in the spaces that a surrounding choice can affect.
         plan_.storage[*backing].unbounded_stage_storage =
             !result.borrowed && staged_regions_[graph_.sites[tensor.defined_at].region];
-        if (result.borrowed && !result.bytes && space == MemorySpace::Vec) {
-          const auto call = As<Call>(graph_.sites[tensor.defined_at].invocation);
-          plan_.storage[*backing].automatic_c2v_receipt =
-              call &&
-              core_affinity::ClassifyMoveDirection(call) == core_affinity::CVDirection::CUBE_TO_VECTOR;
+        if (result.borrowed && tensor.field.empty()) {
+          plan_.storage[*backing].external_backing = tensor.definition.get();
         }
         if (root) map.emplace(root.get(), *backing);
       } else {
@@ -501,10 +509,12 @@ class Resolver {
     }
     const auto& use = graph_.sites[route.use.site].uses[route.use.occurrence];
     if (const auto producer = producer_[route.value];
-        producer && instance_.Sites()[*producer].preserves_captured_receipt &&
+        producer && instance_.Sites()[*producer].captured_external_backing &&
         plan_.choices[*producer] != (*instance_.Baseline())[*producer] &&
         (route.copy || site_ops_[route.use.site] || use.workspace ||
-         !plan_.storage[*backing].IsBorrowedMatReceipt())) {
+         plan_.storage[*backing].space != graph_.tensors[route.value].descriptor->memory_space_ ||
+         !plan_.storage[*backing].HasExternalBacking(
+             instance_.Sites()[*producer].captured_external_backing))) {
       plan_.error = SolveError::InvalidLifetime;
       return;
     }
@@ -560,7 +570,10 @@ class Resolver {
       }
       // Boundary uses preserve the original backing even when they are on
       // a modeled statement (for example, metadata outside a port binding).
-      for (; i < routes_[id].size(); ++i) RecordUse(routes_[id][i], *main, std::nullopt);
+      for (; i < routes_[id].size(); ++i) {
+        const auto& route = routes_[id][i];
+        if (!omitted_temporaries_[route.value]) RecordUse(route, *main, std::nullopt);
+      }
     }
   }
 
@@ -608,6 +621,7 @@ class Resolver {
   std::vector<std::optional<OpId>> site_ops_;
   std::vector<std::optional<OpId>> producer_;
   std::vector<std::optional<OpId>> view_owners_;
+  std::vector<bool> omitted_temporaries_;
   std::vector<uint16_t> layouts_;
   std::vector<uint64_t> demands_;
   std::map<CopyKey, size_t> copies_;
@@ -666,23 +680,24 @@ std::vector<MemoryRegion> SelectedPlan::MemoryRegions(const std::vector<MemoryLi
   std::vector<bool> checked(region_events.size());
   std::vector<MemoryRegion> memory;
   for (const auto& limit : limits) {
-    if (!limit.reserved_c2v || limit.region >= region_events.size() || region_events[limit.region] == 0 ||
+    if (!limit.fixed_reservation || limit.region >= region_events.size() ||
+        region_events[limit.region] == 0 ||
         std::binary_search(unknown_scratch.begin(), unknown_scratch.end(), limit.region) ||
         !indexes.emplace(std::pair{limit.region, limit.space}, memory.size()).second) {
       return invalid();
     }
     checked[limit.region] = true;
-    // The ring is present during every event. MemoryRegion::mandatory is a
+    // The reservation is present during every event. MemoryRegion::mandatory is a
     // separate peak bound, so the additive floor belongs on the timeline.
     memory.push_back(
-        {limit.bytes, 0, std::vector<uint64_t>(region_events[limit.region], *limit.reserved_c2v), {}});
+        {limit.bytes, 0, std::vector<uint64_t>(region_events[limit.region], *limit.fixed_reservation), {}});
   }
   for (const auto& allocation : storage) {
     if (!checked[allocation.region]) continue;
     if (!allocation.space) return invalid();
     const auto found = indexes.find({allocation.region, *allocation.space});
     if (found == indexes.end()) continue;
-    if (limits[found->second].CoversAutomaticC2VReceipt(allocation)) continue;
+    if (limits[found->second].CoversExternalBacking(allocation)) continue;
     if (!allocation.bytes || allocation.unbounded_stage_storage) return invalid();
     memory[found->second].allocations.push_back(
         {allocation.first, allocation.last, *allocation.bytes, 0, allocation.owners});

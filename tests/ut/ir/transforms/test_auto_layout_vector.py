@@ -8,7 +8,7 @@
 # -----------------------------------------------------------------------------------------------------------
 
 
-"""AutoLayout keeps nested single-panel transfers legal through mixed lowering."""
+"""AutoLayout vector selection through mixed lowering and PTO code generation."""
 
 import re
 from collections import defaultdict
@@ -25,6 +25,54 @@ from tests.auto_layout_cases import coverage, emit, materialize, pipeline, probe
 
 _DIRECT_TRANSFER = "auto_layout_direct_flat_transfer"
 _TILE_MOVE = ir.get_op("tile.move").name
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize(("swaps", "pinned", "expected"), [(2, False, 0), (3, False, 1), (2, True, 2)])
+@pytest.mark.parametrize("rows", [32, 64])
+def test_transpose_views_pipeline(
+    ascend_backend: BackendType, tmp_path: Path, swaps: int, pinned: bool, expected: int, rows: int
+) -> None:
+    """Use the normal passes and check the actual native transposes and moves."""
+    shape = (rows, 64) if swaps == 2 else (64, rows)
+    out_type = f"pl.Tensor[{list(shape)}, pl.BF16]"
+    mirror_type = f"pl.Tensor[[64, {rows}], pl.BF16]"
+    mirror_param = f", mirror: pl.Out[{mirror_type}]" if pinned else ""
+    returned = f"tuple[{out_type}, {mirror_type}]" if pinned else out_type
+    chain = []
+    source = "source"
+    for i in range(swaps):
+        result = f"transposed_{i}"
+        chain.append(f"        {result} = pl.tile.transpose({source}, axis1=0, axis2=1)")
+        source = result
+    if pinned:
+        chain.append("        side = pl.tile.add(transposed_0, transposed_0)")
+        chain.append("        saved = pl.tile.store(side, [0, 0], mirror)")
+    body = "\n".join(chain)
+    return_values = "stored, saved" if pinned else "stored"
+    program = pl.parse_program(f"""
+@pl.program
+class Transposes:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        self, a: pl.Tensor[[{rows}, 64], pl.BF16], out: pl.Out[{out_type}]{mirror_param}
+    ) -> {returned}:
+        source = pl.tile.load(a, [0, 0], [{rows}, 64], target_memory=pl.Mem.Vec)
+{body}
+        stored = pl.tile.store({source}, [0, 0], out)
+        return {return_values}
+""")
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=True):
+        default_manager = PassManager.get_strategy(OptimizationStrategy.Default)
+        default, default_bytes = emit(default_manager.run_passes(program))
+        auto, auto_bytes = emit(PassManager.get_strategy(OptimizationStrategy.AutoLayout).run_passes(program))
+    assert default.caller_source.count("pto.ttrans ") == swaps
+    assert auto.caller_source.count("pto.ttrans ") == expected
+    assert "pto.tmov " not in auto.caller_source
+    if expected == 0:
+        assert auto_bytes == rows * 64 * 2 < default_bytes
+    if find_ptoas_binary() is not None:
+        pto_backend._compile_pto_module(auto.caller_source, "transpose", str(tmp_path))
 
 
 def _transfers(width: int = 16, *, pad: bool = True, split: bool = False) -> ir.Program:
@@ -92,7 +140,7 @@ def _direct_routes(rows: dict[str, list[list[str]]]) -> list[str]:
     return [
         f"{site}={choice}"
         for (site, choice), actions in work.items()
-        if actions == [("transfer", "direct_flat_transfer")]
+        if actions == [("transfer", "typed_call")]
         and work[site, ordinary[site]] == [("repack", "explicit"), ("transfer", "keep_original")]
         and demands[site, choice] == demands[site, ordinary[site]]
     ]

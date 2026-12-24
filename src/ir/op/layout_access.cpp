@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 
@@ -21,6 +22,7 @@
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/tile_view_semantics.h"
+#include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/type_inference.h"
 
 namespace pypto::ir {
@@ -38,6 +40,57 @@ bool IsElementTile(const TileTypePtr& type) {
 
 static bool ProvedEqual(const ExprPtr& lhs, const ExprPtr& rhs) {
   return ProveValidExtentEqual(lhs, rhs) == ProofResult::kTrue;
+}
+
+std::optional<std::array<size_t, 2>> ResolveAxisSwap(const ExprPtr& first, const ExprPtr& second,
+                                                     size_t rank) {
+  std::array<size_t, 2> axes{};
+  const std::array args{first, second};
+  const auto dimensions = static_cast<int64_t>(rank);
+  for (size_t i = 0; i < args.size(); ++i) {
+    const auto axis = As<ConstInt>(args[i]);
+    if (!axis || axis->value_ < -dimensions || axis->value_ >= dimensions) {
+      return std::nullopt;
+    }
+    axes[i] = axis->value_ < 0 ? dimensions + axis->value_ : axis->value_;
+  }
+  return axes[0] != axes[1] ? std::optional{axes} : std::nullopt;
+}
+
+static bool SwappedDomain(const TileTypePtr& source, const TileTypePtr& result) {
+  if (!IsElementTile(source) || !IsElementTile(result) || source->dtype_ != result->dtype_) return false;
+  const auto valid = GetValidShape(source);
+  return ValidExtentsEqual(result->shape_, {source->shape_[1], source->shape_[0]}) &&
+         ValidExtentsEqual(GetValidShape(result), {valid[1], valid[0]});
+}
+
+std::optional<size_t> AccessTemporary(const SiteAccess& access) {
+  const auto* swap = std::get_if<AxisSwapSiteAccess>(&access);
+  return swap ? swap->temporary : std::nullopt;
+}
+
+bool ProvesTypedView(const SiteAccess& access, const TileTypePtr& source, const TileTypePtr& result) {
+  const auto* swap = std::get_if<AxisSwapSiteAccess>(&access);
+  if (!swap || !swap->view_allowed) return false;
+  if (!SwappedDomain(source, result) || !source->memory_space_ ||
+      source->memory_space_ != result->memory_space_ || source->memref_ || result->memref_) {
+    return false;
+  }
+  const auto from = tile_view_semantics::GetEffectiveTileView(*source);
+  const auto to = tile_view_semantics::GetEffectiveTileView(*result);
+  const auto canonical = [](const TileView& view) {
+    return view.slayout == TileLayout::none_box && view.pad == PadValue::null &&
+           view.compact == CompactMode::null && view.stride.empty() &&
+           (!view.start_offset || IsConstValue(view.start_offset, 0));
+  };
+  if (!canonical(from) || !canonical(to) || from.fractal != to.fractal ||
+      !ValidExtentsEqual(from.valid_shape, source->shape_) ||
+      !ValidExtentsEqual(to.valid_shape, result->shape_)) {
+    return false;
+  }
+  // Dense ND(i,j) is i*C+j. DN(j,i) has pitch C after the dimension swap.
+  return (from.blayout == TileLayout::row_major && to.blayout == TileLayout::col_major) ||
+         (from.blayout == TileLayout::col_major && to.blayout == TileLayout::row_major);
 }
 
 std::optional<ColumnBroadcastDomain> GetColumnBroadcastDomain(const TileTypePtr& lhs,
@@ -74,7 +127,8 @@ std::optional<SiteAccess> ResolveSiteAccess(const OpRegistryEntry& entry, const 
     failure = AccessFailure::NonElementResult;
     return std::nullopt;
   }
-  if (entry.GetExecutionMemoryAccessEvidence() != ExecutionMemoryAccessEvidence::Functional) {
+  if (entry.GetExecutionMemoryAccessEvidence() != ExecutionMemoryAccessEvidence::Functional &&
+      !std::holds_alternative<AxisSwapAccess>(*semantics)) {
     failure = AccessFailure::Effects;
     return std::nullopt;
   }
@@ -85,6 +139,25 @@ std::optional<SiteAccess> ResolveSiteAccess(const OpRegistryEntry& entry, const 
       return SiteAccess{*access};
     }
     return std::nullopt;
+  }
+  if (std::holds_alternative<AxisSwapAccess>(*semantics)) {
+    if ((call.args_.size() != 3 && call.args_.size() != 4) || !call.kwargs_.empty() ||
+        !ResolveAxisSwap(call.args_[1], call.args_[2], 2)) {
+      return std::nullopt;
+    }
+    const auto source = call.args_[0] ? As<TileType>(call.args_[0]->GetType()) : nullptr;
+    const auto declared = As<TileType>(call.GetType());
+    if (!SwappedDomain(source, result) || !SwappedDomain(source, declared) ||
+        (declared->memory_space_ && declared->memory_space_ != result->memory_space_) ||
+        (call.args_.size() == 4 &&
+         (!call.args_[3] || !IsElementTile(As<TileType>(call.args_[3]->GetType()))))) {
+      return std::nullopt;
+    }
+    const auto temporary = call.args_.size() == 4 ? std::optional<size_t>{3} : std::nullopt;
+    const bool generated = call.attrs_.size() == 1 && op_predicates::HasCompilerTransposeTemporary(call);
+    if (!call.attrs_.empty() && !generated) return std::nullopt;
+    failure = AccessFailure::None;
+    return AxisSwapSiteAccess{temporary, !temporary || generated};
   }
   const auto* transfer = std::get_if<TransferAccess>(&*semantics);
   if (!transfer || call.args_.size() != 1 || !call.args_[0] || !transfer->preserves_elements ||

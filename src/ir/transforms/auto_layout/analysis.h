@@ -51,6 +51,10 @@ struct StorageVersions {
   std::optional<SiteId> data;
   std::optional<SiteId> descriptor;
   std::optional<SiteId> opaque;
+
+  [[nodiscard]] bool Covers(const StorageVersions& observed) const {
+    return data >= observed.data && descriptor >= observed.descriptor && opaque >= observed.opaque;
+  }
 };
 
 struct TileStorage {
@@ -97,8 +101,12 @@ struct LayoutUse {
   bool fixed;
   bool forbids_output_alias = false;  ///< Established by the original operator's allocation contract.
   StorageVersions observed;
-  bool initialized = false;
+  bool initialized = false;  ///< The declared valid elements are current before this site's effects.
   bool workspace = false;
+
+  [[nodiscard]] bool HasCurrentInitialization(const StorageVersions& definition) const {
+    return initialized && definition.Covers(observed);
+  }
 };
 
 struct LayoutTensor {
@@ -185,6 +193,8 @@ struct LayoutAnalysis {
 [[nodiscard]] LayoutAnalysis AnalyzeLayoutFunction(const FunctionPtr& function);
 [[nodiscard]] bool HasCurrentFullPadding(const LayoutAnalysis& analysis, UseId reader);
 [[nodiscard]] CallPtr CurrentIndependentFullLoad(const LayoutAnalysis& analysis, UseId reader);
+/// A pure allocation used only as this site's resolved temporary.
+[[nodiscard]] std::optional<TensorId> FindPrivateTemporary(const LayoutAnalysis& analysis, SiteId site);
 
 }  // namespace pypto::ir::auto_layout
 

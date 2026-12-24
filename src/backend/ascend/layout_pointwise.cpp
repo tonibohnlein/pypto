@@ -27,6 +27,7 @@
 #include "pypto/backend/ascend/ascend_reg_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/buffer_axis_recipes.h"
+#include "pypto/backend/common/buffer_elementwise_recipes.h"
 #include "pypto/core/error.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/op_registry.h"
@@ -50,8 +51,8 @@ using ir::TileTypePtr;
 using ir::VarPtr;
 using Kwargs = std::vector<std::pair<std::string, std::any>>;
 
-bool SupportsColumnArithmetic(const Backend& backend, const ColumnInstruction& instruction, DataType dtype,
-                              const Span& span) {
+bool SupportsRegisterArithmetic(const Backend& backend, const ColumnInstruction& instruction, DataType dtype,
+                                const Span& span) {
   const auto lanes = kA5VectorRegisterBytes / dtype.GetByte();
   const auto type = std::make_shared<ir::RegType>(lanes, dtype, ir::RegKind::VecReg);
   if (backend.CheckTypeSupport(type, true).status != OpSupportStatus::Supported) return false;
@@ -79,21 +80,25 @@ bool FullDenseVec(const TileTypePtr& tile) {
 
 class DirectWriter {
  public:
-  DirectWriter(const Backend& backend, const ColumnInstruction& instruction, const VecNzGeometry& geometry,
-               const A5ColumnTraversal& traversal, size_t scale_slot,
-               const std::array<TileTypePtr, 2>& inputs, const TileTypePtr& destination, const Span& span)
+  DirectWriter(const Backend& backend, const char* arithmetic, const VecNzGeometry& geometry,
+               const A5PointwiseTraversal& traversal, const std::vector<bool>& broadcast_rows,
+               const std::vector<TileTypePtr>& inputs, const TileTypePtr& destination, const Span& span)
       : backend_(backend),
-        instruction_(instruction),
+        arithmetic_(arithmetic),
         geometry_(geometry),
         traversal_(traversal),
-        scale_slot_(scale_slot),
+        broadcast_rows_(broadcast_rows),
         span_(span),
         dtype_(destination->dtype_),
-        lanes_(kA5VectorRegisterBytes / dtype_.GetByte()),
-        // Reuse canonical types so implicit input views stay absent and the NZ pitch stays explicit.
-        formals_{std::make_shared<ir::Var>("lhs", inputs[0], span),
-                 std::make_shared<ir::Var>("rhs", inputs[1], span),
-                 std::make_shared<ir::Var>("destination", destination, span)} {}
+        lanes_(kA5VectorRegisterBytes / dtype_.GetByte()) {
+    // Reuse canonical types so implicit input views stay absent and the NZ pitch stays explicit.
+    constexpr std::array names{"lhs", "rhs"};
+    formals_.reserve(inputs.size() + 1);
+    for (size_t slot = 0; slot < inputs.size(); ++slot) {
+      formals_.push_back(std::make_shared<ir::Var>(names[slot], inputs[slot], span));
+    }
+    formals_.push_back(std::make_shared<ir::Var>("destination", destination, span));
+  }
 
   FunctionPtr Build() {
     std::vector<StmtPtr> scope;
@@ -119,10 +124,11 @@ class DirectWriter {
         "", std::make_shared<ir::SeqStmts>(std::move(scope), span_), span_);
     const auto ret = std::make_shared<ir::ReturnStmt>(std::vector<ExprPtr>{formals_.back()}, span_);
     const auto body = std::make_shared<ir::SeqStmts>(std::vector<StmtPtr>{scope_stmt, ret}, span_);
-    return std::make_shared<ir::Function>(
-        "column_pointwise", std::move(formals_),
-        std::vector{ir::ParamDirection::In, ir::ParamDirection::In, ir::ParamDirection::InOut},
-        std::vector{ret->value_[0]->GetType()}, body, span_, ir::FunctionType::VF);
+    std::vector directions(formals_.size(), ir::ParamDirection::In);
+    directions.back() = ir::ParamDirection::InOut;
+    return std::make_shared<ir::Function>("nz_writer", std::move(formals_), std::move(directions),
+                                          std::vector{ret->value_[0]->GetType()}, body, span_,
+                                          ir::FunctionType::VF);
   }
 
  private:
@@ -159,15 +165,23 @@ class DirectWriter {
 
   void EmitChunk(std::vector<StmtPtr>& chunk, const ExprPtr& column, const VarPtr& mask,
                  const VarPtr& indices) {
-    const auto scale = Load(chunk, "scale", formals_[scale_slot_], column, mask, indices);
     const auto row = Index("row");
     std::vector<StmtPtr> body;
     const auto input_offset =
         ir::MakeAdd(ir::MakeMul(row, Constant(geometry_.columns), span_), column, span_);
-    const auto value = Load(body, "matrix", formals_[1 - scale_slot_], input_offset, mask, indices);
-    std::array<ExprPtr, 2> ordered{value, value};
-    ordered[scale_slot_] = scale;
-    const auto computed = Bind(body, "computed", instruction_.register_op, {ordered[0], ordered[1], mask});
+    std::vector<ExprPtr> ordered(broadcast_rows_.size());
+    constexpr std::array names{"lhs_value", "rhs_value"};
+    for (size_t slot = 0; slot < ordered.size(); ++slot) {
+      // The projection determines the load's address and where it runs.
+      // Keep the loaded operands in call order, including row minus matrix.
+      if (broadcast_rows_[slot]) {
+        ordered[slot] = Load(chunk, names[slot], formals_[slot], column, mask, indices);
+      } else {
+        ordered[slot] = Load(body, names[slot], formals_[slot], input_offset, mask, indices);
+      }
+    }
+    const auto computed =
+        arithmetic_ ? Bind(body, "computed", arithmetic_, {ordered[0], ordered[1], mask}) : ordered.front();
     const auto output_offset = ir::MakeAdd(ir::MakeMul(row, Constant(geometry_.panel_columns), span_),
                                            ir::MakeMul(column, Constant(geometry_.panel_rows), span_), span_);
     // The register emitter requires a named SSA version for a store. The
@@ -178,10 +192,10 @@ class DirectWriter {
   }
 
   const Backend& backend_;
-  const ColumnInstruction& instruction_;
+  const char* arithmetic_;  ///< Null for an element-preserving copy.
   const VecNzGeometry& geometry_;
-  const A5ColumnTraversal& traversal_;
-  size_t scale_slot_;
+  const A5PointwiseTraversal& traversal_;
+  const std::vector<bool>& broadcast_rows_;
   Span span_;
   DataType dtype_;
   int lanes_;
@@ -189,23 +203,24 @@ class DirectWriter {
   bool supported_ = true;
 };
 
-FunctionPtr BuildDirectWriter(const Backend& backend, const ColumnInstruction& instruction,
-                              const VecNzGeometry& geometry, const A5ColumnTraversal& traversal,
-                              size_t scale_slot, const std::array<TileTypePtr, 2>& inputs,
-                              const TileTypePtr& destination, const Span& span) {
+FunctionPtr BuildDirectWriter(const Backend& backend, const char* arithmetic, const VecNzGeometry& geometry,
+                              const A5PointwiseTraversal& traversal, const std::vector<bool>& broadcast_rows,
+                              const std::vector<TileTypePtr>& inputs, const TileTypePtr& destination,
+                              const Span& span) {
   constexpr auto kMaxTripCount = std::numeric_limits<int16_t>::max();
   // With complete panels, the chunk bases are 32-byte aligned. Every full
   // load stays in one logical row; the tail gathers only [0, tail_columns).
   // Each active store block lands at the same row of one occupied panel
   // because the store stride is exactly the checked physical panel pitch.
-  if (!geometry.FitsRegisterStoreFields() || traversal.rows > kMaxTripCount ||
+  if (inputs.size() != (arithmetic ? 2 : 1) || broadcast_rows.size() != inputs.size() ||
+      !geometry.FitsRegisterStoreFields() || traversal.rows > kMaxTripCount ||
       traversal.full_chunks > kMaxTripCount ||
       (traversal.tail_columns != 0 && destination->dtype_.GetByte() < 2) ||
       backend.CheckTypeSupport(destination, true).status != OpSupportStatus::Supported) {
     return nullptr;
   }
   try {
-    return DirectWriter(backend, instruction, geometry, traversal, scale_slot, inputs, destination, span)
+    return DirectWriter(backend, arithmetic, geometry, traversal, broadcast_rows, inputs, destination, span)
         .Build();
   } catch (const ValueError&) {
     return nullptr;
@@ -216,14 +231,28 @@ FunctionPtr BuildDirectWriter(const Backend& backend, const ColumnInstruction& i
 
 }  // namespace
 
-std::optional<layout::OperationDescription> DescribeA5ColumnPointwise(const Backend& backend,
-                                                                      const CallPtr& call,
-                                                                      const TileTypePtr& result,
-                                                                      const layout::OperationFacts& facts,
-                                                                      const A5LayoutPricing& pricing) {
+std::optional<layout::Work> DescribeA5RegisterNzCopy(const Backend& backend, const TileTypePtr& source,
+                                                     const TileTypePtr& destination,
+                                                     const VecNzGeometry& geometry, const Span& span,
+                                                     const A5VectorRates& rates) {
+  if (!backend.GetExtension<AscendRegSpec>() || !FullDenseVec(source)) return std::nullopt;
+  const auto traversal = MakeA5PointwiseTraversal(geometry);
+  const std::vector<bool> broadcast_rows{false};
+  const auto price = PriceA5Vector(CountA5DirectPointwise(geometry, traversal, broadcast_rows, false), rates);
+  if (!price) return std::nullopt;
+  const auto writer =
+      BuildDirectWriter(backend, nullptr, geometry, traversal, broadcast_rows, {source}, destination, span);
+  if (!writer) return std::nullopt;
+  return layout::Work{layout::WorkKind::Repack, {}, {}, {}, layout::Lowering::Explicit, price, writer};
+}
+
+std::optional<layout::OperationDescription> DescribeA5BinaryPointwise(
+    const Backend& backend, const CallPtr& call, const TileTypePtr& result,
+    const layout::OperationFacts& facts, const A5LayoutPricing& pricing, bool defines_valid_result) {
   if (!backend.GetExtension<AscendRegSpec>() || !facts.access || !facts.output || !facts.output->fresh ||
       facts.context.split_axis || facts.context.has_split_aiv || facts.inputs.size() != 2 ||
-      !facts.inputs[0].initialized || !facts.inputs[1].initialized || !facts.inputs[0].tensor ||
+      facts.inputs[0].initialization != layout::OperandInitialization::Defined ||
+      facts.inputs[1].initialization != layout::OperandInitialization::Defined || !facts.inputs[0].tensor ||
       !facts.inputs[1].tensor || !facts.inputs[0].tensor->fresh || !facts.inputs[1].tensor->fresh ||
       !FullDenseVec(result)) {
     return std::nullopt;
@@ -236,59 +265,69 @@ std::optional<layout::OperationDescription> DescribeA5ColumnPointwise(const Back
   const auto* instruction = FindColumnInstruction(*access->scalar_op);
   if (!instruction) return std::nullopt;
   constexpr Projection kMatrix{Index::Row, Index::Column};
-  constexpr Projection kScale{Index::Zero, Index::Column};
-  const size_t scale_slot = access->inputs[0] == kScale ? 0 : 1;
-  if (access->inputs[scale_slot] != kScale || access->inputs[1 - scale_slot] != kMatrix) return std::nullopt;
+  constexpr Projection kBroadcastRow{Index::Zero, Index::Column};
+  std::vector<bool> broadcast_rows(2);
+  for (size_t slot = 0; slot < broadcast_rows.size(); ++slot) {
+    broadcast_rows[slot] = access->inputs[slot] == kBroadcastRow;
+    if (!broadcast_rows[slot] && access->inputs[slot] != kMatrix) return std::nullopt;
+  }
+  const bool broadcast = broadcast_rows[0] || broadcast_rows[1];
 
-  const std::array inputs{As<TileType>(call->args_[0]->GetType()), As<TileType>(call->args_[1]->GetType())};
-  if (!FullDenseVec(inputs[0]) || !FullDenseVec(inputs[1]) || result->dtype_ != inputs[0]->dtype_ ||
-      result->dtype_ != inputs[1]->dtype_) {
+  const std::vector inputs{As<TileType>(call->args_[0]->GetType()), As<TileType>(call->args_[1]->GetType())};
+  // The audited native kernels decompose 64-bit arithmetic into multiple
+  // instructions. The one-instruction price and register substitute do not apply.
+  if (result->dtype_.GetByte() > 4 || !FullDenseVec(inputs[0]) || !FullDenseVec(inputs[1]) ||
+      result->dtype_ != inputs[0]->dtype_ || result->dtype_ != inputs[1]->dtype_) {
     return std::nullopt;
   }
   const auto plain_type = MakeVecNzTile(result, ir::CompactMode::null);
   const auto plain = GetVecNzGeometry(plain_type);
   if (!plain) return std::nullopt;
-  const auto traversal = MakeA5ColumnTraversal(*plain);
-  const auto* entry = ir::LookupOpEntry(call->op_);
-  const auto* semantics = entry && entry->GetLogicalAccess()
-                              ? std::get_if<ir::PointwiseAccess>(&*entry->GetLogicalAccess())
-                              : nullptr;
-  if (!semantics) return std::nullopt;
-
-  const bool implicit = semantics->indexing == ir::PointwiseIndexing::Broadcast;
+  const auto traversal = MakeA5PointwiseTraversal(*plain);
+  const bool implicit = broadcast && !ir::IsOp(call, instruction->fused_op);
   const auto ordinary_binding = implicit ? DescribeOrdinaryColumnBroadcast(*call, result) : std::nullopt;
   if (implicit && !ordinary_binding) return std::nullopt;
   const bool ordered = ordinary_binding && !ordinary_binding->fused_op;
-  const bool ordinary_legal = backend.CheckOpSupport(call).status == OpSupportStatus::Supported;
-  const bool ordinary_supported = ordinary_legal && traversal.tail_columns == 0 &&
-                                  traversal.rows <= std::numeric_limits<uint16_t>::max() &&
-                                  traversal.full_chunks <= std::numeric_limits<uint16_t>::max();
+  auto native = call;
+  if (ordinary_binding && ordinary_binding->fused_op) {
+    const auto row = ordinary_binding->row_operand;
+    native =
+        std::make_shared<ir::Call>(ir::OpRegistry::GetInstance().GetOp(ordinary_binding->fused_op),
+                                   std::vector{call->args_[1 - row], call->args_[row]}, result, call->span_);
+  }
+  const bool ordinary_legal = backend.CheckOpSupport(native).status == OpSupportStatus::Supported;
+  const auto chunks = traversal.full_chunks + (traversal.tail_columns != 0);
+  const bool ordinary_supported = ordinary_legal && traversal.rows <= std::numeric_limits<uint16_t>::max() &&
+                                  chunks <= std::numeric_limits<uint16_t>::max();
   std::optional<layout::Estimate> ordinary_price;
   std::vector<layout::Temporary> ordinary_temps;
   if (ordered) ordinary_temps.push_back({ir::MemorySpace::Vec, plain->logical_bytes, 0, 0, std::nullopt});
   if (ordinary_supported) {
-    ordinary_price = ordered ? PriceA5OrderedColumn(traversal, pricing.vector)
-                             : PriceA5Vector(CountA5ColumnArithmetic(traversal), pricing.vector);
+    if (ordered) {
+      ordinary_price = PriceA5OrderedColumn(traversal, pricing.vector);
+    } else {
+      const auto counts = broadcast ? CountA5ColumnArithmetic(traversal) : CountA5BinaryArithmetic(traversal);
+      ordinary_price = PriceA5Vector(counts, pricing.vector);
+    }
   }
 
-  const uint64_t elements = plain->rows * plain->columns;
   const std::vector<layout::InputPort> ports{{facts.inputs[0].tensor->declared, true, std::nullopt},
                                              {facts.inputs[1].tensor->declared, true, std::nullopt}};
   const layout::ResultStorage storage{plain->logical_bytes, false};
-  const layout::Work original{
-      layout::WorkKind::Pointwise,    elements,      0, 0, 0, std::nullopt, std::nullopt, access->scalar_op,
-      layout::Lowering::KeepOriginal, ordinary_price};
+  const layout::Work original{layout::WorkKind::Pointwise,    std::nullopt,  std::nullopt, access->scalar_op,
+                              layout::Lowering::KeepOriginal, ordinary_price};
   layout::OperationDescription description;
   if (ordinary_legal) {
-    description.ordinary = {storage, !ordered, ordinary_supported};
-    description.offers.push_back({ports,
-                                  facts.output->declared,
-                                  {{original}, storage, std::move(ordinary_temps), ordinary_supported},
-                                  true,
-                                  {}});
+    description.ordinary = {storage, !ordered, defines_valid_result};
+    description.offers.push_back(
+        {ports,
+         facts.output->declared,
+         {{original}, storage, std::move(ordinary_temps), ordinary_supported && traversal.tail_columns == 0},
+         true,
+         {}});
   }
 
-  if (!SupportsColumnArithmetic(backend, *instruction, result->dtype_, call->span_) ||
+  if (!ordinary_price || !SupportsRegisterArithmetic(backend, *instruction, result->dtype_, call->span_) ||
       !facts.context.addressed_vf ||
       (facts.context.function_type != ir::FunctionType::InCore &&
        facts.context.function_type != ir::FunctionType::AIV)) {
@@ -298,32 +337,25 @@ std::optional<layout::OperationDescription> DescribeA5ColumnPointwise(const Back
     // The ordered path includes tile.col_expand, which has no Buffer recipe.
     // For fused arithmetic, preserve prospective Buffer selection if the
     // actual matrix-first native form has a supported Buffer recipe.
-    auto native = call;
-    if (implicit) {
-      native = std::make_shared<ir::Call>(ir::OpRegistry::GetInstance().GetOp(instruction->fused_op),
-                                          std::vector{call->args_[1 - scale_slot], call->args_[scale_slot]},
-                                          result, call->span_);
+    if (broadcast) {
+      const auto* recipe = FindLogicalBufferAxisRecipe(native->op_->name_);
+      if (recipe && SupportsLogicalBufferAxis(*recipe, native)) return description;
+    } else {
+      const auto* recipe = FindLogicalBufferElementwiseRecipe(native->op_->name_);
+      if (recipe && recipe->default_enabled && SupportsLogicalBufferElementwise(*recipe, native)) {
+        return description;
+      }
     }
-    const auto* recipe = FindLogicalBufferAxisRecipe(instruction->fused_op);
-    if (recipe && SupportsLogicalBufferAxis(*recipe, native)) return description;
   }
   const auto add_direct = [&](const TileTypePtr& type, const VecNzGeometry& geometry) {
-    const auto direct_price = PriceA5Vector(CountA5DirectColumn(geometry), pricing.vector);
+    const auto direct_price =
+        PriceA5Vector(CountA5DirectPointwise(geometry, traversal, broadcast_rows), pricing.vector);
     if (!direct_price) return;
-    const auto writer =
-        BuildDirectWriter(backend, *instruction, geometry, traversal, scale_slot, inputs, type, call->span_);
+    const auto writer = BuildDirectWriter(backend, instruction->register_op, geometry, traversal,
+                                          broadcast_rows, inputs, type, call->span_);
     if (!writer) return;
-    layout::Work action{layout::WorkKind::Pointwise,
-                        elements,
-                        geometry.register_chunks,
-                        geometry.logical_bytes / geometry.rows,
-                        geometry.panel_step_bytes,
-                        std::nullopt,
-                        std::nullopt,
-                        access->scalar_op,
-                        layout::Lowering::Explicit,
-                        direct_price,
-                        writer};
+    layout::Work action{layout::WorkKind::Pointwise, std::nullopt, std::nullopt, access->scalar_op,
+                        layout::Lowering::Explicit,  direct_price, writer};
     description.offers.push_back(
         {ports,
          geometry.representation,

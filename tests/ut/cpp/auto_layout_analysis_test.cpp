@@ -699,6 +699,13 @@ void TestInitializedRegionsAndVersions() {
   assert(Placement(graph, target, stale_producer) == Failure::Data);
   assert(Placement(graph, stale, stale_read) == Failure::Uninitialized);
   assert(Placement(graph, refreshed, refreshed_read) == Failure::Uninitialized);
+  const auto current = [&](const ir::VarPtr& value, const ir::StmtPtr& reader) {
+    const auto& use = graph.sites[SiteFor(graph, reader)].uses.front();
+    return use.HasCurrentInitialization(graph.tensors[TensorFor(graph, value)].storage.versions);
+  };
+  assert(current(source, before) && current(window, window_read));
+  assert(!current(source, after) && !current(expanded, expanded_read));
+  assert(!current(assembled, after_partial_write) && !current(refreshed, refreshed_read));
   assert(updated.versions.data == source_facts.versions.data);
   assert(updated.versions.descriptor == SiteFor(graph, refine));
   assert(graph.sites[SiteFor(graph, after)].uses[0].observed.descriptor == SiteFor(graph, refine));
@@ -856,7 +863,6 @@ void AuditPublicTileAccess(bool report) {
   review("partial region or padding effect boundary",
          {"tile.fillpad", "tile.fillpad_expand", "tile.fillpad_inplace", "tile.part_add", "tile.part_max",
           "tile.part_min", "tile.part_mul"});
-  review("pending physical permutation or alias proof", {"tile.transpose"});
   review("pending pointwise operand and output proof",
          {"tile.and",  "tile.ands",  "tile.div",     "tile.divs",     "tile.fmod",    "tile.fmods",
           "tile.log",  "tile.lrelu", "tile.maximum", "tile.maximums", "tile.minimum", "tile.minimums",
@@ -896,6 +902,8 @@ void AuditPublicTileAccess(bool report) {
         kind = "PointwiseAccess";
       } else if (std::holds_alternative<ir::TransferAccess>(*access)) {
         kind = "TransferAccess";
+      } else if (std::holds_alternative<ir::AxisSwapAccess>(*access)) {
+        kind = "AxisSwapAccess";
       } else {
         std::cerr << "Unreviewed logical access variant: " << name << '\n';
         assert(false);

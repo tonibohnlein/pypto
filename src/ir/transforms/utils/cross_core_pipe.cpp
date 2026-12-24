@@ -43,6 +43,7 @@
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/pass_context.h"
+#include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/core_affinity.h"
 #include "pypto/ir/transforms/utils/core_side_ops.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
@@ -478,6 +479,66 @@ std::optional<uint64_t> TryGetAutomaticVecReserve(const Function& function,
   const auto policy = backend.CreateMemoryAllocatorPolicy();
   if (!policy) return std::nullopt;
   return policy->AlignAddress(static_cast<uint64_t>(*bytes) * depth, MemorySpace::Vec);
+}
+
+AutomaticPipeReservation DescribeAutomaticPipeReservation(const Function& function,
+                                                          const std::vector<PipeSite>& sites,
+                                                          const backend::Backend& backend,
+                                                          MemorySpace space) {
+  // Only the automatic local Vec ring has a pre-expansion reservation proof.
+  // Other borrowed storage remains unknown to the capacity check.
+  if (space != MemorySpace::Vec) return {0, {}};
+  if (function.GetSplitMode().value_or(SplitMode::None) != SplitMode::None ||
+      function.GetAttr<bool>(kAttrSplitAiv, false)) {
+    return {};
+  }
+  CrossCorePipeMetadata metadata;
+  std::vector<const Var*> receipts;
+  bool cube_work = false;
+  for (const auto& site : sites) {
+    if (site.opaque_execution || As<SplitAivScopeStmt>(site.statement) || As<InlineStmt>(site.statement)) {
+      return {};
+    }
+    const auto call = As<Call>(site.invocation);
+    if (!call) continue;
+    if (As<GlobalVar>(call->op_) || op_predicates::IsTPush(call) || op_predicates::IsTPop(call) ||
+        op_predicates::IsTFree(call) || op_predicates::IsGmFifoEntryOp(call) || IsNativePeerSetup(call) ||
+        IsBufferPeerOperation(call) || IsOp(call, "tile.aiv_shard") || IsOp(call, "tile.aic_gather")) {
+      return {};
+    }
+    const auto direction = core_affinity::ClassifyMoveDirection(call);
+    if (direction == core_affinity::CVDirection::NONE) {
+      const auto affinity = core_affinity::ClassifyCallAffinity(call);
+      cube_work |=
+          affinity == core_affinity::CoreAffinity::CUBE || affinity == core_affinity::CoreAffinity::MIXED;
+      continue;
+    }
+    // For an unchanged unsplit boundary move the original dimensions and
+    // dtype determine the payload. Expansion may replace its layout or add
+    // a post-move without changing those dimensions.
+    const auto assignment = As<AssignStmt>(site.statement);
+    if (!assignment || call->args_.size() != 1 || call->GetKwarg<int>("split", 0) != 0 ||
+        call->GetKwarg<int>("lane_stride", 0) != 0) {
+      return {};
+    }
+    const auto input = As<TileType>(call->args_.front()->GetType());
+    const auto output = As<TileType>(assignment->var_->GetType());
+    if (!input || !output || input->dtype_ != output->dtype_ ||
+        !ValidExtentsEqual(input->shape_, output->shape_)) {
+      return {};
+    }
+    const bool c2v = direction == core_affinity::CVDirection::CUBE_TO_VECTOR;
+    if (c2v && !IsFullFlatAccToVec(*input, *output)) return {};
+    const auto bytes = TryGetTileSlotSizeBytes(input);
+    if (!bytes || *bytes <= 0) return {};
+    RecordObservedSlotSize(c2v ? metadata.c2v : metadata.v2c, *bytes);
+    if (c2v) receipts.push_back(assignment->var_.get());
+  }
+  // Mixed expansion may promote Cube GM stores consumed by the vector side
+  // when there are no authored boundary moves.
+  if (cube_work && !metadata.HasCrossCoreOps()) return {};
+  const auto bytes = TryGetAutomaticVecReserve(function, metadata, backend);
+  return bytes ? AutomaticPipeReservation{bytes, std::move(receipts)} : AutomaticPipeReservation{};
 }
 
 std::string BuildPipeBufferName(const std::string& func_name, core_affinity::PipeDirection direction) {

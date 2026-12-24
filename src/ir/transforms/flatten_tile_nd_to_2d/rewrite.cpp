@@ -34,6 +34,7 @@
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/base/visitor.h"
+#include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
@@ -1142,6 +1143,11 @@ std::vector<StmtPtr> TransformBody(const std::vector<StmtPtr>& stmts, FlattenCon
         auto t_call =
             op_registry.Create("tile.transpose", {in, call->args_[1], call->args_[2], scratch_var}, span);
         t_call = WithRemappedCallAttrs(call, t_call, ctx);
+        if (t_call->attrs_.empty()) {
+          auto marked = MutableCopy(t_call);
+          marked->attrs_.emplace_back(kCompilerTransposeTemporaryAttr, true);
+          t_call = std::move(marked);
+        }
         t_call = WithRemappedResultAllocation(t_call, assign, ctx);
         auto t_var = std::make_shared<Var>(assign->var_->name_hint_, t_call->GetType(), assign->var_->span_);
         result.push_back(std::make_shared<AssignStmt>(t_var, t_call, assign->span_));

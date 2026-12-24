@@ -48,8 +48,10 @@
 #include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/cross_core_pipe.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
+#include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/vf_helpers.h"
+#include "pypto/ir/type_inference.h"
 #include "src/backend/ascend/ascend_layout_implementation.h"
 #include "src/ir/transforms/auto_layout/bind.h"
 #include "src/ir/transforms/auto_layout/capacity.h"
@@ -858,37 +860,6 @@ al::Recipe MakeRecipe(al::Work work, uint64_t output_bytes) {
   return {{std::move(work)}, {output_bytes}, std::vector<al::Temporary>{}, true};
 }
 
-void SetEstimates(al::Recipe& recipe, const TargetOptions& options) {
-  for (auto& action : recipe.actions) {
-    double recurring = 0;
-    switch (action.kind) {
-      case al::WorkKind::View:
-        break;
-      case al::WorkKind::Pointwise:
-        recurring = 4.0 * action.runs + (action.destination_pitch_bytes ? 1 : 0);
-        action.estimate = bl::Estimate{6, recurring};
-        continue;
-      case al::WorkKind::Transfer:
-      case al::WorkKind::ByteCopy:
-        recurring = static_cast<double>(action.runs);
-        break;
-      case al::WorkKind::Repack:
-        if (action.argument) {
-          recurring = options.private_price * action.runs / 2;
-        } else if (action.source_pitch_bytes) {
-          recurring = 7.0 * action.runs / 2;
-        } else if (action.destination_pitch_bytes) {
-          recurring = options.padded_pack * action.runs / 2;
-        } else {
-          if (options.unknown_price) continue;
-          recurring = options.pack * action.runs / 2;
-        }
-        break;
-    }
-    action.estimate = bl::Estimate{0, recurring};
-  }
-}
-
 backend::LayoutImplementation SyntheticTarget(TargetOptions options) {
   const auto make_offers = [options](const ir::VarPtr& result, const bl::OperationFacts& facts) {
     std::vector<al::Offer> offers;
@@ -897,7 +868,6 @@ backend::LayoutImplementation SyntheticTarget(TargetOptions options) {
                      [](const auto& input) { return input.tensor.has_value(); })) {
       return offers;
     }
-    const auto elements = ElementCount(*facts.output);
     const auto declared = facts.output->declared;
     const auto output_bytes = AllocationBytes(*facts.output, declared);
     if (const auto* pointwise = std::get_if<ir::PointwiseSiteAccess>(&*facts.access)) {
@@ -909,15 +879,23 @@ backend::LayoutImplementation SyntheticTarget(TargetOptions options) {
       for (const auto& arg : facts.inputs) inputs.push_back({arg.tensor->declared, true, std::nullopt});
       offers.push_back({inputs,
                         declared,
-                        MakeRecipe({al::WorkKind::Pointwise, elements, TraversalRuns(*facts.output, false), 0,
-                                    0, std::nullopt, std::nullopt, pointwise->scalar_op},
+                        MakeRecipe({al::WorkKind::Pointwise,
+                                    {},
+                                    {},
+                                    pointwise->scalar_op,
+                                    bl::Lowering::KeepOriginal,
+                                    bl::Estimate{6, 4.0 * TraversalRuns(*facts.output, false)}},
                                    output_bytes),
                         true,
                         {}});
       for (size_t pitch = 0; pitch < options.pitches; ++pitch) {
         const auto out = Nz(*facts.output, pitch == 1);
-        auto recipe = MakeRecipe({al::WorkKind::Pointwise, elements, TraversalRuns(*facts.output, true), 0,
-                                  out.pitch_bytes, std::nullopt, std::nullopt, pointwise->scalar_op},
+        auto recipe = MakeRecipe({al::WorkKind::Pointwise,
+                                  {},
+                                  {},
+                                  pointwise->scalar_op,
+                                  bl::Lowering::Explicit,
+                                  bl::Estimate{6, 4.0 * TraversalRuns(*facts.output, true) + (pitch == 1)}},
                                  AllocationBytes(*facts.output, out));
         if (options.direct_scratch) {
           // These two temporaries are live together at the writer.
@@ -940,13 +918,11 @@ backend::LayoutImplementation SyntheticTarget(TargetOptions options) {
       const bool byte_copy =
           (pitch == 0 && facts.output->shape == facts.output->valid) || options.copy_padding_as_bytes;
       const al::Work transfer{byte_copy ? al::WorkKind::ByteCopy : al::WorkKind::Transfer,
-                              elements,
-                              TraversalRuns(*facts.output, true),
-                              required.pitch_bytes,
-                              declared.pitch_bytes,
                               {},
                               {},
-                              {}};
+                              {},
+                              bl::Lowering::Explicit,
+                              bl::Estimate{0, static_cast<double>(TraversalRuns(*facts.output, true))}};
       al::InputPort ordinary{required, false, std::nullopt};
       if (pitch == 0 && (result == options.selective_reader || options.forbid_identity)) {
         ordinary.sources = {input.declared};
@@ -960,13 +936,11 @@ backend::LayoutImplementation SyntheticTarget(TargetOptions options) {
       if (fallback || result == options.identity_rejected_reader) continue;
 
       al::Recipe local{{{al::WorkKind::Repack,
-                         elements,
-                         TraversalRuns(input, true),
-                         0,
-                         required.pitch_bytes,
                          0,
                          required,
-                         {}},
+                         {},
+                         bl::Lowering::Explicit,
+                         bl::Estimate{0, options.private_price * TraversalRuns(input, true) / 2}},
                         transfer},
                        {output_bytes},
                        std::vector<al::Temporary>{},
@@ -987,7 +961,12 @@ backend::LayoutImplementation SyntheticTarget(TargetOptions options) {
     if (result == options.identity_rejected_reader) {
       // The flat transfer variant only accepts bytes unpacked from NZ.
       const auto recipe =
-          MakeRecipe({al::WorkKind::Transfer, elements, TraversalRuns(*facts.output, true), 0, 0, {}, {}, {}},
+          MakeRecipe({al::WorkKind::Transfer,
+                      {},
+                      {},
+                      {},
+                      bl::Lowering::Explicit,
+                      bl::Estimate{0, static_cast<double>(TraversalRuns(*facts.output, true))}},
                      output_bytes);
       offers.push_back(
           {{{input.declared, false, std::vector{Nz(input, false)}}}, declared, recipe, false, {}});
@@ -995,11 +974,10 @@ backend::LayoutImplementation SyntheticTarget(TargetOptions options) {
     return offers;
   };
   return {
-      [options, make_offers](const ir::CallPtr&, const ir::VarPtr& result, const bl::OperationFacts& facts) {
+      [make_offers](const ir::CallPtr&, const ir::VarPtr& result, const bl::OperationFacts& facts) {
         auto offers = make_offers(result, facts);
         for (auto& offer : offers) {
           if (offer.declared) offer.recipe.actions.back().lowering = bl::Lowering::KeepOriginal;
-          SetEstimates(offer.recipe, options);
         }
         return bl::OperationDescription{{{}, false, facts.load_initialized || facts.access.has_value()},
                                         std::move(offers)};
@@ -1014,20 +992,21 @@ backend::LayoutImplementation SyntheticTarget(TargetOptions options) {
         if (!unpack && (to.scatter == ir::TileLayout::none_box || (!flat && !padded_to_plain))) {
           return std::nullopt;
         }
-        auto recipe = MakeRecipe({al::WorkKind::Repack,
-                                  ElementCount(tensor),
-                                  TraversalRuns(tensor, to.scatter != ir::TileLayout::none_box),
-                                  from.pitch_bytes,
-                                  to.pitch_bytes,
-                                  {},
-                                  {},
-                                  {}},
+        const auto runs = TraversalRuns(tensor, to.scatter != ir::TileLayout::none_box);
+        std::optional<bl::Estimate> estimate;
+        if (from.pitch_bytes) {
+          estimate = bl::Estimate{0, 7.0 * runs / 2};
+        } else if (to.pitch_bytes) {
+          estimate = bl::Estimate{0, options.padded_pack * runs / 2};
+        } else if (!options.unknown_price) {
+          estimate = bl::Estimate{0, options.pack * runs / 2};
+        }
+        auto recipe = MakeRecipe({al::WorkKind::Repack, {}, {}, {}, bl::Lowering::Explicit, estimate},
                                  AllocationBytes(tensor, to));
         if (options.shared_scratch || options.bad_copy_marker) {
           recipe.temporaries->push_back({to.space, options.shared_scratch, 0, 0,
                                          options.bad_copy_marker ? std::optional<size_t>{0} : std::nullopt});
         }
-        SetEstimates(recipe, options);
         return recipe;
       }};
 }
@@ -1080,7 +1059,7 @@ void TestLoadedFanoutEvidence() {
   const auto program = std::make_shared<ir::Program>(
       std::vector{loaded.program->GetFunction("loaded_fanout"), independent.program->GetFunction("fanout")},
       "loaded_scratch", kSpan);
-  const auto instance = al::BuildLayoutInstance(al::AnalyzeLayout(program), SyntheticTarget({}));
+  const auto instance = al::BuildLayoutCostModelForTesting(al::AnalyzeLayout(program), SyntheticTarget({}));
   assert(instance.Baseline());
   const auto selected = instance.Resolve(*instance.Baseline());
   assert(selected.error == al::SolveError::None);
@@ -1125,7 +1104,7 @@ void TestBuildFanout() {
   const auto fixture = MakeFixture();
   for (const double pack : {6.0, 3.0}) {
     const auto instance =
-        al::BuildLayoutInstance(al::AnalyzeLayout(fixture.program), SyntheticTarget({1, pack}));
+        al::BuildLayoutCostModelForTesting(al::AnalyzeLayout(fixture.program), SyntheticTarget({1, pack}));
     const auto& numeric = instance.Numeric();
     assert(instance.Analysis().program == fixture.program);
     assert(instance.Baseline() && numeric.operations.size() == 3);
@@ -1143,7 +1122,8 @@ void TestBuildFanout() {
            numeric.operations[2].choices[0].inputs[0].layout);
   }
 
-  const auto instance = al::BuildLayoutInstance(al::AnalyzeLayout(fixture.program), SyntheticTarget({}));
+  const auto instance =
+      al::BuildLayoutCostModelForTesting(al::AnalyzeLayout(fixture.program), SyntheticTarget({}));
   const auto& numeric = instance.Numeric();
   assert(instance.Baseline() && instance.Copies().size() == 2);
   for (size_t i = 1; i < numeric.operations.size(); ++i) {
@@ -1164,7 +1144,8 @@ void TestBuildFanout() {
 
   auto weighted_graph = al::AnalyzeLayout(fixture.program);
   weighted_graph.regions.front().executions = 2;
-  const auto weighted = al::BuildLayoutInstance(std::move(weighted_graph), SyntheticTarget({1, 6}));
+  const auto weighted =
+      al::BuildLayoutCostModelForTesting(std::move(weighted_graph), SyntheticTarget({1, 6}));
   assert(BaselineCost(weighted) == 34);
   assert(weighted.Copies().size() == 1 && weighted.Copies().front().recipe.weighted_cycles[0] == 12);
 }
@@ -1174,7 +1155,8 @@ void TestBuildLegality() {
   const auto x = FindValue(al::AnalyzeLayout(fixture.program), fixture.x);
   TargetOptions options;
   options.forbid_identity = true;
-  const auto masked = al::BuildLayoutInstance(al::AnalyzeLayout(fixture.program), SyntheticTarget(options));
+  const auto masked =
+      al::BuildLayoutCostModelForTesting(al::AnalyzeLayout(fixture.program), SyntheticTarget(options));
   const auto& value = masked.Numeric().values[x];
   assert(value.forbidden_targets[1] & (uint64_t{1} << 1));
   assert(!(value.forbidden_targets[0] & (uint64_t{1} << 1)));
@@ -1184,13 +1166,15 @@ void TestBuildLegality() {
   options.private_baseline = true;
   options.unknown_price = true;
   options.pitches = 1;
-  const auto unknown = al::BuildLayoutInstance(al::AnalyzeLayout(fixture.program), SyntheticTarget(options));
+  const auto unknown =
+      al::BuildLayoutCostModelForTesting(al::AnalyzeLayout(fixture.program), SyntheticTarget(options));
   assert(BaselineCost(unknown) == 30 && unknown.Copies().empty() && HasIssue(unknown, al::BuildIssue::Price));
 
   options = {};
   options.copy_padding_as_bytes = true;
   options.no_private_storage = true;
-  const auto invalid = al::BuildLayoutInstance(al::AnalyzeLayout(fixture.program), SyntheticTarget(options));
+  const auto invalid =
+      al::BuildLayoutCostModelForTesting(al::AnalyzeLayout(fixture.program), SyntheticTarget(options));
   assert(BaselineCost(invalid) == 20 && invalid.Copies().size() == 1);
   assert(invalid.Numeric().operations[1].choices.size() == 1 && HasIssue(invalid, al::BuildIssue::Offer));
 
@@ -1198,7 +1182,8 @@ void TestBuildLegality() {
   options = {};
   options.private_baseline = true;
   options.pitches = 1;
-  const auto missing = al::BuildLayoutInstance(al::AnalyzeLayout(external.program), SyntheticTarget(options));
+  const auto missing =
+      al::BuildLayoutCostModelForTesting(al::AnalyzeLayout(external.program), SyntheticTarget(options));
   assert(BaselineCost(missing) == 20 && missing.Copies().empty() &&
          HasIssue(missing, al::BuildIssue::Placement));
   assert(missing.Numeric().operations[0].choices[0].inputs[0].native);
@@ -1209,19 +1194,21 @@ void TestBuildLegality() {
   assert(placement->placement_failure != al::PlacementFailure::None);
 
   const auto repeated = MakeFixture(false, true);
-  const auto occurrences = al::BuildLayoutInstance(al::AnalyzeLayout(repeated.program), SyntheticTarget({}));
+  const auto occurrences =
+      al::BuildLayoutCostModelForTesting(al::AnalyzeLayout(repeated.program), SyntheticTarget({}));
   const auto& operands = occurrences.Numeric().operations[0].choices[0].inputs;
   assert(operands.size() == 2 && operands[0].value == operands[1].value);
   const auto& binding = occurrences.Sites()[0];
   assert(occurrences.Analysis().sites[binding.site].uses[binding.ports[1].occurrence].slot == 1);
 
   const auto pinned = MakeFixture(false, false, false, true);
-  const auto preserved = al::BuildLayoutInstance(al::AnalyzeLayout(pinned.program), SyntheticTarget({}));
+  const auto preserved =
+      al::BuildLayoutCostModelForTesting(al::AnalyzeLayout(pinned.program), SyntheticTarget({}));
   assert(preserved.Numeric().operations[0].choices.size() == 1 && BaselineCost(preserved) == 20);
   const auto fixed = MakeFixture(false, false, false, false, "tile.mul", true);
   for (size_t pitches : {1, 2}) {
     const auto original =
-        al::BuildLayoutInstance(al::AnalyzeLayout(fixed.program), SyntheticTarget({pitches}));
+        al::BuildLayoutCostModelForTesting(al::AnalyzeLayout(fixed.program), SyntheticTarget({pitches}));
     assert(HasIssue(original, al::BuildIssue::Fixed));
     assert(original.Numeric().values[FindValue(original.Analysis(), fixed.x)].native_boundary == 1);
     assert(BaselineCost(original) == 20);
@@ -1232,15 +1219,17 @@ void TestBuildLegality() {
 
   options = {};
   options.require_disjoint = true;
-  const auto implicit = al::BuildLayoutInstance(al::AnalyzeLayout(fixture.program), SyntheticTarget(options));
+  const auto implicit =
+      al::BuildLayoutCostModelForTesting(al::AnalyzeLayout(fixture.program), SyntheticTarget(options));
   assert(implicit.Numeric().operations[0].choices.size() == 1 && HasIssue(implicit, al::BuildIssue::Offer));
   const auto explicit_fixture = MakeFixture(false, false, false, false, "tile.col_expand_mul");
-  const auto explicit_layout =
-      al::BuildLayoutInstance(al::AnalyzeLayout(explicit_fixture.program), SyntheticTarget(options));
+  const auto explicit_layout = al::BuildLayoutCostModelForTesting(al::AnalyzeLayout(explicit_fixture.program),
+                                                                  SyntheticTarget(options));
   assert(explicit_layout.Numeric().operations[0].choices.size() == 3);
 
   const auto unsupported = MakeFixture(false, false, false, false, "tile.add");
-  const auto local = al::BuildLayoutInstance(al::AnalyzeLayout(unsupported.program), SyntheticTarget({}));
+  const auto local =
+      al::BuildLayoutCostModelForTesting(al::AnalyzeLayout(unsupported.program), SyntheticTarget({}));
   assert(local.Numeric().operations.size() == 2 && HasIssue(local, al::BuildIssue::Fixed));
   assert(BaselineCost(local) == 10);
 }
@@ -1260,7 +1249,8 @@ void TestRecipeEvidence() {
       }
       return description;
     };
-    const auto instance = al::BuildLayoutInstance(al::AnalyzeLayout(fixture.program), target, true);
+    const auto instance =
+        al::BuildLayoutCostModelForTesting(al::AnalyzeLayout(fixture.program), target, true);
     assert(instance.Baseline() && instance.Numeric().operations.size() == 2);
     assert(HasIssue(instance, al::BuildIssue::Price));
     const auto value = FindValue(instance.Analysis(), fixture.x);
@@ -1283,7 +1273,7 @@ void TestRecipeEvidence() {
     }
     return description;
   };
-  const auto instance = al::BuildLayoutInstance(al::AnalyzeLayout(fixture.program), target);
+  const auto instance = al::BuildLayoutCostModelForTesting(al::AnalyzeLayout(fixture.program), target);
   assert(instance.Baseline() && instance.Numeric().operations.front().choices.size() == 1);
   assert(HasIssue(instance, al::BuildIssue::Offer));
   assert(instance.SiteEvidence().empty());
@@ -1310,8 +1300,8 @@ void TestPhysicalWriteEvidence() {
         native->name_, native->params_, native->param_directions_, native->return_types_,
         std::make_shared<ir::SeqStmts>(std::move(body), kSpan), kSpan, native->func_type_);
     const auto program = std::make_shared<ir::Program>(std::vector<ir::FunctionPtr>{fn}, "evidence", kSpan);
-    for (int control : {0, 1, 2}) {
-      const bool proof = control == 1;
+    for (int control : {0, 1, 2, 3}) {
+      const bool proof = control == 1 || control == 3;
       auto target = SyntheticTarget({});
       const auto describe = target.DescribeOperation;
       target.DescribeOperation = [&](const auto& call, const auto& result, const auto& facts) {
@@ -1322,9 +1312,11 @@ void TestPhysicalWriteEvidence() {
           description.ordinary = {{AllocationBytes(*facts.output, facts.output->declared)}, true, true};
         }
         if (result != fixture.x) return description;
-        description.ordinary = {{AllocationBytes(*facts.output, facts.output->declared)}, true, false};
+        description.ordinary = {
+            {AllocationBytes(*facts.output, facts.output->declared)}, control != 3, control != 0};
         for (auto& offer : description.offers) {
-          if (offer.declared) offer.recipe.proves_valid_access = control != 0;
+          // A recipe's access flag cannot stand in for ordinary result evidence.
+          if (offer.declared) offer.recipe.proves_valid_access = true;
           // The cheap alternative has known footprint and price but no write proof.
           if (!offer.declared) {
             offer.recipe.proves_valid_access = false;
@@ -1338,13 +1330,14 @@ void TestPhysicalWriteEvidence() {
         }
         return description;
       };
-      const auto instance = al::BuildLayoutInstance(al::AnalyzeLayout(program), target, true);
+      const auto instance = al::BuildLayoutCostModelForTesting(al::AnalyzeLayout(program), target, true);
       const auto& graph = instance.Analysis();
       const auto source = FindValue(graph, through_abs ? intermediate : fixture.x);
       const auto writer = graph.tensors[FindValue(graph, fixture.x)].defined_at;
       const auto& evidence = instance.SiteEvidence()[graph.tensors[source].defined_at];
       assert(!graph.tensors[source].storage.initialized.empty() && evidence.readable_result == proof);
-      assert(evidence.ordinary && evidence.ordinary->output.bytes && !evidence.scratch_unknown);
+      assert(evidence.ordinary && evidence.ordinary->output.bytes);
+      assert(instance.SiteEvidence()[writer].scratch_unknown == (control == 3));
       assert(instance.Copies().empty() == !proof);
       assert(std::any_of(instance.Diagnostics().begin(), instance.Diagnostics().end(),
                          [&](const al::BuildDiagnostic& diagnostic) {
@@ -1373,7 +1366,7 @@ void TestPointwiseWithoutScalarReplacement() {
     for (auto& offer : description.offers) offer.recipe.actions.back().scalar_op.reset();
     return description;
   };
-  const auto instance = al::BuildLayoutInstance(std::move(graph), target);
+  const auto instance = al::BuildLayoutCostModelForTesting(std::move(graph), target);
   assert(instance.Baseline() && instance.Sites().front().site == writer &&
          instance.Sites().front().choices.size() == 1 && HasIssue(instance, al::BuildIssue::Offer));
   assert(instance.Sites().front().choices.front().recipe.actions.back().lowering ==
@@ -1387,7 +1380,7 @@ void TestSourceSelectiveBuild() {
     TargetOptions options;
     options.selective_reader = fixture.outputs[0];
     options.private_baseline = true;
-    const auto instance = al::BuildLayoutInstance(std::move(analysis), SyntheticTarget(options));
+    const auto instance = al::BuildLayoutCostModelForTesting(std::move(analysis), SyntheticTarget(options));
     assert(instance.Baseline());
     const auto& numeric = instance.Numeric();
     assert(numeric.operations[1].choices[0].inputs[0].native == !side);
@@ -1401,7 +1394,7 @@ void TestSourceSelectiveBuild() {
   const auto value = FindValue(analysis, fixture.x);
   TargetOptions options;
   options.selective_reader = fixture.outputs[0];
-  const auto fixed = al::BuildLayoutInstance(std::move(analysis), SyntheticTarget(options));
+  const auto fixed = al::BuildLayoutCostModelForTesting(std::move(analysis), SyntheticTarget(options));
   assert(fixed.Baseline() && fixed.Numeric().operations.size() == 2);
   assert(fixed.Numeric().values[value].native_boundary == 1 && HasIssue(fixed, al::BuildIssue::Baseline));
   assert(fixed.Copies().size() == 2);
@@ -1423,7 +1416,7 @@ void TestLateBoundaryIsLocal() {
     options.identity_rejected_reader = affected.outputs[1 - fallback];
     options.fallback_reader = affected.outputs[fallback];
     options.decline_padded_at = affected.x;
-    const auto instance = al::BuildLayoutInstance(std::move(analysis), SyntheticTarget(options));
+    const auto instance = al::BuildLayoutCostModelForTesting(std::move(analysis), SyntheticTarget(options));
     assert(instance.Baseline() && HasIssue(instance, al::BuildIssue::Baseline));
     assert(instance.Numeric().values[x].native_boundary == 1);
     assert(instance.Numeric().operations.size() == 5);
@@ -1522,7 +1515,8 @@ Plan PhysicalFanout(const al::LayoutInstance& instance, const al::SelectedPlan& 
 
 void TestResolvedPhysicalFanout() {
   const auto fixture = MakeFixture();
-  const auto instance = al::BuildLayoutInstance(al::AnalyzeLayout(fixture.program), SyntheticTarget({}));
+  const auto instance =
+      al::BuildLayoutCostModelForTesting(al::AnalyzeLayout(fixture.program), SyntheticTarget({}));
   const auto oracle = PhysicalPlans({}, PhysicalRows({}));
   for (const al::Assignment& assignment :
        {al::Assignment{0, 0, 0}, al::Assignment{1, 0, 0}, al::Assignment{2, 2, 2}, al::Assignment{0, 1, 3},
@@ -1534,7 +1528,8 @@ void TestResolvedPhysicalFanout() {
   assert(instance.Resolve({1, 2, 0}).error == al::SolveError::InvalidAssignment);
 
   const auto side = MakeFixture(true);
-  const auto with_side = al::BuildLayoutInstance(al::AnalyzeLayout(side.program), SyntheticTarget({}));
+  const auto with_side =
+      al::BuildLayoutCostModelForTesting(al::AnalyzeLayout(side.program), SyntheticTarget({}));
   const auto selected = with_side.Resolve(*with_side.Baseline());
   const Scenario side_scenario{{Plain, Padded}, 6, true};
   assert(Contains(PhysicalPlans(side_scenario, PhysicalRows(side_scenario)),
@@ -1568,18 +1563,47 @@ void TestAutomaticC2VReserve() {
   function->attrs_.emplace_back("slot_num", 3);
   assert(pipe::TryGetAutomaticVecReserve(*function, metadata, target) == 12288);
 
-  al::SelectedPlan plan;
-  plan.region_events = {1};
+  const auto& registry = ir::OpRegistry::GetInstance();
+  const auto crossing = [&](const char* name, const ir::VarPtr& source, ir::MemorySpace destination) {
+    std::vector<std::pair<std::string, std::any>> kwargs{{"target_memory", destination}};
+    if (destination == ir::MemorySpace::Vec) {
+      kwargs.emplace_back("blayout", ir::TileLayout::row_major);
+      kwargs.emplace_back("slayout", ir::TileLayout::none_box);
+    }
+    const auto move = registry.Create("tile.move", {source}, kwargs, kSpan);
+    return std::make_shared<ir::AssignStmt>(Var(name, move->GetType()), move, kSpan);
+  };
   const auto vec = ir::MemorySpace::Vec;
-  plan.storage = {{0, vec, std::nullopt, 0, 0, {}, true, true}, {0, vec, 256, 0, 0, {}}};
+  const auto acc =
+      Var("acc", std::make_shared<ir::TileType>(std::vector<int64_t>{16, 32}, DataType::FP32, std::nullopt,
+                                                std::nullopt, ir::MemorySpace::Acc));
+  const auto flat = Var("flat", Tile({32, 64}, {32, 64}));
+  const auto first = crossing("first", acc, vec);
+  const auto second = crossing("second", acc, vec);
+  const auto mat = crossing("mat", flat, ir::MemorySpace::Mat);
+  const std::vector<pipe::PipeSite> sites{
+      {first, first->value_, false}, {second, second->value_, false}, {mat, mat->value_, false}};
+  function->attrs_.pop_back();
+  const auto evidence = pipe::DescribeAutomaticPipeReservation(*function, sites, target, vec);
+  assert(evidence.bytes == 8192 && evidence.receipts == std::vector({first->var_.get(), second->var_.get()}));
+  function->attrs_.emplace_back("split", static_cast<int>(ir::SplitMode::UpDown));
+  assert(!pipe::DescribeAutomaticPipeReservation(*function, sites, target, vec).bytes);
+
+  al::SelectedPlan plan;
+  plan.region_events = {2};
+  plan.storage = {{0, vec, std::nullopt, 0, 0, {}, true, first->var_.get()},
+                  {0, vec, std::nullopt, 1, 1, {}, true, second->var_.get()},
+                  {0, vec, 256, 1, 1, {}}};
   const auto check = [&](uint64_t capacity, std::optional<uint64_t> reservation) {
-    return al::CheckCapacity(plan.MemoryRegions({{0, vec, capacity, reservation}}).front());
+    return al::CheckCapacity(
+        plan.MemoryRegions({{0, vec, capacity, reservation, evidence.receipts}}).front());
   };
   assert(check(8448, 8192).peak == 8448);
   assert(check(8448, 8192).error == al::SolveError::None);
   assert(check(8447, 8192).error == al::SolveError::FixedCapacity);
   assert(check(8448, std::nullopt).error == al::SolveError::InvalidLifetime);
-  plan.storage.front().automatic_c2v_receipt = false;
+  const auto unrelated = Var("unrelated", second->var_->GetType());
+  plan.storage[1].external_backing = unrelated.get();
   assert(check(8448, 8192).error == al::SolveError::InvalidLifetime);
 }
 
@@ -1597,7 +1621,7 @@ void TestResolvedCapacity() {
     options.shared_scratch = reject_copy ? 128 : 0;
     options.direct_scratch = reject_copy ? 0 : 256;
     const auto instance =
-        al::BuildLayoutInstance(al::AnalyzeLayout(fixture.program), SyntheticTarget(options));
+        al::BuildLayoutCostModelForTesting(al::AnalyzeLayout(fixture.program), SyntheticTarget(options));
     const auto unconstrained = al::Solve(instance.Numeric());
     assert(unconstrained.Feasible() &&
            unconstrained.choices == al::Assignment({uint16_t(!reject_copy), 0, 0}));
@@ -1654,8 +1678,8 @@ void TestResolvedCapacity() {
   TargetOptions private_pressure;
   private_pressure.private_price = 1;
   private_pressure.private_scratch = 128;
-  const auto instance =
-      al::BuildLayoutInstance(al::AnalyzeLayout(fixture.program), SyntheticTarget(private_pressure));
+  const auto instance = al::BuildLayoutCostModelForTesting(al::AnalyzeLayout(fixture.program),
+                                                           SyntheticTarget(private_pressure));
   const auto unrestricted = al::Solve(instance.Numeric());
   assert(unrestricted.Feasible() && unrestricted.choices == al::Assignment({0, 1, 1}));
   const auto pending = instance.Resolve(unrestricted.choices);
@@ -1685,7 +1709,8 @@ void TestEqualPeaksAtDifferentEvents() {
   TargetOptions options;
   options.direct_scratch = 128;
   options.shared_scratch = 192;
-  const auto instance = al::BuildLayoutInstance(al::AnalyzeLayout(fixture.program), SyntheticTarget(options));
+  const auto instance =
+      al::BuildLayoutCostModelForTesting(al::AnalyzeLayout(fixture.program), SyntheticTarget(options));
   const auto shared = instance.Resolve({0, 0, 0});
   const auto direct = instance.Resolve({1, 0, 0});
   const auto shared_memory = shared.MemoryRegions({{0, ir::MemorySpace::Vec, 4288}}).front();
@@ -1707,7 +1732,7 @@ void TestUnknownCapacityAndMalformedRecipes() {
   const auto program = std::make_shared<ir::Program>(
       std::vector{ordinary.program->GetFunction("ordinary"), opaque.program->GetFunction("opaque")},
       "regions", kSpan);
-  const auto instance = al::BuildLayoutInstance(al::AnalyzeLayout(program), SyntheticTarget({}));
+  const auto instance = al::BuildLayoutCostModelForTesting(al::AnalyzeLayout(program), SyntheticTarget({}));
   const auto selected = instance.Resolve(*instance.Baseline());
   const auto region = [&](const Fixture& fixture) {
     const auto& graph = instance.Analysis();
@@ -1721,14 +1746,14 @@ void TestUnknownCapacityAndMalformedRecipes() {
   TargetOptions options;
   options.bad_adapter_marker = true;
   const auto bad_private =
-      al::BuildLayoutInstance(al::AnalyzeLayout(ordinary.program), SyntheticTarget(options));
+      al::BuildLayoutCostModelForTesting(al::AnalyzeLayout(ordinary.program), SyntheticTarget(options));
   assert(HasIssue(bad_private, al::BuildIssue::Offer) &&
          bad_private.Numeric().operations[1].choices.size() == 2);
   options = {};
   options.bad_copy_marker = true;
   options.private_baseline = true;
   const auto bad_copy =
-      al::BuildLayoutInstance(al::AnalyzeLayout(ordinary.program), SyntheticTarget(options));
+      al::BuildLayoutCostModelForTesting(al::AnalyzeLayout(ordinary.program), SyntheticTarget(options));
   assert(bad_copy.Copies().empty() && HasIssue(bad_copy, al::BuildIssue::Conversion));
   assert(bad_copy.Resolve(*bad_copy.Baseline()).error == al::SolveError::None);
 }
@@ -1756,7 +1781,7 @@ void TestOrdinaryStorageEvidence() {
       }
       return description;
     };
-    const auto instance = al::BuildLayoutInstance(al::AnalyzeLayout(fixture.program), target);
+    const auto instance = al::BuildLayoutCostModelForTesting(al::AnalyzeLayout(fixture.program), target);
     assert(instance.Baseline());
     const auto selected = instance.Resolve(*instance.Baseline());
     const auto& graph = instance.Analysis();
@@ -2395,24 +2420,134 @@ void TestAscendRetainedLoadAndCast() {
     const auto converted = site_for(fixture.row);
     assert(graph.sites[read].retained_load && !graph.sites[read].load_coverage->independently_bounded);
     assert(instance.SiteEvidence()[read].readable_result);
-    const auto eligible = mode == 1 && saturation == 0;
-    assert(instance.SiteEvidence()[converted].readable_result == eligible);
-    if (eligible) {
-      const auto& ops = instance.Numeric().operations;
-      assert(ops.size() == 3 && ops[0].choices.size() == 3 && ops[1].choices.size() == 3 &&
-             ops[2].choices.size() == 3);
-      const auto padded = instance.Resolve({2, 2, 2});
-      assert(padded.error == al::SolveError::None && padded.unknown_scratch.empty() && padded.copies.empty());
-      const auto rebuilt = al::MaterializeLayout(instance, padded, target);
-      assert(rebuilt);
-      const auto top = ir::As<ir::SeqStmts>((*rebuilt)->GetFunction("loaded_fanout")->body_);
-      const auto loop = ir::As<ir::ForStmt>(top->stmts_.front());
-      // Placement changes the producer's representation but never duplicates
-      // or changes the authored load or cast.
-      assert(loop->body_->stmts_->stmts_[0] == body[0]);
-      assert(loop->body_->stmts_->stmts_[2] == body[2]);
-    } else {
-      assert(instance.Copies().empty());
+    assert(instance.SiteEvidence()[converted].readable_result);
+    const auto& ops = instance.Numeric().operations;
+    assert(ops.size() == 3 && ops[0].choices.size() == 3 && ops[1].choices.size() == 3 &&
+           ops[2].choices.size() == 3);
+    const auto padded = instance.Resolve({2, 2, 2});
+    assert(padded.error == al::SolveError::None && padded.unknown_scratch.empty() && padded.copies.empty());
+    const auto rebuilt = al::MaterializeLayout(instance, padded, target);
+    assert(rebuilt);
+    const auto top = ir::As<ir::SeqStmts>((*rebuilt)->GetFunction("loaded_fanout")->body_);
+    const auto loop = ir::As<ir::ForStmt>(top->stmts_.front());
+    // The selected consumer still reads the original load and the authored
+    // cast, including the cast's rounding and saturation attributes.
+    assert(loop->body_->stmts_->stmts_[0] == body[0]);
+    assert(loop->body_->stmts_->stmts_[2] == body[2]);
+  }
+  context.ExitContext();
+}
+
+void TestAscendShortPointwiseResults() {
+  const auto& target = backend::Backend950::Instance();
+  const auto& registry = ir::OpRegistry::GetInstance();
+  ir::PassContext context({}, ir::VerificationLevel::Basic, ir::DiagnosticPhase::PrePipeline, {},
+                          ir::MemoryPlanner::PyPTO, false, ir::kDefaultRuntimeKind, false);
+  context.EnterContext();
+  const auto pair = [](int64_t rows, int64_t columns) {
+    return std::make_shared<ir::MakeTuple>(
+        std::vector<ir::ExprPtr>{ir::MakeIndexConst(rows, kSpan), ir::MakeIndexConst(columns, kSpan)}, kSpan);
+  };
+  enum class Case { Add, Cast, Masked, Stale };
+  for (const auto& [test, columns] :
+       std::array{std::pair{Case::Add, 64}, std::pair{Case::Add, 128}, std::pair{Case::Add, 192},
+                  std::pair{Case::Add, 256}, std::pair{Case::Cast, 16}, std::pair{Case::Masked, 16},
+                  std::pair{Case::Stale, 64}}) {
+    const auto valid_columns = test == Case::Masked ? 8 : columns;
+    const auto dtype = test == Case::Cast ? DataType::FP16 : DataType::BF16;
+    const auto gm =
+        Var("gm", std::make_shared<ir::TensorType>(std::vector<int64_t>{16, columns}, dtype, std::nullopt));
+    std::vector<ir::StmtPtr> body;
+    const auto bind = [&](const char* name, const ir::CallPtr& call) {
+      const auto value = Var(name, call->GetType());
+      body.push_back(std::make_shared<ir::AssignStmt>(value, call, kSpan));
+      return value;
+    };
+    const auto input = bind(
+        "input", registry.Create("tile.load", {gm, pair(0, 0), pair(16, columns), pair(16, valid_columns)},
+                                 {{"target_memory", ir::MemorySpace::Vec}}, kSpan));
+    const auto change_validity = [&](const ir::VarPtr& value, int64_t extent) {
+      return registry.Create("tile.set_validshape",
+                             {value, ir::MakeIndexConst(16, kSpan), ir::MakeIndexConst(extent, kSpan)},
+                             kSpan);
+    };
+    if (test == Case::Stale) bind("narrowed_input", change_validity(input, columns / 2));
+    const auto op =
+        test == Case::Cast
+            ? registry.Create("tile.cast", {input}, {{"target_type", DataType::FP32}, {"mode", 1}}, kSpan)
+            : registry.Create("tile.add", {input, input}, kSpan);
+    const auto result = bind("result", op);
+    const auto send = test == Case::Masked ? bind("widened", change_validity(result, columns)) : result;
+    for (const char* name : {"first", "second"}) {
+      bind(name, registry.Create("tile.move", {send}, {{"target_memory", ir::MemorySpace::Mat}}, kSpan));
+    }
+    const auto function = std::make_shared<ir::Function>(
+        "short_pointwise", std::vector{gm}, std::vector{ir::ParamDirection::In}, std::vector<ir::TypePtr>{},
+        std::make_shared<ir::SeqStmts>(std::move(body), kSpan), kSpan, ir::FunctionType::InCore);
+    const auto program =
+        std::make_shared<ir::Program>(std::vector<ir::FunctionPtr>{function}, "short_pointwise", kSpan);
+    const auto instance = al::BuildLayoutInstance(al::AnalyzeLayout(program), target, true);
+    const auto& graph = instance.Analysis();
+    const auto tensor = FindValue(graph, result);
+    const auto& value = graph.tensors[tensor];
+    const auto& evidence = instance.SiteEvidence()[value.defined_at];
+    assert(evidence.ordinary && evidence.ordinary->defines_valid_result && !evidence.scratch_unknown);
+    assert(evidence.readable_result == (test != Case::Stale));
+    if (test == Case::Masked) {
+      assert(ir::ValidExtentsEqual(value.storage.initialized, ir::GetValidShape(value.descriptor)));
+      const auto& widened = graph.tensors[FindValue(graph, send)];
+      assert(!instance.SiteEvidence()[widened.defined_at].readable_result);
+    }
+    assert(instance.Baseline());
+    const auto ordinary = al::MaterializeLayout(instance, instance.Resolve(*instance.Baseline()), target);
+    assert(ordinary && *ordinary == program);
+    const bool full = test == Case::Add || test == Case::Cast;
+    assert(instance.Copies().size() == (full ? 2 : 0));
+    if (!full) continue;
+    const auto bytes_per_element = test == Case::Cast ? 4 : 2;
+    const bool tail = columns * bytes_per_element % 256 != 0;
+    for (size_t op_index = 0; op_index < instance.Sites().size(); ++op_index) {
+      const auto& site = instance.Sites()[op_index];
+      if (site.site == value.defined_at) {
+        const auto& declared = site.choices[(*instance.Baseline())[op_index]].recipe;
+        assert(declared.proves_valid_access == !tail);
+      }
+    }
+    for (const auto& binding : instance.Copies()) {
+      const auto& conversion = binding.conversion;
+      assert(conversion.value == tensor && binding.placement.after == value.defined_at);
+      const auto& action = binding.recipe.recipe.actions.front();
+      assert(static_cast<bool>(action.vf) == tail && static_cast<bool>(action.call_template) != tail);
+      auto forced = *instance.Baseline();
+      for (size_t i = 0; i < forced.size(); ++i) {
+        const auto& operation = instance.Numeric().operations[i];
+        if (operation.output == tensor) continue;
+        const auto choice =
+            std::find_if(operation.choices.begin(), operation.choices.end(), [&](const auto& candidate) {
+              return candidate.inputs.size() == 1 && candidate.inputs.front().value == tensor &&
+                     candidate.inputs.front().layout == conversion.target;
+            });
+        assert(choice != operation.choices.end());
+        forced[i] = static_cast<uint16_t>(choice - operation.choices.begin());
+      }
+      const auto plan = instance.Resolve(forced);
+      assert(plan.error == al::SolveError::None && plan.copies.size() == 1);
+      const auto& shared = plan.copies.front();
+      assert(shared.users.size() == 2);
+      const auto& allocation = plan.storage[shared.backing];
+      const auto write = std::find_if(plan.events.begin(), plan.events.end(),
+                                      [&](const auto& event) { return event.write == shared.backing; });
+      assert(write != plan.events.end() && write->anchor == value.defined_at &&
+             write->time == allocation.first);
+      size_t last_read = 0;
+      for (const auto& read : plan.reads) {
+        if (read.backing == shared.backing) last_read = std::max(last_read, plan.events[read.event].time);
+      }
+      assert(allocation.first < last_read && last_read == allocation.last);
+      const auto peak =
+          Capacity(plan, allocation.region, ir::MemorySpace::Vec, target.GetMemSize(ir::MemorySpace::Vec));
+      assert(peak.error == al::SolveError::None);
+      assert(al::MaterializeLayout(instance, plan, target));
     }
   }
   context.ExitContext();
@@ -2555,12 +2690,16 @@ void TestAscendCapturedReceiptCapacity() {
   const auto& tensor = instance.Analysis().tensors[value];
   const auto binding = std::find_if(instance.Sites().begin(), instance.Sites().end(),
                                     [&](const auto& site) { return site.site == tensor.defined_at; });
-  assert(binding != instance.Sites().end() && binding->preserves_captured_receipt &&
+  assert(binding != instance.Sites().end() && binding->captured_external_backing == receipt.get() &&
          binding->choices.size() == 3);
   const auto solved = al::SolveLayout(instance, target);
   assert(solved.Feasible() && solved.choices != *instance.Baseline());
   auto selected = instance.Resolve(solved.choices);
   assert(selected.error == al::SolveError::None && al::MaterializeLayout(instance, selected, target));
+  const auto other_receipt = Var("other_receipt", receipt->GetType());
+  auto wrong_backing = selected;
+  wrong_backing.storage[*selected.tensor_backings[value]].external_backing = other_receipt.get();
+  assert(!al::MaterializeLayout(instance, wrong_backing, target));
 
   auto limits = al::LayoutMemoryLimits(instance, target);
   assert(limits.size() == 1 && limits.front().space == ir::MemorySpace::Vec);
@@ -2634,7 +2773,9 @@ void TestAscendDirectFlatTransfer() {
            registry.Create("tile.set_validshape", {whole, extent(8), extent(width)}, kSpan));
     }
     for (const auto space : {ir::MemorySpace::Mat, ir::MemorySpace::Left}) {
-      bind("receipt", registry.Create("tile.move", {whole}, {{"target_memory", space}}, kSpan));
+      auto move = ir::MutableCopy(registry.Create("tile.move", {whole}, {{"target_memory", space}}, kSpan));
+      move->attrs_.emplace_back("test_move_metadata", true);
+      bind("receipt", move);
     }
     auto stage = ir::MutableCopy(WrapLayoutLoop(std::move(statements), 0, 2048, 1, ir::ForKind::Pipeline));
     stage->attrs_ = {{ir::kPipelineStagesAttr, 1}};
@@ -2649,12 +2790,50 @@ void TestAscendDirectFlatTransfer() {
     size_t direct = 0;
     for (const auto& binding : instance.Sites()) {
       for (const auto& choice : binding.choices) {
-        direct += choice.recipe.actions.back().lowering == bl::Lowering::DirectFlatTransfer;
+        direct += choice.recipe.actions.back().call_template != nullptr;
       }
     }
     const bool eligible = test == Case::FullPadding || test == Case::FullLoad;
     assert(direct == (eligible ? 2 : 0));
     if (!eligible) continue;
+    if (test == Case::FullLoad) {
+      const auto& provider = target.RequireExtension<backend::LayoutImplementation>();
+      auto malformed = provider;
+      malformed.DescribeOperation = [&](const auto& call, const auto& result, const auto& facts) {
+        auto description = provider.DescribeOperation(call, result, facts);
+        std::vector<bl::Offer> alternatives;
+        for (const auto& offer : description.offers) {
+          const auto& template_call = offer.recipe.actions.back().call_template;
+          if (!template_call) continue;
+          for (int change : {0, 1, 2, 3, 4}) {
+            auto wrong = ir::MutableCopy(template_call);
+            if (change == 0) {
+              wrong->args_.front() = Var("different_value", wrong->args_.front()->GetType());
+            } else if (change == 1) {
+              wrong->attrs_.front().second = false;
+            } else if (change == 2) {
+              wrong->attrs_.back().second = false;
+            } else if (change == 3) {
+              wrong->attrs_.back().first = ir::kAttrArgDirections;
+            } else {
+              wrong->kwargs_.emplace_back("target_memory", ir::MemorySpace::Mat);
+            }
+            auto alternative = offer;
+            alternative.recipe.actions.back().call_template = wrong;
+            alternatives.push_back(std::move(alternative));
+          }
+        }
+        description.offers.insert(description.offers.end(), alternatives.begin(), alternatives.end());
+        return description;
+      };
+      const auto strict = al::BuildLayoutInstance(al::AnalyzeLayout(program), malformed, true);
+      assert(strict.Sites().size() == instance.Sites().size());
+      for (const auto& site : strict.Sites()) {
+        const auto& evidence = strict.SiteEvidence()[site.site];
+        assert(evidence.offered == instance.SiteEvidence()[site.site].offered + 5 &&
+               evidence.priced == instance.SiteEvidence()[site.site].priced);
+      }
+    }
     assert(instance.Baseline() && instance.Sites().size() == 2);
     const auto baseline = instance.Resolve(*instance.Baseline());
     const auto outcome = al::SolveLayout(instance, target);
@@ -2763,8 +2942,8 @@ void TestAscendFixedUnaryReadBounds() {
     bool initialized;
     bool native;
   };
-  const std::array cases{Case{1, 64, true, true}, Case{1, 72, true, false}, Case{64, 1, true, false},
-                         Case{1, 64, false, false}};
+  const std::array cases{Case{1, 64, true, true}, Case{1, 72, true, true}, Case{64, 1, true, false},
+                         Case{1, 64, false, true}};
   for (const auto* unary : {"tile.abs", "tile.neg"}) {
     for (const auto& [rows, cols, initialized, native] : cases) {
       const auto gm = Var("gm", std::make_shared<ir::TensorType>(std::vector<int64_t>{rows, cols},
@@ -2791,13 +2970,14 @@ void TestAscendFixedUnaryReadBounds() {
           kSpan, ir::FunctionType::AIV);
       const auto program =
           std::make_shared<ir::Program>(std::vector<ir::FunctionPtr>{function}, "unary_bounds", kSpan);
-      const auto instance = al::BuildLayoutInstance(al::AnalyzeLayout(program), target);
-      const auto selected = instance.Resolve({});
+      const auto instance = al::BuildLayoutInstance(al::AnalyzeLayout(program), target, true);
       const auto& graph = instance.Analysis();
       const auto tensor = FindValue(graph, result);
       const auto& storage = graph.tensors[tensor].storage;
       assert(storage.initialized.empty() == !initialized);
-      assert(instance.Numeric().operations.empty() && selected.unknown_scratch.empty() == native);
+      const auto& evidence = instance.SiteEvidence()[graph.tensors[tensor].defined_at];
+      assert(evidence.readable_result == (initialized && native));
+      assert(evidence.scratch_unknown == !native && instance.Numeric().operations.empty());
     }
   }
 }
@@ -2864,12 +3044,12 @@ void TestAscendAuditedProducerChains() {
             assert(access.inputs.size() == (scalar ? 2 : 1) && access.inputs[0] &&
                    (!scalar || !access.inputs[1]));
             assert(access.scalar_op.has_value() == scalar);
-            const bool proved = width == 128 && (a5 || !buffer);
+            const bool proved = a5 || !buffer;
             assert(facts.readable_result == proved && instance.Baseline());
             // A fixed original instruction provides backing and scratch
             // evidence, with no priced implementation row of its own.
             assert(facts.offered == 0 && facts.priced == 0);
-            assert(instance.Copies().empty() == !(a5 && width == 128));
+            assert(instance.Copies().empty() == !a5);
             if (!proved) continue;
             assert(facts.ordinary && facts.ordinary->zero_extra_scratch && facts.ordinary->output.bytes);
             const auto selected = instance.Resolve(*instance.Baseline());
@@ -3132,7 +3312,7 @@ void TestAscendSharedPacks() {
 
 class ForceDirectBinding : public ir::IRMutator {
  public:
-  ForceDirectBinding(const ir::VarPtr& original_result, const al::BoundDirectPointwise& bound)
+  ForceDirectBinding(const ir::VarPtr& original_result, const al::BoundDestinationWriter& bound)
       : original_result_(original_result), bound_(bound) {}
 
  protected:
@@ -3144,7 +3324,7 @@ class ForceDirectBinding : public ir::IRMutator {
 
  private:
   ir::VarPtr original_result_;
-  const al::BoundDirectPointwise& bound_;
+  const al::BoundDestinationWriter& bound_;
 };
 
 void TestMalformedDirectPrototypes(const bl::Work& writer, const ir::CallPtr& call,
@@ -3203,6 +3383,94 @@ void TestMalformedDirectPrototypes(const bl::Work& writer, const ir::CallPtr& ca
   assert(!al::BindDirectPointwise(keep_original, call, result, "malformed", "bad_destination"));
 }
 
+void TestExecutableRecipeAdmission() {
+  const auto& backend = backend::Backend950::Instance();
+  const auto actual = backend::MakeAscendLayoutImplementation(backend);
+  FixedOperations direct;
+  direct.direct_l0 = true;
+  const auto fixture = MakeLoadedFixture(LoadCase::Ordinary, 128, ir::SplitMode::None, "tile.col_expand_mul",
+                                         DataType::BF16, false, direct);
+  ir::PassContext context({}, ir::VerificationLevel::Basic, ir::DiagnosticPhase::PrePipeline, {},
+                          ir::MemoryPlanner::PyPTO, false, ir::kDefaultRuntimeKind, false);
+  context.EnterContext();
+  auto target = actual;
+  target.DescribeOperation = [&](const auto& call, const auto& result, const auto& facts) {
+    auto description = actual.DescribeOperation(call, result, facts);
+    if (result == fixture.product) {
+      for (auto& offer : description.offers) {
+        if (!offer.declared && offer.output.compact == ir::CompactMode::null) {
+          offer.recipe.actions.front().vf.reset();
+        }
+      }
+    } else if (result == fixture.mat.front()) {
+      // The ordinary lowering still implements both actions and their private
+      // buffer. A changed recipe cannot ask the binder to emit that sequence.
+      auto alternative = description.offers.front();
+      assert(alternative.declared && alternative.recipe.actions.size() == 2);
+      alternative.declared = false;
+      alternative.recipe.proves_valid_access = true;
+      alternative.recipe.actions.front().estimate = bl::Estimate{0, 0};
+      description.offers.push_back(std::move(alternative));
+      // A retained Vec-to-Left move must also preserve the Mat receipt
+      // consumed by the Cube-side move.
+      auto no_receipt = description.offers[1];
+      auto& action = no_receipt.recipe.actions.front();
+      assert(!no_receipt.declared && action.borrowed_receipt == ir::MemorySpace::Mat);
+      action.borrowed_receipt.reset();
+      action.estimate = bl::Estimate{0, 0};
+      description.offers.push_back(std::move(no_receipt));
+    }
+    return description;
+  };
+  target.DescribeConversion = [&](const auto& tensor, const auto& from, const auto& to,
+                                  const auto& placement) {
+    auto recipe = actual.DescribeConversion(tensor, from, to, placement);
+    if (recipe && to.compact == ir::CompactMode::null) {
+      auto call = ir::MutableCopy(recipe->actions.front().call_template);
+      // A different backing preserves the layout fields but disagrees with the
+      // actual operand's type. This must fail before creating a numeric choice.
+      auto wrong_source = ir::MutableCopy(ir::As<ir::TileType>(call->args_.front()->GetType()));
+      wrong_source->memref_ =
+          std::make_shared<ir::MemRef>(Var("other_backing", ir::GetPtrType()), 0, 128 * 128 * 2, kSpan, true);
+      call->args_.front() = Var("wrong_source", wrong_source);
+      recipe->actions.front().call_template = call;
+    }
+    return recipe;
+  };
+  const auto graph = al::AnalyzeLayout(fixture.program);
+  const auto instance = al::BuildLayoutInstance(graph, target, true);
+  assert(instance.Baseline() && HasIssue(instance, al::BuildIssue::Offer) &&
+         HasIssue(instance, al::BuildIssue::Conversion));
+  const auto product = FindValue(graph, fixture.product);
+  const auto writer = graph.tensors[product].defined_at;
+  assert(instance.SiteEvidence()[writer].offered == 3 && instance.SiteEvidence()[writer].priced == 2);
+  const auto transfer = graph.tensors[FindValue(graph, fixture.mat.front())].defined_at;
+  assert(instance.SiteEvidence()[transfer].offered == instance.SiteEvidence()[transfer].priced + 2);
+  assert(instance.Copies().size() == 1);
+  const auto& copy = instance.Copies().front().conversion;
+  assert(instance.Layouts(copy.value)[copy.target]->compact == ir::CompactMode::row_plus_one);
+  const auto selected = al::Solve(instance.Numeric());
+  assert(selected.Feasible() && selected.choices != *instance.Baseline());
+  assert(al::MaterializeLayout(instance, instance.Resolve(selected.choices), backend));
+
+  // A second ordinary binding is ambiguous even when only one row has a price.
+  target.DescribeOperation = [&](const auto& call, const auto& result, const auto& facts) {
+    auto description = actual.DescribeOperation(call, result, facts);
+    if (result == fixture.product) {
+      auto unpriced = description.offers.front();
+      assert(unpriced.declared);
+      unpriced.recipe.actions.front().estimate.reset();
+      description.offers.push_back(std::move(unpriced));
+    }
+    return description;
+  };
+  const auto ambiguous = al::BuildLayoutInstance(graph, target);
+  assert(ambiguous.Baseline() && HasIssue(ambiguous, al::BuildIssue::Baseline));
+  assert(std::none_of(ambiguous.Sites().begin(), ambiguous.Sites().end(),
+                      [&](const auto& site) { return site.site == writer; }));
+  context.ExitContext();
+}
+
 void TestAscendDirectWriter() {
   backend::BackendConfig::ResetForTesting();
   backend::BackendConfig::SetBackendType(backend::BackendType::Ascend950);
@@ -3224,6 +3492,7 @@ void TestAscendDirectWriter() {
   for (const auto& [width, dtype, operation, reversed] :
        std::array{std::tuple{16, DataType::BF16, "tile.mul", false},
                   std::tuple{48, DataType::BF16, "tile.add", false},
+                  std::tuple{64, DataType::BF16, "tile.mul", false},
                   std::tuple{128, DataType::BF16, "tile.mul", false},
                   std::tuple{144, DataType::BF16, "tile.add", false},
                   std::tuple{64, DataType::FP32, "tile.add", false},
@@ -3252,7 +3521,7 @@ void TestAscendDirectWriter() {
     };
     const auto instance = al::BuildLayoutInstance(al::AnalyzeLayout(snapshot), observed);
     assert(original && result && facts.context.addressed_vf && direct.size() == 2 && instance.Baseline());
-    assert((instance.Numeric().operations.size() == 3) == (width * dtype.GetByte() % 256 == 0));
+    assert(instance.Numeric().operations.size() == 3);
     const bool subtract = ir::IsOp(original, "tile.sub") || ir::IsOp(original, "tile.col_expand_sub");
     if (subtract) {
       assert(ir::IsOp(original, reversed ? "tile.sub" : "tile.col_expand_sub"));
@@ -3391,8 +3660,7 @@ void TestAscendDirectWriter() {
       assert(bundle.helpers.size() == 1);
       const auto& native = bundle.helpers.front().source;
       if (subtract) {
-        const auto ordered = reversed ? "pto.vmi.vsub %scale, %matrix" : "pto.vmi.vsub %matrix, %scale";
-        assert(native.find(ordered) != std::string::npos);
+        assert(native.find("pto.vmi.vsub %lhs_value, %rhs_value") != std::string::npos);
       }
       assert(native.find("pto.vmi.vstore") != std::string::npos);
       assert((native.find("pto.vmi.vgather") != std::string::npos) == (width * dtype.GetByte() % 256 != 0));
@@ -3544,6 +3812,7 @@ backend::LayoutImplementation PriceAscendOffers(const backend::LayoutImplementat
   return {[actual, rates](const auto& call, const auto& result, const auto& facts) {
             auto description = actual.DescribeOperation(call, result, facts);
             for (auto& offer : description.offers) {
+              auto source = offer.inputs.front().layout;
               for (auto& action : offer.recipe.actions) {
                 if (!action.estimate) continue;
                 switch (action.kind) {
@@ -3553,11 +3822,11 @@ backend::LayoutImplementation PriceAscendOffers(const backend::LayoutImplementat
                     break;
                   case bl::WorkKind::Repack:
                     assert(action.execution_layout);
-                    action.estimate = bl::Estimate{0, rates.pack[CanonicalNzPitch(*action.execution_layout)]};
+                    source = *action.execution_layout;
+                    action.estimate = bl::Estimate{0, rates.pack[CanonicalNzPitch(source)]};
                     break;
                   case bl::WorkKind::Transfer:
-                    action.estimate = bl::Estimate{
-                        0, rates.fifo[action.source_pitch_bytes != action.destination_pitch_bytes]};
+                    action.estimate = bl::Estimate{0, rates.fifo[CanonicalNzPitch(source)]};
                     break;
                   case bl::WorkKind::View:
                   case bl::WorkKind::ByteCopy:
@@ -3839,7 +4108,8 @@ void TestAscendProviderFanoutAndPrototypeSize() {
     const bl::TensorFacts row{flat, DataType::FP16, {1, width}, {1, width}, true};
     const bl::OperationFacts facts{projection,
                                    matrix,
-                                   {{matrix, nullptr, true}, {row, nullptr, true}},
+                                   {{matrix, nullptr, bl::OperandInitialization::Defined},
+                                    {row, nullptr, bl::OperandInitialization::Defined}},
                                    {ir::FunctionType::InCore, std::nullopt, false, true, false}};
     const auto description = provider.DescribeOperation(call, result, facts);
     assert(description.offers.size() == 3);
@@ -3888,10 +4158,6 @@ backend::LayoutImplementation IndependentLayoutImplementation(bool ordinary_pric
                 const auto scratch = column_major ? result.shape[0] * 8 * result.dtype.GetByte() : 0;
                 const double lanes = column_major ? 512 : 128;
                 al::Work work{bl::WorkKind::Pointwise,
-                              elements,
-                              0,
-                              0,
-                              0,
                               {},
                               {},
                               pointwise->scalar_op,
@@ -3902,9 +4168,8 @@ backend::LayoutImplementation IndependentLayoutImplementation(bool ordinary_pric
                 add(!column_major, inputs, output, std::move(work), scratch);
               }
             } else {
-              const al::Work work{
-                  bl::WorkKind::Transfer,           elements, 0, 0, 0, {}, {}, {}, bl::Lowering::KeepOriginal,
-                  bl::Estimate{1, elements / 512.0}};
+              const al::Work work{bl::WorkKind::Transfer,           {}, {}, {}, bl::Lowering::KeepOriginal,
+                                  bl::Estimate{1, elements / 512.0}};
               add(true, inputs, result.declared, work);
               inputs.front().layout.block = ir::TileLayout::col_major;
               add(false, inputs, result.declared, work);
@@ -3933,13 +4198,20 @@ void TestIndependentLayoutBackend() {
   const auto fixture = MakeFixture();
   auto graph = al::AnalyzeLayout(fixture.program);
   graph.regions.front().executions = 2;
-  constexpr al::MemoryLimit limit{0, ir::MemorySpace::Vec, 4160};
+  const al::MemoryLimit limit{0, ir::MemorySpace::Vec, 4160};
 
-  const auto instance = al::BuildLayoutInstance(graph, IndependentLayoutBackend{});
+  const IndependentLayoutBackend backend;
+  const auto executable = al::BuildLayoutInstance(graph, backend);
+  assert(executable.Baseline() && HasIssue(executable, al::BuildIssue::Offer));
+  assert(std::all_of(executable.Numeric().operations.begin(), executable.Numeric().operations.end(),
+                     [](const auto& op) { return op.choices.size() == 1; }));
+  const auto instance =
+      al::BuildLayoutCostModelForTesting(graph, *backend.GetExtension<backend::LayoutImplementation>());
   assert(instance.Baseline() && BaselineCost(instance) == 28);
   assert(instance.Copies().empty() && HasIssue(instance, al::BuildIssue::Conversion));
   const auto fastest = al::Solve(instance.Numeric());
   assert(fastest.Feasible() && fastest.score.cycles == 17);
+  assert(!al::MaterializeLayout(instance, instance.Resolve(fastest.choices), backend));
   const auto column = instance.Numeric().operations.front().choices[fastest.choices.front()].output_layout;
   const auto x = FindValue(instance.Analysis(), fixture.x);
   const auto& layout = instance.Layouts(x)[column];
@@ -3958,7 +4230,9 @@ void TestIndependentLayoutBackend() {
   // Missing ordinary pricing fixes this producer on its authored layout.
   // Both transfers remain modeled, and the backend's ordinary storage
   // evidence still makes the resulting plan checkable.
-  const auto fallback = al::BuildLayoutInstance(std::move(graph), IndependentLayoutBackend{false});
+  const IndependentLayoutBackend unpriced{false};
+  const auto fallback = al::BuildLayoutCostModelForTesting(
+      std::move(graph), *unpriced.GetExtension<backend::LayoutImplementation>());
   assert(fallback.Baseline() && fallback.Numeric().operations.size() == 2 &&
          HasIssue(fallback, al::BuildIssue::Price));
   const auto ordinary = al::Solve(fallback.Numeric());
@@ -4032,12 +4306,13 @@ void TestMixedOperandEqualCostChoices() {
         }
         const std::vector<bl::Temporary> no_workspace;
         if (ir::IsOp(call, "test.layout_mixed_operands")) {
-          assert(facts.inputs.size() == 3 && !facts.inputs[0].tensor && !facts.inputs[1].initialized);
+          assert(facts.inputs.size() == 3 && !facts.inputs[0].tensor &&
+                 facts.inputs[1].initialization == bl::OperandInitialization::Unproved);
           const auto flat = facts.inputs[2].tensor->declared;
           auto column = flat;
           column.block = ir::TileLayout::col_major;
           const bl::Work ordinary{
-              bl::WorkKind::Pointwise, 1024, 1, 0, 0, {}, {}, ir::ObjectKind::Mul, bl::Lowering::KeepOriginal,
+              bl::WorkKind::Pointwise, {}, {}, ir::ObjectKind::Mul, bl::Lowering::KeepOriginal,
               bl::Estimate{0, 10}};
           auto direct = ordinary;
           direct.lowering = bl::Lowering::Explicit;
@@ -4053,9 +4328,8 @@ void TestMixedOperandEqualCostChoices() {
           // The same recipe incorrectly aimed at the scalar or workspace
           // must be discarded even though all three slots exist in the call.
           for (size_t slot : {2, 0, 1}) {
-            const bl::Work repack{
-                bl::WorkKind::Repack, 1024, 1, 0, 0, slot, column, {}, bl::Lowering::Explicit,
-                bl::Estimate{0, 5}};
+            const bl::Work repack{bl::WorkKind::Repack, slot, column, {}, bl::Lowering::Explicit,
+                                  bl::Estimate{0, 5}};
             offers.push_back({{{flat, true, {}}},
                               column,
                               {{repack, direct},
@@ -4069,7 +4343,7 @@ void TestMixedOperandEqualCostChoices() {
         }
         auto column = facts.inputs[0].tensor->declared;
         column.block = ir::TileLayout::col_major;
-        const bl::Work reader{bl::WorkKind::Transfer, 1024, 1, 0, 0, {}, {}, {}, bl::Lowering::KeepOriginal,
+        const bl::Work reader{bl::WorkKind::Transfer, {}, {}, {}, bl::Lowering::KeepOriginal,
                               bl::Estimate{0, 1}};
         return bl::OperationDescription{{{bytes}, true},
                                         {{{{column, false, {}}},
@@ -4080,12 +4354,12 @@ void TestMixedOperandEqualCostChoices() {
       },
       [](const auto&, const auto& from, const auto& to, const auto&) -> std::optional<bl::Recipe> {
         if (from.block != ir::TileLayout::row_major || to.block != ir::TileLayout::col_major) return {};
-        const bl::Work copy{bl::WorkKind::Repack, 1024, 1, 0, 0, {}, {}, {}, bl::Lowering::Explicit,
-                            bl::Estimate{0, 3}};
+        const bl::Work copy{bl::WorkKind::Repack, {}, {}, {}, bl::Lowering::Explicit, bl::Estimate{0, 3}};
         return MakeRecipe(copy, bytes);
       }};
 
-  const auto instance = al::BuildLayoutInstance(al::AnalyzeLayout(program(mixed(tmp, source))), target);
+  const auto instance =
+      al::BuildLayoutCostModelForTesting(al::AnalyzeLayout(program(mixed(tmp, source))), target);
   assert(instance.Baseline() && instance.Copies().size() == 1);
   const auto& operations = instance.Numeric().operations;
   assert(operations.size() == 2 && operations[0].choices.size() == 3 &&
@@ -4180,10 +4454,6 @@ void TestComposedAdapterRecipes() {
           const auto& declared = facts.inputs[0].tensor->declared;
           const auto& out = facts.output->declared;
           const bl::Work ordinary{bl::WorkKind::Transfer,
-                                  1024,
-                                  1,
-                                  0,
-                                  0,
                                   {},
                                   {},
                                   {},
@@ -4199,11 +4469,9 @@ void TestComposedAdapterRecipes() {
           padded.pitch_bytes = 1088;
           const auto sources = std::vector{control == 2 && result == b ? flat : declared};
           const std::vector<bl::InputPort> ports{{flat, false, sources}};
-          const bl::Work pack{bl::WorkKind::Repack, 1024, 2, 0, 1024, 0, panel, {}, bl::Lowering::Explicit,
-                              bl::Estimate{1, 1}};
-          const bl::Work adjust{
-              bl::WorkKind::Repack, 1024, 2, 1024, 1088, 0, padded, {}, bl::Lowering::Explicit,
-              bl::Estimate{1, 1}};
+          const bl::Work pack{bl::WorkKind::Repack, 0, panel, {}, bl::Lowering::Explicit, bl::Estimate{1, 1}};
+          const bl::Work adjust{bl::WorkKind::Repack, 0, padded, {}, bl::Lowering::Explicit,
+                                bl::Estimate{1, 1}};
           auto final = ordinary;
           final.estimate = bl::Estimate{1, 4};
           desc.offers.push_back({ports,
@@ -4233,12 +4501,11 @@ void TestComposedAdapterRecipes() {
         },
         [](const auto&, const auto& from, const auto& to, const auto&) -> std::optional<bl::Recipe> {
           if (from.block != ir::TileLayout::col_major || to.block != ir::TileLayout::row_major) return {};
-          const bl::Work copy{bl::WorkKind::Repack, 1024, 1, 0, 0, {}, {}, {}, bl::Lowering::Explicit,
-                              bl::Estimate{2, 1}};
+          const bl::Work copy{bl::WorkKind::Repack, {}, {}, {}, bl::Lowering::Explicit, bl::Estimate{2, 1}};
           return MakeRecipe(copy, bytes);
         }};
 
-    const auto instance = al::BuildLayoutInstance(std::move(graph), target);
+    const auto instance = al::BuildLayoutCostModelForTesting(std::move(graph), target);
     assert(instance.Baseline() && instance.Copies().size() == 1 && HasIssue(instance, al::BuildIssue::Offer));
     const auto& choices = instance.Numeric().operations;
     assert(choices.size() == 3 && choices[1].choices.size() == 3 &&
@@ -4272,7 +4539,7 @@ void TestComposedAdapterRecipes() {
       assert(steps[0].cycles == 4 && steps[1].cycles == 4 && steps[2].cycles == 3);
     }
     if (control) continue;
-    constexpr al::MemoryLimit limit{0, ir::MemorySpace::Vec, 4096};
+    const al::MemoryLimit limit{0, ir::MemorySpace::Vec, 4096};
     const auto memory = [&](const auto& assignment) {
       return instance.Resolve(assignment).MemoryRegions({limit});
     };
@@ -4336,13 +4603,11 @@ void TestSelectableViewStorage() {
           const auto in = facts.inputs.front().tensor->declared;
           const auto to = facts.output->declared;
           const std::vector<bl::InputPort> ports{{in, true, {}}};
-          const bl::Work ordinary{
-              bl::WorkKind::Transfer, 2048, 1, 0, 0, {}, {}, {}, bl::Lowering::KeepOriginal,
-              bl::Estimate{0, 4}};
+          const bl::Work ordinary{bl::WorkKind::Transfer, {}, {}, {}, bl::Lowering::KeepOriginal,
+                                  bl::Estimate{0, 4}};
           desc.offers.push_back({ports, to, MakeRecipe(ordinary, bytes), true, {}});
           if (var == result) {
-            const bl::Work view{bl::WorkKind::View, 2048, 0, 0, 0, {}, {}, {}, bl::Lowering::Explicit,
-                                bl::Estimate{0, 0}};
+            const bl::Work view{bl::WorkKind::View, {}, {}, {}, bl::Lowering::Explicit, bl::Estimate{0, 0}};
             const bl::Recipe recipe{{view}, {std::nullopt, false, 0}, std::vector<bl::Temporary>{}, true};
             desc.offers.push_back({ports, to, recipe, false, {}});
             desc.offers.push_back({{}, to, recipe, false, {}});  // Missing alias input.
@@ -4382,6 +4647,141 @@ void TestSelectableViewStorage() {
            std::get<al::OpId>(storage.owners.front()) == 0);
     assert(Capacity(materialized, 0, ir::MemorySpace::Vec, bytes).error == al::SolveError::Capacity);
     assert(Capacity(selected, 0, ir::MemorySpace::Vec, bytes).error == al::SolveError::None);
+  }
+}
+
+void TestAscendTransposeViews() {
+  const auto& target = backend::Backend950::Instance();
+  const auto provider = backend::MakeAscendLayoutImplementation(target);
+  const auto& registry = ir::OpRegistry::GetInstance();
+  const auto vec = ir::MemorySpace::Vec;
+  const auto dims = [](int64_t rows, int64_t cols) {
+    return std::make_shared<ir::MakeTuple>(
+        std::vector<ir::ExprPtr>{ir::MakeIndexConst(rows, kSpan), ir::MakeIndexConst(cols, kSpan)}, kSpan);
+  };
+  enum class Control { None, PinnedReader, ExplicitTemporary, SharedTemporary, Partial, Split };
+  for (const auto [rows, control] :
+       {std::pair{32, Control::None}, std::pair{64, Control::None}, std::pair{64, Control::PinnedReader},
+        std::pair{64, Control::ExplicitTemporary}, std::pair{64, Control::SharedTemporary},
+        std::pair{64, Control::Partial}, std::pair{64, Control::Split}}) {
+    const auto gm_type =
+        std::make_shared<ir::TensorType>(std::vector<int64_t>{rows, 64}, DataType::BF16, std::nullopt);
+    const auto gm = Var("gm", gm_type);
+    const auto out = Var("out", gm_type);
+    const auto origin = dims(0, 0);
+    const auto shape = dims(rows, 64);
+    const auto valid = control == Control::Partial ? dims(rows - 1, 64) : shape;
+    const auto load =
+        registry.Create("tile.load", {gm, origin, shape, valid}, {{"target_memory", vec}}, kSpan);
+    const auto input = Var("input", load->GetType());
+    std::vector<ir::StmtPtr> body;
+    const auto append = [&](const ir::VarPtr& var, const ir::CallPtr& call) {
+      body.push_back(std::make_shared<ir::AssignStmt>(var, call, kSpan));
+    };
+    append(input, load);
+    const auto make_scratch = [&](const ir::MakeTuplePtr& extents) {
+      const auto create = registry.Create("tile.create", {extents},
+                                          {{"dtype", DataType::BF16}, {"target_memory", vec}}, kSpan);
+      const auto scratch = Var("scratch", create->GetType());
+      append(scratch, create);
+      return scratch;
+    };
+    const auto transpose = [&](const ir::VarPtr& src, const ir::VarPtr& scratch, const char* name) {
+      const auto call = registry.Create(
+          "tile.transpose", {src, ir::MakeIndexConst(-2, kSpan), ir::MakeIndexConst(-1, kSpan), scratch}, {},
+          kSpan);
+      const auto inferred = ir::As<ir::TileType>(call->GetType());
+      const auto descriptor = std::make_shared<ir::TileType>(inferred->shape_, inferred->dtype_, std::nullopt,
+                                                             inferred->tile_view_, vec);
+      std::vector<std::pair<std::string, std::any>> attrs;
+      if (control != Control::ExplicitTemporary)
+        attrs.emplace_back(ir::kCompilerTransposeTemporaryAttr, true);
+      const auto var = Var(name, descriptor);
+      append(var,
+             std::make_shared<ir::Call>(call->op_, call->args_, call->kwargs_, attrs, descriptor, kSpan));
+      return var;
+    };
+    const auto scratch = make_scratch(shape);
+    const auto first = transpose(input, scratch, "first");
+    if (rows == 32) {
+      const auto marked = ir::As<ir::Call>(ir::As<ir::AssignStmt>(body.back())->value_);
+      assert(ir::op_predicates::BufferCallAttributes(*marked).empty());
+      auto malformed = ir::MutableCopy(marked);
+      malformed->attrs_.front().second = false;
+      assert(ir::op_predicates::BufferCallAttributes(*malformed).size() == 1);
+      malformed->attrs_ = marked->attrs_;
+      malformed->attrs_.push_back(marked->attrs_.front());
+      assert(ir::op_predicates::BufferCallAttributes(*malformed).size() == 2);
+      malformed->attrs_.back() = {"unrelated", true};
+      assert(ir::op_predicates::BufferCallAttributes(*malformed).size() == 2);
+    }
+    if (control == Control::PinnedReader) {
+      const auto side = registry.Create("tile.store", {first, origin, out}, kSpan);
+      append(Var("side", side->GetType()), side);
+    }
+    const auto second_scratch = control == Control::SharedTemporary ? scratch : make_scratch(dims(64, rows));
+    const auto second = transpose(first, second_scratch, "second");
+    const auto store = registry.Create("tile.store", {second, origin, out}, kSpan);
+    const auto stored = Var("stored", store->GetType());
+    append(stored, store);
+    body.push_back(std::make_shared<ir::ReturnStmt>(std::vector<ir::ExprPtr>{stored}, kSpan));
+    auto fn = std::make_shared<ir::Function>(
+        "transpose_views", std::vector{gm, out}, std::vector{ir::ParamDirection::In, ir::ParamDirection::Out},
+        std::vector{stored->GetType()}, std::make_shared<ir::SeqStmts>(body, kSpan), kSpan,
+        ir::FunctionType::InCore);
+    if (control == Control::Split) fn->attrs_.emplace_back("split", static_cast<int>(ir::SplitMode::UpDown));
+    const auto program =
+        std::make_shared<ir::Program>(std::vector<ir::FunctionPtr>{fn}, "transpose_views", kSpan);
+    const auto instance = al::BuildLayoutInstance(al::AnalyzeLayout(program), provider);
+    const auto best = al::Solve(instance.Numeric());
+    assert(instance.Baseline() && best.Feasible());
+    if (control != Control::None) {
+      assert(best.choices == *instance.Baseline());
+      continue;
+    }
+    const auto& graph = instance.Analysis();
+    const auto baseline = instance.Resolve(*instance.Baseline());
+    const auto selected = instance.Resolve(best.choices);
+    assert(selected.error == al::SolveError::None && baseline.error == al::SolveError::None);
+    const auto backing = *selected.tensor_backings[FindValue(graph, input)];
+    const auto first_id = FindValue(graph, first);
+    const auto second_id = FindValue(graph, second);
+    assert(selected.tensor_backings[first_id] == backing && selected.tensor_backings[second_id] == backing);
+    assert(!selected.tensor_backings[FindValue(graph, scratch)] &&
+           !selected.tensor_backings[FindValue(graph, second_scratch)]);
+    assert(baseline.tensor_backings[first_id] != baseline.tensor_backings[second_id]);
+    assert(best.score.cycles == 0 && baseline.events.size() == selected.events.size());
+    size_t aliases = 0;
+    for (const auto& event : selected.events) {
+      if (event.work == bl::WorkKind::View) {
+        ++aliases;
+        assert(!event.write && event.reads.empty() && event.workspace.empty());
+      }
+      if (ir::IsOp(ir::As<ir::Call>(graph.sites[event.anchor].invocation), "tile.store")) {
+        assert(event.reads == std::vector{backing} && selected.storage[backing].last == event.time);
+      }
+    }
+    assert(aliases == 2);
+    const auto rewritten = al::MaterializeLayout(instance, selected, target);
+    assert(rewritten);
+    const auto kernel = (*rewritten)->GetFunction("transpose_views");
+    std::vector<ir::CallPtr> views;
+    for (const auto& stmt : ir::As<ir::SeqStmts>(kernel->body_)->stmts_) {
+      const auto assign = ir::As<ir::AssignStmt>(stmt);
+      const auto call = assign ? ir::As<ir::Call>(assign->value_) : nullptr;
+      if (ir::IsOp(call, "tile.transpose_view")) views.push_back(call);
+      assert(!ir::IsOp(call, "tile.transpose") && !ir::IsOp(call, "tile.create"));
+    }
+    assert(views.size() == 2);
+    const auto intermediate = ir::As<ir::TileType>(views[0]->GetType());
+    const auto final = ir::As<ir::TileType>(views[1]->GetType());
+    const auto& first_access = *graph.sites[graph.tensors[first_id].defined_at].access;
+    const auto& second_access = *graph.sites[graph.tensors[second_id].defined_at].access;
+    assert(ir::ProvesTypedView(first_access, ir::As<ir::TileType>(input->GetType()), intermediate));
+    assert(ir::ProvesTypedView(second_access, intermediate, final));
+    auto invalid = ir::MutableCopy(intermediate);
+    invalid->tile_view_->stride = {ir::MakeIndexConst(1, kSpan), ir::MakeIndexConst(rows + 1, kSpan)};
+    assert(!ir::ProvesTypedView(second_access, invalid, final));
   }
 }
 
@@ -4515,7 +4915,7 @@ void CheckBuilderOracle(const std::string& name, const Scenario& scenario, Targe
     options.private_baseline = true;
   }
   options.forbid_identity = scenario.limit == Limit::PlainIdentity;
-  const auto instance = al::BuildLayoutInstance(std::move(graph), SyntheticTarget(options));
+  const auto instance = al::BuildLayoutCostModelForTesting(std::move(graph), SyntheticTarget(options));
   const auto& problem = instance.Numeric();
   assert(instance.Baseline() && problem.operations.size() == 1 + scenario.geometry.readers);
   const auto baseline = instance.Resolve(*instance.Baseline());
@@ -4617,7 +5017,7 @@ void TestReencodedModes() {
     const auto oracle = PhysicalPlans(scenario, rows);
     const auto fixture = MakeFixture();
     const auto instance =
-        al::BuildLayoutInstance(al::AnalyzeLayout(fixture.program), SyntheticTarget({1, pack}));
+        al::BuildLayoutCostModelForTesting(al::AnalyzeLayout(fixture.program), SyntheticTarget({1, pack}));
     al::Assignment explicit_baseline{0};
     for (const auto& reader : expanded.bindings) {
       const auto choice = std::find_if(reader.begin(), reader.end(), [](const ReaderRow& row) {
@@ -4689,7 +5089,7 @@ void TestHighFanoutCounts() {
           ++copy_queries;
           return fixture_target.DescribeConversion(tensor, from, to, placement);
         }};
-    return al::BuildLayoutInstance(graph, counted);
+    return al::BuildLayoutCostModelForTesting(graph, counted);
   }();
   assert(instance.Baseline() && instance.Copies().size() == 2);
   // Two flat-to-NZ candidates and two unsupported cross-pitch candidates
@@ -4706,7 +5106,8 @@ void TestHighFanoutCounts() {
 
 void TestSingleRepresentationOnBuiltPorts() {
   const auto fixture = MakeFixture();
-  const auto instance = al::BuildLayoutInstance(al::AnalyzeLayout(fixture.program), SyntheticTarget({}));
+  const auto instance =
+      al::BuildLayoutCostModelForTesting(al::AnalyzeLayout(fixture.program), SyntheticTarget({}));
   auto restricted = instance.Numeric();
   restricted.values[FindValue(instance.Analysis(), fixture.x)].single_representation = true;
   const Scenario scenario;
@@ -4765,6 +5166,7 @@ int main(int argc, char** argv) {
   TestAscendNestedStaticFanout();
   TestAscendMixedRegions();
   TestAscendRetainedLoadAndCast();
+  TestAscendShortPointwiseResults();
   TestAscendStagedCastStorage();
   TestAscendExtractWorkspaceScope();
   TestAscendCapturedReceiptCapacity();
@@ -4776,6 +5178,7 @@ int main(int argc, char** argv) {
   TestAscendFixedWorkspace();
   TestAscendRecipePricing();
   TestAscendSharedPacks();
+  TestExecutableRecipeAdmission();
   TestAscendDirectWriter();
   TestAscendCubeDelivery();
   TestAscendRealProviderOracle();
@@ -4784,6 +5187,7 @@ int main(int argc, char** argv) {
   TestMixedOperandEqualCostChoices();
   TestComposedAdapterRecipes();
   TestSelectableViewStorage();
+  TestAscendTransposeViews();
   TestBuilderOracle();
   TestReencodedModes();
   TestHighFanoutCounts();

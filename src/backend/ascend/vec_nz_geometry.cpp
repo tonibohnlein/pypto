@@ -193,7 +193,9 @@ std::optional<VecNzPack> DescribeA5VecNzPack(const Backend& backend, const ir::C
       backend.CheckOpSupport(move).status != OpSupportStatus::Supported) {
     return std::nullopt;
   }
-  return VecNzPack{*nz, (nz->panels % (kA5NzPanelsPerRegister)) == 0};
+  // TMovNd2NzLoop predicates vsstb, but its vlds still loads a full repeat.
+  // The last row of a tail chunk can otherwise read beyond the allocation.
+  return VecNzPack{*nz, nz->panels % kA5NzPanelsPerRegister == 0};
 }
 
 std::optional<VecNzTransfer> DescribeA5VecNzTransfer(const Backend& backend, const ir::CallPtr& push,

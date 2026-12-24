@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <optional>
@@ -22,13 +23,13 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "pypto/backend/ascend/ascend_cross_core_plan.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
-#include "pypto/backend/common/layout_implementation.h"
 #include "pypto/core/any_cast.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
@@ -1257,8 +1258,7 @@ class AdaptManualVtoCPush : public IRMutator {
     // private token survives the lane clone and is consumed here so the
     // late adapter doesn't repack the same transfer again.
     const auto marker = std::find_if(call->attrs_.begin(), call->attrs_.end(), [](const auto& attr) {
-      return attr.first == backend::layout::kAttrDirectFlatTransfer &&
-             std::any_cast<ValidatedFlatPush>(&attr.second);
+      return attr.first == backend::kAttrDirectFlatTransfer && std::any_cast<ValidatedFlatPush>(&attr.second);
     });
     if (marker != call->attrs_.end()) {
       const auto& proof = std::any_cast<const ValidatedFlatPush&>(marker->second);
@@ -2100,10 +2100,12 @@ bool RequestsDirectFlatTransfer(const Stmt* stmt) {
   const auto call = As<Call>(assign->value_);
   if (!IsOp(call, "tile.move")) return false;
   const auto marker = std::find_if(call->attrs_.begin(), call->attrs_.end(), [](const auto& attr) {
-    return attr.first == backend::layout::kAttrDirectFlatTransfer;
+    return attr.first == backend::kAttrDirectFlatTransfer;
   });
   const auto* enabled = marker == call->attrs_.end() ? nullptr : std::any_cast<bool>(&marker->second);
-  return enabled && *enabled;
+  return enabled && *enabled && std::none_of(std::next(marker), call->attrs_.end(), [](const auto& attr) {
+           return attr.first == backend::kAttrDirectFlatTransfer;
+         });
 }
 
 using ValidatedFlatTransfers = std::unordered_map<const Stmt*, TileTypePtr>;
@@ -2135,7 +2137,8 @@ ValidatedFlatTransfers ValidateDirectFlatTransfers(const FunctionPtr& function,
     if (move.direction != CVDirection::VECTOR_TO_CUBE || move.op_driven || IsMxScaleBoundary(move)) continue;
     const auto destination = As<TileType>(move.dest_var->GetType());
     const auto call = As<Call>(site.invocation);
-    if (!destination || !destination->memory_space_ || !call || call->args_.size() != 1 ||
+    if (!destination || !destination->memory_space_ || !call || call->args_.size() != 1 || !site.access ||
+        !std::holds_alternative<TransferSiteAccess>(*site.access) ||
         call->args_.front() != move.source_tile) {
       continue;
     }
@@ -2290,7 +2293,7 @@ std::vector<StmtPtr> BuildCoreBody(CoreSide side, const std::vector<StmtPtr>& st
           auto push = CreateTpush(push_op, push_source, stmt->span_, op_split, op_lane_stride);
           if (use_direct_flat) {
             auto marked = MutableCopy(push);
-            marked->attrs_.emplace_back(backend::layout::kAttrDirectFlatTransfer,
+            marked->attrs_.emplace_back(backend::kAttrDirectFlatTransfer,
                                         ValidatedFlatPush{push_source->GetType(), flat->second});
             push = marked;
           }

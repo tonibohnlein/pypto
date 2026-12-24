@@ -43,6 +43,7 @@ namespace {
 
 using backend::layout::ExecutionContext;
 using backend::layout::Lowering;
+using backend::layout::OperandInitialization;
 using backend::layout::OperationFacts;
 using backend::layout::PlacementFacts;
 
@@ -127,40 +128,28 @@ bool CompleteRecipe(const Recipe& recipe) {
                       [](const Work& action) { return action.borrowed_receipt.has_value(); });
 }
 
-bool ImplementationRecipe(const SiteAccess& access, const Offer& offer,
-                          const std::vector<std::optional<size_t>>& port_for_slot) {
+bool ImplementationRecipe(const Offer& offer, const std::vector<std::optional<size_t>>& port_for_slot,
+                          bool cost_model_only) {
   if (!CompleteRecipe(offer.recipe)) return false;
   const auto& actions = offer.recipe.actions;
   const auto& main = actions.back();
   if (main.argument || main.execution_layout) return false;
-  if (main.lowering == Lowering::DirectFlatTransfer) {
-    const auto& output = offer.recipe.output;
-    const bool receipt_is_mat =
-        output.borrowed
-            ? offer.output.space == MemorySpace::Mat && !main.borrowed_receipt
-            : (offer.output.space == MemorySpace::Left || offer.output.space == MemorySpace::Right) &&
-                  main.borrowed_receipt == MemorySpace::Mat;
-    return !offer.declared && main.kind == WorkKind::Transfer && !main.scalar_op && !main.vf &&
-           !main.repack && actions.size() == 1 && offer.recipe.temporaries->empty() &&
-           !output.alias_argument && receipt_is_mat && std::holds_alternative<TransferSiteAccess>(access) &&
-           offer.inputs.size() == 1 && offer.inputs.front().native &&
-           offer.inputs.front().layout.space == MemorySpace::Vec;
-  }
-  if (main.borrowed_receipt && (main.kind != WorkKind::Transfer || main.lowering != Lowering::KeepOriginal ||
-                                offer.recipe.output.borrowed || offer.recipe.output.alias_argument)) {
+  if (main.borrowed_receipt && (main.lowering != Lowering::KeepOriginal || offer.recipe.output.borrowed ||
+                                offer.recipe.output.alias_argument)) {
     return false;
   }
   if (const auto alias = offer.recipe.output.alias_argument) {
-    return !offer.declared && actions.size() == 1 && offer.recipe.temporaries->empty() && !main.vf &&
-           !main.scalar_op && main.kind == WorkKind::View && main.lowering == Lowering::Explicit &&
-           std::holds_alternative<TransferSiteAccess>(access) && offer.inputs.size() == 1 &&
-           *alias < port_for_slot.size() && port_for_slot[*alias] && offer.inputs.front().native &&
-           offer.disjoint_output_args.empty();
+    return !offer.declared && actions.size() == 1 && offer.recipe.temporaries->empty() &&
+           offer.inputs.size() == 1 && *alias < port_for_slot.size() && port_for_slot[*alias] &&
+           offer.inputs.front().native && offer.disjoint_output_args.empty();
   }
-  if (main.kind == WorkKind::View ||
-      (offer.recipe.output.borrowed && main.lowering != Lowering::KeepOriginal)) {
+  if ((offer.declared && main.call_template) || ((offer.declared || offer.recipe.output.borrowed) &&
+                                                 (main.lowering != Lowering::KeepOriginal || main.vf))) {
     return false;
   }
+  // A declared recipe can record private steps already executed by the
+  // ordinary lowering. A replacement cannot introduce these steps yet.
+  if (!offer.declared && !cost_model_only) return actions.size() == 1;
   auto execution = offer.inputs;
   const size_t main_step = actions.size() - 1;
   std::vector<const Temporary*> results(main_step);
@@ -174,7 +163,7 @@ bool ImplementationRecipe(const SiteAccess& access, const Offer& offer,
   std::vector<size_t> next_step(execution.size(), main_step);
   for (size_t i = main_step; i-- > 0;) {
     const auto& action = actions[i];
-    if (action.kind != WorkKind::Repack || action.lowering != Lowering::Explicit || !action.argument ||
+    if (action.lowering != Lowering::Explicit || !action.argument ||
         *action.argument >= port_for_slot.size() || !port_for_slot[*action.argument] ||
         !action.execution_layout || action.scalar_op || action.vf) {
       return false;
@@ -189,24 +178,12 @@ bool ImplementationRecipe(const SiteAccess& access, const Offer& offer,
     if (next_step[port] == main_step) execution[port].layout = *action.execution_layout;
     next_step[port] = i;
   }
-  if (main.vf && (main.lowering != Lowering::Explicit || actions.size() != 1 ||
-                  !offer.recipe.temporaries->empty() || offer.recipe.output.borrowed)) {
-    return false;
-  }
-  if (const auto* pointwise = std::get_if<PointwiseSiteAccess>(&access)) {
-    return main.kind == WorkKind::Pointwise &&
-           (main.lowering == Lowering::KeepOriginal ||
-            (pointwise->scalar_op && main.scalar_op == pointwise->scalar_op));
-  }
-  if (!std::holds_alternative<TransferSiteAccess>(access) || main.scalar_op || main.vf ||
-      execution.size() != 1) {
-    return false;
-  }
-  return main.kind == WorkKind::Transfer ||
-         (main.kind == WorkKind::ByteCopy && execution[0].layout.SameAddressing(offer.output));
+  // Synthetic byte copies price one flat traversal with identical addressing.
+  return !cost_model_only || main.kind != WorkKind::ByteCopy ||
+         (execution.size() == 1 && execution.front().layout.SameAddressing(offer.output));
 }
 
-bool ConversionRecipe(const Recipe& recipe, const Representation& from, const Representation& to) {
+bool CostModelConversion(const Recipe& recipe, const Representation& from, const Representation& to) {
   if (!CompleteRecipe(recipe) || recipe.actions.size() != 1 || recipe.output.borrowed ||
       recipe.output.alias_argument) {
     return false;
@@ -238,8 +215,7 @@ struct PendingSite {
   std::vector<PendingChoice> choices;
   bool fixed = false;
   bool escapes = false;
-  bool unique_declared = false;
-  bool preserves_captured_receipt = false;
+  const Var* captured_external_backing = nullptr;
 };
 
 struct Request {
@@ -256,8 +232,10 @@ double Cost(const PricedRecipe& recipe) {
 
 class InstanceBuilder {
  public:
-  InstanceBuilder(LayoutAnalysis analysis, const backend::LayoutImplementation& target, bool collect_evidence)
+  InstanceBuilder(LayoutAnalysis analysis, const backend::LayoutImplementation& target, bool collect_evidence,
+                  bool cost_model_only = false)
       : target_(target) {
+    instance_.cost_model_only_ = cost_model_only;
     if (collect_evidence) instance_.site_evidence_.resize(analysis.sites.size());
     instance_.analysis_ = std::move(analysis);
   }
@@ -379,14 +357,15 @@ class InstanceBuilder {
     return result;
   }
 
-  bool LogicalReadCurrent(const LayoutUse& use) const {
-    if (!use.tensor || !use.initialized) return false;
-    const auto& versions = instance_.analysis_.tensors[*use.tensor].storage.versions;
-    return !(use.observed.data > versions.data || use.observed.descriptor > versions.descriptor ||
-             use.observed.opaque > versions.opaque);
+  OperandInitialization Initialization(const LayoutUse& use) const {
+    if (!use.tensor ||
+        !use.HasCurrentInitialization(instance_.analysis_.tensors[*use.tensor].storage.versions)) {
+      return OperandInitialization::Unproved;
+    }
+    return readable_[*use.tensor] ? OperandInitialization::Defined : OperandInitialization::Logical;
   }
 
-  bool Readable(const LayoutUse& use) const { return LogicalReadCurrent(use) && readable_[*use.tensor]; }
+  bool Readable(const LayoutUse& use) const { return Initialization(use) == OperandInitialization::Defined; }
 
   bool FullCoverage(TensorId id, bool allow_dynamic = false) const {
     const auto& value = instance_.analysis_.tensors[id];
@@ -416,8 +395,14 @@ class InstanceBuilder {
     }
     const auto& graph = instance_.analysis_;
     const auto& site = graph.sites[pending.site];
-    const auto& storage = graph.tensors[pending.output].storage;
+    const auto& tensor = graph.tensors[pending.output];
+    const auto& storage = tensor.storage;
+    const bool cost_model_only = instance_.cost_model_only_;
     if (offer.recipe.output.borrowed && (storage.memref || storage.alias_of || storage.window)) return false;
+    if (offer.recipe.preserved_external_result &&
+        (!offer.recipe.output.borrowed || offer.recipe.preserved_external_result != tensor.definition)) {
+      return false;
+    }
     if (!(offer.output == facts.output->declared) &&
         (!facts.output->fresh || offer.declared || offer.recipe.output.borrowed ||
          (!offer.recipe.actions.empty() && offer.recipe.actions.back().lowering == Lowering::KeepOriginal) ||
@@ -441,24 +426,48 @@ class InstanceBuilder {
         // An authored ordinary adapter can still describe existing work.
         // Unproved data can use only the original layout, and stale or fixed
         // occurrences cannot drive an independently modeled adapter.
-        if ((fixed_port || !LogicalReadCurrent(use)) &&
+        if ((fixed_port || Initialization(use) == OperandInitialization::Unproved) &&
             std::any_of(offer.recipe.actions.begin(), offer.recipe.actions.end(),
                         [&](const Work& action) { return action.argument == use.slot; })) {
           return false;
         }
         port.native = true;
       }
-    }
-    if (!ImplementationRecipe(*site.access, offer, port_for_slot)) return false;
-    if (offer.recipe.output.alias_argument && !AliasLegal(pending, facts, offer)) return false;
-    const auto& main = offer.recipe.actions.back();
-    if (main.lowering == Lowering::DirectFlatTransfer) {
-      const auto slot = site.uses[pending.ports.front().occurrence].slot;
-      if (!IsOp(As<Call>(site.invocation), "tile.move") || slot != 0 ||
-          !(offer.output == facts.output->declared) ||
-          !(offer.inputs.front().layout == facts.inputs[slot].tensor->declared)) {
+      // The declared recipe prices the authored call. Its private steps,
+      // if any, start with the same ordered operands as ordinary lowering.
+      if (offer.declared && !cost_model_only &&
+          (!port.native || !(port.layout == input->declared) || !Accepts(port, input->declared))) {
         return false;
       }
+    }
+    if (!ImplementationRecipe(offer, port_for_slot, cost_model_only)) return false;
+    if (offer.recipe.output.alias_argument && !AliasLegal(pending, facts, offer)) return false;
+    const auto& main = offer.recipe.actions.back();
+    const auto original = As<Call>(site.invocation);
+    const auto& result = graph.tensors[pending.output].definition;
+    if (!cost_model_only && !offer.declared) {
+      const auto binding = CheckOperationBinding(offer.recipe, original, result, *site.access);
+      if (!binding) return false;
+      if (*binding == OperationBinding::RetainedCall && !offer.recipe.output.borrowed) {
+        const auto tile = As<TileType>(result->GetType());
+        if (!HasLayout(tile, offer.output) || tile->memref_ ||
+            utils::StaticPhysicalAllocationBytes(tile, offer.output.space) != offer.recipe.output.bytes) {
+          return false;
+        }
+      }
+    }
+    if (main.call_template && !offer.recipe.output.alias_argument) {
+      if (offer.inputs.size() != 1) return false;
+      const auto slot = site.uses[pending.ports.front().occurrence].slot;
+      const auto& port = offer.inputs.front();
+      if (slot != 0 || !port.native || !Accepts(port, facts.inputs[slot].tensor->declared)) {
+        return false;
+      }
+    }
+    if (main.vf || (cost_model_only && main.kind == WorkKind::Pointwise &&
+                    main.lowering == Lowering::Explicit && !offer.recipe.output.alias_argument)) {
+      const auto* pointwise = std::get_if<PointwiseSiteAccess>(&*site.access);
+      if (!pointwise || !main.scalar_op || main.scalar_op != pointwise->scalar_op) return false;
     }
     if (main.vf) {
       for (size_t i = 0; i < offer.inputs.size(); ++i) {
@@ -468,18 +477,13 @@ class InstanceBuilder {
         }
       }
       if (!facts.context.addressed_vf || !facts.output->fresh || storage.memref || storage.alias_of ||
-          storage.window ||
-          !ValidateDirectPointwise(main, As<Call>(site.invocation),
-                                   graph.tensors[pending.output].definition)) {
+          storage.window || !ValidateDirectPointwise(main, original, result)) {
         return false;
       }
       const auto destination = As<TileType>(main.vf->params_.back()->GetType());
-      const auto view = tile_view_semantics::GetEffectiveTileView(*destination);
-      const Representation layout{
-          *destination->memory_space_, view.blayout, view.slayout, view.fractal, 0, view.pad, view.compact};
-      if (!(layout == offer.output) || !view.stride.empty() ||
-          (view.start_offset && !IsConstValue(view.start_offset, 0)) ||
-          utils::StaticPhysicalAllocationBytes(destination, layout.space) != offer.recipe.output.bytes) {
+      if (!HasLayout(destination, offer.output) ||
+          utils::StaticPhysicalAllocationBytes(destination, offer.output.space) !=
+              offer.recipe.output.bytes) {
         return false;
       }
     }
@@ -505,18 +509,28 @@ class InstanceBuilder {
     const auto& to = offer.output;
     const auto& input = *facts.inputs[use.slot].tensor;
     const auto& result = *facts.output;
-    if (!stable_alias_sources_[input_id] || !source.storage.immutable_local ||
-        !output.storage.immutable_local || source.defined_at >= pending.site ||
-        graph.sites[source.defined_at].region != site.region || !Readable(use) || !(from == input.declared) ||
-        !(to == result.declared) || !(from == to) || input.dtype != result.dtype ||
-        input.shape != result.shape || input.valid != input.shape || result.valid != result.shape) {
+    if (!source.storage.immutable_local || !output.storage.immutable_local ||
+        source.defined_at >= pending.site || graph.sites[source.defined_at].region != site.region ||
+        !Readable(use) || input.valid != input.shape || result.valid != result.shape) {
       return false;
     }
-
-    // Identical addressing over the same full logical domain and proved
-    // allocation admits a metadata view without any target-specific rule.
     const auto bytes = FixedBytes(source);
-    return bytes && bytes == FixedBytes(output) && bytes == instance_.fixed_storage_[input_id].bytes;
+    if (!bytes || bytes != FixedBytes(output) || bytes != instance_.fixed_storage_[input_id].bytes) {
+      return false;
+    }
+    const auto& prototype = offer.recipe.actions.front().call_template;
+    if (!prototype) {
+      return stable_alias_sources_[input_id] && from == input.declared && to == result.declared &&
+             from == to && input.dtype == result.dtype && input.shape == result.shape;
+    }
+
+    if (facts.context.has_split_aiv || *offer.recipe.output.alias_argument != 0 ||
+        prototype->args_.size() != 1 || !prototype->args_.front() ||
+        !HasLayout(prototype->args_.front()->GetType(), from) || !HasLayout(prototype->GetType(), to) ||
+        !BindTypedView(prototype, prototype->args_.front(), output.definition, *site.access)) {
+      return false;
+    }
+    return !AccessTemporary(*site.access) || FindPrivateTemporary(graph, pending.site).has_value();
   }
 
   void CollectSite(SiteId id) {
@@ -569,8 +583,7 @@ class InstanceBuilder {
         facts.inputs[use.slot] = {
             facts_[*use.tensor],
             As<Call>(definition.invocation),
-            Readable(use),
-            LogicalReadCurrent(use),
+            Initialization(use),
             HasCurrentFullPadding(graph, {id, occurrence}),
             owned_alias,
             IsOp(call, "tile.move") && CurrentIndependentFullLoad(graph, {id, occurrence}) != nullptr};
@@ -613,15 +626,19 @@ class InstanceBuilder {
           });
     }
 
-    const auto publish_readable = [&](bool ordinary_proof) {
-      if (!output || !FullCoverage(*output, facts.retained_load_initialized || facts.load_initialized) ||
-          !OwnsWriteDestination(*output) || !ordinary_proof || description.ordinary.output.borrowed ||
+    const auto publish_readable = [&](bool unambiguous) {
+      if (!unambiguous || !description.ordinary.defines_valid_result || !output ||
+          !FullCoverage(*output, facts.retained_load_initialized || facts.load_initialized) ||
+          !OwnsWriteDestination(*output) || description.ordinary.output.borrowed ||
           description.ordinary.output.alias_argument) {
         return;
       }
       if (site.access) {
         for (size_t slot = 0; slot < facts.inputs.size(); ++slot) {
-          if (ReadsDataArgument(*site.access, slot) && !facts.inputs[slot].initialized) return;
+          if (ReadsDataArgument(*site.access, slot) &&
+              facts.inputs[slot].initialization != OperandInitialization::Defined) {
+            return;
+          }
         }
         // FullCoverage already incorporates logical workspace disjointness
         // from storage analysis. Only physical data provenance is new here.
@@ -648,7 +665,8 @@ class InstanceBuilder {
       } else {
         NoteFixed(id, FixedReason::ExecutionCount);
       }
-      publish_readable(description.ordinary.defines_valid_result);
+      publish_readable(std::count_if(description.offers.begin(), description.offers.end(),
+                                     [](const Offer& offer) { return offer.declared; }) <= 1);
       return;
     }
     PendingSite pending{id, *output, {}, {}};
@@ -674,8 +692,8 @@ class InstanceBuilder {
 
     size_t declared = 0;
     size_t legal_declared = 0;
-    bool declared_recipe_proof = false;
-    bool retained_ordinary_proved = true;
+    const Recipe* ordinary_recipe = nullptr;
+    std::vector<Offer*> legal_offers;
     const auto& ordinary = description.ordinary.output;
     const auto& value = graph.tensors[*output];
     const bool borrowed_escape =
@@ -700,49 +718,51 @@ class InstanceBuilder {
                              (ordinary.bytes && (ordinary.borrowed || ordinary.bytes != offered.bytes)));
       // A choice's storage cannot change reservations in another interval,
       // even if two implementations return the same layout.
-      if ((!offer.declared && pending.escapes && !offer.recipe.original_mat_slot_bytes) ||
+      if ((!offer.declared && pending.escapes && !offer.recipe.preserved_external_result) ||
           conflicts_with_ordinary || !OfferLegal(pending, facts, offer)) {
         Note(id, BuildIssue::Offer);
         continue;
       }
       if (offer.declared) {
         ++legal_declared;
-        declared_recipe_proof =
-            offer.recipe.proves_valid_access && !offered.borrowed && !offered.alias_argument;
-        const auto& main = offer.recipe.actions.back();
-        const bool original =
-            offer.recipe.actions.size() == 1 && main.lowering == Lowering::KeepOriginal &&
-            offer.output == facts.output->declared &&
-            std::equal(offer.inputs.begin(), offer.inputs.end(), pending.ports.begin(),
-                       [&](const InputPort& port, UseId use) {
-                         const auto slot = site.uses[use.occurrence].slot;
-                         return port.native && port.layout == facts.inputs[slot].tensor->declared;
-                       });
-        retained_ordinary_proved &=
-            declared_recipe_proof || (original && description.ordinary.defines_valid_result);
+        ordinary_recipe = &offer.recipe;
       }
-      auto recipe = WeightRecipe(std::move(offer.recipe), region);
+      legal_offers.push_back(&offer);
+    }
+    // A retained call keeps the authored destination and external receipts.
+    // Check these contracts while the ordinary recipe is still intact.
+    if (!instance_.cost_model_only_ && legal_declared == 1) {
+      legal_offers.erase(std::remove_if(legal_offers.begin(), legal_offers.end(),
+                                        [&](const Offer* offer) {
+                                          if (offer->declared ||
+                                              offer->recipe.actions.back().lowering == Lowering::Explicit ||
+                                              RetainsResultStorage(*ordinary_recipe, offer->recipe)) {
+                                            return false;
+                                          }
+                                          Note(id, BuildIssue::Offer);
+                                          return true;
+                                        }),
+                         legal_offers.end());
+    }
+    for (auto* offer : legal_offers) {
+      auto recipe = WeightRecipe(std::move(offer->recipe), region);
       if (!recipe) {
         Note(id, BuildIssue::Price);
         continue;
       }
-      if (offer.declared) ++declared;
+      if (offer->declared) ++declared;
       pending.choices.push_back(
-          {std::move(offer.inputs), offer.output, offer.declared, std::move(*recipe), {}});
+          {std::move(offer->inputs), offer->output, offer->declared, std::move(*recipe), {}});
     }
-    // Optional offers without a proof were filtered before pricing. A
-    // validated ordinary recipe certifies the original result even when its
-    // price is unavailable or downstream choices subsequently disappear.
+    // The ordinary result evidence is independent of whether the unchanged
+    // implementation was priced or any replacement remains feasible.
+    publish_readable(legal_declared <= 1);
     if (observed) observed->priced = pending.choices.size();
-    if (declared != 1) {
-      publish_readable(description.ordinary.defines_valid_result ||
-                       (legal_declared == 1 && declared_recipe_proof));
+    if (declared != 1 || legal_declared != 1) {
       NoteFixed(id, FixedReason::MissingOrdinaryOffer);
       if (!pending.choices.empty()) Note(id, BuildIssue::Baseline);
       return;
     }
-    publish_readable(legal_declared == 1 && retained_ordinary_proved);
-    pending.unique_declared = legal_declared == 1;
     modeled_.push_back(std::move(pending));
   }
 
@@ -776,9 +796,7 @@ class InstanceBuilder {
              header.region == producer.region && header.interval_start == producer.interval_start &&
              *body.enclosing_site > pending.site && user.site < *body.exit_site &&
              opaque_prefix[*body.exit_site] == opaque_prefix[pending.site + 1] &&
-             use.observed.data <= storage.versions.data &&
-             use.observed.descriptor <= storage.versions.descriptor &&
-             use.observed.opaque <= storage.versions.opaque;
+             storage.versions.Covers(use.observed);
     });
   }
 
@@ -810,21 +828,23 @@ class InstanceBuilder {
                                            [](const PendingChoice& choice) { return choice.declared; });
         const auto ordinary = declared->recipe.recipe;
         const auto output = declared->output;
-        const bool captures = pending.unique_declared && output.space == MemorySpace::Mat &&
+        const auto owner = graph.tensors[pending.output].definition.get();
+        const bool captures = ordinary.preserved_external_result.get() == owner &&
                               output == facts_[pending.output]->declared &&
-                              ordinary.original_mat_slot_bytes && FixedCaptureReads(pending, opaque_prefix);
-        pending.choices.erase(std::remove_if(pending.choices.begin(), pending.choices.end(),
-                                             [&](const PendingChoice& choice) {
-                                               if (choice.declared ||
-                                                   (captures && choice.output == output &&
-                                                    SameOriginalMatReceipt(ordinary, choice.recipe.recipe))) {
-                                                 return false;
-                                               }
-                                               Note(pending.site, BuildIssue::Offer);
-                                               return true;
-                                             }),
-                              pending.choices.end());
-        pending.preserves_captured_receipt = pending.choices.size() > 1;
+                              FixedCaptureReads(pending, opaque_prefix);
+        pending.choices.erase(
+            std::remove_if(pending.choices.begin(), pending.choices.end(),
+                           [&](const PendingChoice& choice) {
+                             if (choice.declared ||
+                                 (captures && choice.output == output &&
+                                  RetainsExternalResult(ordinary, choice.recipe.recipe, owner))) {
+                               return false;
+                             }
+                             Note(pending.site, BuildIssue::Offer);
+                             return true;
+                           }),
+            pending.choices.end());
+        if (pending.choices.size() > 1) pending.captured_external_backing = owner;
         if (!instance_.site_evidence_.empty())
           instance_.site_evidence_[pending.site].priced = pending.choices.size();
       }
@@ -958,7 +978,16 @@ class InstanceBuilder {
             Note(anchor, BuildIssue::PhysicalAccess, copy);
             continue;
           }
-          if (!recipe || !ConversionRecipe(*recipe, *layouts[from], *layouts[to])) {
+          if (recipe && !facts.context.addressed_vf &&
+              std::any_of(recipe->actions.begin(), recipe->actions.end(),
+                          [](const Work& action) { return action.vf != nullptr; })) {
+            Note(anchor, BuildIssue::Conversion, copy);
+            continue;
+          }
+          if (!recipe ||
+              !(instance_.cost_model_only_
+                    ? CostModelConversion(*recipe, *layouts[from], *layouts[to])
+                    : CheckCopyBinding(*recipe, facts.source, *layouts[from], *layouts[to]) != nullptr)) {
             Note(anchor, BuildIssue::Conversion, copy);
             continue;
           }
@@ -1037,7 +1066,7 @@ class InstanceBuilder {
     for (auto& model : modeled_) {
       if (model.fixed) continue;
       Operation op{model.output, {}};
-      SiteBinding binding{model.site, model.ports, {}, model.preserves_captured_receipt};
+      SiteBinding binding{model.site, model.ports, {}, model.captured_external_backing};
       std::optional<uint16_t> declared;
       for (auto& pending : model.choices) {
         bool legal = true;
@@ -1139,6 +1168,12 @@ class InstanceBuilder {
 LayoutInstance BuildLayoutInstance(LayoutAnalysis analysis, const backend::LayoutImplementation& target,
                                    bool collect_evidence) {
   return InstanceBuilder(std::move(analysis), target, collect_evidence).Build();
+}
+
+LayoutInstance BuildLayoutCostModelForTesting(LayoutAnalysis analysis,
+                                              const backend::LayoutImplementation& target,
+                                              bool collect_evidence) {
+  return InstanceBuilder(std::move(analysis), target, collect_evidence, true).Build();
 }
 
 LayoutInstance BuildLayoutInstance(LayoutAnalysis analysis, const backend::Backend& backend,

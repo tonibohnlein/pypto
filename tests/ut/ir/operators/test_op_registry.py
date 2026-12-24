@@ -1407,11 +1407,16 @@ class TestArgEffects:
         `set_output_reuses_input(2)` while classifying argument 1 would pass the
         gate with argument 2 still defaulting to `Read`.
         """
-        # tile.store declares set_output_reuses_input(2) and classifies 2.
+        # tile.store declares set_output_reuses_input(2) and classifies 0 and 2.
         assert ir.op_has_declared_arg_effect("tile.store", 2) is True
-        # Argument 0 is covered by `per_arg` (it was resized past it) but was
+        assert ir.op_has_declared_arg_effect("tile.store", 0) is True
+        assert ir.get_op_arg_effect("tile.store", 0) == ir.ArgEffect.Read
+        assert ir.op_has_declared_arg_effect("tile.store", 1) is False
+        # tile.mscatter classifies argument 2 with a fixed effect. Its
+        # argument 0 is covered by `per_arg` (it was resized past it) but was
         # never named, so no verdict was reached about it.
-        assert ir.op_has_declared_arg_effect("tile.store", 0) is False
+        assert ir.op_has_declared_arg_effect("tile.mscatter", 2) is True
+        assert ir.op_has_declared_arg_effect("tile.mscatter", 0) is False
         # `no_arg_writes()` is a verdict about every argument at once.
         assert ir.op_has_declared_arg_effect("pld.system.wait", 0) is True
         assert ir.op_has_declared_arg_effect("pld.system.wait", 7) is True

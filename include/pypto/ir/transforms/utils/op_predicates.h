@@ -12,6 +12,7 @@
 #ifndef PYPTO_IR_TRANSFORMS_UTILS_OP_PREDICATES_H_
 #define PYPTO_IR_TRANSFORMS_UTILS_OP_PREDICATES_H_
 
+#include <any>
 #include <cstddef>
 #include <optional>
 #include <string>
@@ -34,6 +35,12 @@ bool IsDCacheBypassWrite(const CallPtr& call);
 /// BF16 to packed FP4 also requires disjoint buffers on A5.
 /// Callers without a resolved target must conservatively pass is_a2a3=true.
 bool CastRequiresDisjointSource(const CallPtr& call, bool is_a2a3);
+
+/// True for the verified form of FlattenTileNdTo2D's internal provenance.
+bool HasCompilerTransposeTemporary(const Call& call);
+
+/// Attributes that still require a Buffer IR conversion contract.
+std::vector<std::pair<std::string, std::any>> BufferCallAttributes(const Call& call);
 
 /// Payload/scale argument indices of the MX matrix instruction families.
 std::vector<std::pair<size_t, size_t>> GetMxDataScalePairs(const CallPtr& call);

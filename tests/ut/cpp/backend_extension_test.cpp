@@ -476,6 +476,17 @@ void TestA5LayoutPricing() {
   // Per-invocation coefficient injection: no term shares a value with
   // another term, so replacing one instruction kind with another is visible.
   const b::A5VectorRates rates{2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31};
+  auto transpose_rates = rates;
+  transpose_rates.scatter = 37;
+  transpose_rates.chunk_loop = std::nullopt;
+  const auto scatter = b::PriceA5Transpose(32, 64, 2, transpose_rates);
+  const auto gather = b::PriceA5Transpose(64, 32, 2, transpose_rates);
+  assert(scatter && scatter->recurring_cycles == 2 + 32 * (3 + 29 + 3 * 17 + 11 + 37) + 2 * 7);
+  assert(gather && gather->recurring_cycles == 2 + 32 * (3 + 29 + 3 * 17 + 13 + 19) + 2 * 7);
+  assert(!b::PriceA5Transpose(64, 256, 2, transpose_rates));
+  transpose_rates.chunk_loop = 5;
+  const auto wide = b::PriceA5Transpose(64, 256, 2, transpose_rates);
+  assert(wide && wide->recurring_cycles == 2 + 64 * (3 + 5) + 128 * (29 + 3 * 17 + 11 + 37) + 2 * 7);
   for (const uint64_t panels : {1, 8, 9, 16, 24}) {
     const auto mat = NzModel(rows, panels * 16, DataType::BF16);
     const auto flat = NzModel(rows, panels * 16, DataType::BF16, ir::MemorySpace::Vec);
@@ -487,7 +498,7 @@ void TestA5LayoutPricing() {
     const uint64_t tail = panels % 8 != 0;
     const uint64_t row_chunks = rows * chunks;
     const uint64_t unstaggered = rows * (panels - chunks);
-    const auto traversal = b::MakeA5ColumnTraversal(pack->geometry);
+    const auto traversal = b::MakeA5PointwiseTraversal(pack->geometry);
     assert(traversal.full_chunks == full && traversal.tail_columns == (panels % 8) * 16);
     const auto native = b::CountA5ColumnArithmetic(traversal);
     assert(native.matrix_loads == row_chunks && native.row_loads == row_chunks && native.gathers == 0);
@@ -497,6 +508,10 @@ void TestA5LayoutPricing() {
     const auto native_price = b::PriceA5Vector(native, rates);
     assert(native_price && native_price->setup_once == 0 &&
            native_price->recurring_cycles == 2 + 3 * rows + row_chunks * (5 + 7 + 2 * 11 + 17 + 19));
+    const auto binary = b::CountA5BinaryArithmetic(traversal);
+    assert(binary.matrix_loads == 2 * row_chunks && binary.row_loads == 0 && binary.gathers == 0);
+    const auto binary_price = b::PriceA5Vector(binary, rates);
+    assert(binary_price && binary_price->recurring_cycles == native_price->recurring_cycles);
 
     const auto pack_counts = b::CountA5VecNzPack(*pack);
     assert(pack_counts.matrix_loads == row_chunks && pack_counts.block_stores == row_chunks &&
@@ -509,7 +524,7 @@ void TestA5LayoutPricing() {
            pack_price->recurring_cycles ==
                2 + chunks * (5 + 7) + row_chunks * (3 + 11 + 23) + unstaggered * 31);
 
-    const auto direct = b::CountA5DirectColumn(pack->geometry);
+    const auto direct = b::CountA5DirectPointwise(pack->geometry, traversal, {false, true});
     const uint64_t masks = (full != 0) + tail;
     assert(direct.predicates == masks && direct.matrix_loads == rows * full && direct.row_loads == full &&
            direct.gathers == tail * (rows + 1) && direct.index_generations == tail);
@@ -521,6 +536,24 @@ void TestA5LayoutPricing() {
            direct_price->recurring_cycles == 2 + full * 5 + masks * 7 + row_chunks * (3 + 17 + 23) +
                                                  (rows + 1) * (full * 11 + tail * 13) + tail * 29 +
                                                  unstaggered * 31);
+
+    const auto two_matrices = b::CountA5DirectPointwise(pack->geometry, traversal, {false, false});
+    assert(two_matrices.matrix_loads == 2 * rows * full && two_matrices.row_loads == 0 &&
+           two_matrices.gathers == 2 * tail * rows);
+    const auto two_matrix_price = b::PriceA5Vector(two_matrices, rates);
+    assert(two_matrix_price && two_matrix_price->recurring_cycles ==
+                                   direct_price->recurring_cycles + (rows - 1) * (full * 11 + tail * 13));
+
+    const auto bounded_copy = b::CountA5DirectPointwise(pack->geometry, traversal, {false}, false);
+    assert(bounded_copy.matrix_loads == rows * full && bounded_copy.row_loads == 0 &&
+           bounded_copy.gathers == rows * tail && bounded_copy.arithmetic == 0 &&
+           bounded_copy.block_stores == row_chunks);
+    const auto copy_price = b::PriceA5Vector(bounded_copy, rates);
+    assert(copy_price && copy_price->recurring_cycles ==
+                             direct_price->recurring_cycles - row_chunks * 17 - full * 11 - tail * 13);
+    const auto ordered = b::PriceA5OrderedColumn(traversal, rates);
+    assert(ordered && ordered->recurring_cycles ==
+                          binary_price->recurring_cycles + 2 + chunks * (5 + 7 + 11) + row_chunks * (3 + 19));
 
     for (const bool padded : {false, true}) {
       const auto pitch =
@@ -540,7 +573,7 @@ void TestA5LayoutPricing() {
       const auto priced_pack = b::DescribeA5VecNzPack(a5, NzPack(flat, pitch));
       assert(priced_pack);
       const auto packed_work = b::CountA5VecNzPack(*priced_pack);
-      const auto direct_work = b::CountA5DirectColumn(priced_pack->geometry);
+      const auto direct_work = b::CountA5DirectPointwise(priced_pack->geometry, traversal, {false, true});
       assert(packed_work.block_stores == pack_counts.block_stores &&
              direct_work.block_stores == direct.block_stores);
       const auto pack_with_pitch = b::PriceA5Vector(packed_work, rates);
@@ -562,6 +595,37 @@ void TestA5LayoutPricing() {
       auto invalid = rates;
       invalid.load = coefficient;
       assert(!b::PriceA5VecNzPack(*pack, invalid));
+    }
+  }
+}
+
+void TestA5EqualShapeWriterTypeSupport() {
+  const auto& backend = b::Backend950::Instance();
+  const auto& layout = backend.RequireExtension<b::LayoutImplementation>();
+  for (const auto dtype : {DataType::BF16, DataType::INT8}) {
+    // Keep the 256-byte register width complete in both cases. A5 TMUL
+    // has no ordinary INT8 binary binding to compare with the writer.
+    const int64_t columns = 256 / dtype.GetByte();
+    const auto type = NzModel(16, columns, dtype, ir::MemorySpace::Vec);
+    const auto call = Call("tile.mul", {NzOperand(type), NzOperand(type)}, {}, type);
+    const auto shape = std::array{uint64_t{16}, static_cast<uint64_t>(columns)};
+    const b::layout::Representation flat{ir::MemorySpace::Vec, ir::TileLayout::row_major,
+                                         ir::TileLayout::none_box, 512};
+    const b::layout::TensorFacts tensor{flat, dtype, shape, shape, true};
+    const ir::Projection indexed{ir::Index::Row, ir::Index::Column};
+    const ir::PointwiseSiteAccess access{ir::ObjectKind::Mul, {indexed, indexed}};
+    const b::layout::OperationFacts facts{access,
+                                          tensor,
+                                          {{tensor, nullptr, b::layout::OperandInitialization::Defined},
+                                           {tensor, nullptr, b::layout::OperandInitialization::Defined}},
+                                          {ir::FunctionType::InCore, std::nullopt, false, true}};
+    const auto offers = layout.DescribeOperation(call, NzOperand(type), facts).offers;
+    const auto writers = std::count_if(offers.begin(), offers.end(), [](const auto& offer) {
+      return offer.recipe.actions.back().vf != nullptr;
+    });
+    assert(writers == (dtype == DataType::BF16 ? 2 : 0));
+    if (dtype == DataType::INT8) {
+      assert(backend.CheckOpSupport(call).status == b::OpSupportStatus::Unsupported);
     }
   }
 }
@@ -932,6 +996,7 @@ int main(int argc, char** argv) {
     TestVecNzGeometry();
     TestVecNzCapabilityGuards();
     TestA5LayoutPricing();
+    TestA5EqualShapeWriterTypeSupport();
     using pypto::backend::Backend910;
     using pypto::backend::Backend950;
     using pypto::backend::GetAscend910TargetSpec;

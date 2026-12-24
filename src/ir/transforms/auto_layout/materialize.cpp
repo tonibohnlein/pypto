@@ -23,77 +23,17 @@
 
 #include "pypto/backend/common/backend.h"
 #include "pypto/ir/op_registry.h"
-#include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/cross_core_pipe.h"
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
-#include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/var_collectors.h"
 #include "pypto/ir/type_inference.h"
 #include "src/ir/transforms/auto_layout/bind.h"
 
 namespace pypto::ir::auto_layout {
 namespace {
-
-using backend::layout::Lowering;
-
-bool HasLayout(const TypePtr& type, const Representation& layout) {
-  const auto tile = As<TileType>(type);
-  if (!tile || tile->memory_space_ != layout.space) return false;
-  const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
-  return view.blayout == layout.block && view.slayout == layout.scatter && view.fractal == layout.fractal &&
-         view.pad == layout.pad && view.compact == layout.compact && layout.pitch_bytes == 0;
-}
-
-struct PipeEvidence {
-  cross_core_pipe::CrossCorePipeMetadata metadata;
-  bool known = true;
-  bool cube_work = false;
-};
-
-bool RecordPipeSite(const LayoutSite& site, PipeEvidence& evidence) {
-  if (As<SplitAivScopeStmt>(site.statement) || As<InlineStmt>(site.statement) ||
-      site.boundary == Boundary::Submit || site.opaque_execution) {
-    return false;
-  }
-  const auto call = As<Call>(site.invocation);
-  if (!call) return true;
-  if (As<GlobalVar>(call->op_) || op_predicates::IsTPush(call) || op_predicates::IsTPop(call) ||
-      op_predicates::IsTFree(call) || op_predicates::IsGmFifoEntryOp(call) ||
-      cross_core_pipe::IsNativePeerSetup(call) || cross_core_pipe::IsBufferPeerOperation(call) ||
-      IsOp(call, "tile.aiv_shard") || IsOp(call, "tile.aic_gather")) {
-    return false;
-  }
-  const auto direction = core_affinity::ClassifyMoveDirection(call);
-  if (direction == core_affinity::CVDirection::NONE) {
-    const auto affinity = core_affinity::ClassifyCallAffinity(call);
-    evidence.cube_work |=
-        affinity == core_affinity::CoreAffinity::CUBE || affinity == core_affinity::CoreAffinity::MIXED;
-    return true;
-  }
-  // A plain unsplit move supplies the actual payload dimensions on both
-  // sides. Mixed expansion may change its layout or add a post-move, but
-  // its push and receive retain those dimensions and dtype.
-  const auto assignment = As<AssignStmt>(site.statement);
-  if (!assignment || call->args_.size() != 1 || call->GetKwarg<int>("split", 0) != 0 ||
-      call->GetKwarg<int>("lane_stride", 0) != 0) {
-    return false;
-  }
-  const auto input = As<TileType>(call->args_.front()->GetType());
-  const auto output = As<TileType>(assignment->var_->GetType());
-  if (!input || !output || input->dtype_ != output->dtype_ ||
-      !ValidExtentsEqual(input->shape_, output->shape_)) {
-    return false;
-  }
-  const bool c2v = direction == core_affinity::CVDirection::CUBE_TO_VECTOR;
-  if (c2v && !cross_core_pipe::IsFullFlatAccToVec(*input, *output)) return false;
-  const auto bytes = cross_core_pipe::TryGetTileSlotSizeBytes(input);
-  if (!bytes || *bytes <= 0) return false;
-  cross_core_pipe::RecordObservedSlotSize(c2v ? evidence.metadata.c2v : evidence.metadata.v2c, *bytes);
-  return true;
-}
 
 // The selection remains immutable. The mutator builds a private replacement
 // and publishes it only after every selected insertion and substitution binds.
@@ -112,7 +52,9 @@ class Materializer final : public IRMutator {
     if (!Index()) return std::nullopt;
     if (changed_functions_.empty()) return graph_.program;
     auto program = VisitProgram(graph_.program);
-    if (!valid_ || !operations_.empty() || !copies_at_.empty()) return std::nullopt;
+    if (!valid_ || !operations_.empty() || !copies_at_.empty() || !omitted_temporaries_.empty()) {
+      return std::nullopt;
+    }
     if (helpers_.empty()) return program;
     auto result = MutableCopy(program);
     for (const auto& helper : helpers_) {
@@ -155,7 +97,15 @@ class Materializer final : public IRMutator {
       const auto assign = As<AssignStmt>(graph_.sites[binding.site].statement);
       if (!assign || !operations_.emplace(assign.get(), op).second) return false;
       changed_functions_.insert(graph_.regions[graph_.sites[binding.site].region].function.get());
-      if (binding.preserves_captured_receipt && !CheckCapturedReceipt(op, reads)) return false;
+      if (binding.captured_external_backing && !CheckCapturedBacking(op, reads)) return false;
+      const auto& recipe = binding.choices[plan_.choices[op]].recipe;
+      if (recipe.output.alias_argument && recipe.actions.back().call_template) {
+        if (const auto temporary = FindPrivateTemporary(graph_, binding.site)) {
+          if (plan_.tensor_backings[*temporary]) return false;
+          const auto anchor = graph_.tensors[*temporary].defined_at;
+          omitted_temporaries_.insert(graph_.sites[anchor].statement.get());
+        }
+      }
     }
     std::unordered_set<size_t> seen_copies;
     for (size_t i = 0; i < plan_.copies.size(); ++i) {
@@ -198,7 +148,7 @@ class Materializer final : public IRMutator {
     return true;
   }
 
-  bool CheckCapturedReceipt(OpId op,
+  bool CheckCapturedBacking(OpId op,
                             const std::vector<std::unordered_map<size_t, const PlanRead*>>& reads) const {
     const auto& binding = instance_.Sites()[op];
     const auto& operation = instance_.Numeric().operations[op];
@@ -206,8 +156,9 @@ class Materializer final : public IRMutator {
     const auto& ordinary = binding.choices[(*instance_.Baseline())[op]].recipe;
     const auto backing = plan_.tensor_backings[operation.output];
     if (operation.choices[plan_.choices[op]].output_layout != 0 ||
-        !SameOriginalMatReceipt(ordinary, selected) || !backing || *backing >= plan_.storage.size() ||
-        !plan_.storage[*backing].IsBorrowedMatReceipt()) {
+        !RetainsExternalResult(ordinary, selected, binding.captured_external_backing) || !backing ||
+        *backing >= plan_.storage.size() ||
+        !plan_.storage[*backing].HasExternalBacking(binding.captured_external_backing)) {
       return false;
     }
     const auto& users = graph_.tensors[operation.output].users;
@@ -267,7 +218,7 @@ class Materializer final : public IRMutator {
     if (const auto found = operations_.find(statement.get()); found != operations_.end()) {
       valid_ = BindOperation(found->second, statement, replacement);
       operations_.erase(found);
-    } else {
+    } else if (!omitted_temporaries_.erase(statement.get())) {
       replacement.push_back(IRMutator::VisitStmt_(statement));
     }
     if (const auto found = copies_at_.find(statement.get()); valid_ && found != copies_at_.end()) {
@@ -310,23 +261,22 @@ class Materializer final : public IRMutator {
     const auto source = VisitExpr(graph_.tensors[value].definition);
     const auto& from_layout = *instance_.Layouts(value)[from];
     const auto& to_layout = *instance_.Layouts(value)[to];
-    if (recipe.actions.size() != 1 || recipe.actions.front().kind != WorkKind::Repack ||
-        recipe.actions.front().lowering != Lowering::Explicit || !recipe.proves_valid_access ||
-        !recipe.temporaries || !recipe.temporaries->empty() || !HasLayout(source->GetType(), from_layout)) {
-      return false;
-    }
-    const auto& prototype = recipe.actions.front().repack;
-    if (!prototype || prototype->args_.size() != 1 ||
-        !structural_equal(source->GetType(), prototype->args_.front()->GetType())) {
-      return false;
-    }
-    const auto target = As<TileType>(prototype->GetType());
+    const auto target = CheckCopyBinding(recipe, source, from_layout, to_layout);
     if (!OwnsAllocation(copy.backing, to_layout, recipe, target)) return false;
 
     const auto span = graph_.sites[binding.placement.after].statement->span_;
-    const auto move = std::make_shared<Call>(prototype->op_, std::vector<ExprPtr>{source}, prototype->kwargs_,
-                                             prototype->attrs_, target, span);
-    copy_vars_[id] = std::make_shared<Var>(FreshLocal("auto_layout_copy_"), target, span);
+    const auto& action = recipe.actions.front();
+    const auto result = std::make_shared<Var>(FreshLocal("auto_layout_copy_"), target, span);
+    if (action.vf) {
+      auto bound = BindCopyWriter(action.vf, source, result, FreshHelper(),
+                                  FreshLocal("auto_layout_copy_destination_"));
+      copy_vars_[id] = bound.result;
+      helpers_.push_back(std::move(bound.helper));
+      statements.insert(statements.end(), bound.statements.begin(), bound.statements.end());
+      return true;
+    }
+    const auto move = BindCallTemplate(action.call_template, source, span);
+    copy_vars_[id] = result;
     statements.push_back(std::make_shared<AssignStmt>(copy_vars_[id], move, span));
     return true;
   }
@@ -341,11 +291,10 @@ class Materializer final : public IRMutator {
     const auto& output = *instance_.Layouts(operation.output)[choice.output_layout];
     const auto backing = plan_.tensor_backings[operation.output];
     const auto original = As<Call>(statement->value_);
-    if (!original || original != site.invocation || choice.incompatible || recipe.actions.size() != 1 ||
-        !backing || *backing >= plan_.storage.size() || binding.ports.size() != choice.inputs.size()) {
+    if (!original || original != site.invocation || !site.access || choice.incompatible || !backing ||
+        *backing >= plan_.storage.size() || binding.ports.size() != choice.inputs.size()) {
       return false;
     }
-    const auto& action = recipe.actions.front();
     auto call = MutableCopy(As<Call>(VisitExpr(original)));
     // Substitute by occurrence and original slot. A value may appear in
     // multiple ports with distinct physical demands.
@@ -368,8 +317,10 @@ class Materializer final : public IRMutator {
       const auto& representation = *instance_.Layouts(demand.value)[demand.layout];
       if (!HasLayout(call->args_[occurrence.slot]->GetType(), representation)) return false;
     }
-    if (action.vf) {
-      const auto bound = BindDirectPointwise(action, call, statement->var_, FreshHelper(),
+    const auto lowering = CheckOperationBinding(recipe, call, statement->var_, *site.access);
+    if (!lowering) return false;
+    if (*lowering == OperationBinding::DestinationWriter) {
+      const auto bound = BindDirectPointwise(recipe.actions.front(), call, statement->var_, FreshHelper(),
                                              FreshLocal("auto_layout_destination_"));
       if (!bound || !OwnsAllocation(*backing, output, recipe, As<TileType>(bound->result->GetType())) ||
           !writes_[*backing] || writes_[*backing]->anchor != binding.site || !writes_[*backing]->owner ||
@@ -387,43 +338,41 @@ class Materializer final : public IRMutator {
       statements.back() = std::move(replacement);
       return true;
     }
-    if (!HasLayout(statement->var_->GetType(), output)) return false;
-    if (action.kind == WorkKind::View && recipe.output.alias_argument) {
+    if (*lowering == OperationBinding::Alias || *lowering == OperationBinding::TypedView) {
       const auto slot = *recipe.output.alias_argument;
-      if (slot >= call->args_.size() || binding.ports.size() != 1 ||
-          plan_.tensor_backings[choice.inputs.front().value] != backing || plan_.storage[*backing].borrowed) {
+      if (binding.ports.size() != 1 || plan_.tensor_backings[choice.inputs.front().value] != backing ||
+          plan_.storage[*backing].borrowed) {
         return false;
       }
-      const auto& source = call->args_[slot];
-      if (!structural_equal(statement->var_->GetType(), source->GetType())) return false;
       auto replacement = MutableCopy(statement);
-      replacement->value_ = source;
+      replacement->value_ = call->args_[slot];
+      if (*lowering == OperationBinding::TypedView) {
+        const auto view = BindTypedView(recipe.actions.front().call_template, call->args_[slot],
+                                        statement->var_, *site.access);
+        if (!view || !HasLayout(view->GetType(), output)) return false;
+        auto result =
+            std::make_shared<Var>(statement->var_->name_hint_, view->GetType(), statement->var_->span_);
+        var_remap_[statement->var_.get()] = result;
+        replacement->var_ = std::move(result);
+        replacement->value_ = view;
+      } else if (!HasLayout(statement->var_->GetType(), output)) {
+        return false;
+      }
       statements.push_back(std::move(replacement));
       return true;
     }
-    const bool direct_flat = action.lowering == Lowering::DirectFlatTransfer;
-    if (action.lowering != Lowering::KeepOriginal && !direct_flat) return false;
+    if (!HasLayout(statement->var_->GetType(), output)) return false;
     const auto& ordinary = binding.choices[(*instance_.Baseline())[op]].recipe;
-    if (action.borrowed_receipt != ordinary.actions.back().borrowed_receipt) return false;
+    if (!RetainsResultStorage(ordinary, recipe)) return false;
     if (recipe.output.borrowed) {
-      if (!plan_.storage[*backing].borrowed || !(recipe.output == ordinary.output)) {
-        return false;
-      }
+      const auto& storage = plan_.storage[*backing];
+      if (storage.space != output.space || !storage.HasExternalBacking(statement->var_.get())) return false;
     } else if (!OwnsAllocation(*backing, output, recipe, As<TileType>(statement->var_->GetType()))) {
       return false;
     }
-    if (direct_flat) {
-      // The exact selected port remains the source of the full payload.
-      // Mixed expansion checks the resulting marker against its final IR.
-      if (action.kind != WorkKind::Transfer || !IsOp(call, "tile.move") || call->args_.size() != 1 ||
-          call->args_ != original->args_ || !recipe.temporaries || !recipe.temporaries->empty() ||
-          call->HasAttr(backend::layout::kAttrDirectFlatTransfer)) {
-        return false;
-      }
-      call->attrs_.emplace_back(backend::layout::kAttrDirectFlatTransfer, true);
-    }
     auto updated = MutableCopy(statement);
-    updated->value_ = std::move(call);
+    const auto& prototype = recipe.actions.front().call_template;
+    updated->value_ = prototype ? BindCallTemplate(prototype, call->args_.front(), call->span_) : call;
     statements.push_back(std::move(updated));
     return true;
   }
@@ -434,6 +383,7 @@ class Materializer final : public IRMutator {
   const backend::Backend& backend_;
   std::unordered_set<const Function*> changed_functions_;
   std::unordered_map<const Stmt*, OpId> operations_;
+  std::unordered_set<const Stmt*> omitted_temporaries_;
   std::unordered_map<const Stmt*, std::vector<size_t>> copies_at_;
   std::vector<VarPtr> copy_vars_;
   std::vector<std::unordered_map<size_t, size_t>> copy_uses_;
@@ -449,6 +399,7 @@ class Materializer final : public IRMutator {
 
 std::optional<ProgramPtr> MaterializeLayout(const LayoutInstance& instance, const SelectedPlan& plan,
                                             const backend::Backend& backend) {
+  if (!instance.HasExecutableBindings()) return std::nullopt;
   return Materializer(instance, plan, backend).Run();
 }
 
@@ -462,8 +413,8 @@ std::vector<MemoryLimit> LayoutMemoryLimits(const LayoutInstance& instance, cons
   const auto baseline = instance.Resolve(*instance.Baseline());
   for (const auto& event : baseline.events) domains[event.anchor] = event.region;
 
-  // Compare every available binding against the ordinary one. Count the
-  // automatic C2V reserve once for each affected Vec domain.
+  // Compare every available binding against the ordinary one to find the
+  // allocation domains that need a physical reservation and lifetime check.
   std::set<std::pair<RegionId, MemorySpace>> affected;
   for (OpId op = 0; op < instance.Sites().size(); ++op) {
     const auto& site = instance.Sites()[op];
@@ -518,28 +469,26 @@ std::vector<MemoryLimit> LayoutMemoryLimits(const LayoutInstance& instance, cons
     const auto parent = graph.regions[region].enclosing_site;
     pipe_domains.push_back(parent ? pipe_domains[graph.sites[*parent].region] : region);
   }
-  std::vector<PipeEvidence> pipes(graph.regions.size());
+  std::vector<std::vector<cross_core_pipe::PipeSite>> pipe_sites(graph.regions.size());
+  std::vector<bool> affected_domains(graph.regions.size(), false);
+  for (const auto& entry : affected) {
+    if (entry.first < affected_domains.size()) affected_domains[entry.first] = true;
+  }
   for (const auto& site : graph.sites) {
     const auto region = pipe_domains[site.region];
-    if (!affected.count({region, MemorySpace::Vec})) continue;
-    auto& pipe = pipes[region];
-    if (pipe.known) pipe.known = RecordPipeSite(site, pipe);
+    if (!affected_domains[region]) continue;
+    pipe_sites[region].push_back(
+        {site.statement, site.invocation, site.opaque_execution || site.boundary == Boundary::Submit});
   }
   for (const auto& [region, space] : affected) {
     MemoryLimit limit{region, space, backend.GetMemSize(space)};
-    if (space == MemorySpace::Vec && region < pipes.size()) {
-      const auto& pipe = pipes[region];
-      const auto& function = *graph.regions[region].function;
-      // Mixed expansion can introduce a pipe for Cube GM stores consumed
-      // by vector loads when there are no authored boundary moves.
-      const bool may_promote = pipe.cube_work && !pipe.metadata.HasCrossCoreOps();
-      const bool unsplit = function.GetSplitMode().value_or(SplitMode::None) == SplitMode::None &&
-                           !function.GetAttr<bool>(kAttrSplitAiv, false);
-      limit.reserved_c2v = pipe.known && unsplit && !may_promote
-                               ? cross_core_pipe::TryGetAutomaticVecReserve(function, pipe.metadata, backend)
-                               : std::nullopt;
+    if (region < pipe_sites.size()) {
+      auto reserve = cross_core_pipe::DescribeAutomaticPipeReservation(*graph.regions[region].function,
+                                                                       pipe_sites[region], backend, space);
+      limit.fixed_reservation = reserve.bytes;
+      limit.covered_external_backings = std::move(reserve.receipts);
     }
-    limits.push_back(limit);
+    limits.push_back(std::move(limit));
   }
   return limits;
 }

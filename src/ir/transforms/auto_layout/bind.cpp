@@ -11,6 +11,7 @@
 
 #include "src/ir/transforms/auto_layout/bind.h"
 
+#include <algorithm>
 #include <any>
 #include <memory>
 #include <unordered_map>
@@ -20,9 +21,11 @@
 #include "pypto/core/error.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/op_registry.h"
+#include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/deep_clone_utils.h"
+#include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/return_lineage_utils.h"
 #include "pypto/ir/transforms/utils/var_collectors.h"
@@ -30,6 +33,9 @@
 
 namespace pypto::ir::auto_layout {
 namespace {
+
+using backend::layout::Lowering;
+using backend::layout::Representation;
 
 bool SameLogicalTile(const TileTypePtr& expected, const TileTypePtr& actual) {
   return expected && actual && expected->dtype_ == actual->dtype_ &&
@@ -119,31 +125,168 @@ class PrototypeBody : public IRVisitor {
   std::vector<const Var*> locals_;
 };
 
+bool ValidateTypedCall(const CallPtr& prototype, const TileTypePtr& source, const TileTypePtr& target);
+
+bool ValidateRetainedTemplate(const CallPtr& prototype, const CallPtr& original, const VarPtr& result) {
+  if (original->args_.size() != 1 || prototype->args_ != original->args_ || !original->args_.front() ||
+      prototype->attrs_.size() != original->attrs_.size() + 1) {
+    return false;
+  }
+  const auto& marker = prototype->attrs_.back();
+  const auto* enabled = std::any_cast<bool>(&marker.second);
+  if (marker.first != backend::layout::kAttrRetainedLayoutHint || !enabled || !*enabled ||
+      original->HasAttr(marker.first)) {
+    return false;
+  }
+  // Removing the backend's marker must recover the original typed call.
+  // The source must remain the same SSA value even after other rewrites.
+  auto unmarked = MutableCopy(prototype);
+  unmarked->attrs_.pop_back();
+  try {
+    return structural_equal(prototype->GetType(), result->GetType()) &&
+           structural_equal(unmarked, original) &&
+           ValidateTypedCall(prototype, As<TileType>(original->args_.front()->GetType()),
+                             As<TileType>(result->GetType()));
+  } catch (const StructuralComparisonUnsupported&) {
+    return false;
+  }
+}
+
 }  // namespace
 
-bool ValidateDirectPointwise(const backend::layout::Work& action, const CallPtr& original,
-                             const VarPtr& original_result) {
-  using backend::layout::Lowering;
-  using backend::layout::WorkKind;
-  const auto& vf = action.vf;
-  if (!vf || !original || !original_result || action.kind != WorkKind::Pointwise ||
-      action.lowering != Lowering::Explicit || action.argument || action.execution_layout ||
-      !action.scalar_op || vf->func_type_ != FunctionType::VF || vf->level_ || vf->role_ ||
-      vf->requires_runtime_binding_ || !vf->attrs_.empty() ||
-      vf->params_.size() != original->args_.size() + 1 ||
+bool HasLayout(const TypePtr& type, const Representation& layout) {
+  const auto tile = As<TileType>(type);
+  if (!tile || tile->memory_space_ != layout.space) return false;
+  const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
+  return view.blayout == layout.block && view.slayout == layout.scatter && view.fractal == layout.fractal &&
+         view.pad == layout.pad && view.compact == layout.compact && layout.pitch_bytes == 0;
+}
+
+std::optional<OperationBinding> CheckOperationBinding(const backend::layout::Recipe& recipe,
+                                                      const CallPtr& original, const VarPtr& result,
+                                                      const SiteAccess& access) {
+  if (!original || !result || recipe.actions.size() != 1 || !recipe.temporaries ||
+      !recipe.proves_valid_access) {
+    return std::nullopt;
+  }
+  const auto& action = recipe.actions.front();
+  if (action.argument || action.execution_layout) return std::nullopt;
+  const auto alias = recipe.output.alias_argument;
+  if (action.lowering == Lowering::KeepOriginal) {
+    if (action.vf || alias ||
+        std::any_of(recipe.temporaries->begin(), recipe.temporaries->end(),
+                    [](const auto& temporary) { return temporary.adapted_argument.has_value(); })) {
+      return std::nullopt;
+    }
+    if (action.call_template && (!recipe.temporaries->empty() || action.scalar_op ||
+                                 !ValidateRetainedTemplate(action.call_template, original, result))) {
+      return std::nullopt;
+    }
+    return OperationBinding::RetainedCall;
+  }
+  if (!recipe.temporaries->empty() || recipe.output.borrowed || action.borrowed_receipt) {
+    return std::nullopt;
+  }
+  if (alias) {
+    if (action.vf || action.scalar_op || *alias >= original->args_.size()) return std::nullopt;
+    if (action.call_template && *alias == 0) {
+      return OperationBinding::TypedView;
+    }
+    if (action.call_template || !std::holds_alternative<TransferSiteAccess>(access) ||
+        !structural_equal(original->args_[*alias]->GetType(), result->GetType())) {
+      return std::nullopt;
+    }
+    return OperationBinding::Alias;
+  }
+  if (action.vf && !action.call_template) return OperationBinding::DestinationWriter;
+  return std::nullopt;
+}
+
+bool RetainsResultStorage(const backend::layout::Recipe& ordinary, const backend::layout::Recipe& candidate) {
+  return ordinary.output == candidate.output &&
+         ordinary.actions.back().borrowed_receipt == candidate.actions.back().borrowed_receipt;
+}
+
+CallPtr BindTypedView(const CallPtr& prototype, const ExprPtr& source, const VarPtr& result,
+                      const SiteAccess& access) {
+  if (!prototype || prototype->args_.size() != 1 || !prototype->args_.front() || !source ||
+      !prototype->attrs_.empty() || !prototype->kwargs_.empty()) {
+    return nullptr;
+  }
+  const auto* entry = LookupOpEntry(prototype->op_);
+  if (!entry || !entry->OutputMemoryInheritsInput() || !entry->IsInplaceSafe() ||
+      entry->GetExecutionMemoryAccessEvidence() != ExecutionMemoryAccessEvidence::NoAccess ||
+      entry->GetArgEffect(0, prototype->kwargs_) != ArgEffect::Read) {
+    return nullptr;
+  }
+  const auto type = As<TileType>(prototype->GetType());
+  if (!SameLogicalTile(As<TileType>(result->GetType()), type) ||
+      !ProvesTypedView(access, As<TileType>(source->GetType()), type)) {
+    return nullptr;
+  }
+  try {
+    auto inferred = OpRegistry::GetInstance().Create(prototype->op_->name_, {source}, {}, prototype->span_);
+    return structural_equal(type, inferred->GetType()) ? inferred : nullptr;
+  } catch (const ValueError&) {
+    return nullptr;
+  } catch (const TypeError&) {
+    return nullptr;
+  }
+}
+
+namespace {
+
+bool ValidateTypedCall(const CallPtr& prototype, const TileTypePtr& source, const TileTypePtr& target) {
+  if (!source || prototype->args_.size() != 1 || !prototype->args_.front()) {
+    return false;
+  }
+  const auto* entry = LookupOpEntry(prototype->op_);
+  if (!entry || !target) return false;
+  try {
+    if (!structural_equal(source, prototype->args_.front()->GetType())) return false;
+    AccessFailure failure;
+    const auto access = ResolveSiteAccess(*entry, *prototype, target, failure);
+    if (!access || !std::holds_alternative<TransferSiteAccess>(*access) ||
+        entry->GetArgEffect(0, prototype->kwargs_) != ArgEffect::Read) {
+      return false;
+    }
+    auto inferred = As<TileType>(
+        OpRegistry::GetInstance()
+            .Create(prototype->op_->name_, prototype->args_, prototype->kwargs_, prototype->span_)
+            ->GetType());
+    if (!SameLogicalTile(target, inferred)) return false;
+    auto expected = tile_view_semantics::GetEffectiveTileView(*inferred);
+    const auto actual = tile_view_semantics::GetEffectiveTileView(*target);
+    // The compiler-owned pitch is part of the frozen result descriptor.
+    // The public element-preserving move still infers its logical view.
+    expected.compact = actual.compact;
+    return expected == actual;
+  } catch (const ValueError&) {
+    return false;
+  } catch (const TypeError&) {
+    return false;
+  }
+}
+
+bool ValidateDestinationWriter(const FunctionPtr& vf, const std::vector<ExprPtr>& operands,
+                               const TileTypePtr& result) {
+  if (!vf || vf->func_type_ != FunctionType::VF || vf->level_ || vf->role_ || vf->requires_runtime_binding_ ||
+      !vf->attrs_.empty() || vf->params_.size() != operands.size() + 1 ||
       vf->param_directions_.size() != vf->params_.size() || vf->return_types_.size() != 1 ||
-      vf->param_directions_.back() != ParamDirection::InOut) {
+      vf->param_directions_.back() != ParamDirection::InOut ||
+      std::any_of(vf->params_.begin(), vf->params_.end(), [](const auto& param) { return !param; })) {
     return false;
   }
-  const auto result = As<TileType>(original_result->GetType());
   const auto dst = As<TileType>(vf->params_.back()->GetType());
-  if (!SameLogicalTile(result, dst) || result->memref_ || dst->memref_ ||
-      !structural_equal(dst, vf->return_types_.front())) {
+  if (!SameLogicalTile(result, dst) || dst->memory_space_ != MemorySpace::Vec || result->memref_ ||
+      dst->memref_ || !structural_equal(dst, vf->return_types_.front())) {
     return false;
   }
-  for (size_t i = 0; i < original->args_.size(); ++i) {
+  const auto view = tile_view_semantics::GetEffectiveTileView(*dst);
+  if (!view.stride.empty() || (view.start_offset && !IsConstValue(view.start_offset, 0))) return false;
+  for (size_t i = 0; i < operands.size(); ++i) {
     const auto formal = As<TileType>(vf->params_[i]->GetType());
-    const auto actual = As<TileType>(original->args_[i]->GetType());
+    const auto actual = operands[i] ? As<TileType>(operands[i]->GetType()) : nullptr;
     if (vf->param_directions_[i] != ParamDirection::In || !SameLogicalTile(formal, actual) ||
         formal->memref_ || actual->memref_ ||
         tile_view_semantics::GetEffectiveTileView(*formal) !=
@@ -163,7 +306,7 @@ bool ValidateDirectPointwise(const backend::layout::Work& action, const CallPtr&
     verifier.VisitStmt(scope->body_);
     const auto lineage = return_lineage::ReturnedParamIndices(vf, nullptr);
     return verifier.valid && verifier.writes_destination && lineage.size() == 1 &&
-           lineage[0] == original->args_.size();
+           lineage[0] == operands.size();
   } catch (const ValueError&) {
     return false;
   } catch (const TypeError&) {
@@ -171,13 +314,12 @@ bool ValidateDirectPointwise(const backend::layout::Work& action, const CallPtr&
   }
 }
 
-std::optional<BoundDirectPointwise> BindDirectPointwise(const backend::layout::Work& action,
-                                                        const CallPtr& original,
-                                                        const VarPtr& original_result,
-                                                        const std::string& helper_name,
-                                                        const std::string& destination_name) {
-  if (!ValidateDirectPointwise(action, original, original_result)) return std::nullopt;
-  const auto helper = MutableCopy(action.vf);
+BoundDestinationWriter BindDestinationWriter(const FunctionPtr& writer, std::vector<ExprPtr> args,
+                                             const VarPtr& original_result, const Span& span,
+                                             const std::vector<std::pair<std::string, std::any>>& attrs,
+                                             const std::string& helper_name,
+                                             const std::string& destination_name) {
+  const auto helper = MutableCopy(writer);
   helper->name_ = helper_name;
   std::unordered_map<const Var*, ExprPtr> formals;
   for (auto& param : helper->params_) {
@@ -187,23 +329,82 @@ std::optional<BoundDirectPointwise> BindDirectPointwise(const backend::layout::W
   }
   helper->body_ = DeepClone(helper->body_, formals).cloned_body;
   const auto type = As<TileType>(helper->return_types_.front());
-  const auto span = original->span_;
   const auto destination = std::make_shared<Var>(destination_name, type, span);
   auto create = std::make_shared<Call>(OpRegistry::GetInstance().GetOp("tile.create"),
                                        std::vector<ExprPtr>{std::make_shared<MakeTuple>(type->shape_, span)},
                                        std::vector<std::pair<std::string, std::any>>{
                                            {"target_memory", MemorySpace::Vec}, {"dtype", type->dtype_}},
                                        type, span);
-  auto args = original->args_;
   args.push_back(destination);
-  auto call =
-      std::make_shared<Call>(std::make_shared<GlobalVar>(helper_name), std::move(args),
-                             std::vector<std::pair<std::string, std::any>>{}, original->attrs_, type, span);
+  auto call = std::make_shared<Call>(std::make_shared<GlobalVar>(helper_name), std::move(args),
+                                     std::vector<std::pair<std::string, std::any>>{}, attrs, type, span);
   const auto result = std::make_shared<Var>(original_result->name_hint_, type, original_result->span_);
-  return BoundDirectPointwise{helper,
-                              result,
-                              {std::make_shared<AssignStmt>(destination, std::move(create), span),
-                               std::make_shared<AssignStmt>(result, std::move(call), span)}};
+  return {helper,
+          result,
+          {std::make_shared<AssignStmt>(destination, std::move(create), span),
+           std::make_shared<AssignStmt>(result, std::move(call), span)}};
+}
+
+}  // namespace
+
+TileTypePtr CheckCopyBinding(const backend::layout::Recipe& recipe, const ExprPtr& source,
+                             const Representation& from, const Representation& to) {
+  // An inserted copy writes one owned result without separately modeled
+  // scratch. The backend proves the actual accesses for either binding.
+  if (!source || recipe.actions.size() != 1 || !recipe.proves_valid_access || !recipe.temporaries ||
+      !recipe.temporaries->empty() || !recipe.output.bytes || recipe.output.borrowed ||
+      recipe.output.alias_argument || !HasLayout(source->GetType(), from)) {
+    return {};
+  }
+  const auto& action = recipe.actions.front();
+  const bool has_writer = action.vf != nullptr;
+  const bool has_call = action.call_template != nullptr;
+  if (action.lowering != Lowering::Explicit || action.argument || action.execution_layout ||
+      action.scalar_op || action.borrowed_receipt || has_writer == has_call) {
+    return {};
+  }
+  const auto input = As<TileType>(source->GetType());
+  TileTypePtr target;
+  if (has_writer) {
+    if (!ValidateDestinationWriter(action.vf, {source}, input)) return {};
+    target = As<TileType>(action.vf->return_types_.front());
+  } else {
+    target = As<TileType>(action.call_template->GetType());
+    if (!action.call_template->attrs_.empty() || !ValidateTypedCall(action.call_template, input, target)) {
+      return {};
+    }
+  }
+  return SameLogicalTile(input, target) && !target->memref_ && HasLayout(target, to) &&
+                 utils::StaticPhysicalAllocationBytes(target, to.space) == recipe.output.bytes
+             ? target
+             : nullptr;
+}
+
+CallPtr BindCallTemplate(const CallPtr& prototype, const ExprPtr& source, const Span& span) {
+  return std::make_shared<Call>(prototype->op_, std::vector<ExprPtr>{source}, prototype->kwargs_,
+                                prototype->attrs_, prototype->GetType(), span);
+}
+
+bool ValidateDirectPointwise(const backend::layout::Work& action, const CallPtr& original,
+                             const VarPtr& original_result) {
+  return original && original_result && action.lowering == Lowering::Explicit && !action.argument &&
+         !action.execution_layout && !action.call_template && action.scalar_op &&
+         ValidateDestinationWriter(action.vf, original->args_, As<TileType>(original_result->GetType()));
+}
+
+std::optional<BoundDestinationWriter> BindDirectPointwise(const backend::layout::Work& action,
+                                                          const CallPtr& original,
+                                                          const VarPtr& original_result,
+                                                          const std::string& helper_name,
+                                                          const std::string& destination_name) {
+  if (!ValidateDirectPointwise(action, original, original_result)) return std::nullopt;
+  return BindDestinationWriter(action.vf, original->args_, original_result, original->span_, original->attrs_,
+                               helper_name, destination_name);
+}
+
+BoundDestinationWriter BindCopyWriter(const FunctionPtr& writer, const ExprPtr& source, const VarPtr& result,
+                                      const std::string& helper_name, const std::string& destination_name) {
+  return BindDestinationWriter(writer, {source}, result, result->span_, {}, helper_name, destination_name);
 }
 
 }  // namespace pypto::ir::auto_layout

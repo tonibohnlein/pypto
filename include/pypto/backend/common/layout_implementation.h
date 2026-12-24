@@ -72,34 +72,30 @@ struct Estimate {
   double recurring_cycles;
 };
 
-enum class Lowering { Explicit, KeepOriginal, DirectFlatTransfer };
+enum class Lowering { Explicit, KeepOriginal };
 
-// Mark a selected, proved flat Vec transfer on the original tile.move until
-// mixed-kernel lowering revalidates the transport and consumes the marker.
-inline constexpr const char* kAttrDirectFlatTransfer = "auto_layout_direct_flat_transfer";
+// Reserved metadata on a checked retained-call template. The target owns
+// the meaning. Keep the existing spelling for serialized pass snapshots.
+inline constexpr const char* kAttrRetainedLayoutHint = "auto_layout_direct_flat_transfer";
 struct Work {
-  WorkKind kind;
-  uint64_t elements;  ///< Logical elements processed.
-  uint64_t runs;      ///< Contiguous physical runs, or zero if not estimated.
-  uint64_t source_pitch_bytes = 0;
-  uint64_t destination_pitch_bytes = 0;
+  WorkKind kind;  ///< Label for pricing and diagnostics, independent of the binding.
   // A private adapter consumes the current binding of this original slot.
   // The next adapter for the slot, or the main action, consumes its result.
   std::optional<size_t> argument;
   std::optional<Representation> execution_layout;
   std::optional<ir::ObjectKind> scalar_op;
-  // Explicit actions use the named work and frozen operand/output layouts.
-  // KeepOriginal executes the existing call with any frozen adapted inputs.
+  // Explicit actions supply a checked binding or are modeled inside the retained
+  // ordinary lowering. KeepOriginal executes the existing call with selected inputs.
   Lowering lowering = Lowering::Explicit;
   // Unweighted cycle estimate. An absent estimate makes the recipe unusable.
   std::optional<Estimate> estimate = std::nullopt;
-  // An explicit pointwise implementation may write its final InOut formal.
+  // An explicit writer writes its final InOut formal.
   // The binder allocates that destination, then aliases the result to it.
   ir::FunctionPtr vf = nullptr;
-  // A checked explicit conversion can supply a call template with one
-  // source operand. Binding replaces that operand with the selected SSA
-  // value of the same descriptor and retains the frozen result type.
-  ir::CallPtr repack = nullptr;
+  // A checked conversion or retained operation can supply a call template
+  // with one source operand. Binding preserves the frozen result and attrs.
+  // A retained operation may add a backend marker to its original call.
+  ir::CallPtr call_template = nullptr;
   // A transfer can land in a borrowed FIFO receipt before delivering its
   // owned final result. Its actual reservation belongs to the transport.
   std::optional<ir::MemorySpace> borrowed_receipt = std::nullopt;
@@ -138,9 +134,10 @@ struct Recipe {
   // The complete recipe reads only proved input data and defines the entire
   // valid destination domain. Allocation, scratch and pricing are separate.
   bool proves_valid_access = false;
-  // Payload bytes when the backend proves that KeepOriginal retains the
-  // original unsplit FIFO protocol and the exact borrowed Mat result.
-  std::optional<uint64_t> original_mat_slot_bytes = std::nullopt;
+  // The original SSA result when the target proves this recipe keeps its
+  // external backing, descriptor, and protocol. The result's bytes alone
+  // cannot establish that the backing or release point is unchanged.
+  ir::VarPtr preserved_external_result = nullptr;
 };
 
 struct Offer {
@@ -161,11 +158,14 @@ struct ExecutionContext {
   bool aligns_cast_vectors = false;  ///< Allocation can pad Vec pitches using other casts in the function.
 };
 
+enum class OperandInitialization { Unproved, Logical, Defined };
+
 struct OperandFacts {
   std::optional<TensorFacts> tensor;
   ir::CallPtr definition;
-  bool initialized = false;  ///< Logical initialization and a proved physical producer at this version.
-  bool logical_initialized = false;    ///< Storage analysis alone, for describing unchanged execution.
+  // Logical coverage can describe retained execution. A new read also needs
+  // a defined producer result and its own physical access proof.
+  OperandInitialization initialization = OperandInitialization::Unproved;
   bool full_padding = false;           ///< The unchanged view refers to the current full pad definition.
   bool aliases_owned_tile = false;     ///< An unbound non-window alias of a fresh allocation.
   bool independent_full_load = false;  ///< Current full coverage from the original GM window.
@@ -189,8 +189,8 @@ struct PlacementFacts {
 struct OrdinaryEvidence {
   ResultStorage output;
   bool zero_extra_scratch = false;
-  // The actual unchanged binding reads within the proved inputs and writes
-  // the full valid result. The caller still checks provenance and freshness.
+  // Given defined inputs, the actual unchanged binding defines the declared
+  // valid elements. This guarantees neither padding nor a new read footprint.
   bool defines_valid_result = false;
   // The unchanged native binding only reads this original argument and
   // writes a distinct result. This is not permission to insert a read.
