@@ -11,6 +11,7 @@
 
 #include "src/ir/transforms/auto_layout/materialize.h"
 
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <set>
@@ -29,6 +30,7 @@
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/var_collectors.h"
+#include "pypto/ir/transforms/utils/wrapper_call_utils.h"
 #include "pypto/ir/type_inference.h"
 #include "src/ir/transforms/auto_layout/bind.h"
 
@@ -403,7 +405,92 @@ std::optional<ProgramPtr> MaterializeLayout(const LayoutInstance& instance, cons
   return Materializer(instance, plan, backend).Run();
 }
 
-std::vector<MemoryLimit> LayoutMemoryLimits(const LayoutInstance& instance, const backend::Backend& backend) {
+namespace {
+
+void PinUnprovedDomains(LayoutMemoryConstraints& constraints, const LayoutInstance& instance,
+                        const SelectedPlan& baseline, const std::vector<RegionId>& roots,
+                        const std::set<std::pair<RegionId, MemorySpace>>& affected) {
+  if (baseline.error != SolveError::None || constraints.limits.size() < 2) return;
+  const auto& graph = instance.Analysis();
+  std::vector<bool> pinned(graph.regions.size());
+  for (const auto& limit : constraints.limits) {
+    if (limit.region >= roots.size() || roots[limit.region] != limit.region ||
+        !IsInCoreType(graph.regions[limit.region].function->func_type_)) {
+      return;
+    }
+    pinned[limit.region] =
+        pinned[limit.region] || !limit.fixed_reservation ||
+        std::binary_search(baseline.unknown_scratch.begin(), baseline.unknown_scratch.end(), limit.region);
+  }
+  if (std::none_of(pinned.begin(), pinned.end(), [](bool pin) { return pin; }) ||
+      std::none_of(constraints.limits.begin(), constraints.limits.end(),
+                   [&](const auto& limit) { return !pinned[limit.region]; })) {
+    return;
+  }
+
+  // A device call may share the caller's allocation domain, and a wrapper
+  // may connect peer kernels. Host task launches have separate allocations.
+  std::unordered_set<const Function*> pinned_functions;
+  for (RegionId region = 0; region < pinned.size(); ++region) {
+    if (pinned[region]) pinned_functions.insert(graph.regions[region].function.get());
+  }
+  std::vector<bool> has_calls(graph.regions.size());
+  for (const auto& site : graph.sites) {
+    const auto root = roots[site.region];
+    const auto type = graph.regions[root].function->func_type_;
+    if (site.boundary != Boundary::Call && site.boundary != Boundary::Submit && !site.opaque_execution)
+      continue;
+    if (pinned[root]) return;
+    has_calls[root] = IsDeviceFunctionType(type) || IsWrapperType(type);
+  }
+  for (RegionId region = 0; region < has_calls.size(); ++region) {
+    if (!has_calls[region]) continue;
+    if (!graph.program) return;
+    for (const auto& call : CollectInnerCalls(graph.regions[region].function, graph.program)) {
+      if (pinned_functions.count(call.inner_callee.get())) return;
+    }
+  }
+  for (const auto& storage : baseline.storage) {
+    if (!pinned[storage.region]) continue;
+    // An unproved staged footprint or a malformed lifetime must still fail
+    // capacity validation in its affected space, even when scratch is unknown.
+    if (!storage.space || (affected.count({storage.region, *storage.space}) &&
+                           (storage.unbounded_stage_storage || storage.first > storage.last ||
+                            storage.last >= baseline.region_events[storage.region]))) {
+      return;
+    }
+  }
+  for (const auto& copy : baseline.copies) {
+    if (pinned[roots[graph.sites[instance.Copies()[copy.binding].placement.after].region]]) return;
+  }
+
+  // Every choice and copy in a pinned root, including nested sites, must
+  // preserve the original IR before we can leave its memory limits unchecked.
+  constraints.pinned_sites.reserve(graph.sites.size());
+  for (const auto& site : graph.sites) constraints.pinned_sites.push_back(pinned[roots[site.region]]);
+  auto& restricted = constraints.restricted.emplace(instance.Numeric());
+  for (OpId op = 0; op < instance.Sites().size(); ++op) {
+    if (!constraints.pinned_sites[instance.Sites()[op].site]) continue;
+    auto& choices = restricted.operations[op].choices;
+    for (size_t i = 0; i < choices.size(); ++i) {
+      if (i != (*instance.Baseline())[op]) choices[i].incompatible = true;
+    }
+  }
+  for (const auto& binding : instance.Copies()) {
+    const auto& [value, source, target] = binding.conversion;
+    if (!constraints.pinned_sites[binding.placement.after] || source == target) continue;
+    auto& numeric = restricted.values[value];
+    if (numeric.forbidden_targets.empty()) numeric.forbidden_targets.resize(numeric.boundary_counts.size());
+    numeric.forbidden_targets[source] |= uint64_t{1} << target;
+  }
+  auto& limits = constraints.limits;
+  limits.erase(
+      std::remove_if(limits.begin(), limits.end(), [&](const auto& limit) { return pinned[limit.region]; }),
+      limits.end());
+}
+
+LayoutMemoryConstraints DescribeLayoutMemory(const LayoutInstance& instance, const backend::Backend& backend,
+                                             bool allow_pinning) {
   if (!instance.Baseline()) return {};
   const auto& graph = instance.Analysis();
   const auto& numeric = instance.Numeric();
@@ -459,7 +546,8 @@ std::vector<MemoryLimit> LayoutMemoryLimits(const LayoutInstance& instance, cons
     affected.emplace(domain, instance.Layouts(value)[from]->space);
     affected.emplace(domain, instance.Layouts(value)[to]->space);
   }
-  std::vector<MemoryLimit> limits;
+  LayoutMemoryConstraints constraints;
+  auto& limits = constraints.limits;
   limits.reserve(affected.size());
   // Mixed expansion sizes one ring from the entire function, including
   // fixed regions whose sites have no individual resolved event.
@@ -483,29 +571,57 @@ std::vector<MemoryLimit> LayoutMemoryLimits(const LayoutInstance& instance, cons
   for (const auto& [region, space] : affected) {
     MemoryLimit limit{region, space, backend.GetMemSize(space)};
     if (region < pipe_sites.size()) {
-      auto reserve = cross_core_pipe::DescribeAutomaticPipeReservation(*graph.regions[region].function,
-                                                                       pipe_sites[region], backend, space);
+      const auto reserve = cross_core_pipe::DescribeAutomaticPipeReservation(
+          *graph.regions[region].function, pipe_sites[region], backend, space);
       limit.fixed_reservation = reserve.bytes;
-      limit.covered_external_backings = std::move(reserve.receipts);
+      limit.covered_external_backings.insert(reserve.receipts.begin(), reserve.receipts.end());
     }
     limits.push_back(std::move(limit));
   }
-  return limits;
+  if (allow_pinning) PinUnprovedDomains(constraints, instance, baseline, pipe_domains, affected);
+  return constraints;
+}
+
+}  // namespace
+
+std::vector<MemoryLimit> LayoutMemoryLimits(const LayoutInstance& instance, const backend::Backend& backend) {
+  return DescribeLayoutMemory(instance, backend, false).limits;
+}
+
+LayoutMemoryConstraints BuildLayoutMemoryConstraints(const LayoutInstance& instance,
+                                                     const backend::Backend& backend) {
+  return DescribeLayoutMemory(instance, backend, true);
+}
+
+bool LayoutMemoryConstraints::RespectsPinnedDomains(const LayoutInstance& instance,
+                                                    const SelectedPlan& plan) const {
+  if (pinned_sites.empty()) return true;
+  if (plan.error != SolveError::None) return false;
+  for (OpId op = 0; op < instance.Sites().size(); ++op) {
+    if (pinned_sites[instance.Sites()[op].site] && plan.choices[op] != (*instance.Baseline())[op])
+      return false;
+  }
+  return std::none_of(plan.copies.begin(), plan.copies.end(), [&](const auto& copy) {
+    return pinned_sites[instance.Copies()[copy.binding].placement.after];
+  });
 }
 
 LayoutSolverResult SolveLayout(const LayoutInstance& instance, const backend::Backend& backend) {
-  return SolveLayout(instance, instance.Numeric(), LayoutMemoryLimits(instance, backend));
+  const auto constraints = BuildLayoutMemoryConstraints(instance, backend);
+  return SolveLayout(instance, constraints.Numeric(instance), constraints);
 }
 
 LayoutSolverResult SolveLayout(const LayoutInstance& instance, const Problem& problem,
-                               const std::vector<MemoryLimit>& limits, LayoutSolverConfig config) {
+                               const LayoutMemoryConstraints& constraints, LayoutSolverConfig config) {
   if (!instance.Baseline()) {
     LayoutSolverResult result;
     result.error = SolveError::InvalidAssignment;
     return result;
   }
   const auto memory = [&](const Assignment& choices) {
-    return instance.Resolve(choices).MemoryRegions(limits);
+    auto plan = instance.Resolve(choices);
+    if (!constraints.RespectsPinnedDomains(instance, plan)) plan.error = SolveError::InvalidLifetime;
+    return plan.MemoryRegions(constraints.limits);
   };
   config.collect_treewidth_stats = false;
   return SolveWithCapacity(problem, memory, config, Algorithm::Auto, instance.Baseline(),

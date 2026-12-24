@@ -62,6 +62,15 @@ namespace {
 
 const auto& FlattenBody = transform_utils::FlattenToStmts;
 
+void AccumulateSlotSize(PipeDirectionMetadata& metadata, int64_t slot_size) {
+  metadata.has_ops = true;
+  if (metadata.slot_size_bytes) {
+    metadata.has_inconsistent_slot_size |= *metadata.slot_size_bytes != slot_size;
+    slot_size = std::max(*metadata.slot_size_bytes, slot_size);
+  }
+  metadata.slot_size_bytes = slot_size;
+}
+
 class PipeInitializerCollector : public IRVisitor {
  public:
   std::vector<CallPtr> calls;
@@ -202,18 +211,10 @@ std::optional<int64_t> TryGetTileSlotSizeBytes(const TypePtr& type) {
 }
 
 void RecordObservedSlotSize(PipeDirectionMetadata& metadata, int64_t slot_size) {
-  metadata.has_ops = true;
+  AccumulateSlotSize(metadata, slot_size);
   if (std::find(metadata.observed_slot_sizes.begin(), metadata.observed_slot_sizes.end(), slot_size) ==
       metadata.observed_slot_sizes.end()) {
     metadata.observed_slot_sizes.push_back(slot_size);
-  }
-  if (!metadata.slot_size_bytes.has_value()) {
-    metadata.slot_size_bytes = slot_size;
-    return;
-  }
-  if (metadata.slot_size_bytes.value() != slot_size) {
-    metadata.has_inconsistent_slot_size = true;
-    metadata.slot_size_bytes = std::max(metadata.slot_size_bytes.value(), slot_size);
   }
 }
 
@@ -531,7 +532,8 @@ AutomaticPipeReservation DescribeAutomaticPipeReservation(const Function& functi
     if (c2v && !IsFullFlatAccToVec(*input, *output)) return {};
     const auto bytes = TryGetTileSlotSizeBytes(input);
     if (!bytes || *bytes <= 0) return {};
-    RecordObservedSlotSize(c2v ? metadata.c2v : metadata.v2c, *bytes);
+    // The reservation only needs the maximum, so skip collecting distinct sizes for diagnostics.
+    AccumulateSlotSize(c2v ? metadata.c2v : metadata.v2c, *bytes);
     if (c2v) receipts.push_back(assignment->var_.get());
   }
   // Mixed expansion may promote Cube GM stores consumed by the vector side

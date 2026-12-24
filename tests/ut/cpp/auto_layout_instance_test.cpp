@@ -44,7 +44,9 @@
 #include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/pass_context.h"
+#include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/passes.h"
+#include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/cross_core_pipe.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
@@ -52,6 +54,7 @@
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/vf_helpers.h"
 #include "pypto/ir/type_inference.h"
+#include "pypto/ir/verifier/property_verifier_registry.h"
 #include "src/backend/ascend/ascend_layout_implementation.h"
 #include "src/ir/transforms/auto_layout/bind.h"
 #include "src/ir/transforms/auto_layout/capacity.h"
@@ -1553,6 +1556,10 @@ void TestAutomaticC2VReserve() {
   const auto& target = backend::Backend950::Instance();
   pipe::CrossCorePipeMetadata metadata;
   pipe::RecordObservedSlotSize(metadata.v2c, 4096);
+  pipe::RecordObservedSlotSize(metadata.v2c, 1024);
+  pipe::RecordObservedSlotSize(metadata.v2c, 4096);
+  assert(metadata.v2c.observed_slot_sizes == std::vector<int64_t>({4096, 1024}));
+  assert(metadata.v2c.has_inconsistent_slot_size);
   assert(pipe::TryGetAutomaticVecReserve(*function, metadata, target) == 0);
 
   metadata.c2v.has_ops = true;
@@ -1578,13 +1585,18 @@ void TestAutomaticC2VReserve() {
       Var("acc", std::make_shared<ir::TileType>(std::vector<int64_t>{16, 32}, DataType::FP32, std::nullopt,
                                                 std::nullopt, ir::MemorySpace::Acc));
   const auto flat = Var("flat", Tile({32, 64}, {32, 64}));
+  const auto small_flat = Var("small_flat", Tile({16, 32}, {16, 32}));
   const auto first = crossing("first", acc, vec);
   const auto second = crossing("second", acc, vec);
   const auto mat = crossing("mat", flat, ir::MemorySpace::Mat);
-  const std::vector<pipe::PipeSite> sites{
-      {first, first->value_, false}, {second, second->value_, false}, {mat, mat->value_, false}};
+  const auto small_mat = crossing("small_mat", small_flat, ir::MemorySpace::Mat);
+  const std::vector<pipe::PipeSite> sites{{first, first->value_, false},
+                                          {second, second->value_, false},
+                                          {mat, mat->value_, false},
+                                          {small_mat, small_mat->value_, false}};
   function->attrs_.pop_back();
   const auto evidence = pipe::DescribeAutomaticPipeReservation(*function, sites, target, vec);
+  // The earlier, larger V2C move sets the reservation and only C2V results have receipts.
   assert(evidence.bytes == 8192 && evidence.receipts == std::vector({first->var_.get(), second->var_.get()}));
   function->attrs_.emplace_back("split", static_cast<int>(ir::SplitMode::UpDown));
   assert(!pipe::DescribeAutomaticPipeReservation(*function, sites, target, vec).bytes);
@@ -1594,17 +1606,24 @@ void TestAutomaticC2VReserve() {
   plan.storage = {{0, vec, std::nullopt, 0, 0, {}, true, first->var_.get()},
                   {0, vec, std::nullopt, 1, 1, {}, true, second->var_.get()},
                   {0, vec, 256, 1, 1, {}}};
-  const auto check = [&](uint64_t capacity, std::optional<uint64_t> reservation) {
-    return al::CheckCapacity(
-        plan.MemoryRegions({{0, vec, capacity, reservation, evidence.receipts}}).front());
-  };
-  assert(check(8448, 8192).peak == 8448);
-  assert(check(8448, 8192).error == al::SolveError::None);
-  assert(check(8447, 8192).error == al::SolveError::FixedCapacity);
-  assert(check(8448, std::nullopt).error == al::SolveError::InvalidLifetime);
-  const auto unrelated = Var("unrelated", second->var_->GetType());
+  std::vector<al::MemoryLimit> limits{
+      {0, vec, 8448, evidence.bytes, {evidence.receipts.begin(), evidence.receipts.end()}}};
+  const auto check = [&] { return al::CheckCapacity(plan.MemoryRegions(limits).front()); };
+  assert(check().peak == 8448);
+  assert(check().error == al::SolveError::None);
+  auto& limit = limits.front();
+  limit.bytes = 8447;
+  assert(check().error == al::SolveError::FixedCapacity);
+  limit.bytes = 8448;
+  limit.fixed_reservation = std::nullopt;
+  assert(check().error == al::SolveError::InvalidLifetime);
+  limit.fixed_reservation = 0;
+  assert(check().error == al::SolveError::InvalidLifetime);
+  limit.fixed_reservation = evidence.bytes;
+  // A distinct SSA definition with the same name and type has no receipt.
+  const auto unrelated = Var(second->var_->name_hint_, second->var_->GetType());
   plan.storage[1].external_backing = unrelated.get();
-  assert(check(8448, 8192).error == al::SolveError::InvalidLifetime);
+  assert(check().error == al::SolveError::InvalidLifetime);
 }
 
 void TestResolvedCapacity() {
@@ -4184,6 +4203,10 @@ backend::LayoutImplementation IndependentLayoutImplementation(bool ordinary_pric
 
 class IndependentLayoutBackend final : public backend::Backend {
  public:
+  explicit IndependentLayoutBackend(const backend::LayoutImplementation& implementation) {
+    RegisterExtension(&implementation);
+  }
+
   explicit IndependentLayoutBackend(bool ordinary_price = true) {
     static const auto complete = IndependentLayoutImplementation(true);
     static const auto unpriced = IndependentLayoutImplementation(false);
@@ -4202,12 +4225,15 @@ void TestIndependentLayoutBackend() {
 
   const IndependentLayoutBackend backend;
   const auto executable = al::BuildLayoutInstance(graph, backend);
-  assert(executable.Baseline() && HasIssue(executable, al::BuildIssue::Offer));
+  assert(executable.HasExecutableBindings() && executable.Baseline() &&
+         HasIssue(executable, al::BuildIssue::Offer));
   assert(std::all_of(executable.Numeric().operations.begin(), executable.Numeric().operations.end(),
                      [](const auto& op) { return op.choices.size() == 1; }));
   const auto instance =
       al::BuildLayoutCostModelForTesting(graph, *backend.GetExtension<backend::LayoutImplementation>());
-  assert(instance.Baseline() && BaselineCost(instance) == 28);
+  assert(!instance.HasExecutableBindings() && instance.Baseline() && BaselineCost(instance) == 28);
+  // Even the ordinary selection must not materialize from a test cost model.
+  assert(!al::MaterializeLayout(instance, instance.Resolve(*instance.Baseline()), backend));
   assert(instance.Copies().empty() && HasIssue(instance, al::BuildIssue::Conversion));
   const auto fastest = al::Solve(instance.Numeric());
   assert(fastest.Feasible() && fastest.score.cycles == 17);
@@ -4594,7 +4620,7 @@ void TestSelectableViewStorage() {
     const auto program =
         std::make_shared<ir::Program>(std::vector<ir::FunctionPtr>{fn}, "selectable_view", kSpan);
 
-    const backend::LayoutImplementation target{
+    const backend::LayoutImplementation provider{
         [=](const auto&, const ir::VarPtr& var, const bl::OperationFacts& facts) {
           if (var == input && control == 4) return bl::OperationDescription{{{std::nullopt, true}, true}, {}};
           bl::OperationDescription desc{{{bytes}, true, facts.load_initialized || facts.access.has_value()},
@@ -4616,37 +4642,144 @@ void TestSelectableViewStorage() {
         },
         [](const auto&, const auto&, const auto&, const auto&) -> std::optional<bl::Recipe> { return {}; }};
 
+    const IndependentLayoutBackend target(provider);
     const auto instance = al::BuildLayoutInstance(al::AnalyzeLayout(program), target);
     const auto rejection = control == 4 ? al::BuildIssue::PhysicalAccess : al::BuildIssue::Offer;
-    assert(instance.Baseline() && HasIssue(instance, rejection));
+    assert(instance.HasExecutableBindings() && instance.Baseline() && HasIssue(instance, rejection));
     assert(instance.Numeric().operations.front().choices.size() == (control ? 1 : 2));
-    if (control) continue;
+    const auto best = al::Solve(instance.Numeric());
+    assert(best.Feasible());
+    const auto selected = instance.Resolve(best.choices);
+    assert(selected.error == al::SolveError::None);
+    const auto rebuilt = al::MaterializeLayout(instance, selected, target);
+    assert(rebuilt);
+    if (control) {
+      assert(best.choices == *instance.Baseline() && *rebuilt == program);
+      continue;
+    }
+
+    assert(best.choices == al::Assignment({1, 0}) && *rebuilt != program);
+    const auto diagnostics = ir::PropertyVerifierRegistry::GetInstance().VerifyProperties(
+        ir::pass::kAutoLayoutProperties.produced, *rebuilt);
+    assert(std::none_of(diagnostics.begin(), diagnostics.end(), [](const auto& diagnostic) {
+      return diagnostic.severity == pypto::DiagnosticSeverity::Error;
+    }));
+    const auto rewritten = (*rebuilt)->GetFunction(fn->name_);
+    const auto statements = ir::As<ir::SeqStmts>(rewritten->body_);
+    assert(statements && statements->stmts_.size() == 4);
+    const auto alias = ir::As<ir::AssignStmt>(statements->stmts_[1]);
+    const auto consumer = ir::As<ir::AssignStmt>(statements->stmts_[2]);
+    const auto consumer_call = consumer ? ir::As<ir::Call>(consumer->value_) : nullptr;
+    assert(alias && alias->var_ == result && alias->value_ == input);
+    assert(ir::IsOp(consumer_call, "tile.move") && consumer_call->args_.size() == 1 &&
+           consumer_call->args_.front() == alias->var_ && consumer->var_ == out);
+    const auto returned_value = ir::As<ir::ReturnStmt>(statements->stmts_.back());
+    assert(returned_value && returned_value->value_ == std::vector<ir::ExprPtr>{consumer->var_});
+
     const auto& graph = instance.Analysis();
     const auto original = FindValue(graph, input);
     const auto view = FindValue(graph, result);
     const auto anchor = graph.tensors[view].defined_at;
-    const auto best = al::Solve(instance.Numeric());
-    assert(best.Feasible() && best.choices == al::Assignment({1, 0}));
-    const auto selected = instance.Resolve(best.choices);
-    const auto materialized = instance.Resolve(*instance.Baseline());
-    assert(selected.error == al::SolveError::None && materialized.error == al::SolveError::None);
+    const auto ordinary = instance.Resolve(*instance.Baseline());
+    assert(ordinary.error == al::SolveError::None);
     const auto backing = *selected.tensor_backings[original];
     assert(selected.tensor_backings[view] == backing &&
-           materialized.tensor_backings[view] != materialized.tensor_backings[original]);
-    assert(selected.storage.size() + 1 == materialized.storage.size());
+           ordinary.tensor_backings[view] != ordinary.tensor_backings[original]);
+    assert(selected.storage.size() + 1 == ordinary.storage.size());
     const auto event = std::find_if(selected.events.begin(), selected.events.end(),
                                     [&](const auto& candidate) { return candidate.anchor == anchor; });
     assert(event != selected.events.end() && event->work == bl::WorkKind::View && !event->write &&
            event->reads.empty());
-    const auto reader = graph.tensors[FindValue(graph, out)].defined_at;
+    const auto output = FindValue(graph, out);
+    const auto reader = graph.tensors[output].defined_at;
     const auto last_read = std::find_if(selected.events.begin(), selected.events.end(),
                                         [&](const auto& candidate) { return candidate.anchor == reader; });
     const auto& storage = selected.storage[backing];
     assert(last_read != selected.events.end() && last_read->reads == std::vector{backing} &&
            storage.bytes == bytes && storage.last == last_read->time && storage.owners.size() == 1 &&
            std::get<al::OpId>(storage.owners.front()) == 0);
-    assert(Capacity(materialized, 0, ir::MemorySpace::Vec, bytes).error == al::SolveError::Capacity);
+    assert(Capacity(ordinary, 0, ir::MemorySpace::Vec, bytes).error == al::SolveError::Capacity);
     assert(Capacity(selected, 0, ir::MemorySpace::Vec, bytes).error == al::SolveError::None);
+
+    // The materializer still requires the resolved alias to share its source allocation.
+    auto inconsistent = selected;
+    inconsistent.tensor_backings[view] = selected.tensor_backings[output];
+    assert(!al::MaterializeLayout(instance, inconsistent, target));
+  }
+}
+
+void CheckTypedViewCopyComposition(const ir::ProgramPtr& program, const ir::VarPtr& view_result,
+                                   const ir::VarPtr& consumer, const backend::LayoutImplementation& ascend) {
+  enum class Conversion { Independent, WrongOperand, Ascend };
+  for (const auto conversion : {Conversion::Independent, Conversion::WrongOperand, Conversion::Ascend}) {
+    auto provider = ascend;
+    provider.DescribeOperation = [&, describe = ascend.DescribeOperation](
+                                     const auto& call, const auto& result, const bl::OperationFacts& facts) {
+      if (result != consumer) return describe(call, result, facts);
+      const auto flat = facts.inputs[0].tensor->declared;
+      constexpr uint64_t bytes = 64 * 64 * 2;
+      const bl::Work retained{bl::WorkKind::Transfer, {}, {}, {}, bl::Lowering::KeepOriginal,
+                              bl::Estimate{0, 2}};
+      const auto recipe = MakeRecipe(retained, bytes);
+      return bl::OperationDescription{
+          {{bytes}, true, true},
+          {{{{flat, true, {}}}, flat, recipe, true, {}}, {{{flat, false, {}}}, flat, recipe, false, {}}}};
+    };
+    if (conversion != Conversion::Ascend) {
+      provider.DescribeConversion = [&, conversion](
+                                        const auto&, const auto& from, const auto& to,
+                                        const bl::PlacementFacts& placement) -> std::optional<bl::Recipe> {
+        if (from.block != ir::TileLayout::col_major || to.block != ir::TileLayout::row_major) return {};
+        assert(al::HasLayout(placement.source->GetType(), from));
+        // The independent test backend exercises the typed transfer contract.
+        // Ascend A5 does not offer this DN-to-ND move.
+        const auto& input = conversion == Conversion::WrongOperand ? view_result : placement.source;
+        const auto move = ir::OpRegistry::GetInstance().Create(
+            "tile.move", {input}, {{"target_memory", to.space}, {"blayout", to.block}}, kSpan);
+        bl::Work work{bl::WorkKind::Repack, {}, {}, {}, bl::Lowering::Explicit, bl::Estimate{0, 1}};
+        work.call_template = move;
+        return MakeRecipe(work, 64 * 64 * 2);
+      };
+    }
+    const IndependentLayoutBackend target(provider);
+    const auto instance = al::BuildLayoutInstance(al::AnalyzeLayout(program), target);
+    const auto best = al::Solve(instance.Numeric());
+    assert(instance.Baseline() && best.Feasible());
+    const auto selected = instance.Resolve(best.choices);
+    assert(selected.error == al::SolveError::None);
+    const auto rewritten = al::MaterializeLayout(instance, selected, target);
+    assert(rewritten);
+    if (conversion != Conversion::Independent) {
+      assert(best.choices == *instance.Baseline() && selected.copies.empty() && *rewritten == program);
+      continue;
+    }
+
+    assert(best.choices != *instance.Baseline() && selected.copies.size() == 1);
+    const auto& copy = selected.copies.front();
+    const auto& binding = instance.Copies()[copy.binding];
+    const auto value = FindValue(instance.Analysis(), view_result);
+    assert(binding.conversion.value == value && copy.users.size() == 1 &&
+           selected.tensor_backings[value] != copy.backing);
+    const auto diagnostics = ir::PropertyVerifierRegistry::GetInstance().VerifyProperties(
+        ir::pass::kAutoLayoutProperties.produced, *rewritten);
+    assert(std::none_of(diagnostics.begin(), diagnostics.end(), [](const auto& diagnostic) {
+      return diagnostic.severity == pypto::DiagnosticSeverity::Error;
+    }));
+    const auto fn = (*rewritten)->GetFunction("transpose_views");
+    const auto stmts = ir::As<ir::SeqStmts>(fn->body_);
+    assert(stmts && stmts->stmts_.size() == 6);
+    const auto view = ir::As<ir::AssignStmt>(stmts->stmts_[1]);
+    const auto moved = ir::As<ir::AssignStmt>(stmts->stmts_[2]);
+    const auto read = ir::As<ir::AssignStmt>(stmts->stmts_[3]);
+    assert(view && moved && read && read->var_ == consumer);
+    assert(ir::IsOp(ir::As<ir::Call>(view->value_), "tile.transpose_view"));
+    const auto move_call = ir::As<ir::Call>(moved->value_);
+    const auto read_call = ir::As<ir::Call>(read->value_);
+    assert(ir::IsOp(move_call, "tile.move") && ir::IsOp(read_call, "tile.move"));
+    assert(move_call->args_ == std::vector<ir::ExprPtr>{view->var_} &&
+           read_call->args_ == std::vector<ir::ExprPtr>{moved->var_});
+    assert(ir::structural_equal(binding.recipe.recipe.actions.front().call_template->args_[0]->GetType(),
+                                view->var_->GetType()));
   }
 }
 
@@ -4659,11 +4792,12 @@ void TestAscendTransposeViews() {
     return std::make_shared<ir::MakeTuple>(
         std::vector<ir::ExprPtr>{ir::MakeIndexConst(rows, kSpan), ir::MakeIndexConst(cols, kSpan)}, kSpan);
   };
-  enum class Control { None, PinnedReader, ExplicitTemporary, SharedTemporary, Partial, Split };
+  enum class Control { None, PinnedReader, ExplicitTemporary, SharedTemporary, Partial, Split, ComposedCopy };
   for (const auto [rows, control] :
        {std::pair{32, Control::None}, std::pair{64, Control::None}, std::pair{64, Control::PinnedReader},
         std::pair{64, Control::ExplicitTemporary}, std::pair{64, Control::SharedTemporary},
-        std::pair{64, Control::Partial}, std::pair{64, Control::Split}}) {
+        std::pair{64, Control::Partial}, std::pair{64, Control::Split},
+        std::pair{64, Control::ComposedCopy}}) {
     const auto gm_type =
         std::make_shared<ir::TensorType>(std::vector<int64_t>{rows, 64}, DataType::BF16, std::nullopt);
     const auto gm = Var("gm", gm_type);
@@ -4719,8 +4853,16 @@ void TestAscendTransposeViews() {
       const auto side = registry.Create("tile.store", {first, origin, out}, kSpan);
       append(Var("side", side->GetType()), side);
     }
-    const auto second_scratch = control == Control::SharedTemporary ? scratch : make_scratch(dims(64, rows));
-    const auto second = transpose(first, second_scratch, "second");
+    ir::VarPtr second;
+    ir::VarPtr second_scratch;
+    if (control == Control::ComposedCopy) {
+      const auto move = registry.Create("tile.move", {first}, {{"target_memory", vec}}, kSpan);
+      second = Var("consumer", move->GetType());
+      append(second, move);
+    } else {
+      second_scratch = control == Control::SharedTemporary ? scratch : make_scratch(dims(64, rows));
+      second = transpose(first, second_scratch, "second");
+    }
     const auto store = registry.Create("tile.store", {second, origin, out}, kSpan);
     const auto stored = Var("stored", store->GetType());
     append(stored, store);
@@ -4732,6 +4874,10 @@ void TestAscendTransposeViews() {
     if (control == Control::Split) fn->attrs_.emplace_back("split", static_cast<int>(ir::SplitMode::UpDown));
     const auto program =
         std::make_shared<ir::Program>(std::vector<ir::FunctionPtr>{fn}, "transpose_views", kSpan);
+    if (control == Control::ComposedCopy) {
+      CheckTypedViewCopyComposition(program, first, second, provider);
+      continue;
+    }
     const auto instance = al::BuildLayoutInstance(al::AnalyzeLayout(program), provider);
     const auto best = al::Solve(instance.Numeric());
     assert(instance.Baseline() && best.Feasible());

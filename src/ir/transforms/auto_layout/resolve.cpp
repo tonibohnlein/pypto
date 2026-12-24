@@ -644,7 +644,8 @@ SelectedPlan LayoutInstance::Resolve(const Assignment& selected) const {
   return Resolver(*this, fixed_storage_, fixed_scratch_unknown_).Run(selected);
 }
 
-std::optional<Exclusion> LayoutInstance::UniqueChangedStorageOwner(const SelectedPlan& plan, RegionId region,
+std::optional<Exclusion> LayoutInstance::UniqueChangedStorageOwner(const SelectedPlan& plan,
+                                                                   std::optional<RegionId> region,
                                                                    MemorySpace space) const {
   if (!Baseline() || plan.error != SolveError::None) return std::nullopt;
   const auto ordinary = Resolve(*Baseline());
@@ -656,7 +657,7 @@ std::optional<Exclusion> LayoutInstance::UniqueChangedStorageOwner(const Selecte
   }
   std::optional<Exclusion> changed;
   for (const auto& storage : plan.storage) {
-    if (storage.region != region || storage.space != space || storage.borrowed) continue;
+    if ((region && storage.region != *region) || storage.space != space || storage.borrowed) continue;
     for (const auto& owner : storage.owners) {
       if (const auto* op = std::get_if<OpId>(&owner)) {
         if (plan.choices[*op] == ordinary.choices[*op]) continue;

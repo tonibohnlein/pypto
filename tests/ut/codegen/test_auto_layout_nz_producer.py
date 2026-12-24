@@ -10,6 +10,7 @@
 
 """Materialized Ascend NZ producer and shared-pack code generation."""
 
+import json
 import re
 from pathlib import Path
 
@@ -21,12 +22,13 @@ from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 from test_reg_bundle import compile_vf_bundle
 
-from tests.auto_layout_cases import emit, materialize, pipeline, probe_path
+from tests.auto_layout_cases import coverage, emit, materialize, pipeline, probe_path
 
 _PLAIN_BYTES = 128 * 128 * 4
+_BINARY_MATMUL_HEADER = "@pl.program\nclass BF16BinaryMatmul:\n"
 
 
-def _binary_matmul(
+def _binary_matmul_kernel(
     second_rows: int,
     *,
     width: int = 128,
@@ -36,7 +38,9 @@ def _binary_matmul(
     reverse: bool = False,
     repeated: bool = False,
     side_reader: bool = False,
-) -> ir.Program:
+    name: str = "kernel",
+    peer: str | None = None,
+) -> str:
     lhs, rhs = ("y", "x") if reverse else ("x", "y")
     if repeated:
         rhs = lhs
@@ -60,11 +64,10 @@ def _binary_matmul(
     if side_reader:
         output_type = f"tuple[{output_type}, pl.Tensor[[16, {width}], pl.{dtype}]]"
     returned = "stored, side" if side_reader else "stored"
-    return pl.parse_program(f"""
-@pl.program
-class BF16BinaryMatmul:
+    imported = f'        pl.import_peer_buffer(name="peer_tile", peer_func="{peer}")\n' if peer else ""
+    return f"""
     @pl.function(type=pl.FunctionType.InCore)
-    def kernel(
+    def {name}(
         self,
         a: pl.Tensor[[16, {width}], pl.{dtype}],
         b: pl.Tensor[[{second_rows}, {width}], pl.{dtype}],
@@ -72,7 +75,7 @@ class BF16BinaryMatmul:
         out: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
 {side_param}
     ) -> {output_type}:
-        x = pl.tile.load(a, [0, 0], [16, {width}], target_memory=pl.Mem.Vec)
+{imported}        x = pl.tile.load(a, [0, 0], [16, {width}], target_memory=pl.Mem.Vec)
         y = pl.tile.load(b, [0, 0], [{second_rows}, {width}], target_memory=pl.Mem.Vec)
         right = pl.tile.load(rhs, [0, 0], [{width}, 64], target_memory=pl.Mem.Mat)
 {product}
@@ -80,7 +83,7 @@ class BF16BinaryMatmul:
         result = pl.tile.matmul(scaled, right)
         stored = pl.tile.store(result, [0, 0], out)
         return {returned}
-""")
+"""
 
 
 def _row_dependent_loads(source: str) -> dict[str, bool]:
@@ -118,9 +121,10 @@ def test_bf16_mul_matmul_pipeline(
     repacks: int,
 ) -> None:
     """Pin the unforced choices and a handwritten control through the same Cube consumer."""
+    program = pl.parse_program(_BINARY_MATMUL_HEADER + _binary_matmul_kernel(second_rows, manual=manual))
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=True):
         manager = PassManager.get_strategy(strategy)
-        bundle, _ = emit(manager.run_passes(_binary_matmul(second_rows, manual=manual)))
+        bundle, _ = emit(manager.run_passes(program))
     pto = bundle.caller_source
     (push,) = [line for line in pto.splitlines() if "pto.tpush_to_aic(" in line]
     assert "loc=vec, dtype=bf16, rows=16, cols=128" in push and "split = 0" in push
@@ -146,6 +150,92 @@ def test_bf16_mul_matmul_pipeline(
         assert ("pto.tcolexpandmul " if second_rows == 1 else "pto.tmul ") in pto
     if find_ptoas_binary() is not None:
         compile_vf_bundle(bundle, tmp_path)
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
+def test_binary_writers_in_independent_compilation_units(
+    ascend_backend: BackendType, tmp_path: Path, planner: passes.MemoryPlanner
+) -> None:
+    """Each mixed kernel is bundled with its own addressed VF under the PyPTO planner."""
+    orchestration = """
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(
+        self,
+        a: pl.Tensor[[16, 128], pl.BF16],
+        b: pl.Tensor[[16, 128], pl.BF16],
+        rhs: pl.Tensor[[128, 64], pl.BF16],
+        product: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
+        difference: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
+    ) -> tuple[pl.Tensor[[16, 64], pl.FP32], pl.Tensor[[16, 64], pl.FP32]]:
+        mul = self.multiply(a, b, rhs, product)
+        sub = self.subtract(a, b, rhs, difference)
+        return mul, sub
+"""
+    program = pl.parse_program(
+        _BINARY_MATMUL_HEADER
+        + _binary_matmul_kernel(16, name="multiply")
+        + _binary_matmul_kernel(16, name="subtract", operation="sub", reverse=True)
+        + orchestration
+    )
+    skip_ptoas = find_ptoas_binary() is None
+    with passes.PassContext([], memory_planner=planner, enable_buffer_ir=True):
+        ir.compile(
+            program,
+            output_dir=str(tmp_path),
+            strategy=OptimizationStrategy.AutoLayout,
+            backend_type=ascend_backend,
+            dump_passes=False,
+            skip_ptoas=skip_ptoas,
+        )
+    adapters = set()
+    for name, operation in (("multiply", "mul"), ("subtract", "sub")):
+        caller = (tmp_path / ("kernels" if skip_ptoas else "ptoas") / f"{name}.pto").read_text()
+        artifacts = tmp_path / "vpto" / name
+        manifest = artifacts / "manifest.json"
+        assert "pto.tmatmul " in caller
+        if planner == passes.MemoryPlanner.PTOAS:
+            assert not manifest.exists()
+            continue
+        metadata = json.loads(manifest.read_text())
+        (helper,) = metadata["helpers"]
+        ((entry, symbols),) = [(entry, deps) for entry, deps in metadata["entry_helpers"].items() if deps]
+        assert symbols == [helper["symbol"]] and f"func.func @{entry}(" in caller
+        assert f"func.call @{helper['adapter_symbol']}" in caller
+        assert "pto.alloc_tile addr" in caller
+        assert not any("pto.tmov " in line and line.count("loc=vec") == 2 for line in caller.splitlines())
+        body = (artifacts / helper["source"]).read_text()
+        assert f"pto.vmi.v{operation} %lhs_value, %rhs_value" in body
+        adapters.add(helper["adapter_symbol"])
+    if planner == passes.MemoryPlanner.PYPTO:
+        assert len(adapters) == 2
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("peer", ["receiver", "missing"])
+def test_binary_writers_require_independent_peer_units(
+    ascend_backend: BackendType, tmp_path: Path, peer: str
+) -> None:
+    """A one-way import excludes both named endpoints and leaves other entries eligible."""
+    program = pl.parse_program(
+        _BINARY_MATMUL_HEADER
+        + _binary_matmul_kernel(16, name="sender", peer=peer)
+        + _binary_matmul_kernel(16, name="receiver")
+        + _binary_matmul_kernel(16, name="independent")
+    )
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=False):
+        manager = PassManager.get_strategy(OptimizationStrategy.AutoLayout)
+        boundary = manager.pass_names.index("AutoLayout")
+        snapshot = pipeline(manager.passes[:boundary]).run(program)
+    source = tmp_path / "input.msgpack"
+    ir.serialize_to_file(snapshot, str(source))
+    rows = coverage(probe_path(), source, "Ascend950", mode="tile")
+    multiply = ir.get_op("tile.mul").name
+    assert {row["function"]: row["addressed_vf"] for row in rows["site"] if row["op"] == multiply} == {
+        "sender": "0",
+        "receiver": "0" if peer == "receiver" else "1",
+        "independent": "1",
+    }
 
 
 @pl.program
@@ -305,8 +395,11 @@ def test_bf16_binary_writer_choices(
     target = "Ascend950"
     probe = probe_path()
     source = tmp_path / "input.msgpack"
-    program = _binary_matmul(
-        second_rows, width=width, operation=operation, reverse=reverse, repeated=repeated
+    program = pl.parse_program(
+        _BINARY_MATMUL_HEADER
+        + _binary_matmul_kernel(
+            second_rows, width=width, operation=operation, reverse=reverse, repeated=repeated
+        )
     )
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=True):
         manager = PassManager.get_strategy()
@@ -386,7 +479,10 @@ def test_binary_keeps_ordinary_writer(ascend_backend: BackendType) -> None:
     dtype = "BF16" if side_reader else "FP16"
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=False):
         manager = PassManager.get_strategy(OptimizationStrategy.AutoLayout)
-        bundle, _ = emit(manager.run_passes(_binary_matmul(16, dtype=dtype, side_reader=side_reader)))
+        program = pl.parse_program(
+            _BINARY_MATMUL_HEADER + _binary_matmul_kernel(16, dtype=dtype, side_reader=side_reader)
+        )
+        bundle, _ = emit(manager.run_passes(program))
     pto = bundle.caller_source
     assert not bundle.helpers
     assert "pto.tmul " in pto and "pto.tmatmul " in pto

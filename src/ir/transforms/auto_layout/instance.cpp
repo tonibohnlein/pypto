@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <numeric>
 #include <optional>
 #include <unordered_set>
@@ -30,10 +31,12 @@
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/pass_context.h"
+#include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
+#include "pypto/ir/transforms/utils/wrapper_call_utils.h"
 #include "pypto/ir/type_inference.h"
 #include "src/ir/transforms/auto_layout/bind.h"
 
@@ -128,8 +131,7 @@ bool CompleteRecipe(const Recipe& recipe) {
                       [](const Work& action) { return action.borrowed_receipt.has_value(); });
 }
 
-bool ImplementationRecipe(const Offer& offer, const std::vector<std::optional<size_t>>& port_for_slot,
-                          bool cost_model_only) {
+bool ValidRecipeStructure(const Offer& offer, const std::vector<std::optional<size_t>>& port_for_slot) {
   if (!CompleteRecipe(offer.recipe)) return false;
   const auto& actions = offer.recipe.actions;
   const auto& main = actions.back();
@@ -143,14 +145,13 @@ bool ImplementationRecipe(const Offer& offer, const std::vector<std::optional<si
            offer.inputs.size() == 1 && *alias < port_for_slot.size() && port_for_slot[*alias] &&
            offer.inputs.front().native && offer.disjoint_output_args.empty();
   }
-  if ((offer.declared && main.call_template) || ((offer.declared || offer.recipe.output.borrowed) &&
-                                                 (main.lowering != Lowering::KeepOriginal || main.vf))) {
-    return false;
-  }
-  // A declared recipe can record private steps already executed by the
-  // ordinary lowering. A replacement cannot introduce these steps yet.
-  if (!offer.declared && !cost_model_only) return actions.size() == 1;
-  auto execution = offer.inputs;
+  if (offer.declared && main.call_template) return false;
+  return !(offer.declared || offer.recipe.output.borrowed) ||
+         (main.lowering == Lowering::KeepOriginal && !main.vf);
+}
+
+bool ValidPrivateSteps(const Offer& offer, const std::vector<std::optional<size_t>>& port_for_slot) {
+  const auto& actions = offer.recipe.actions;
   const size_t main_step = actions.size() - 1;
   std::vector<const Temporary*> results(main_step);
   for (const auto& temporary : *offer.recipe.temporaries) {
@@ -160,7 +161,8 @@ bool ImplementationRecipe(const Offer& offer, const std::vector<std::optional<si
     }
     results[temporary.first_action] = &temporary;
   }
-  std::vector<size_t> next_step(execution.size(), main_step);
+  // Walk backward so each adapted temporary must end at its next consumer.
+  std::vector<size_t> next_step(offer.inputs.size(), main_step);
   for (size_t i = main_step; i-- > 0;) {
     const auto& action = actions[i];
     if (action.lowering != Lowering::Explicit || !action.argument ||
@@ -172,15 +174,36 @@ bool ImplementationRecipe(const Offer& offer, const std::vector<std::optional<si
     const auto* result = results[i];
     if (!result || result->adapted_argument != action.argument || result->last_action != next_step[port] ||
         result->space != action.execution_layout->space ||
-        execution[port].layout.space != action.execution_layout->space) {
+        offer.inputs[port].layout.space != action.execution_layout->space) {
       return false;
     }
-    if (next_step[port] == main_step) execution[port].layout = *action.execution_layout;
     next_step[port] = i;
   }
-  // Synthetic byte copies price one flat traversal with identical addressing.
-  return !cost_model_only || main.kind != WorkKind::ByteCopy ||
-         (execution.size() == 1 && execution.front().layout.SameAddressing(offer.output));
+  return true;
+}
+
+bool MatchesPointwise(const Work& action, const SiteAccess& access) {
+  const auto* pointwise = std::get_if<PointwiseSiteAccess>(&access);
+  return pointwise && action.scalar_op && action.scalar_op == pointwise->scalar_op;
+}
+
+bool CostModelRecipe(const Offer& offer, const SiteAccess& access,
+                     const std::vector<std::optional<size_t>>& port_for_slot) {
+  if (offer.recipe.output.alias_argument) return true;
+  if (!ValidPrivateSteps(offer, port_for_slot)) return false;
+  const auto& actions = offer.recipe.actions;
+  const auto& main = actions.back();
+  if (!main.vf && main.kind == WorkKind::Pointwise && main.lowering == Lowering::Explicit &&
+      !MatchesPointwise(main, access)) {
+    return false;
+  }
+  // A synthetic byte copy prices one traversal with identical addressing.
+  // With one input, the last private adapter supplies the final read layout.
+  if (main.kind != WorkKind::ByteCopy) return true;
+  if (offer.inputs.size() != 1) return false;
+  const auto& input =
+      actions.size() == 1 ? offer.inputs.front().layout : *actions[actions.size() - 2].execution_layout;
+  return input.SameAddressing(offer.output);
 }
 
 bool CostModelConversion(const Recipe& recipe, const Representation& from, const Representation& to) {
@@ -270,12 +293,10 @@ class InstanceBuilder {
         split_functions.insert(analysis.regions[site.region].function.get());
       }
     }
-    const auto entries =
-        analysis.program
-            ? std::count_if(analysis.program->functions_.begin(), analysis.program->functions_.end(),
-                            [](const auto& entry) { return IsInCoreType(entry.second->func_type_); })
-            : 0;
     const auto* pass_context = PassContext::Current();
+    const auto non_independent = pass_context && analysis.program
+                                     ? FindNonIndependentVfEntries(analysis.program)
+                                     : std::unordered_set<std::string>{};
     for (const auto& region : analysis.regions) {
       auto axis = region.split_axis;
       if (!axis && region.enclosing_site)
@@ -283,7 +304,8 @@ class InstanceBuilder {
       const auto& function = region.function;
       const bool selected_buffer = function->GetAttr<bool>(kAttrBufferIrSelected, false) ||
                                    function->ir_stage_ == FunctionIRStage::Buffer;
-      const bool addressed = pass_context && entries == 1 && !selected_buffer &&
+      const bool addressed = pass_context && analysis.program && IsInCoreType(function->func_type_) &&
+                             non_independent.count(function->name_) == 0 && !selected_buffer &&
                              GetFunctionMemoryPlanner(function) == MemoryPlanner::PyPTO;
       const bool buffer_may_select =
           pass_context && pass_context->GetEnableBufferIR() && !function->HasAttr(kAttrBufferIrSelected);
@@ -440,12 +462,17 @@ class InstanceBuilder {
         return false;
       }
     }
-    if (!ImplementationRecipe(offer, port_for_slot, cost_model_only)) return false;
+    if (!ValidRecipeStructure(offer, port_for_slot)) return false;
     if (offer.recipe.output.alias_argument && !AliasLegal(pending, facts, offer)) return false;
     const auto& main = offer.recipe.actions.back();
     const auto original = As<Call>(site.invocation);
     const auto& result = graph.tensors[pending.output].definition;
-    if (!cost_model_only && !offer.declared) {
+    if (cost_model_only) {
+      if (!CostModelRecipe(offer, *site.access, port_for_slot)) return false;
+    } else if (offer.declared) {
+      // Account for private steps already performed by the ordinary lowering.
+      if (!ValidPrivateSteps(offer, port_for_slot)) return false;
+    } else {
       const auto binding = CheckOperationBinding(offer.recipe, original, result, *site.access);
       if (!binding) return false;
       if (*binding == OperationBinding::RetainedCall && !offer.recipe.output.borrowed) {
@@ -464,12 +491,8 @@ class InstanceBuilder {
         return false;
       }
     }
-    if (main.vf || (cost_model_only && main.kind == WorkKind::Pointwise &&
-                    main.lowering == Lowering::Explicit && !offer.recipe.output.alias_argument)) {
-      const auto* pointwise = std::get_if<PointwiseSiteAccess>(&*site.access);
-      if (!pointwise || !main.scalar_op || main.scalar_op != pointwise->scalar_op) return false;
-    }
     if (main.vf) {
+      if (!MatchesPointwise(main, *site.access)) return false;
       for (size_t i = 0; i < offer.inputs.size(); ++i) {
         const auto slot = site.uses[pending.ports[i].occurrence].slot;
         if (!offer.inputs[i].native || !(offer.inputs[i].layout == facts.inputs[slot].tensor->declared)) {
@@ -928,12 +951,31 @@ class InstanceBuilder {
            !(instance_.numeric_.values[demand.value].forbidden_targets[source] & Bit(demand.layout));
   }
 
+  VarPtr TypedViewCopySource(const PendingSite& producer, const VarPtr& authored, uint16_t layout) const {
+    // One conversion cell serves every choice that produces this layout.
+    TileTypePtr descriptor;
+    for (const auto& choice : producer.choices) {
+      if (choice.numeric.output_layout != layout) continue;
+      const auto& recipe = choice.recipe.recipe;
+      const auto& prototype = recipe.actions.front().call_template;
+      if (!recipe.output.alias_argument || !prototype) return nullptr;
+      const auto type = As<TileType>(prototype->GetType());
+      if (!type || (descriptor && !structural_equal(descriptor, type))) return nullptr;
+      descriptor = type;
+    }
+    // Binding rechecks the actual SSA value after the selected view is emitted.
+    return descriptor ? std::make_shared<Var>(authored->name_hint_, descriptor, authored->span_) : nullptr;
+  }
+
   void AdmitConversions() {
     const auto& graph = instance_.analysis_;
     auto& values = instance_.numeric_.values;
     for (ValueId value = 0; value < values.size(); ++value) {
       const auto& layouts = instance_.layouts_[value];
       auto& numeric = values[value];
+      std::vector<VarPtr> view_sources;
+      auto producer = modeled_.end();
+      uint64_t checked_view_sources = 0;
       for (uint16_t to = 0; to < layouts.size(); ++to) {
         const auto& wanted = requests_[value][to];
         if (wanted.empty()) continue;
@@ -972,7 +1014,28 @@ class InstanceBuilder {
           }
           const auto& region = graph.regions[graph.sites[anchor].region];
           const Placement placement{anchor, region.executions};
-          const PlacementFacts facts{graph.tensors[value].definition, contexts_[graph.sites[anchor].region]};
+          auto source = graph.tensors[value].definition;
+          if (from != 0 && !instance_.cost_model_only_) {
+            if (view_sources.empty()) {
+              view_sources.resize(layouts.size());
+              // CollectSite records modeled producers in site order.
+              producer =
+                  std::lower_bound(modeled_.begin(), modeled_.end(), anchor,
+                                   [](const PendingSite& model, SiteId site) { return model.site < site; });
+            }
+            if (!(checked_view_sources & Bit(from))) {
+              checked_view_sources |= Bit(from);
+              if (producer != modeled_.end() && producer->site == anchor) {
+                view_sources[from] = TypedViewCopySource(*producer, source, from);
+              }
+            }
+            if (!view_sources[from]) {
+              Note(anchor, BuildIssue::Conversion, copy);
+              continue;
+            }
+            source = view_sources[from];
+          }
+          const PlacementFacts facts{source, contexts_[graph.sites[anchor].region]};
           auto recipe = target_.DescribeConversion(*facts_[value], *layouts[from], *layouts[to], facts);
           if (recipe && !recipe->proves_valid_access) {
             Note(anchor, BuildIssue::PhysicalAccess, copy);

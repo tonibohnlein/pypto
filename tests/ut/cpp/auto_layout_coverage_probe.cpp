@@ -331,7 +331,8 @@ void ReportPlans(const al::LayoutInstance& instance, const b::Backend& target) {
   const auto limits = CoverageMemoryLimits(instance, target);
   ReportCapacity("declared", instance.Resolve(baseline), limits);
 
-  const auto winner = al::Solve(instance.Numeric(), al::Algorithm::Auto, {}, baseline);
+  const auto constraints = al::BuildLayoutMemoryConstraints(instance, target);
+  const auto winner = al::Solve(constraints.Numeric(instance), al::Algorithm::Auto, {}, baseline);
   Record("solve", Error(winner.error), winner.Feasible(), winner.score.violations,
          winner.stats.initial_cost_cycles, winner.score.cycles, winner.stats.termination_reason);
   if (winner.Feasible()) ReportCapacity("probe_selected", instance.Resolve(winner.choices), limits);
@@ -372,9 +373,9 @@ al::Assignment ForceChoices(const al::LayoutInstance& instance, int count, char*
   return choices;
 }
 
-al::LayoutSearchScore ScoreAssignment(const al::LayoutInstance& instance, const al::Assignment& choices) {
+al::LayoutSearchScore ScoreAssignment(const al::Problem& problem, const al::Assignment& choices) {
   al::detail::IndexedProblem indexed;
-  const auto error = indexed.Build(instance.Numeric());
+  const auto error = indexed.Build(problem);
   if (error != al::SolveError::None || !indexed.Contains(choices)) {
     throw std::runtime_error("Invalid numeric problem or assignment");
   }
@@ -389,10 +390,12 @@ void Materialize(const al::LayoutInstance& instance, const b::Backend& target, c
                  std::string_view selection, int override_count, char** overrides) {
   if (!instance.Baseline()) throw std::runtime_error("Missing declared assignment");
   const auto& baseline = *instance.Baseline();
-  const auto limits = al::LayoutMemoryLimits(instance, target);
+  const auto constraints = al::BuildLayoutMemoryConstraints(instance, target);
+  const auto& limits = constraints.limits;
+  const auto& problem = constraints.Numeric(instance);
   auto choices = baseline;
   if (selection == "solver") {
-    const auto winner = al::SolveLayout(instance, target);
+    const auto winner = al::SolveLayout(instance, problem, constraints);
     if (!winner.Feasible()) {
       throw std::runtime_error("No feasible solver assignment: " + std::string(Error(winner.error)));
     }
@@ -403,10 +406,13 @@ void Materialize(const al::LayoutInstance& instance, const b::Backend& target, c
 
   // Resolve proves each read, copy placement and lifetime. Check the numeric
   // assignment separately because forcing choices bypasses the solver.
-  const auto score = ScoreAssignment(instance, choices);
+  const auto score = ScoreAssignment(problem, choices);
   const auto plan = instance.Resolve(choices);
   if (plan.error != al::SolveError::None) {
     throw std::runtime_error("Cannot resolve selected assignment: " + std::string(Error(plan.error)));
+  }
+  if (!constraints.RespectsPinnedDomains(instance, plan)) {
+    throw std::runtime_error("Selected assignment changes a pinned allocation domain");
   }
   for (const auto& region : plan.MemoryRegions(limits)) {
     const auto capacity = al::CheckCapacity(region);

@@ -25,11 +25,26 @@ namespace pypto::ir::auto_layout {
 [[nodiscard]] std::vector<MemoryLimit> LayoutMemoryLimits(const LayoutInstance& instance,
                                                           const backend::Backend& backend);
 
+struct LayoutMemoryConstraints {
+  std::vector<MemoryLimit> limits;
+  std::vector<bool> pinned_sites;
+  std::optional<Problem> restricted;
+
+  [[nodiscard]] const Problem& Numeric(const LayoutInstance& instance) const {
+    return restricted ? *restricted : instance.Numeric();
+  }
+
+  [[nodiscard]] bool RespectsPinnedDomains(const LayoutInstance& instance, const SelectedPlan& plan) const;
+};
+
+[[nodiscard]] LayoutMemoryConstraints BuildLayoutMemoryConstraints(const LayoutInstance& instance,
+                                                                   const backend::Backend& backend);
+
 [[nodiscard]] LayoutSolverResult SolveLayout(const LayoutInstance& instance, const backend::Backend& backend);
 
-// A restricted problem must retain the instance's original IDs so its assignments can be resolved.
+// Use the constraints' numeric problem, or further restrict it without changing the original IDs.
 [[nodiscard]] LayoutSolverResult SolveLayout(const LayoutInstance& instance, const Problem& problem,
-                                             const std::vector<MemoryLimit>& limits,
+                                             const LayoutMemoryConstraints& constraints,
                                              LayoutSolverConfig config = {});
 
 /// Rebuild the instance's snapshot from a capacity-validated selection.

@@ -14,6 +14,7 @@
 
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "pypto/ir/expr.h"
@@ -83,6 +84,10 @@ GroupCalleeInfo FindGroupCallees(const FunctionPtr& group_func, const ProgramPtr
  */
 std::vector<WrapperCallInfo> CollectInnerCalls(const FunctionPtr& wrapper, const ProgramPtr& program,
                                                bool bind_guards = false);
+
+/// Entries that cannot be treated as single-kernel units for addressed VF selection.
+/// This covers preexisting Groups, peer imports, and ambiguous device call edges.
+std::unordered_set<std::string> FindNonIndependentVfEntries(const ProgramPtr& program);
 
 /**
  * @brief Recover the true param directions of every Group / Spmd wrapper in

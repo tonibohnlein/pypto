@@ -30,19 +30,20 @@ namespace {
 
 using namespace auto_layout;
 
-std::optional<RegionId> FailedDomain(const LayoutAnalysis& graph, const AllocationCapacityFailure& failure) {
-  std::optional<RegionId> sole_kernel;
-  bool multiple_kernels = false;
+std::optional<Exclusion> FailedStorageOwner(const LayoutInstance& instance, const SelectedPlan& plan,
+                                            const AllocationCapacityFailure& failure) {
+  const auto& graph = instance.Analysis();
+  std::optional<RegionId> domain;
   for (RegionId id = 0; id < graph.regions.size(); ++id) {
     const auto& region = graph.regions[id];
-    if (region.enclosing_site || !IsInCoreType(region.function->func_type_)) continue;
-    if (region.function->name_ == failure.function) return id;
-    multiple_kernels |= sole_kernel.has_value();
-    sole_kernel = id;
+    if (region.enclosing_site || region.function->name_ != failure.function) continue;
+    if (domain) return std::nullopt;
+    domain = id;
   }
-  // Mixed lowering may give a kernel a new name. If the input has several
-  // allocation domains and the failing name does not identify one, decline.
-  return multiple_kernels ? std::nullopt : sole_kernel;
+  // An exact name confines attribution to its original domain. Mixed lowering
+  // may rename the failing function, so an unmatched name permits a single
+  // trial only if one changed owner accounts for the reported memory space.
+  return instance.UniqueChangedStorageOwner(plan, domain, failure.space);
 }
 
 void ExcludePhysicalOverflow(Problem& restricted, const Exclusion& owner, const Assignment& choices) {
@@ -89,9 +90,9 @@ Pass AutoLayoutWithPreflight(const backend::Backend* pipeline_backend, LayoutPre
                                       [](const auto& op) { return op.choices.size() > 1; })) {
           return program;
         }
-        const auto limits = LayoutMemoryLimits(instance, *target);
+        const auto constraints = BuildLayoutMemoryConstraints(instance, *target);
         LayoutSolverConfig config;
-        const auto selection = SolveLayout(instance, instance.Numeric(), limits, config);
+        const auto selection = SolveLayout(instance, constraints.Numeric(instance), constraints, config);
         if (!selection.Feasible() || selection.choices == *ordinary) return program;
 
         const auto plan = instance.Resolve(selection.choices);
@@ -105,13 +106,11 @@ Pass AutoLayoutWithPreflight(const backend::Backend* pipeline_backend, LayoutPre
         // provides no constraint we can add safely, so use the original IR.
         config.max_evaluations -= selection.stats.evaluated_moves;
         if (config.max_evaluations <= 0) return program;
-        const auto domain = FailedDomain(instance.Analysis(), *failure);
-        if (!domain) return program;
-        const auto owner = instance.UniqueChangedStorageOwner(plan, *domain, failure->space);
+        const auto owner = FailedStorageOwner(instance, plan, *failure);
         if (!owner) return program;
-        auto restricted = instance.Numeric();
+        auto restricted = constraints.Numeric(instance);
         ExcludePhysicalOverflow(restricted, *owner, selection.choices);
-        const auto retry = SolveLayout(instance, restricted, limits, config);
+        const auto retry = SolveLayout(instance, restricted, constraints, config);
         if (!retry.Feasible() || retry.choices == *ordinary || retry.choices == selection.choices) {
           return program;
         }

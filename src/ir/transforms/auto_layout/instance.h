@@ -12,10 +12,10 @@
 #ifndef PYPTO_SRC_IR_TRANSFORMS_AUTO_LAYOUT_INSTANCE_H_
 #define PYPTO_SRC_IR_TRANSFORMS_AUTO_LAYOUT_INSTANCE_H_
 
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <unordered_set>
 #include <vector>
 
 #include "pypto/backend/common/layout_implementation.h"
@@ -131,14 +131,13 @@ struct MemoryLimit {
   MemorySpace space;
   uint64_t bytes;
   std::optional<uint64_t> fixed_reservation = 0;  ///< Absent when the allocator floor cannot be proved.
-  std::vector<const Var*> covered_external_backings;
+  // Index the SSA identities once for all capacity checks using this limit.
+  std::unordered_set<const Var*> covered_external_backings;
 
   [[nodiscard]] bool CoversExternalBacking(const LiveStorage& allocation) const {
     const auto owner = allocation.external_backing;
     return allocation.HasExternalBacking(owner) && allocation.region == region && allocation.space == space &&
-           fixed_reservation.value_or(0) != 0 &&
-           std::find(covered_external_backings.begin(), covered_external_backings.end(), owner) !=
-               covered_external_backings.end();
+           fixed_reservation.value_or(0) != 0 && covered_external_backings.count(owner) != 0;
   }
 };
 
@@ -219,9 +218,10 @@ class LayoutInstance {
   [[nodiscard]] bool HasExecutableBindings() const { return !cost_model_only_; }
   [[nodiscard]] SelectedPlan Resolve(const Assignment& selected) const;
 
-  // An overflow can exclude a choice only when a single changed owner
-  // accounts for all changed owned storage in that space and domain.
-  [[nodiscard]] std::optional<Exclusion> UniqueChangedStorageOwner(const SelectedPlan& plan, RegionId region,
+  // An overflow retry needs one changed owner in the reported space. With no
+  // matching function name, include every allocation domain in that check.
+  [[nodiscard]] std::optional<Exclusion> UniqueChangedStorageOwner(const SelectedPlan& plan,
+                                                                   std::optional<RegionId> region,
                                                                    MemorySpace space) const;
 
  private:

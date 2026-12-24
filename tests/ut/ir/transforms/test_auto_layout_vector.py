@@ -75,6 +75,74 @@ class Transposes:
         pto_backend._compile_pto_module(auto.caller_source, "transpose", str(tmp_path))
 
 
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("unknown_first", [False, True])
+@pytest.mark.parametrize("sqrt_after", [False, True])
+def test_transpose_views_independent_memory_domains(
+    ascend_backend: BackendType, tmp_path: Path, unknown_first: bool, sqrt_after: bool
+) -> None:
+    """Unknown sqrt scratch pins its whole kernel while an independent kernel can use views."""
+    # Functions are analyzed in name order, so swap the prefixes to exercise both orders.
+    f, g = ("z_f", "a_g") if unknown_first else ("a_f", "z_g")
+
+    def kernel(name: str, sqrt: bool) -> str:
+        finish = "        result = pl.tile.sqrt(second)\n" if sqrt else ""
+        result = "result" if sqrt else "second"
+        return f"""
+    @pl.function(type=pl.FunctionType.InCore)
+    def {name}(self, a: pl.Tensor[[32, 64], pl.FP32], out: pl.Out[pl.Tensor[[32, 64], pl.FP32]]
+    ) -> pl.Tensor[[32, 64], pl.FP32]:
+        tile = pl.tile.load(a, [0, 0], [32, 64], target_memory=pl.Mem.Vec)
+        first = pl.tile.transpose(tile, axis1=0, axis2=1)
+        second = pl.tile.transpose(first, axis1=0, axis2=1)
+{finish}        return pl.tile.store({result}, [0, 0], out)
+"""
+
+    header = "@pl.program\nclass Transposes:\n"
+    program = pl.parse_program(header + kernel(f, False) + kernel(g, sqrt_after))
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=True):
+        manager = PassManager.get_strategy(OptimizationStrategy.AutoLayout)
+        boundary = manager.pass_names.index("AutoLayout")
+        prefix = pipeline(manager.passes[:boundary])
+        snapshot = prefix.run(program)
+        selected = manager.passes[boundary](snapshot)
+        if sqrt_after:
+            ordinary_g, selected_g = snapshot[g], selected[g]
+            assert ordinary_g is not None and selected_g is not None
+            ir.assert_structural_equal(ordinary_g, selected_g)
+            alone = prefix.run(pl.parse_program(header + kernel(g, True)))
+            ir.assert_structural_equal(alone, manager.passes[boundary](alone))
+        if sqrt_after and unknown_first:
+            clean = prefix.run(pl.parse_program(header + kernel(f, False) + kernel(g, False)))
+        bundle, _ = emit(selected, pipeline(manager.passes[boundary + 1 :]))
+    assert bundle.caller_source.count("pto.ttrans ") == (2 if sqrt_after else 0)
+    if sqrt_after and unknown_first:
+        source = tmp_path / "input.msgpack"
+        output = tmp_path / "forced.msgpack"
+        ir.serialize_to_file(snapshot, str(source))
+        probe = probe_path()
+        rows = coverage(probe, source, "Ascend950")
+        transpose = ir.get_op("tile.transpose").name
+        first, second = [row["id"] for row in rows["site"] if row["function"] == g and row["op"] == transpose]
+        (original_output,) = [
+            row["output_layout"] for row in rows["choice"] if row["site"] == second and row["declared"] == "1"
+        ]
+        # Force both views while supplying sqrt with its original layout.
+        forced = [
+            f"{row['site']}={row['id']}"
+            for row in rows["choice"]
+            if row["declared"] == "0"
+            and (row["site"] == first or (row["site"] == second and row["output_layout"] == original_output))
+        ]
+        assert len(forced) == 2
+        with pytest.raises(AssertionError, match="Assignment violates numeric layout constraints"):
+            materialize(probe, source, output, "Ascend950", "forced", *forced, mode="buffer")
+        # g comes first, so removing sqrt after its transposes preserves their site IDs.
+        ir.serialize_to_file(clean, str(source))
+        forced_program, _ = materialize(probe, source, output, "Ascend950", "forced", *forced, mode="buffer")
+        assert str(forced_program).count("pl.tile.transpose_view(") == 2
+
+
 def _transfers(width: int = 16, *, pad: bool = True, split: bool = False) -> ir.Program:
     # The two Vec tiles each produce one receipt. The shorter valid window
     # starts at a variable GM offset and has a runtime row bound.

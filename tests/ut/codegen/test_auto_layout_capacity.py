@@ -49,8 +49,27 @@ class Packing:
 """)
 
 
-def _pto_source(output: Path) -> str:
-    (pto,) = output.rglob("*.pto")
+@pl.program
+class PinnedTranspose:
+    @pl.function(type=pl.FunctionType.InCore)
+    def transpose_with_sqrt(
+        self, src: pl.Tensor[[32, 64], pl.FP32], out: pl.Out[pl.Tensor[[32, 64], pl.FP32]]
+    ) -> pl.Tensor[[32, 64], pl.FP32]:
+        tile = pl.tile.load(src, [0, 0], [32, 64], target_memory=pl.Mem.Vec)
+        first = pl.tile.transpose(tile, axis1=0, axis2=1)
+        second = pl.tile.transpose(first, axis1=0, axis2=1)
+        root = pl.tile.sqrt(second)
+        return pl.tile.store(root, [0, 0], out)
+
+
+def _with_pinned_transpose(program: ir.Program) -> ir.Program:
+    return ir.Program(
+        [*program.functions.values(), *PinnedTranspose.functions.values()], program.name, program.span
+    )
+
+
+def _pto_source(output: Path, name: str = "*") -> str:
+    (pto,) = (output / "kernels").rglob(f"{name}.pto")
     return pto.read_text()
 
 
@@ -132,8 +151,37 @@ def test_auto_layout_physical_capacity(
     assert "[warning] [MemoryReuse]" not in capfd.readouterr().err
 
 
-@pytest.mark.parametrize(("held_rows", "repacks"), [(891, 0), (892, 2)])
-def test_multiple_storage_owners_keep_ordinary_layout(tmp_path: Path, held_rows: int, repacks: int) -> None:
+@pytest.mark.parametrize(
+    ("held_rows", "layout"), [(891, "direct"), (892, "copy"), (893, "copy"), (894, "ordinary")]
+)
+def test_physical_retry_with_pinned_independent_kernel(tmp_path: Path, held_rows: int, layout: str) -> None:
+    # Mixed expansion renames the kernel that owns the overflowing allocation.
+    # At 892 rows retrying that owner still fits while the sqrt kernel stays pinned.
+    program = _with_pinned_transpose(_broadcast_matmul(held_rows, "mul"))
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO):
+        ir.compile(
+            program,
+            output_dir=str(tmp_path),
+            strategy=ir.OptimizationStrategy.AutoLayout,
+            backend_type=BackendType.Ascend950,
+            dump_passes=False,
+            skip_ptoas=True,
+        )
+    source = _pto_source(tmp_path, "mm")
+    repacks = _vec_repacks(source)
+    assert len(repacks) == int(layout != "direct")
+    assert ("compact=2" in source) == (layout != "ordinary")
+    if layout == "copy":
+        assert "compact=2" in repacks[0]
+    assert _pto_source(tmp_path, "transpose_with_sqrt").count("pto.ttrans ") == 2
+
+
+@pytest.mark.parametrize(
+    ("held_rows", "repacks", "paired"), [(891, 0, False), (892, 2, False), (892, 2, True)]
+)
+def test_multiple_storage_owners_keep_ordinary_layout(
+    tmp_path: Path, held_rows: int, repacks: int, paired: bool
+) -> None:
     # Two sequential broadcasts are independently optimizable in the same
     # kernel. When both padded results are implicated, excluding either one
     # alone is ambiguous and must leave both ordinary repacks in place.
@@ -145,9 +193,12 @@ def test_multiple_storage_owners_keep_ordinary_layout(tmp_path: Path, held_rows:
 
     # Direct NZ helpers must roundtrip with implicit input views and an explicit NZ destination.
     capture = passes.CallbackInstrument(before_pass=record_before)
+    program = _broadcast_matmul(held_rows, "mul", repetitions=2)
+    if paired:
+        program = _with_pinned_transpose(program)
     with passes.PassContext([capture, make_roundtrip_instrument()]):
         ir.compile(
-            _broadcast_matmul(held_rows, "mul", repetitions=2),
+            program,
             output_dir=str(tmp_path),
             strategy=ir.OptimizationStrategy.AutoLayout,
             backend_type=BackendType.Ascend950,
@@ -158,7 +209,7 @@ def test_multiple_storage_owners_keep_ordinary_layout(tmp_path: Path, held_rows:
     with passes.PassContext([make_roundtrip_instrument()]):
         selected = passes.auto_layout()(snapshot)
     assert sum(function.func_type == ir.FunctionType.VF for function in selected.functions.values()) == 2
-    assert len(_vec_repacks(_pto_source(tmp_path))) == repacks
+    assert len(_vec_repacks(_pto_source(tmp_path, "mm"))) == repacks
 
 
 @pytest.mark.parametrize("strategy", [ir.OptimizationStrategy.Default, ir.OptimizationStrategy.AutoLayout])
