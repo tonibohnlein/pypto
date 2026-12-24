@@ -1771,6 +1771,7 @@ class TopDownRetargeter {
   /// Runs the analysis. Returns map: old VarPtr -> new Type (with target MemRef).
   std::map<VarPtr, TypePtr> Compute(const StmtPtr& func_body) {
     BuildAnalysis(func_body);
+    CollectPinnedBases(func_body);
     VisitLoops(func_body);
     return std::move(rewrites_);
   }
@@ -1879,13 +1880,7 @@ class TopDownRetargeter {
   std::map<VarPtr, TypePtr> CanonicalizeBranchStorage(const StmtPtr& func_body,
                                                       std::vector<StmtPtr>* allocations) {
     BuildAnalysis(func_body, /*index_branch_storage=*/true);
-    // InitMemRef clears MemRef::is_pinned_; the hoisted alloc then carries the
-    // authoritative declaration contract. Preserve those output bindings.
-    if (auto body = As<SeqStmts>(func_body)) {
-      for (const auto& stmt : body->stmts_) {
-        if (auto base = GetPinnedAllocBase(stmt)) protected_branch_bases_.insert(base.get());
-      }
-    }
+    CollectPinnedBases(func_body);
     VisitBranchStorage(func_body, allocations);
     return std::move(rewrites_);
   }
@@ -2017,6 +2012,16 @@ class TopDownRetargeter {
   std::map<const Var*, const Var*> branch_storage_handle_bases_;
   std::set<const Var*> protected_branch_bases_;
   uint64_t branch_storage_counter_ = 0;
+
+  // InitMemRef clears MemRef::is_pinned_; the hoisted allocation retains the
+  // authoritative declaration for both loop and branch producers.
+  void CollectPinnedBases(const StmtPtr& func_body) {
+    if (auto body = As<SeqStmts>(func_body)) {
+      for (const auto& stmt : body->stmts_) {
+        if (auto base = GetPinnedAllocBase(stmt)) protected_branch_bases_.insert(base.get());
+      }
+    }
+  }
 
   void BuildAnalysis(const StmtPtr& func_body, bool index_branch_storage = false) {
     DefMapVisitor def_v;
@@ -3019,8 +3024,12 @@ class TopDownRetargeter {
   /// Attempts to rewrite `var`'s MemRef to `target` by walking its producer chain.
   /// Returns true if var already has target MemRef or a rewrite was planned.
   bool TryRetargetVar(const VarPtr& var, const MemRefPtr& target, std::optional<MemorySpace> target_memory) {
-    if (SamePhysicalWindow(CurrentMemRef(var), target)) return true;  // already aligned
-    if (!visiting_.insert(var).second) return false;                  // cycle
+    const auto current = CurrentMemRef(var);
+    if (SamePhysicalWindow(current, target)) return true;  // already aligned
+    // A private loop carry must not silently move a declared write off its
+    // slot. YieldFixup can transfer the value after the original producer.
+    if (current && protected_branch_bases_.count(current->base_.get())) return false;
+    if (!visiting_.insert(var).second) return false;  // cycle
     struct Guard {
       std::set<VarPtr>* s;
       VarPtr v;
