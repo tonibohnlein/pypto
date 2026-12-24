@@ -127,13 +127,16 @@ std::optional<SiteAccess> ResolveSiteAccess(const OpRegistryEntry& entry, const 
     failure = AccessFailure::NonElementResult;
     return std::nullopt;
   }
+  const auto* pointwise = std::get_if<PointwiseAccess>(&*semantics);
+  const bool two_operand_row =
+      pointwise && pointwise->indexing == PointwiseIndexing::RowExpand && call.args_.size() == 2;
   if (entry.GetExecutionMemoryAccessEvidence() != ExecutionMemoryAccessEvidence::Functional &&
-      !std::holds_alternative<AxisSwapAccess>(*semantics)) {
+      !two_operand_row && !std::holds_alternative<AxisSwapAccess>(*semantics)) {
     failure = AccessFailure::Effects;
     return std::nullopt;
   }
   failure = AccessFailure::IncompatibleCall;
-  if (const auto pointwise = std::get_if<PointwiseAccess>(&*semantics)) {
+  if (pointwise) {
     if (auto access = ResolvePointwiseAccess(*pointwise, call, result)) {
       failure = AccessFailure::None;
       return SiteAccess{*access};
@@ -191,8 +194,12 @@ std::optional<PointwiseSiteAccess> ResolvePointwiseAccess(const PointwiseAccess&
       std::all_of(call.kwargs_.begin(), call.kwargs_.end(), [](const auto& kwarg) {
         return kwarg.first == "target_type" || kwarg.first == "mode" || kwarg.first == "saturation_mode";
       });
+  // The two-input coefficient form is independent of the optional
+  // row_expand_add workspace and the packed carrier's block projection.
+  const bool row_expand = access.indexing == PointwiseIndexing::RowExpand;
   if (!entry || !IsElementTile(result) || !IsElementTile(declared) ||
-      (cast ? !ordinary_cast : call.args_.size() != entry->GetArgumentCount() || !call.kwargs_.empty()) ||
+      (cast ? !ordinary_cast
+            : call.args_.size() != (row_expand ? 2 : entry->GetArgumentCount()) || !call.kwargs_.empty()) ||
       !call.attrs_.empty() || declared->dtype_ != result->dtype_ ||
       (cast && call.GetKwarg<DataType>("target_type", declared->dtype_) != declared->dtype_) ||
       (declared->memory_space_ && declared->memory_space_ != result->memory_space_) ||
@@ -252,6 +259,23 @@ std::optional<PointwiseSiteAccess> ResolvePointwiseAccess(const PointwiseAccess&
   const auto one = std::make_shared<ConstInt>(1, DataType::INDEX, call.span_);
   const std::array valid{GetValidShape(inputs[0]), GetValidShape(inputs[1])};
   const auto output_valid = GetValidShape(result);
+  if (row_expand) {
+    const auto view = tile_view_semantics::GetEffectiveTileView(*inputs[1]);
+    const auto zero = MakeIndexConst(0, call.span_);
+    if (view.blayout != TileLayout::col_major || view.slayout != TileLayout::none_box ||
+        !ValidExtentsEqual(inputs[0]->shape_, result->shape_) || !ValidExtentsEqual(valid[0], output_valid) ||
+        !ProvedEqual(inputs[1]->shape_[1], one) || !ProvedEqual(valid[1][1], one) ||
+        !ProvedEqual(valid[1][0], output_valid[0]) ||
+        ProveValidExtentLessEqual(zero, output_valid[0]) != ProofResult::kTrue ||
+        ProveValidExtentLessEqual(valid[1][0], inputs[1]->shape_[0]) != ProofResult::kTrue ||
+        ProveValidExtentLessEqual(output_valid[0], result->shape_[0]) != ProofResult::kTrue ||
+        ProveValidExtentLessEqual(zero, output_valid[1]) != ProofResult::kTrue ||
+        ProveValidExtentLessEqual(output_valid[1], result->shape_[1]) != ProofResult::kTrue) {
+      return std::nullopt;
+    }
+    resolved.inputs[data[1]] = kRowCoefficient;
+    return resolved;
+  }
   if (access.indexing == PointwiseIndexing::ColumnExpand) {
     // The explicit operation promises this projection even when type
     // deduction could not prove the singleton or its coverage.

@@ -23,20 +23,24 @@ from pypto.ir.instruments import make_roundtrip_instrument
 from pypto.ir.pass_manager import PassManager
 
 
-def _broadcast_matmul(held_rows: int, multiply: str, repetitions: int = 1) -> ir.Program:
+def _broadcast_matmul(held_rows: int, operation: str, repetitions: int = 1) -> ir.Program:
+    unary = operation == "exp"
+    dtype = "FP16" if unary else "BF16"
+    row = "" if unary else "        y = pl.tile.load(s,[0,0],[1,256],target_memory=pl.Mem.Vec)\n"
+    operands = "x" if unary else "x,y"
+    scale = "" if unary else f" s: pl.Tensor[[1,256],pl.{dtype}],"
     broadcast = f"""
         x = pl.tile.load(a,[0,0],[16,256],target_memory=pl.Mem.Vec)
         w = pl.tile.load(b,[0,0],[256,64],target_memory=pl.Mem.Mat)
-        y = pl.tile.load(s,[0,0],[1,256],target_memory=pl.Mem.Vec)
-        v = pl.tile.{multiply}(x,y)
+{row}        v = pl.tile.{operation}({operands})
         z = pl.tile.matmul(v,w)
         o = pl.tile.store(z,[0,0],o)
 """
     return pl.parse_program(f"""@pl.program
 class Packing:
     @pl.function(type=pl.FunctionType.InCore)
-    def mm(self, a: pl.Tensor[[16,256],pl.BF16], s: pl.Tensor[[1,256],pl.BF16],
-           b: pl.Tensor[[256,64],pl.BF16], d: pl.Tensor[[{held_rows + 66},128],pl.BF16],
+    def mm(self, a: pl.Tensor[[16,256],pl.{dtype}],{scale}
+           b: pl.Tensor[[256,64],pl.{dtype}], d: pl.Tensor[[{held_rows + 66},128],pl.BF16],
            e: pl.Out[pl.Tensor[[{held_rows + 66},128],pl.BF16]], o: pl.Out[pl.Tensor[[16,64],pl.FP32]]
     ) -> tuple[pl.Tensor[[{held_rows + 66},128],pl.BF16],pl.Tensor[[16,64],pl.FP32]]:
         t = pl.tile.load(d,[0,0],[{held_rows},128],target_memory=pl.Mem.Vec){broadcast * repetitions}
@@ -85,6 +89,24 @@ def warning_log_level() -> Iterator[None]:
         yield
     finally:
         set_log_level(original)
+
+
+@pytest.mark.parametrize(("held_rows", "direct"), [(893, True), (894, False)])
+def test_exp_writer_at_physical_capacity(tmp_path: Path, held_rows: int, direct: bool) -> None:
+    # The ordinary plan still fits at 894 rows after every selected NZ candidate overflows.
+    with passes.PassContext([make_roundtrip_instrument()], memory_planner=passes.MemoryPlanner.PYPTO):
+        ir.compile(
+            _broadcast_matmul(held_rows, "exp"),
+            output_dir=str(tmp_path),
+            strategy=ir.OptimizationStrategy.AutoLayout,
+            backend_type=BackendType.Ascend950,
+            dump_passes=False,
+            skip_ptoas=True,
+        )
+    source = _pto_source(tmp_path)
+    assert ("pto.texp " in source) == (not direct)
+    assert ("compact=2" in source) == direct
+    assert len(_vec_repacks(source)) == int(not direct)
 
 
 @pytest.mark.parametrize("multiply", ["mul", "col_expand_mul"])
@@ -210,6 +232,44 @@ def test_multiple_storage_owners_keep_ordinary_layout(
         selected = passes.auto_layout()(snapshot)
     assert sum(function.func_type == ir.FunctionType.VF for function in selected.functions.values()) == 2
     assert len(_vec_repacks(_pto_source(tmp_path, "mm"))) == repacks
+
+
+def test_fixed_unproved_transfer_keeps_its_private_pack(tmp_path: Path) -> None:
+    @pl.program
+    class AdjacentTransfers:
+        @pl.function(type=pl.FunctionType.InCore)
+        def diag(
+            self, x: pl.Tensor[[16, 16], pl.FP16], out: pl.Out[pl.Tensor[[16, 16], pl.FP32]]
+        ) -> pl.Tensor[[16, 16], pl.FP32]:
+            a = pl.tile.load(x, [0, 0], [16, 16], target_memory=pl.Mem.Vec)
+            c = pl.tile.cast(a, target_type=pl.FP32, mode="rint")
+            b = pl.tile.full([16, 16], pl.FP32, 2.0)
+            prod = pl.tile.matmul(c, c)
+            d = pl.tile.adds(b, 1.0)
+            z = pl.tile.matmul_acc(prod, d, c)
+            return pl.tile.store(z, [0, 0], out)
+
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=True):
+        for strategy, expected in (
+            (ir.OptimizationStrategy.Default, 3),
+            (ir.OptimizationStrategy.AutoLayout, 1),
+        ):
+            output = tmp_path / strategy.name
+            ir.compile(
+                AdjacentTransfers,
+                output_dir=str(output),
+                strategy=strategy,
+                backend_type=BackendType.Ascend950,
+                dump_passes=False,
+                skip_ptoas=True,
+            )
+            source = _pto_source(output, "diag")
+            repacks = _vec_repacks(source)
+            assert len(repacks) == expected
+    # The surviving private pack reads the result of the unchanged adds.
+    (adds,) = [line for line in source.splitlines() if "pto.tadds " in line]
+    adds_result = adds.split(" outs(", 1)[1].split(" : ", 1)[0]
+    assert f"pto.tmov ins({adds_result} :" in repacks[0]
 
 
 @pytest.mark.parametrize("strategy", [ir.OptimizationStrategy.Default, ir.OptimizationStrategy.AutoLayout])

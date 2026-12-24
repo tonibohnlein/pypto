@@ -23,8 +23,11 @@ namespace pypto::backend {
     const Backend& backend, const ir::TileTypePtr& source, const ir::TileTypePtr& destination,
     const VecNzGeometry& geometry, const ir::Span& span, const A5VectorRates& rates);
 
-/// Ordinary and direct implementations of binary pointwise arithmetic on dense Vec inputs.
-[[nodiscard]] std::optional<layout::OperationDescription> DescribeA5BinaryPointwise(
+/// A linear DN coefficient tile with no extra pitch or origin.
+[[nodiscard]] bool IsDenseRowCoefficient(const ir::TileTypePtr& tile);
+
+/// Ordinary and direct implementations of pointwise arithmetic on dense Vec inputs.
+[[nodiscard]] std::optional<layout::OperationDescription> DescribeA5Pointwise(
     const Backend& backend, const ir::CallPtr& call, const ir::TileTypePtr& result,
     const layout::OperationFacts& facts, const A5LayoutPricing& pricing, bool defines_valid_result);
 

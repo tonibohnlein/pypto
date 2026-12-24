@@ -288,13 +288,16 @@ class Materializer final : public IRMutator {
     const auto& site = graph_.sites[binding.site];
     const auto selected = plan_.choices[op];
     const auto& recipe = binding.choices[selected].recipe;
+    if (recipe.actions.empty()) return false;
     const auto& operation = instance_.Numeric().operations[op];
     const auto& choice = operation.choices[selected];
     const auto& output = *instance_.Layouts(operation.output)[choice.output_layout];
     const auto backing = plan_.tensor_backings[operation.output];
     const auto original = As<Call>(statement->value_);
-    if (!original || original != site.invocation || !site.access || choice.incompatible || !backing ||
-        *backing >= plan_.storage.size() || binding.ports.size() != choice.inputs.size()) {
+    const auto& invocation = recipe.actions.back().original_call;
+    if (!original || original != site.invocation || (invocation && invocation != original) || !site.access ||
+        choice.incompatible || !backing || *backing >= plan_.storage.size() ||
+        binding.ports.size() != choice.inputs.size()) {
       return false;
     }
     auto call = MutableCopy(As<Call>(VisitExpr(original)));
@@ -323,7 +326,7 @@ class Materializer final : public IRMutator {
     if (!lowering) return false;
     if (*lowering == OperationBinding::DestinationWriter) {
       const auto bound = BindDirectPointwise(recipe.actions.front(), call, statement->var_, FreshHelper(),
-                                             FreshLocal("auto_layout_destination_"));
+                                             FreshLocal("auto_layout_destination_"), original);
       if (!bound || !OwnsAllocation(*backing, output, recipe, As<TileType>(bound->result->GetType())) ||
           !writes_[*backing] || writes_[*backing]->anchor != binding.site || !writes_[*backing]->owner ||
           !std::holds_alternative<OpId>(*writes_[*backing]->owner) ||

@@ -68,7 +68,7 @@ struct SimplePointwiseBinding {
 
 [[nodiscard]] std::optional<SimplePointwiseBinding> DescribeSimplePointwiseBinding(
     AscendPtoTarget target, const ir::CallPtr& call, const ir::TileTypePtr& result,
-    const layout::OperationFacts& facts);
+    const ir::PointwiseSiteAccess& access, const layout::OperationFacts& facts);
 void RegisterMemoryOps(Backend& backend, AscendPtoTarget target,
                        const std::unordered_set<std::string>& exclude_ops);
 void RegisterDataMoveOps(Backend& backend, AscendPtoTarget target,

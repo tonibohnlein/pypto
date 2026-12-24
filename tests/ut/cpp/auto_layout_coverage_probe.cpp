@@ -20,6 +20,7 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -226,12 +227,15 @@ void ReportSites(const al::LayoutInstance& instance, const b::Backend& target) {
   for (const auto& diagnostic : instance.Diagnostics()) ReportDiagnostic(diagnostic);
 }
 
+using DomainSpace = std::pair<al::RegionId, std::optional<ir::MemorySpace>>;
+
 std::vector<al::MemoryLimit> CoverageMemoryLimits(const al::LayoutInstance& instance,
-                                                  const b::Backend& target) {
+                                                  const b::Backend& target,
+                                                  const std::vector<al::MemoryLimit>& raw_limits) {
   // Keep the wider diagnostic inventory, including domains the pass would
   // leave alone, and use the production reservation for affected spaces.
   std::map<std::pair<al::RegionId, ir::MemorySpace>, al::MemoryLimit> affected;
-  for (const auto& limit : al::LayoutMemoryLimits(instance, target)) {
+  for (const auto& limit : raw_limits) {
     affected.emplace(std::pair{limit.region, limit.space}, limit);
   }
   std::vector<al::MemoryLimit> limits;
@@ -260,7 +264,6 @@ void ReportCapacity(std::string_view label, const al::SelectedPlan& plan,
   Record("plan", label, Error(plan.error), plan.copies.size(), plan.unknown_scratch.size());
   if (plan.error != al::SolveError::None) return;
   for (const auto region : plan.unknown_scratch) Record("memory_unknown", label, region, "", "scratch", 1);
-  using DomainSpace = std::pair<al::RegionId, std::optional<ir::MemorySpace>>;
   std::map<DomainSpace, size_t> unknown_storage;
   std::map<DomainSpace, size_t> stage_storage;
   for (const auto& allocation : plan.storage) {
@@ -291,6 +294,86 @@ void ReportCapacity(std::string_view label, const al::SelectedPlan& plan,
     Record("capacity", label, limit.region, ir::MemorySpaceToString(limit.space), limit.bytes,
            result.error == al::SolveError::InvalidLifetime ? "" : std::to_string(result.peak),
            Error(result.error));
+  }
+}
+
+void ReportLimitScopes(const al::LayoutInstance& instance, const al::LayoutMemoryConstraints& constraints,
+                       const std::vector<al::MemoryLimit>& raw,
+                       const std::vector<al::MemoryLimit>& inventory) {
+  std::set<DomainSpace> affected;
+  std::set<DomainSpace> effective;
+  for (const auto& limit : raw) affected.emplace(limit.region, limit.space);
+  for (const auto& limit : constraints.limits) effective.emplace(limit.region, limit.space);
+  const auto& graph = instance.Analysis();
+  for (al::SiteId id = 0; id < constraints.pinned_sites.size(); ++id) {
+    const auto region = graph.sites[id].region;
+    if (constraints.pinned_sites[id] && graph.sites[id].boundary == al::Boundary::Entry) {
+      Record("pinned_domain", region, graph.regions[region].function->name_);
+    }
+  }
+  for (const auto& limit : inventory) {
+    const DomainSpace key{limit.region, limit.space};
+    const auto scope = effective.count(key) ? "effective" : affected.count(key) ? "pinned" : "inventory";
+    Record("limit", limit.region, ir::MemorySpaceToString(limit.space), scope, limit.bytes,
+           Number(limit.fixed_reservation));
+  }
+}
+
+void ReportMemoryBlockers(std::string_view label, const al::LayoutInstance& instance,
+                          const al::SelectedPlan& plan, const std::vector<al::MemoryLimit>& limits) {
+  if (plan.error != al::SolveError::None) return;
+  const auto& graph = instance.Analysis();
+  std::vector<al::RegionId> roots;
+  for (al::RegionId region = 0; region < graph.regions.size(); ++region) {
+    const auto parent = graph.regions[region].enclosing_site;
+    roots.push_back(parent ? roots[graph.sites[*parent].region] : region);
+  }
+  std::vector<bool> modeled(graph.sites.size());
+  for (const auto& binding : instance.Sites()) modeled[binding.site] = true;
+  std::vector<std::optional<al::SiteId>> scratch(roots.size());
+  for (al::SiteId site = 0; site < graph.sites.size(); ++site) {
+    const auto region = roots[graph.sites[site].region];
+    if (!scratch[region] && !modeled[site] && instance.SiteEvidence()[site].scratch_unknown) {
+      scratch[region] = site;
+    }
+  }
+  for (const auto region : plan.unknown_scratch) {
+    Record("memory_blocker", label, region, "", "scratch", Number(scratch[region]));
+  }
+
+  std::vector<std::optional<al::SiteId>> definitions(plan.storage.size());
+  for (al::TensorId tensor = 0; tensor < plan.tensor_backings.size(); ++tensor) {
+    const auto backing = plan.tensor_backings[tensor];
+    if (backing && !definitions[*backing]) definitions[*backing] = graph.tensors[tensor].defined_at;
+  }
+  // A recipe-local allocation without an SSA result still has a defining event.
+  std::vector<std::vector<al::SiteId>> anchors(plan.region_events.size());
+  for (const auto& event : plan.events) anchors[event.region].push_back(event.anchor);
+  std::map<DomainSpace, const al::MemoryLimit*> by_domain;
+  for (const auto& limit : limits) {
+    by_domain.emplace(DomainSpace{limit.region, limit.space}, &limit);
+    if (!limit.fixed_reservation) {
+      Record("memory_blocker", label, limit.region, ir::MemorySpaceToString(limit.space), "c2v_ring", "");
+    }
+  }
+  std::set<std::pair<DomainSpace, std::string_view>> reported;
+  for (al::BufferId id = 0; id < plan.storage.size(); ++id) {
+    const auto& storage = plan.storage[id];
+    const DomainSpace key{storage.region, storage.space};
+    const auto limit = by_domain.find(key);
+    if (limit != by_domain.end() && limit->second->CoversExternalBacking(storage)) continue;
+    auto site = definitions[id];
+    if (!site && storage.first < anchors[storage.region].size())
+      site = anchors[storage.region][storage.first];
+    const auto report = [&](std::string_view evidence) {
+      if (!reported.emplace(key, evidence).second) return;
+      Record("memory_blocker", label, storage.region,
+             storage.space ? ir::MemorySpaceToString(*storage.space) : "", evidence, Number(site));
+    };
+    if (!storage.space || !storage.bytes) report("storage");
+    if (storage.unbounded_stage_storage) report("stage_storage");
+    if (storage.first > storage.last || storage.last >= plan.region_events[storage.region])
+      report("lifetime");
   }
 }
 
@@ -328,15 +411,31 @@ void ReportChoices(const al::LayoutInstance& instance, const al::Assignment* sel
 void ReportPlans(const al::LayoutInstance& instance, const b::Backend& target) {
   if (!instance.Baseline()) return;
   const auto& baseline = *instance.Baseline();
-  const auto limits = CoverageMemoryLimits(instance, target);
-  ReportCapacity("declared", instance.Resolve(baseline), limits);
-
+  const auto raw_limits = al::LayoutMemoryLimits(instance, target);
+  const auto limits = CoverageMemoryLimits(instance, target, raw_limits);
   const auto constraints = al::BuildLayoutMemoryConstraints(instance, target);
+  ReportLimitScopes(instance, constraints, raw_limits, limits);
+  const auto declared = instance.Resolve(baseline);
+  ReportCapacity("declared", declared, limits);
+  ReportMemoryBlockers("declared", instance, declared, limits);
   const auto winner = al::Solve(constraints.Numeric(instance), al::Algorithm::Auto, {}, baseline);
   Record("solve", Error(winner.error), winner.Feasible(), winner.score.violations,
          winner.stats.initial_cost_cycles, winner.score.cycles, winner.stats.termination_reason);
-  if (winner.Feasible()) ReportCapacity("probe_selected", instance.Resolve(winner.choices), limits);
+  if (winner.Feasible()) {
+    const auto selected = instance.Resolve(winner.choices);
+    ReportCapacity("probe_selected", selected, limits);
+    ReportMemoryBlockers("probe_selected", instance, selected, limits);
+  }
   ReportChoices(instance, winner.Feasible() ? &winner.choices : nullptr);
+
+  const auto checked = al::SolveLayout(instance, constraints.Numeric(instance), constraints);
+  Record("capacity_solve", Error(checked.error), checked.Feasible(), checked.score.violations,
+         checked.stats.initial_cost_cycles, checked.score.cycles, checked.stats.termination_reason);
+  if (checked.Feasible()) {
+    for (al::OpId op = 0; op < checked.choices.size(); ++op) {
+      Record("capacity_choice", instance.Sites()[op].site, checked.choices[op]);
+    }
+  }
 }
 
 size_t ParseIndex(std::string_view text) {

@@ -17,6 +17,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 
 #include "pypto/core/error.h"
 #include "pypto/ir/kind_traits.h"
@@ -173,7 +174,7 @@ std::optional<OperationBinding> CheckOperationBinding(const backend::layout::Rec
   if (action.argument || action.execution_layout) return std::nullopt;
   const auto alias = recipe.output.alias_argument;
   if (action.lowering == Lowering::KeepOriginal) {
-    if (action.vf || alias ||
+    if (action.vf || action.original_call || alias ||
         std::any_of(recipe.temporaries->begin(), recipe.temporaries->end(),
                     [](const auto& temporary) { return temporary.adapted_argument.has_value(); })) {
       return std::nullopt;
@@ -188,7 +189,8 @@ std::optional<OperationBinding> CheckOperationBinding(const backend::layout::Rec
     return std::nullopt;
   }
   if (alias) {
-    if (action.vf || action.scalar_op || *alias >= original->args_.size()) return std::nullopt;
+    if (action.vf || action.scalar_op || action.original_call || *alias >= original->args_.size())
+      return std::nullopt;
     if (action.call_template && *alias == 0) {
       return OperationBinding::TypedView;
     }
@@ -269,7 +271,7 @@ bool ValidateTypedCall(const CallPtr& prototype, const TileTypePtr& source, cons
 }
 
 bool ValidateDestinationWriter(const FunctionPtr& vf, const std::vector<ExprPtr>& operands,
-                               const TileTypePtr& result) {
+                               const TileTypePtr& result, const std::vector<size_t>& scalar_slots = {}) {
   if (!vf || vf->func_type_ != FunctionType::VF || vf->level_ || vf->role_ || vf->requires_runtime_binding_ ||
       !vf->attrs_.empty() || vf->params_.size() != operands.size() + 1 ||
       vf->param_directions_.size() != vf->params_.size() || vf->return_types_.size() != 1 ||
@@ -285,10 +287,21 @@ bool ValidateDestinationWriter(const FunctionPtr& vf, const std::vector<ExprPtr>
   const auto view = tile_view_semantics::GetEffectiveTileView(*dst);
   if (!view.stride.empty() || (view.start_offset && !IsConstValue(view.start_offset, 0))) return false;
   for (size_t i = 0; i < operands.size(); ++i) {
-    const auto formal = As<TileType>(vf->params_[i]->GetType());
-    const auto actual = operands[i] ? As<TileType>(operands[i]->GetType()) : nullptr;
-    if (vf->param_directions_[i] != ParamDirection::In || !SameLogicalTile(formal, actual) ||
-        formal->memref_ || actual->memref_ ||
+    if (!operands[i] || vf->param_directions_[i] != ParamDirection::In) return false;
+    const auto& formal_type = vf->params_[i]->GetType();
+    const auto& actual_type = operands[i]->GetType();
+    if (std::find(scalar_slots.begin(), scalar_slots.end(), i) != scalar_slots.end()) {
+      // Rebinding only substitutes an existing SSA value or an inert
+      // literal into the VF region.
+      if (!As<ScalarType>(formal_type) || !structural_equal(formal_type, actual_type) ||
+          (!AsVarLike(operands[i]) && !As<ConstInt>(operands[i]) && !As<ConstFloat>(operands[i]))) {
+        return false;
+      }
+      continue;
+    }
+    const auto formal = As<TileType>(formal_type);
+    const auto actual = As<TileType>(actual_type);
+    if (!SameLogicalTile(formal, actual) || formal->memref_ || actual->memref_ ||
         tile_view_semantics::GetEffectiveTileView(*formal) !=
             tile_view_semantics::GetEffectiveTileView(*actual)) {
       return false;
@@ -360,7 +373,7 @@ TileTypePtr CheckCopyBinding(const backend::layout::Recipe& recipe, const ExprPt
   const bool has_writer = action.vf != nullptr;
   const bool has_call = action.call_template != nullptr;
   if (action.lowering != Lowering::Explicit || action.argument || action.execution_layout ||
-      action.scalar_op || action.borrowed_receipt || has_writer == has_call) {
+      action.scalar_op || action.original_call || action.borrowed_receipt || has_writer == has_call) {
     return {};
   }
   const auto input = As<TileType>(source->GetType());
@@ -385,20 +398,58 @@ CallPtr BindCallTemplate(const CallPtr& prototype, const ExprPtr& source, const 
                                 prototype->attrs_, prototype->GetType(), span);
 }
 
-bool ValidateDirectPointwise(const backend::layout::Work& action, const CallPtr& original,
-                             const VarPtr& original_result) {
-  return original && original_result && action.lowering == Lowering::Explicit && !action.argument &&
-         !action.execution_layout && !action.call_template && action.scalar_op &&
-         ValidateDestinationWriter(action.vf, original->args_, As<TileType>(original_result->GetType()));
+bool ValidateDirectPointwise(const backend::layout::Work& action, const CallPtr& call,
+                             const VarPtr& original_result, const CallPtr& invocation) {
+  if (!call || !original_result || action.lowering != Lowering::Explicit || action.argument ||
+      action.execution_layout || action.call_template ||
+      action.scalar_op.has_value() == static_cast<bool>(action.original_call)) {
+    return false;
+  }
+  const auto* entry = LookupOpEntry(call->op_);
+  const auto* logical = entry && entry->GetIRStage() == OpIRStage::Functional && entry->GetLogicalAccess()
+                            ? std::get_if<PointwiseAccess>(&*entry->GetLogicalAccess())
+                            : nullptr;
+  if (!logical || logical->scalar_op != action.scalar_op) return false;
+  if (action.original_call) {
+    const auto& source = invocation ? invocation : call;
+    if (action.original_call != source || source->args_.size() != 1 || call->args_.size() != 1 ||
+        !source->args_[0] || !call->args_[0] || logical->indexing != PointwiseIndexing::Identity ||
+        !logical->scalar_args.empty()) {
+      return false;
+    }
+    try {
+      if (!structural_equal(source->GetType(), original_result->GetType()) ||
+          !structural_equal(source->args_[0]->GetType(), call->args_[0]->GetType())) {
+        return false;
+      }
+      if (source != call) {
+        // The caller already proved which SSA operand can substitute for
+        // this slot. Compare the rest of the call against its frozen contract.
+        auto rebound = MutableCopy(call);
+        rebound->args_ = source->args_;
+        if (!structural_equal(rebound, source)) return false;
+      }
+    } catch (const StructuralComparisonUnsupported&) {
+      return false;
+    }
+  }
+  for (size_t slot : logical->scalar_args) {
+    if (slot >= call->args_.size() || entry->IsWorkspaceArg(slot) ||
+        entry->GetArgEffect(slot, call->kwargs_) != ArgEffect::Read) {
+      return false;
+    }
+  }
+  return ValidateDestinationWriter(action.vf, call->args_, As<TileType>(original_result->GetType()),
+                                   logical->scalar_args);
 }
 
 std::optional<BoundDestinationWriter> BindDirectPointwise(const backend::layout::Work& action,
-                                                          const CallPtr& original,
-                                                          const VarPtr& original_result,
+                                                          const CallPtr& call, const VarPtr& original_result,
                                                           const std::string& helper_name,
-                                                          const std::string& destination_name) {
-  if (!ValidateDirectPointwise(action, original, original_result)) return std::nullopt;
-  return BindDestinationWriter(action.vf, original->args_, original_result, original->span_, original->attrs_,
+                                                          const std::string& destination_name,
+                                                          const CallPtr& invocation) {
+  if (!ValidateDirectPointwise(action, call, original_result, invocation)) return std::nullopt;
+  return BindDestinationWriter(action.vf, call->args_, original_result, call->span_, call->attrs_,
                                helper_name, destination_name);
 }
 

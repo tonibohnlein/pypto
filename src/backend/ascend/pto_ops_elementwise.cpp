@@ -53,6 +53,7 @@
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
+#include "src/backend/ascend/layout_pointwise.h"
 #include "src/backend/ascend/ordinary_column_broadcast.h"
 #include "src/backend/ascend/pto_ops_internal.h"
 
@@ -239,7 +240,8 @@ enum class PointwiseInstruction {
   kAddScalar,
   kSubScalar,
   kExp,
-  kColumnExpand
+  kColumnExpand,
+  kRowExpand
 };
 
 static bool IsColumnBinaryInstruction(PointwiseInstruction instruction) {
@@ -283,7 +285,9 @@ static bool SupportsPointwiseDtype(PointwiseInstruction instruction, AscendPtoTa
                       (dtype == DataType::INT8 || dtype == DataType::INT16 || dtype == DataType::INT32));
   }
   const bool byte_integer = dtype == DataType::INT8 || dtype == DataType::UINT8;
-  if (instruction == PointwiseInstruction::kColumnExpand) return a5_arithmetic || byte_integer;
+  if (instruction == PointwiseInstruction::kColumnExpand || instruction == PointwiseInstruction::kRowExpand) {
+    return a5_arithmetic || byte_integer;
+  }
   if (target == AscendPtoTarget::kA2A3) return a2_arithmetic;
   return a5_arithmetic || (byte_integer && (instruction == PointwiseInstruction::kColumnAddSub ||
                                             instruction == PointwiseInstruction::kAddSub));
@@ -1426,11 +1430,37 @@ static bool HasDensePointwiseDomain(const ir::TileTypePtr& type, const layout::T
 std::optional<SimplePointwiseBinding> DescribeSimplePointwiseBinding(AscendPtoTarget target,
                                                                      const ir::CallPtr& call,
                                                                      const ir::TileTypePtr& result,
+                                                                     const ir::PointwiseSiteAccess& access,
                                                                      const layout::OperationFacts& facts) {
+  const auto* registration = ir::LookupOpEntry(call->op_);
+  const auto* logical = registration && registration->GetLogicalAccess()
+                            ? std::get_if<ir::PointwiseAccess>(&*registration->GetLogicalAccess())
+                            : nullptr;
+  if (logical && logical->indexing == ir::PointwiseIndexing::RowExpand) {
+    // The A5 two-operand DN form does not allocate scratch. The A2/A3
+    // backend and the optional workspace forms have separate contracts.
+    if (target != AscendPtoTarget::kA5 || !facts.output || call->args_.size() != 2 ||
+        facts.inputs.size() != 2 || access.inputs.size() != 2 || access.inputs[1] != ir::kRowCoefficient ||
+        !facts.inputs[0].tensor || !facts.inputs[1].tensor || !result ||
+        facts.inputs[1].tensor->dtype != result->dtype_ ||
+        (access.scalar_op == ir::ObjectKind::Mul && result->dtype_.GetByte() == 1) ||
+        !IsDenseRowCoefficient(As<ir::TileType>(call->args_[1]->GetType()))) {
+      return std::nullopt;
+    }
+    const auto matrix = As<ir::TileType>(call->args_[0]->GetType());
+    // The no-post-update native path can read whole registers. This
+    // establishes its ordinary backing and output predicate, not a new read.
+    if (CheckPointwiseInstruction(call, PointwiseInstruction::kRowExpand, target, {matrix}, result, true)
+                .status != OpSupportStatus::Supported ||
+        !HasDensePointwiseDomain(matrix, *facts.inputs[0].tensor, target) ||
+        !HasDensePointwiseDomain(result, *facts.output, target)) {
+      return std::nullopt;
+    }
+    return SimplePointwiseBinding{true};
+  }
   const auto* entry = FindSimpleOp(call->op_->name_);
-  const auto* access = facts.access ? std::get_if<ir::PointwiseSiteAccess>(&*facts.access) : nullptr;
-  if (!entry || !access || !facts.output || entry->checked == PointwiseInstruction::kNone ||
-      access->inputs.size() != facts.inputs.size() ||
+  if (!entry || !facts.output || entry->checked == PointwiseInstruction::kNone ||
+      access.inputs.size() != facts.inputs.size() ||
       CheckPointwiseCall(call, entry->checked, target, result, true, true).status !=
           OpSupportStatus::Supported) {
     return std::nullopt;
@@ -1448,8 +1478,8 @@ std::optional<SimplePointwiseBinding> DescribeSimplePointwiseBinding(AscendPtoTa
                       entry->checked == PointwiseInstruction::kExp || IsScalarInstruction(entry->checked);
   if (!binary && !single) return std::nullopt;
   bool defines_result = HasDensePointwiseDomain(result, *facts.output, target);
-  for (size_t slot = 0; slot < access->inputs.size(); ++slot) {
-    const auto& projection = access->inputs[slot];
+  for (size_t slot = 0; slot < access.inputs.size(); ++slot) {
+    const auto& projection = access.inputs[slot];
     if (!projection) continue;
     const auto& operand = facts.inputs[slot];
     const auto type = As<ir::TileType>(call->args_[slot]->GetType());

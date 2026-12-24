@@ -114,8 +114,14 @@ bool OrdinaryPointwise(const BackendTileLayoutSpec* rules, const OperationFacts&
   for (size_t i = 0; i < facts.inputs.size(); ++i) {
     if (!access.inputs[i]) continue;
     const auto& input = facts.inputs[i].tensor;
-    if (!input || !FlatVec(input->declared) ||
-        (rules ? rules->input_layouts[i] != input->declared.block : !input->fresh)) {
+    const bool coefficient = access.inputs[i] == ir::kRowCoefficient;
+    const bool native =
+        input && (coefficient ? input->declared.space == MemorySpace::Vec &&
+                                    input->declared.block == ir::TileLayout::col_major &&
+                                    input->declared.scatter == ir::TileLayout::none_box &&
+                                    PlainAddressing(input->declared) && !facts.context.aligns_cast_vectors
+                              : FlatVec(input->declared));
+    if (!native || (rules ? rules->input_layouts[i] != input->declared.block : !input->fresh)) {
       // Layout-aware column expand can materialize subviews in codegen.
       // Restrict this proof to operands already in their own Tile storage.
       return false;
@@ -170,6 +176,29 @@ bool ProvesOrdinaryVecLoad(const Backend& backend, const ir::CallPtr& call, cons
   const auto* target = backend.GetExtension<AscendTargetSpec>();
   if (!target) return false;
   const bool retained = target->target == AscendPtoTarget::kA5 && facts.retained_load_initialized;
+  if (target->target == AscendPtoTarget::kA5 && (facts.load_initialized || retained) && result.fresh &&
+      !facts.context.aligns_cast_vectors && IsDenseRowCoefficient(tile) && result.valid[1] == 1 &&
+      result.valid[0] <= result.shape[0]) {
+    // Native DN TLOAD uses one burst along the rows for a single column.
+    // A cast elsewhere can pad this vector's pitch in InitMemRef.
+    const auto gm = As<ir::TensorType>(call->args_[0]->GetType());
+    const auto offset = As<ir::MakeTuple>(call->args_[1]);
+    const auto row =
+        offset && offset->elements_.size() == 2 ? As<ir::ConstInt>(offset->elements_[0]) : nullptr;
+    const auto bytes = result.dtype.GetByte();
+    if (gm && gm->dtype_ == result.dtype && gm->shape_.size() == 2 && ir::IsConstValue(gm->shape_[1], 1) &&
+        row && row->value_ >= 0 && ir::IsConstValue(offset->elements_[1], 0) && bytes != 0 && bytes <= 4 &&
+        result.valid[0] > 0 && result.valid[0] % (32 / bytes) == 0 &&
+        static_cast<uint64_t>(row->value_) % (32 / bytes) == 0 &&
+        result.shape[0] <= backend.GetMemSize(MemorySpace::Vec) / bytes) {
+      return !gm->tensor_view_ ||
+             (gm->tensor_view_->layout == ir::TensorLayout::DN &&
+              (gm->tensor_view_->stride.empty() ||
+               ir::ValidExtentsEqual(gm->tensor_view_->stride,
+                                     {ir::MakeIndexConst(1, call->span_), gm->shape_[0]})));
+    }
+    return false;
+  }
   return (facts.load_initialized || retained) && result.fresh && tile && !tile->memref_ &&
          FlatVec(result.declared) && result.shape == result.valid &&
          OrdinaryVecLoadDma(backend, target->target, call, result.dtype, result.shape[0], result.shape[1],
@@ -333,7 +362,8 @@ layout::OrdinaryEvidence DescribeOrdinaryCast(const Backend& backend, const ir::
       call->op_->name_,
       {src->dtype_, std::nullopt, dst, saturation == static_cast<int>(ir::SaturationMode::kOn), src});
   if (scratch && scratch->status == OpScratchStatus::Unsupported) return {};
-  const bool zero_extra_scratch = scratch && scratch->status == OpScratchStatus::NotRequired;
+  const auto memory = scratch && scratch->status == OpScratchStatus::NotRequired ? layout::kNoExtraWorkspace
+                                                                                 : layout::FixedSiteMemory{};
   // A5's ordinary FP16/FP32 conversions use the same valid-domain store
   // contract in both directions. Rounding and saturation stay on the original call.
   const bool floating_pair = (src->dtype_ == DataType::FP16 && dst == DataType::FP32) ||
@@ -355,7 +385,7 @@ layout::OrdinaryEvidence DescribeOrdinaryCast(const Backend& backend, const ir::
   }
   // On a target that can select Buffer IR, its native cast recipe also uses
   // just the existing FP16/FP32 buffers. Both paths preserve the footprint.
-  return {{tile->memref_ ? std::nullopt : bytes}, zero_extra_scratch, defines_result};
+  return {{tile->memref_ ? std::nullopt : bytes}, memory, defines_result};
 }
 
 bool FullUnboundVecTile(const ir::TileTypePtr& tile) {
@@ -398,7 +428,7 @@ layout::OrdinaryEvidence DescribeOrdinaryRankOneLoad(const Backend& backend, con
   if (!bytes || *bytes % kDmaBlockBytes || *bytes > backend.GetMemSize(MemorySpace::Vec)) {
     return {};
   }
-  return {{bytes}, true};
+  return {{bytes}, layout::kNoExtraWorkspace};
 }
 
 bool UsesDenseColumnReshape(const ir::CallPtr& call, const ir::TileTypePtr& result,
@@ -462,7 +492,8 @@ layout::OrdinaryEvidence DescribeOrdinaryExtract(const Backend& backend, const i
   // Buffer lowering also writes that destination directly. Neither path
   // proves any additional access to the result.
   const auto bytes = ir::utils::StaticPhysicalAllocationBytes(tile, space, backend);
-  return bytes ? layout::OrdinaryEvidence{{bytes}, true, false, 0} : layout::OrdinaryEvidence{};
+  return bytes ? layout::OrdinaryEvidence{{bytes}, layout::kNoExtraWorkspace, false, 0}
+               : layout::OrdinaryEvidence{};
 }
 
 layout::OrdinaryEvidence DescribeOrdinaryMatmulAcc(const Backend& backend, const ir::CallPtr& call,
@@ -482,7 +513,7 @@ layout::OrdinaryEvidence DescribeOrdinaryMatmulAcc(const Backend& backend, const
   }
   // The accumulating and initializing forms share the registered Acc binding.
   // Keep that reuse in the storage graph without charging another allocation.
-  return {{std::nullopt, false, 0}, true};
+  return {{std::nullopt, false, 0}, layout::kNoExtraWorkspace};
 }
 
 bool OrdinaryLocalOp(const Backend& backend, const Backend::BackendOpInfo& info, const ir::CallPtr& call,
@@ -570,7 +601,6 @@ OperationDescription DescribeCrossing(const Backend& backend, const AscendCrossC
                                       const A5LayoutPricing& pricing) {
   if (facts.context.function_type != ir::FunctionType::InCore || facts.context.split_axis ||
       facts.context.has_split_aiv || !facts.inputs[0].definition ||
-      facts.inputs[0].initialization == layout::OperandInitialization::Unproved ||
       ir::op_predicates::IsTPop(facts.inputs[0].definition)) {
     return {};
   }
@@ -586,6 +616,12 @@ OperationDescription DescribeCrossing(const Backend& backend, const AscendCrossC
   const auto& from = input.declared;
   const auto& to = output.declared;
   const bool cube_move = to.space == MemorySpace::Left || to.space == MemorySpace::Right;
+  const bool flat = FlatVec(from, full_padding);
+  const bool unproved = facts.inputs[0].initialization == layout::OperandInitialization::Unproved;
+  const bool fixed_geometry = !full_padding && call->GetKwarg<int>("split", 0) == 0 &&
+                              call->GetKwarg<int>("lane_stride", 0) == 0 &&
+                              !call->HasAttr(kAttrDirectFlatTransfer);
+  if (unproved && (!cube_move || !flat || !fixed_geometry)) return {};
   if (to.space != MemorySpace::Mat && (!cube_move || !cross_core.requires_vto_c_fractal_adapt)) return {};
   const auto requested_view = view::GetEffectiveTileView(*target);
   const auto transfer_view = BuildAscendCrossCoreTransferView(cross_core, to.space, requested_view);
@@ -618,13 +654,13 @@ OperationDescription DescribeCrossing(const Backend& backend, const AscendCrossC
   }
 
   layout::Recipe ordinary{{}, result, std::vector<layout::Temporary>{}};
-  const bool flat = FlatVec(from, full_padding);
   if (!cross_core.requires_vto_c_fractal_adapt) {
     if (!flat) return {};
     // Ascend910 ordinary GM transport has no competing implementation.
     ordinary.actions.push_back({layout::WorkKind::Transfer, std::nullopt, std::nullopt, std::nullopt,
                                 layout::Lowering::KeepOriginal, layout::Estimate{0, 0}});
-    return {{result, true}, {{{{from, true, std::nullopt}}, to, std::move(ordinary), true, {}}}};
+    return {{result, layout::kNoExtraWorkspace},
+            {{{{from, true, std::nullopt}}, to, std::move(ordinary), true, {}}}};
   }
 
   const auto work = [&](const VecNzTransfer& candidate) {
@@ -635,20 +671,33 @@ OperationDescription DescribeCrossing(const Backend& backend, const AscendCrossC
     return transfer;
   };
   auto push_source = call->args_[0];
+  std::optional<VecNzPack> pack;
   if (flat) {
     const auto adapter_type = MakeVecNzTile(mat, ir::CompactMode::null, full_padding);
     if (!adapter_type) return {};
-    const auto pack =
-        DescribeA5VecNzPack(backend, MakeVecNzMove(push_source, adapter_type, call->span_), full_padding);
+    pack = DescribeA5VecNzPack(backend, MakeVecNzMove(push_source, adapter_type, call->span_), full_padding);
     if (!pack) return {};
-    // The authored boundary retains its ordinary pack, including its
-    // existing native tail. New conversions need separate read coverage.
-    ordinary.actions.push_back(RepackWork(*pack, 0, pricing));
-    ordinary.temporaries->push_back({MemorySpace::Vec, pack->geometry.storage_bytes, 0, 1, 0});
     push_source = std::make_shared<ir::Var>("packed", adapter_type, call->span_);
   }
   const auto transfer = DescribePush(backend, push_source, mat, call->span_, full_padding);
   if (!transfer || (!flat && !(from == transfer->source.representation))) return {};
+  auto memory = !flat && !cube_move ? layout::kNoExtraWorkspace : layout::FixedSiteMemory{};
+  if (fixed_geometry) {
+    // The ordinary pack is local to the crossing. Its Vec allocation does
+    // not prove any bytes or ownership for the separate Mat FIFO receipt.
+    memory.workspace = pack ? layout::FixedWorkspace{MemorySpace::Vec, pack->geometry.storage_bytes}
+                            : layout::FixedWorkspace{};
+    if (cube_move) memory.borrowed_receipt = MemorySpace::Mat;
+  }
+  // Geometry accounts for the original transfer without granting permission
+  // to model its read or replace its implementation.
+  if (unproved) return {{result, memory}, {}};
+  if (pack) {
+    // The authored boundary retains its ordinary pack, including its
+    // existing native tail. New conversions need separate read coverage.
+    ordinary.actions.push_back(RepackWork(*pack, 0, pricing));
+    ordinary.temporaries->push_back({MemorySpace::Vec, pack->geometry.storage_bytes, 0, 1, 0});
+  }
   ordinary.actions.push_back(work(*transfer));
   const auto original_receipt = [&](const VecNzTransfer& candidate) -> ir::VarPtr {
     if (!assigned || cube_move || cross_core.requires_gm_pipe_buffer ||
@@ -664,9 +713,7 @@ OperationDescription DescribeCrossing(const Backend& backend, const AscendCrossC
                                                                                                   : nullptr;
   };
   ordinary.preserved_external_result = original_receipt(*transfer);
-  // An unbound Left/Right crossing has no recorded reservation for its
-  // intermediate FIFO receipt. Keep capacity unproved until it is bound.
-  OperationDescription description{{result, !flat && !cube_move},
+  OperationDescription description{{result, memory},
                                    {{{{from, true, std::nullopt}}, to, std::move(ordinary), true, {}}}};
   if (!flat || !defined_input) return description;
 
@@ -787,7 +834,7 @@ OperationDescription DescribeA5Transpose(const Backend& backend, const ir::CallP
                       layout::Lowering::KeepOriginal,
                       PriceA5Transpose(rows, cols, bytes, pricing.vector)};
   OperationDescription description{
-      {{output_bytes}, true, true},
+      {{output_bytes}, layout::kNoExtraWorkspace, true},
       {{{{input.declared, true, {}}},
         output.declared,
         {{native}, {output_bytes}, std::vector<layout::Temporary>{}, read_bounded},
@@ -847,7 +894,13 @@ OperationDescription DescribeAscendOperation(const Backend& backend, const Ascen
     return {DescribeOrdinaryRankOneLoad(backend, call, tile), {}};
   }
   if (IsOp(call, "tile.cast")) {
-    return {result ? DescribeOrdinaryCast(backend, call, tile, facts) : layout::OrdinaryEvidence{}, {}};
+    if (!result) return {};
+    const auto ordinary = DescribeOrdinaryCast(backend, call, tile, facts);
+    if (facts.context.addressed_vf && ordinary.defines_valid_result && ordinary.memory.workspace &&
+        ordinary.memory.workspace->bytes == 0) {
+      if (auto pointwise = DescribeA5Pointwise(backend, call, tile, facts, pricing, true)) return *pointwise;
+    }
+    return {ordinary, {}};
   }
   if (result && IsOp(call, "tile.extract")) return {DescribeOrdinaryExtract(backend, call, tile), {}};
   if (result && IsOp(call, "tile.matmul_acc")) return {DescribeOrdinaryMatmulAcc(backend, call, tile), {}};
@@ -870,12 +923,11 @@ OperationDescription DescribeAscendOperation(const Backend& backend, const Ascen
         (target->target != AscendPtoTarget::kA5 || !UsesDenseColumnReshape(call, tile, facts, *access))) {
       return {};
     }
-    const auto binding = DescribeSimplePointwiseBinding(target->target, call, tile, facts);
+    const auto binding = DescribeSimplePointwiseBinding(target->target, call, tile, *access, facts);
     if (!binding) return {};
     defines_valid_result = ordinary && binding->defines_valid_result && !prospective_buffer;
     if (ordinary && facts.context.addressed_vf) {
-      if (auto pointwise =
-              DescribeA5BinaryPointwise(backend, call, tile, facts, pricing, defines_valid_result)) {
+      if (auto pointwise = DescribeA5Pointwise(backend, call, tile, facts, pricing, defines_valid_result)) {
         return *pointwise;
       }
     }
@@ -883,7 +935,7 @@ OperationDescription DescribeAscendOperation(const Backend& backend, const Ascen
     return {};
   } else if (IsOp(call, "tile.load") && ProvesRetainedPanelLoad(backend, call, tile, facts)) {
     const auto bytes = ir::utils::StaticPhysicalAllocationBytes(tile, MemorySpace::Vec, backend);
-    return {{{bytes}, true, true}, {}};
+    return {{{bytes}, layout::kNoExtraWorkspace, true}, {}};
   } else if (IsOp(call, "tile.fillpad")) {
     const auto* target = backend.GetExtension<AscendTargetSpec>();
     if (!target || target->target != AscendPtoTarget::kA5 || !facts.output || !facts.output->fresh ||
@@ -895,7 +947,10 @@ OperationDescription DescribeAscendOperation(const Backend& backend, const Ascen
     // Native TFILLPAD reads only the source's current valid rectangle and
     // defines the entire destination. Logical storage separately verifies
     // that the destination and any descriptor-only aliases keep that proof.
-    return {{{bytes}, true, facts.inputs[0].initialization == layout::OperandInitialization::Defined}, {}};
+    return {{{bytes},
+             layout::kNoExtraWorkspace,
+             facts.inputs[0].initialization == layout::OperandInitialization::Defined},
+            {}};
   } else if (IsOp(call, "tile.move")) {
     if (!tile || !facts.access || !std::holds_alternative<ir::TransferSiteAccess>(*facts.access) ||
         !facts.output || facts.inputs.size() != 1 || !facts.inputs[0].tensor) {
@@ -912,7 +967,7 @@ OperationDescription DescribeAscendOperation(const Backend& backend, const Ascen
         ir::cross_core_pipe::IsFullFlatAccToVec(*source, *tile)) {
       // Automatic mixed expansion exposes the C2V slot itself to the
       // Vector consumer. The shared reservation owns that storage.
-      return {{{std::nullopt, true}, true}, {}};
+      return {{{std::nullopt, true}, layout::kNoExtraWorkspace}, {}};
     }
     if (direction != ir::core_affinity::CVDirection::NONE || !source) return {};
     const bool vec_nz = cross_core.requires_vto_c_fractal_adapt &&
@@ -943,7 +998,10 @@ OperationDescription DescribeAscendOperation(const Backend& backend, const Ascen
   // An ordered broadcast is expanded after layout analysis. Lack of a
   // VF execution context must not erase that expansion's temporary.
   const auto column = DescribeOrdinaryColumnBroadcast(*call, tile);
-  return {{{bytes}, !column || column->fused_op != nullptr, defines_valid_result}, {}};
+  return {{{bytes},
+           !column || column->fused_op != nullptr ? layout::kNoExtraWorkspace : layout::FixedSiteMemory{},
+           defines_valid_result},
+          {}};
 }
 
 }  // namespace

@@ -34,6 +34,8 @@ from pypto.runtime._vpto import REG_SPILL_GUARD_FLAG, ptoas_flags_for_source
 from pypto.runtime.debug.pto_rebuild import rebuild_kernel_cpp_from_pto
 from test_reg_codegen import SPAN, build_kernel, compile_review_pto
 
+from tests.auto_layout_cases import emit
+
 
 @pytest.fixture(autouse=True)
 def a5_backend():
@@ -661,6 +663,74 @@ def test_captures_scalar_once_and_collapses_store_versions(dtype, element, scala
     assert bundle.helpers[0].caller_parameter_types[1] == scalar_type
     assert bundle.caller_source.count("pto.tile_buf_addr") == 1
     assert bundle.helpers[0].source.count("pto.vmi.vstore") == 2
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize(
+    ("operation", "dtype", "scalar_type", "value", "direct"),
+    [
+        ("adds", "FP32", "FP32", "1.25", True),
+        ("muls", "FP32", "FP32", "scale", True),
+        ("subs", "FP32", "FP32", "-0.0", True),
+        ("subs", "FP32", "FP32", "scale", True),
+        ("subs", "FP32", "FP32", "invariant", True),
+        ("adds", "FP16", "FP32", "scale", False),
+        ("muls", "FP16", "FP16", "scale", False),
+    ],
+)
+def test_auto_layout_preserves_scalar_abi(operation, dtype, scalar_type, value, direct, tmp_path):
+    invariant = value == "invariant"
+    output_rows = 32 if invariant else 16
+    out_row = "i * 16" if invariant else "0"
+    kernel = f"""x = pl.tile.load(a, [0, 0], [16, 128], target_memory=pl.Mem.Vec)
+rhs = pl.tile.load(b, [0, 0], [128, 64], target_memory=pl.Mem.Mat)
+y = pl.tile.{operation}(x, {value})
+z = pl.tile.matmul(y, rhs)
+out = pl.tile.store(z, [{out_row}, 0], out)
+"""
+    if invariant:
+        kernel = "invariant = scale + 0.5\nfor i in pl.range(2):\n" + textwrap.indent(kernel, "    ")
+    program = pl.parse_program(f"""
+@pl.program
+class ScaledMatmul:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, a: pl.Tensor[[16, 128], pl.{dtype}], scale: pl.Scalar[pl.{scalar_type}],
+               b: pl.Tensor[[128, 64], pl.{dtype}], out: pl.Out[pl.Tensor[[{output_rows}, 64], pl.FP32]]
+               ) -> pl.Tensor[[{output_rows}, 64], pl.FP32]:
+{textwrap.indent(kernel, "        ")}        return out
+""")
+    bundles = {}
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=False):
+        for strategy in (OptimizationStrategy.Default, OptimizationStrategy.AutoLayout):
+            lowered = PassManager.get_strategy(strategy).run_passes(program)
+            bundles[strategy], _ = emit(lowered)
+    ordinary = bundles[OptimizationStrategy.Default]
+    optimized = bundles[OptimizationStrategy.AutoLayout]
+    assert not ordinary.helpers
+    assert f"pto.t{operation} " in ordinary.caller_source
+    if direct:
+        (helper,) = optimized.helpers
+        captured = value in ("scale", "invariant")
+        assert helper.parameter_types == ["!pto.ptr<f32, ub>"] + ["f32"] * captured
+        assert helper.parameter_effects == ["read", "readwrite"] + ["none"] * captured
+        assert "pto.addptr " in helper.source
+        if captured:
+            assert helper.capture_base_indices[-1] == -1
+            assert helper.caller_parameter_types[-1] == "f32"
+        if invariant:
+            addition = optimized.caller_source.index("arith.addf ")
+            loop = optimized.caller_source.index("scf.for ", addition)
+            assert addition < loop < optimized.caller_source.index("func.call ", loop)
+            assert "arith.addf " not in helper.source
+        arithmetic = "vmuls" if operation == "muls" else "vadds"
+        assert f"pto.vmi.{arithmetic} %lhs_value," in helper.source
+        assert ("arith.negf" in helper.source) == (operation == "subs")
+        if operation == "subs":
+            assert helper.source.count("arith.negf") == 1
+        assert f"pto.t{operation} " not in optimized.caller_source
+    else:
+        assert not optimized.helpers and f"pto.t{operation} " in optimized.caller_source
+    compile_vf_bundle(optimized, tmp_path)
 
 
 @pytest.mark.ptoas_compile

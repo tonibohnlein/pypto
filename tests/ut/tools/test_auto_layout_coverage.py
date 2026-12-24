@@ -16,7 +16,9 @@ from pathlib import Path
 import pytest
 
 COLLECTOR = Path(__file__).resolve().parents[2] / "benchmarks" / "auto_layout_coverage.py"
-_read_inventory = runpy.run_path(str(COLLECTOR))["_inventory"]
+_collector = runpy.run_path(str(COLLECTOR))
+_read_inventory = _collector["_inventory"]
+_parse_records = _collector["parse_records"]
 _HEADER = "op,category,access,disposition\n"
 
 
@@ -44,6 +46,27 @@ def test_inventory_preserves_quoted_disposition() -> None:
 def test_inventory_rejects_invalid_column_counts(row: str) -> None:
     with pytest.raises(ValueError, match="Tile audit produced the wrong number of CSV columns on line 2"):
         _read_inventory(_HEADER + row + "\n", "Tile audit")
+
+
+def test_capacity_records_keep_limit_scope_and_blocking_site() -> None:
+    rows = _parse_records(
+        "solve,ok,1,0,9,3,optimal\n"
+        "capacity_solve,unknown_lifetime,0,0,9,3,optimal\n"
+        "limit,0,Vec,effective,245760,0\n"
+        "limit,1,Vec,pinned,245760,\n"
+        "limit,1,Mat,inventory,524288,0\n"
+        "pinned_domain,1,fixed\n"
+        "memory_blocker,probe_selected,0,,scratch,8\n"
+        "memory_blocker,declared,1,Vec,c2v_ring,\n"
+    )
+    assert rows["solve"][0]["numerically_feasible"] == "1"
+    assert rows["capacity_solve"][0]["feasible"] == "0"
+    assert [row["scope"] for row in rows["limit"]] == ["effective", "pinned", "inventory"]
+    assert rows["pinned_domain"] == [{"region": "1", "function": "fixed"}]
+    assert [(row["evidence"], row["site"]) for row in rows["memory_blocker"]] == [
+        ("scratch", "8"),
+        ("c2v_ring", ""),
+    ]
 
 
 if __name__ == "__main__":

@@ -12,12 +12,24 @@ shared by multiple readers. For example, a vector function can write an NZ
 destination directly, and several Vec-to-Cube moves can reuse one NZ copy when
 the producer retains its ordinary layout.
 
-On A5, binary add, subtract, and multiply can write NZ directly from two
-initialized dense Vec inputs. The writer uses each operand's index projection.
-It loads a matrix on each row and a broadcast operand once per register
-chunk. The register instruction receives the operands in their original order.
-When a row ends in a partial register chunk, the direct writer gathers the
-valid lanes and stores only the occupied panels.
+On A5, binary add, subtract, and multiply can write NZ directly from
+initialized dense Vec inputs. Matrix inputs use `(i, j)`. A `[1, N]` operand uses `(0, j)` and is
+loaded once per column chunk. A dense DN `[M, 1]` coefficient uses `(i, 0)`
+and a broadcast load once per row and chunk. The coefficient form applies
+to explicit `row_expand_mul`, `row_expand_sub`, and two-operand
+`row_expand_add` with a scalar carrier. Packed carriers and calls with
+explicit workspace retain ordinary execution. The register instruction
+receives operands in their original order. A partial chunk gathers valid
+lanes and writes only the occupied panels.
+
+The same writer supports audited forms of `abs`, `neg`, `adds`, `muls`,
+`subs`, and default FP16/FP32 `exp`. The `neg` writer multiplies by a
+typed −1, matching native TNEG. Supported floating-point `subs` negates
+the scalar and then adds it. Scalar operands retain their exact types.
+The writer embeds literals and passes supported runtime scalars through
+the VF signature. An implicit narrowing or an unsupported capture stays
+on the ordinary path. Default `exp` binds its masked `vexp` to the
+original call and rechecks the call's type and attributes on substitution.
 
 With the PyPTO Tile planner, independent InCore kernels in a single program
 can each use an addressed vector function. Each generated helper belongs to
@@ -46,15 +58,25 @@ on retry. If the compiler cannot prove independence, the full capacity check
 still applies. A large ordinary allocation alone does not cause pinning since
 a different choice may reduce the required memory.
 
-For an A5 NZ block write, the default analytical model counts
-`rows × (panels − ceil(panels / 8))` additional unstaggered panel addresses
-for a plain pitch. This applies to direct vector writers and TMOV repacks.
-`RowPlusOne` changes the panel pitch, so its address proxy is zero and its
-extra 32-byte row per panel still counts against Vec capacity. A one-panel
-store has a zero address proxy for either pitch. The unsplit FIFO price
-charges payload blocks and bursts, with a zero default charge for skipped
-source-gap blocks. These estimates rank implementations and do not predict
-hardware latency.
+An unchanged A5 Vec-to-Left/Right move can have a known private Vec
+pack even when its payload lacks initialization proof. For an unsplit
+move with proved ordinary geometry, the capacity model charges the pack
+once at the retained move. The Mat FIFO receipt remains borrowed with
+unknown local backing. A Vec-only change can proceed when the charged
+workspace fits. A change affecting Mat still needs a bound for the
+receipt, and the unproved payload remains ineligible for new readers.
+
+For a plain A5 NZ pitch, the default analytical model counts
+`rows × (panels − stores_per_row)` additional panel addresses. A native
+TMOV repack and a same-width direct writer issue up to eight panels per
+store. A full 64-lane FP32-to-FP16 write issues four panels. The model
+counts the actual stores, including a bounded tail. `RowPlusOne` has a
+zero address proxy and adds a 32-byte row per panel to Vec capacity.
+The model also counts each retained and direct path's loads, predicates,
+arithmetic, and any required lane packing separately. The unsplit FIFO
+price charges payload blocks and bursts, with a zero default charge for
+skipped source-gap blocks. The estimates rank implementations without
+predicting hardware latency.
 
 A shared flat-to-NZ conversion uses the native A5 TMOV when every load stays
 within the initialized tile. The native tail predicates its store while
@@ -86,10 +108,20 @@ backend supplies the transport hint in a typed template of the original move.
 Binding requires the original SSA source and preserves the move's other
 attributes and destination type.
 
-On A5, a checked native cast between FP16 and FP32 can define its valid
-result with the authored rounding and saturation. The pass tracks the
-destination footprint and scratch independently of that proof. Every added
-reader still needs bounded accesses to the current storage version.
+On A5, a checked native FP16/FP32 cast can define its valid result with
+the authored rounding and saturation. Eligible dense casts can write NZ
+directly with 64 logical lanes per full chunk. Widening preserves the native
+conversion that ignores rounding and saturation. Narrowing requires matching
+round-to-nearest-even, round-to-nearest with ties away from zero, or truncation
+toward zero, with effective saturation off. Saturation-on narrowing retains the native call because its overflow,
+infinity, and NaN results differ from the saturating register instruction.
+The original binding preserves whether attributes were absent or explicit.
+Source addressing and gather indices use the input element width. Stores use
+the output panel geometry, and full loads require aligned, independently
+bounded input rows. Unsupported layouts and calls with explicit scratch
+retain ordinary execution. Readers can share a repack when the retained
+result is independently proved readable and the conversion is legal.
+
 Ordinary Mat-to-Left/Right extracts and in-place matrix accumulations can also
 prove zero additional workspace. Accumulation keeps its original Acc backing.
 For an unsplit Vec-to-Mat transfer captured by a fixed extract in a nested

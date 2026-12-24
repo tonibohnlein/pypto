@@ -32,6 +32,7 @@ enum class AccessFailure { None, Undeclared, NonElementResult, Effects, Incompat
 
 enum class Index { Row, Column, Zero };
 using Projection = std::array<Index, 2>;
+inline constexpr Projection kRowCoefficient{Index::Row, Index::Zero};
 
 struct PointwiseSiteAccess {
   std::optional<ObjectKind> scalar_op;

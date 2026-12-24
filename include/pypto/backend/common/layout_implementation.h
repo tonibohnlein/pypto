@@ -99,6 +99,9 @@ struct Work {
   // A transfer can land in a borrowed FIFO receipt before delivering its
   // owned final result. Its actual reservation belongs to the transport.
   std::optional<ir::MemorySpace> borrowed_receipt = std::nullopt;
+  // An explicit writer without a scalar_op binds to the immutable invocation
+  // for which the backend checked native arithmetic equivalence.
+  ir::CallPtr original_call = nullptr;
 };
 
 struct Temporary {
@@ -186,9 +189,23 @@ struct PlacementFacts {
   ExecutionContext context;
 };
 
+struct FixedWorkspace {
+  std::optional<ir::MemorySpace> space;
+  uint64_t bytes = 0;
+};
+
+struct FixedSiteMemory {
+  // Absent means unknown. Zero bytes need no space; a positive bound is
+  // valid only for nonoverlapping execution at the original site.
+  std::optional<FixedWorkspace> workspace;
+  std::optional<ir::MemorySpace> borrowed_receipt;
+};
+
+inline constexpr FixedSiteMemory kNoExtraWorkspace{FixedWorkspace{}, std::nullopt};
+
 struct OrdinaryEvidence {
   ResultStorage output;
-  bool zero_extra_scratch = false;
+  FixedSiteMemory memory;
   // Given defined inputs, the actual unchanged binding defines the declared
   // valid elements. This guarantees neither padding nor a new read footprint.
   bool defines_valid_result = false;

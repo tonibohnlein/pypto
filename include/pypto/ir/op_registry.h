@@ -60,7 +60,7 @@ enum class OpIRStage : uint8_t { Functional, Buffer };
 
 /// Logical element access of an operation, independent of its instruction,
 /// physical layout and allocation constraints.
-enum class PointwiseIndexing : uint8_t { Broadcast, ColumnExpand, Identity };
+enum class PointwiseIndexing : uint8_t { Broadcast, ColumnExpand, Identity, RowExpand };
 
 enum class BroadcastDomain : uint8_t { Default, MatrixForSingleRow };
 

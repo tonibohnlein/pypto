@@ -52,17 +52,17 @@ struct BoundDestinationWriter {
   std::vector<StmtPtr> statements;
 };
 
-/// Check the closed VF and its input/output types before accepting an offer.
-[[nodiscard]] bool ValidateDirectPointwise(const backend::layout::Work& action, const CallPtr& original,
-                                           const VarPtr& original_result);
+/// Check the closed VF against the invocation at admission or against the
+/// rebound call and its immutable invocation at materialization.
+[[nodiscard]] bool ValidateDirectPointwise(const backend::layout::Work& action, const CallPtr& call,
+                                           const VarPtr& original_result,
+                                           const CallPtr& invocation = nullptr);
 
 /// Create the fresh destination and the aliasing VF result. The caller owns
 /// fresh symbol reservation and remapping uses of original_result to result.
-[[nodiscard]] std::optional<BoundDestinationWriter> BindDirectPointwise(const backend::layout::Work& action,
-                                                                        const CallPtr& original,
-                                                                        const VarPtr& original_result,
-                                                                        const std::string& helper_name,
-                                                                        const std::string& destination_name);
+[[nodiscard]] std::optional<BoundDestinationWriter> BindDirectPointwise(
+    const backend::layout::Work& action, const CallPtr& call, const VarPtr& original_result,
+    const std::string& helper_name, const std::string& destination_name, const CallPtr& invocation = nullptr);
 
 /// Bind a copy whose writer and actual operands passed CheckCopyBinding.
 [[nodiscard]] BoundDestinationWriter BindCopyWriter(const FunctionPtr& writer, const ExprPtr& source,

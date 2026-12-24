@@ -235,7 +235,7 @@ class LayoutInstance {
   std::vector<BoundaryBinding> boundaries_;
   std::vector<BuildDiagnostic> diagnostics_;
   std::vector<ResultStorage> fixed_storage_;
-  std::vector<bool> fixed_scratch_unknown_;
+  std::vector<backend::layout::FixedSiteMemory> fixed_memory_;
   std::vector<SiteBuildEvidence> site_evidence_;
   bool cost_model_only_ = false;
 };

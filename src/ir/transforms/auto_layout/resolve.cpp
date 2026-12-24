@@ -65,12 +65,12 @@ void AddOwner(std::vector<Exclusion>& owners, const Exclusion& owner) {
 class Resolver {
  public:
   Resolver(const LayoutInstance& instance, const std::vector<ResultStorage>& fixed_storage,
-           const std::vector<bool>& fixed_scratch_unknown)
+           const std::vector<backend::layout::FixedSiteMemory>& fixed_memory)
       : instance_(instance),
         graph_(instance.Analysis()),
         problem_(instance.Numeric()),
         fixed_storage_(fixed_storage),
-        fixed_scratch_unknown_(fixed_scratch_unknown),
+        fixed_memory_(fixed_memory),
         routes_(graph_.sites.size()),
         site_ops_(graph_.sites.size()),
         producer_(problem_.values.size()),
@@ -248,7 +248,26 @@ class Resolver {
         const auto& binding = instance_.Copies()[copy];
         copy_events_[copy] = Events(id, domain, binding.conversion, binding.recipe);
       }
-      if (!site_ops_[id] && fixed_scratch_unknown_[id]) unknown[domain] = true;
+      if (!site_ops_[id]) {
+        const auto& memory = fixed_memory_[id];
+        const auto event = site_events_[id];
+        if (!memory.workspace) {
+          unknown[domain] = true;
+        } else if (memory.workspace->bytes != 0) {
+          // A fixed nested anchor can combine statements, and replicating
+          // stages need a separate bound before a site-local charge is safe.
+          if (!event || fixed_anchors_[site.region] || staged_regions_[site.region] ||
+              !memory.workspace->space) {
+            unknown[domain] = true;
+          } else {
+            const auto workspace = Allocate(*event, *event, memory.workspace->space, memory.workspace->bytes);
+            plan_.events[*event].workspace.push_back(workspace);
+          }
+        }
+        if (event && memory.borrowed_receipt) {
+          Allocate(*event, *event, memory.borrowed_receipt, std::nullopt, std::nullopt, false, true);
+        }
+      }
     }
     for (RegionId id = 0; id < unknown.size(); ++id) {
       if (unknown[id]) plan_.unknown_scratch.push_back(id);
@@ -615,7 +634,7 @@ class Resolver {
   const LayoutAnalysis& graph_;
   const Problem& problem_;
   const std::vector<ResultStorage>& fixed_storage_;
-  const std::vector<bool>& fixed_scratch_unknown_;
+  const std::vector<backend::layout::FixedSiteMemory>& fixed_memory_;
   SelectedPlan plan_;
   std::vector<std::vector<Route>> routes_;
   std::vector<std::optional<OpId>> site_ops_;
@@ -641,7 +660,7 @@ class Resolver {
 }  // namespace
 
 SelectedPlan LayoutInstance::Resolve(const Assignment& selected) const {
-  return Resolver(*this, fixed_storage_, fixed_scratch_unknown_).Run(selected);
+  return Resolver(*this, fixed_storage_, fixed_memory_).Run(selected);
 }
 
 std::optional<Exclusion> LayoutInstance::UniqueChangedStorageOwner(const SelectedPlan& plan,

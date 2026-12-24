@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "pypto/backend/common/layout_implementation.h"
+#include "pypto/ir/layout_access.h"
 #include "src/backend/ascend/vec_nz_geometry.h"
 
 namespace pypto::backend {
@@ -25,9 +26,11 @@ struct A5PointwiseTraversal {
   uint64_t rows;
   uint64_t full_chunks;
   uint64_t tail_columns;
+  uint64_t chunk_columns = 0;
 };
 
-[[nodiscard]] A5PointwiseTraversal MakeA5PointwiseTraversal(const VecNzGeometry& geometry);
+[[nodiscard]] A5PointwiseTraversal MakeA5PointwiseTraversal(const VecNzGeometry& geometry,
+                                                            uint64_t lanes = 0);
 
 struct A5VectorCounts {
   uint64_t row_iterations = 0;
@@ -42,6 +45,10 @@ struct A5VectorCounts {
   uint64_t index_generations = 0;
   uint64_t unstaggered_panel_addresses = 0;
   uint64_t scatters = 0;
+  uint64_t scalar_operations = 0;
+  uint64_t coefficient_loads = 0;
+  uint64_t selects = 0;
+  uint64_t lane_rearrangements = 0;
 };
 
 struct A5FifoCounts {
@@ -52,13 +59,17 @@ struct A5FifoCounts {
   uint64_t destination_gap_blocks;
 };
 
+[[nodiscard]] uint64_t GetA5PackedRowGroupSize(const VecNzGeometry& geometry);
+[[nodiscard]] A5VectorCounts CountA5RowArithmetic(const A5PointwiseTraversal& traversal,
+                                                  const VecNzGeometry& geometry);
+[[nodiscard]] A5VectorCounts CountA5CastArithmetic(const A5PointwiseTraversal& traversal, bool widening);
+[[nodiscard]] A5VectorCounts CountA5UnaryArithmetic(const A5PointwiseTraversal& traversal);
 [[nodiscard]] A5VectorCounts CountA5ColumnArithmetic(const A5PointwiseTraversal& traversal);
 [[nodiscard]] A5VectorCounts CountA5BinaryArithmetic(const A5PointwiseTraversal& traversal);
 [[nodiscard]] A5VectorCounts CountA5VecNzPack(const VecNzPack& pack);
-[[nodiscard]] A5VectorCounts CountA5DirectPointwise(const VecNzGeometry& geometry,
-                                                    const A5PointwiseTraversal& traversal,
-                                                    const std::vector<bool>& broadcast_rows,
-                                                    bool arithmetic = true);
+[[nodiscard]] A5VectorCounts CountA5DirectPointwise(
+    const VecNzGeometry& geometry, const A5PointwiseTraversal& traversal,
+    const std::vector<std::optional<ir::Projection>>& projections, bool arithmetic = true);
 [[nodiscard]] A5FifoCounts CountA5VecNzTransfer(const VecNzTransfer& transfer);
 
 // A unit coefficient assigns one provisional cycle to each counted issue,
@@ -79,6 +90,9 @@ struct A5VectorRates {
   // pitch. The count describes address placement within the same store.
   std::optional<double> unstaggered_panel_address = 1;
   std::optional<double> scatter = 1;
+  std::optional<double> scalar_arithmetic = 1;
+  std::optional<double> select = 1;
+  std::optional<double> lane_rearrangement = 1;
 };
 
 struct A5FifoRates {

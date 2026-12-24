@@ -35,22 +35,83 @@ std::optional<layout::Estimate> Price(
   return layout::Estimate{0, cycles};
 }
 
-uint64_t CountUnstaggeredPanelAddresses(const VecNzGeometry& geometry) {
-  if (geometry.representation.compact != ir::CompactMode::null ||
-      geometry.panels <= geometry.register_chunks) {
+uint64_t CountUnstaggeredPanelAddresses(const VecNzGeometry& geometry, uint64_t stores_per_row) {
+  if (geometry.representation.compact != ir::CompactMode::null || geometry.panels <= stores_per_row) {
     return 0;
   }
   // Each store writes one register chunk of up to eight 32-byte panels.
   // Count every additional panel address in that store for an unstaggered
   // pitch. RowPlusOne changes the pitch without adding another store.
-  return geometry.rows * (geometry.panels - geometry.register_chunks);
+  return geometry.rows * (geometry.panels - stores_per_row);
 }
 
 }  // namespace
 
-A5PointwiseTraversal MakeA5PointwiseTraversal(const VecNzGeometry& geometry) {
-  return {geometry.rows, geometry.panels / kA5NzPanelsPerRegister,
-          (geometry.panels % kA5NzPanelsPerRegister) * geometry.panel_columns};
+A5PointwiseTraversal MakeA5PointwiseTraversal(const VecNzGeometry& geometry, uint64_t lanes) {
+  const auto columns = lanes ? lanes : kA5NzPanelsPerRegister * geometry.panel_columns;
+  return {geometry.rows, geometry.columns / columns, geometry.columns % columns, columns};
+}
+
+A5VectorCounts CountA5UnaryArithmetic(const A5PointwiseTraversal& traversal) {
+  // TABS and TMULS(-1) use the native 1D traversal for a single row.
+  // With dynamic valid columns, multiple rows take the default 2D path.
+  const auto row_chunks = traversal.rows * (traversal.full_chunks + (traversal.tail_columns != 0));
+  A5VectorCounts counts;
+  counts.row_iterations = traversal.rows > 1 ? traversal.rows : 0;
+  counts.chunk_iterations = row_chunks;
+  counts.predicates = row_chunks;
+  counts.matrix_loads = row_chunks;
+  counts.arithmetic = row_chunks;
+  counts.flat_stores = row_chunks;
+  return counts;
+}
+
+A5VectorCounts CountA5CastArithmetic(const A5PointwiseTraversal& traversal, bool widening) {
+  auto counts = CountA5UnaryArithmetic(traversal);
+  if (!widening && traversal.rows > 1) {
+    // Native dynamic-valid TCVT narrowing handles two FP32 registers at
+    // once with a deinterleaving load and an OR of the two conversion results.
+    const auto per_row = traversal.full_chunks / 2 + (traversal.full_chunks % 2 || traversal.tail_columns);
+    const auto chunks = per_row * traversal.rows;
+    counts.chunk_iterations = chunks;
+    counts.predicates = chunks;
+    counts.matrix_loads = chunks;
+    counts.arithmetic = 2 * chunks;
+    counts.lane_rearrangements = chunks;
+    counts.flat_stores = chunks;
+  }
+  ++counts.predicates;  // The native conversion uses a reusable full source predicate.
+  return counts;
+}
+
+uint64_t GetA5PackedRowGroupSize(const VecNzGeometry& geometry) {
+  const auto columns = geometry.columns;
+  if (columns < 8) return 0;
+  const auto lanes = kA5NzPanelsPerRegister * geometry.panel_columns;
+  const auto group = lanes / columns;
+  return lanes % columns == 0 && group >= 2 && group <= 8 ? group : 0;
+}
+
+A5VectorCounts CountA5RowArithmetic(const A5PointwiseTraversal& traversal, const VecNzGeometry& geometry) {
+  if (const auto group = GetA5PackedRowGroupSize(geometry); group != 0) {
+    // TRowExpandBinOps_1D_PackedShortRows runs with one shared full predicate.
+    // Each group combines BRC results with one predicate and select per
+    // additional row, followed by one arithmetic operation and store.
+    const auto groups = traversal.rows / group;
+    const auto tail = traversal.rows % group;
+    A5VectorCounts counts;
+    counts.chunk_iterations = groups + tail;
+    counts.predicates = 1 + groups * (group - 1) + tail;
+    counts.coefficient_loads = traversal.rows;
+    counts.selects = groups * (group - 1);
+    counts.matrix_loads = groups + tail;
+    counts.arithmetic = groups + tail;
+    counts.flat_stores = groups + tail;
+    return counts;
+  }
+  auto counts = CountA5UnaryArithmetic(traversal);
+  counts.coefficient_loads = traversal.rows;
+  return counts;
 }
 
 A5VectorCounts CountA5BinaryArithmetic(const A5PointwiseTraversal& traversal) {
@@ -86,32 +147,39 @@ A5VectorCounts CountA5VecNzPack(const VecNzPack& pack) {
   counts.predicates = chunks;
   counts.matrix_loads = row_chunks;
   counts.block_stores = row_chunks;
-  counts.unstaggered_panel_addresses = CountUnstaggeredPanelAddresses(pack.geometry);
+  counts.unstaggered_panel_addresses = CountUnstaggeredPanelAddresses(pack.geometry, chunks);
   return counts;
 }
 
 A5VectorCounts CountA5DirectPointwise(const VecNzGeometry& geometry, const A5PointwiseTraversal& traversal,
-                                      const std::vector<bool>& broadcast_rows, bool arithmetic) {
+                                      const std::vector<std::optional<ir::Projection>>& projections,
+                                      bool arithmetic) {
   // One outer loop over complete register chunks and a separate bounded
-  // tail. Each broadcast input is read once per chunk, outside the row loop.
+  // tail. Each (0,j) input is read once per chunk, outside the row loop.
   const bool tail = traversal.tail_columns != 0;
   const bool full = traversal.full_chunks != 0;
   const auto full_work = traversal.rows * traversal.full_chunks;
   const auto work = full_work + (tail ? traversal.rows : 0);
+  constexpr ir::Projection kBroadcastRow{ir::Index::Zero, ir::Index::Column};
   const auto row_inputs =
-      static_cast<uint64_t>(std::count(broadcast_rows.begin(), broadcast_rows.end(), true));
-  const auto matrix_inputs = broadcast_rows.size() - row_inputs;
+      static_cast<uint64_t>(std::count(projections.begin(), projections.end(), kBroadcastRow));
+  constexpr ir::Projection kMatrix{ir::Index::Row, ir::Index::Column};
+  const auto matrix_inputs =
+      static_cast<uint64_t>(std::count(projections.begin(), projections.end(), kMatrix));
   A5VectorCounts counts;
   counts.row_iterations = work;
   counts.chunk_iterations = traversal.full_chunks;
   counts.predicates = static_cast<uint64_t>(full) + tail;
   counts.matrix_loads = full_work * matrix_inputs;
   counts.row_loads = traversal.full_chunks * row_inputs;
+  // The checked one-lane load and broadcast become one BRC instruction.
+  counts.coefficient_loads =
+      work * static_cast<uint64_t>(std::count(projections.begin(), projections.end(), ir::kRowCoefficient));
   counts.gathers = tail ? traversal.rows * matrix_inputs + row_inputs : 0;
   counts.arithmetic = arithmetic ? work : 0;
   counts.block_stores = work;
   counts.index_generations = tail;
-  counts.unstaggered_panel_addresses = CountUnstaggeredPanelAddresses(geometry);
+  counts.unstaggered_panel_addresses = CountUnstaggeredPanelAddresses(geometry, traversal.full_chunks + tail);
   return counts;
 }
 
@@ -128,9 +196,13 @@ std::optional<layout::Estimate> PriceA5Vector(const A5VectorCounts& work, const 
                 {work.predicates, rates.predicate},
                 {work.matrix_loads, rates.load},
                 {work.row_loads, rates.load},
+                {work.coefficient_loads, rates.load},
+                {work.selects, rates.select},
+                {work.lane_rearrangements, rates.lane_rearrangement},
                 {work.gathers, rates.gather},
                 {work.scatters, rates.scatter},
                 {work.arithmetic, rates.arithmetic},
+                {work.scalar_operations, rates.scalar_arithmetic},
                 {work.flat_stores, rates.flat_store},
                 {work.block_stores, rates.block_store},
                 {work.index_generations, rates.index_generation},

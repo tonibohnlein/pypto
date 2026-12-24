@@ -39,6 +39,7 @@
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/structural_comparison.h"
+#include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
 #include "src/ir/transforms/auto_layout/analysis.h"
@@ -452,6 +453,42 @@ void TestPointwiseAccesses() {
   }
 }
 
+void TestExplicitRowCoefficients() {
+  const auto height = Extent(16);
+  const auto padded = Extent(32);
+  const auto columns = Extent(64);
+  const auto one = Extent(1);
+  const auto matrix = Variable("matrix", TileGeometry({height, columns}));
+  auto model = ir::MutableCopy(TileGeometry({padded, one}, {height, one}));
+  model->tile_view_->blayout = ir::TileLayout::col_major;
+  const auto coefficient = Variable("coefficient", model);
+
+  for (const auto* operation : {"tile.row_expand_mul", "tile.row_expand_sub", "tile.row_expand_add"}) {
+    const auto call = DeduceCall(operation, {matrix, coefficient});
+    const auto result = ir::As<ir::TileType>(call->GetType());
+    const auto& entry = ir::OpRegistry::GetInstance().GetEntry(operation);
+    ir::AccessFailure failure;
+    const auto access = ir::ResolveSiteAccess(entry, *call, result, failure);
+    assert(access && failure == ir::AccessFailure::None);
+    assert(std::get<ir::PointwiseSiteAccess>(*access).inputs[1] == ir::kRowCoefficient);
+    assert(entry.ForbidOutputAliasArgs().count(1));
+
+    auto short_type = ir::MutableCopy<ir::TileType>(model);
+    short_type->tile_view_->valid_shape[0] = Extent(15);
+    const auto short_call = Builtin(operation, result, {matrix, Variable("short", short_type)});
+    assert(!ir::ResolveSiteAccess(entry, *short_call, result, failure));
+
+    if (ir::IsOp(call, "tile.row_expand_add")) {
+      const auto packed = Variable("packed", TileGeometry({height, Extent(16)}));
+      const auto packed_add = DeduceCall(operation, {matrix, packed});
+      assert(!ir::ResolveSiteAccess(entry, *packed_add, result, failure));
+      const auto tmp_alias = DeduceCall(operation, {matrix, coefficient, matrix});
+      assert(!ir::ResolveSiteAccess(entry, *tmp_alias, result, failure));
+      assert(entry.ForbidOutputAliasArgs().count(2));
+    }
+  }
+}
+
 void TestAccessOnlyPointwise() {
   const auto matrix = Variable("matrix", TileGeometry({Extent(4), Extent(8)}, {Extent(3), Extent(6)}));
   const auto row = Variable("row", TileGeometry({Extent(1), Extent(8)}, {Extent(1), Extent(8)}));
@@ -845,9 +882,8 @@ void AuditPublicTileAccess(bool report) {
           "tile.row_prod", "tile.row_sum"});
   review("pending projected domain and workspace proof",
          {"tile.col_expand", "tile.col_expand_div", "tile.col_expand_expdif", "tile.col_expand_max",
-          "tile.col_expand_min", "tile.expands", "tile.row_expand", "tile.row_expand_add",
-          "tile.row_expand_div", "tile.row_expand_expdif", "tile.row_expand_max", "tile.row_expand_min",
-          "tile.row_expand_mul", "tile.row_expand_sub"});
+          "tile.col_expand_min", "tile.expands", "tile.row_expand", "tile.row_expand_div",
+          "tile.row_expand_expdif", "tile.row_expand_max", "tile.row_expand_min"});
   review("pending contraction staging and accumulation proof",
          {"tile.gemv", "tile.gemv_acc", "tile.gemv_bias", "tile.gemv_mx", "tile.gemv_mx_acc",
           "tile.gemv_mx_bias", "tile.matmul", "tile.matmul_acc", "tile.matmul_bias", "tile.matmul_mx",
@@ -941,6 +977,7 @@ int main(int argc, char** argv) {
   TestCallAndTupleBoundaries();
   TestControlFlowAndSubmitBoundaries();
   TestPointwiseAccesses();
+  TestExplicitRowCoefficients();
   TestAccessOnlyPointwise();
   TestTransferAccesses();
   TestStorageWindows();

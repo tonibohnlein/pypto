@@ -52,8 +52,13 @@ _COLUMNS = {
     ),
     "plan": "label resolve_status copies unknown_scratch_regions",
     "memory_unknown": "plan region memory evidence count",
+    "memory_blocker": "plan region memory evidence site",
+    "limit": "region memory scope limit_bytes reservation_bytes",
+    "pinned_domain": "region function",
     "capacity": "plan region memory limit_bytes peak_bytes status",
     "solve": "status numerically_feasible violations initial_cycles selected_cycles termination",
+    "capacity_solve": "status feasible violations initial_cycles selected_cycles termination",
+    "capacity_choice": "site id",
     "choice": (
         "site id declared probe_selected output_layout modeled_cycles output_bytes alias_argument "
         "borrowed temporary_count"

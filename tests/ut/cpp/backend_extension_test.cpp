@@ -487,6 +487,27 @@ void TestA5LayoutPricing() {
   transpose_rates.chunk_loop = 5;
   const auto wide = b::PriceA5Transpose(64, 256, 2, transpose_rates);
   assert(wide && wide->recurring_cycles == 2 + 64 * (3 + 5) + 128 * (29 + 3 * 17 + 11 + 37) + 2 * 7);
+  constexpr ir::Projection matrix{ir::Index::Row, ir::Index::Column};
+  constexpr ir::Projection broadcast_row{ir::Index::Zero, ir::Index::Column};
+  const auto single_row = b::CountA5UnaryArithmetic({1, 1, 16});
+  assert(single_row.row_iterations == 0 && single_row.chunk_iterations == 2 && single_row.predicates == 2 &&
+         single_row.matrix_loads == 2 && single_row.arithmetic == 2 && single_row.flat_stores == 2);
+  const auto narrowed = b::MakeVecNzTile(NzModel(rows, 96, DataType::FP16), ir::CompactMode::null);
+  const auto narrowing = b::GetVecNzGeometry(narrowed);
+  assert(narrowing);
+  const auto cast_chunks = b::MakeA5PointwiseTraversal(*narrowing, 64);
+  assert(cast_chunks.chunk_columns == 64 && cast_chunks.full_chunks == 1 && cast_chunks.tail_columns == 32);
+  const auto widen_native = b::CountA5CastArithmetic(cast_chunks, true);
+  const auto narrow_native = b::CountA5CastArithmetic(cast_chunks, false);
+  assert(widen_native.matrix_loads == 2 * rows && widen_native.flat_stores == 2 * rows &&
+         widen_native.arithmetic == 2 * rows && widen_native.predicates == 2 * rows + 1 &&
+         widen_native.lane_rearrangements == 0);
+  assert(narrow_native.matrix_loads == rows && narrow_native.flat_stores == rows &&
+         narrow_native.arithmetic == 2 * rows && narrow_native.predicates == rows + 1 &&
+         narrow_native.lane_rearrangements == rows);
+  const auto cast_direct = b::CountA5DirectPointwise(*narrowing, cast_chunks, {matrix});
+  assert(cast_direct.matrix_loads == rows && cast_direct.gathers == rows &&
+         cast_direct.block_stores == 2 * rows && cast_direct.unstaggered_panel_addresses == 4 * rows);
   for (const uint64_t panels : {1, 8, 9, 16, 24}) {
     const auto mat = NzModel(rows, panels * 16, DataType::BF16);
     const auto flat = NzModel(rows, panels * 16, DataType::BF16, ir::MemorySpace::Vec);
@@ -524,7 +545,7 @@ void TestA5LayoutPricing() {
            pack_price->recurring_cycles ==
                2 + chunks * (5 + 7) + row_chunks * (3 + 11 + 23) + unstaggered * 31);
 
-    const auto direct = b::CountA5DirectPointwise(pack->geometry, traversal, {false, true});
+    const auto direct = b::CountA5DirectPointwise(pack->geometry, traversal, {matrix, broadcast_row});
     const uint64_t masks = (full != 0) + tail;
     assert(direct.predicates == masks && direct.matrix_loads == rows * full && direct.row_loads == full &&
            direct.gathers == tail * (rows + 1) && direct.index_generations == tail);
@@ -537,20 +558,55 @@ void TestA5LayoutPricing() {
                                                  (rows + 1) * (full * 11 + tail * 13) + tail * 29 +
                                                  unstaggered * 31);
 
-    const auto two_matrices = b::CountA5DirectPointwise(pack->geometry, traversal, {false, false});
+    const auto two_matrices = b::CountA5DirectPointwise(pack->geometry, traversal, {matrix, matrix});
     assert(two_matrices.matrix_loads == 2 * rows * full && two_matrices.row_loads == 0 &&
            two_matrices.gathers == 2 * tail * rows);
     const auto two_matrix_price = b::PriceA5Vector(two_matrices, rates);
     assert(two_matrix_price && two_matrix_price->recurring_cycles ==
                                    direct_price->recurring_cycles + (rows - 1) * (full * 11 + tail * 13));
 
-    const auto bounded_copy = b::CountA5DirectPointwise(pack->geometry, traversal, {false}, false);
+    const auto bounded_copy = b::CountA5DirectPointwise(pack->geometry, traversal, {matrix}, false);
     assert(bounded_copy.matrix_loads == rows * full && bounded_copy.row_loads == 0 &&
            bounded_copy.gathers == rows * tail && bounded_copy.arithmetic == 0 &&
            bounded_copy.block_stores == row_chunks);
     const auto copy_price = b::PriceA5Vector(bounded_copy, rates);
     assert(copy_price && copy_price->recurring_cycles ==
                              direct_price->recurring_cycles - row_chunks * 17 - full * 11 - tail * 13);
+    const auto unary = b::CountA5UnaryArithmetic(traversal);
+    const auto unary_price = b::PriceA5Vector(unary, rates);
+    assert(unary_price && unary_price->recurring_cycles == binary_price->recurring_cycles - row_chunks * 11);
+    const auto unary_direct = b::CountA5DirectPointwise(pack->geometry, traversal, {matrix});
+    assert(unary_direct.matrix_loads == rows * full && unary_direct.gathers == rows * tail &&
+           unary_direct.row_loads == 0 && unary_direct.arithmetic == row_chunks &&
+           unary_direct.block_stores == row_chunks && unary_direct.predicates == masks);
+    auto scalar_direct = b::CountA5DirectPointwise(pack->geometry, traversal, {matrix, std::nullopt});
+    assert(scalar_direct.matrix_loads == unary_direct.matrix_loads &&
+           scalar_direct.row_loads == unary_direct.row_loads &&
+           scalar_direct.gathers == unary_direct.gathers &&
+           scalar_direct.arithmetic == unary_direct.arithmetic);
+    scalar_direct.scalar_operations = 1;
+    auto scalar_rates = rates;
+    scalar_rates.scalar_arithmetic.reset();
+    assert(!b::PriceA5Vector(scalar_direct, scalar_rates));
+    const auto unary_direct_price = b::PriceA5Vector(unary_direct, rates);
+    assert(unary_direct_price &&
+           unary_direct_price->recurring_cycles == copy_price->recurring_cycles + row_chunks * 17);
+    const auto coefficient = b::CountA5RowArithmetic(traversal, pack->geometry);
+    assert(coefficient.coefficient_loads == rows);
+    if (panels == 1) {
+      const uint64_t groups = rows / 8;
+      assert(coefficient.matrix_loads == groups && coefficient.flat_stores == groups &&
+             coefficient.arithmetic == groups && coefficient.chunk_iterations == groups &&
+             coefficient.selects == rows - groups && coefficient.predicates == 1 + rows - groups);
+    } else {
+      assert(coefficient.matrix_loads == row_chunks && coefficient.flat_stores == row_chunks &&
+             coefficient.arithmetic == row_chunks && coefficient.selects == 0);
+    }
+    const auto coefficient_direct =
+        b::CountA5DirectPointwise(pack->geometry, traversal, {matrix, ir::kRowCoefficient});
+    assert(coefficient_direct.matrix_loads == unary_direct.matrix_loads &&
+           coefficient_direct.gathers == unary_direct.gathers &&
+           coefficient_direct.coefficient_loads == row_chunks && coefficient_direct.selects == 0);
     const auto ordered = b::PriceA5OrderedColumn(traversal, rates);
     assert(ordered && ordered->recurring_cycles ==
                           binary_price->recurring_cycles + 2 + chunks * (5 + 7 + 11) + row_chunks * (3 + 19));
@@ -573,7 +629,8 @@ void TestA5LayoutPricing() {
       const auto priced_pack = b::DescribeA5VecNzPack(a5, NzPack(flat, pitch));
       assert(priced_pack);
       const auto packed_work = b::CountA5VecNzPack(*priced_pack);
-      const auto direct_work = b::CountA5DirectPointwise(priced_pack->geometry, traversal, {false, true});
+      const auto direct_work =
+          b::CountA5DirectPointwise(priced_pack->geometry, traversal, {matrix, broadcast_row});
       assert(packed_work.block_stores == pack_counts.block_stores &&
              direct_work.block_stores == direct.block_stores);
       const auto pack_with_pitch = b::PriceA5Vector(packed_work, rates);

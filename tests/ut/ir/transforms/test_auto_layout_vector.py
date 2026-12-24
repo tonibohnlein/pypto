@@ -118,10 +118,18 @@ def test_transpose_views_independent_memory_domains(
     assert bundle.caller_source.count("pto.ttrans ") == (2 if sqrt_after else 0)
     if sqrt_after and unknown_first:
         source = tmp_path / "input.msgpack"
-        output = tmp_path / "forced.msgpack"
         ir.serialize_to_file(snapshot, str(source))
         probe = probe_path()
         rows = coverage(probe, source, "Ascend950")
+        (sqrt,) = [row for row in rows["site"] if row["op"] == ir.get_op("tile.sqrt").name]
+        assert rows["pinned_domain"] == [{"region": sqrt["region"], "function": g}]
+        assert {row["scope"] for row in rows["limit"]} == {"effective", "pinned", "inventory"}
+        assert rows["capacity_solve"][0]["feasible"] == "1"
+        assert any(
+            row["plan"] == "probe_selected" and row["evidence"] == "scratch" and row["site"] == sqrt["id"]
+            for row in rows["memory_blocker"]
+        )
+        output = tmp_path / "forced.msgpack"
         transpose = ir.get_op("tile.transpose").name
         first, second = [row["id"] for row in rows["site"] if row["function"] == g and row["op"] == transpose]
         (original_output,) = [
@@ -141,6 +149,11 @@ def test_transpose_views_independent_memory_domains(
         ir.serialize_to_file(clean, str(source))
         forced_program, _ = materialize(probe, source, output, "Ascend950", "forced", *forced, mode="buffer")
         assert str(forced_program).count("pl.tile.transpose_view(") == 2
+        ir.serialize_to_file(alone, str(source))
+        single = coverage(probe, source, "Ascend950")
+        assert single["solve"][0]["numerically_feasible"] == "1"
+        assert single["capacity_solve"][0]["status"] == "unknown_lifetime"
+        assert "capacity_choice" not in single
 
 
 def _transfers(width: int = 16, *, pad: bool = True, split: bool = False) -> ir.Program:
@@ -648,15 +661,16 @@ def test_auto_layout_keeps_unproved_captured_receipt(
 
 
 @pytest.mark.parametrize(
-    ("ascend_backend", "dtype", "saturation", "has_scratch", "buffer_selected", "rank"),
+    ("ascend_backend", "dtype", "saturation", "has_scratch", "buffer_selected", "rank", "choices"),
     [
-        (BackendType.Ascend950, "FP16", "off", False, False, 2),
-        (BackendType.Ascend950, "BF16", "off", False, False, 1),
-        (BackendType.Ascend910, "FP16", "off", False, True, 2),
-        (BackendType.Ascend910, "INT16", "off", True, False, 2),
-        (BackendType.Ascend910, "INT16", "on", False, False, 2),
+        (BackendType.Ascend950, "FP16", "off", False, False, 2, 3),
+        (BackendType.Ascend950, "FP16", "on", False, False, 2, 0),
+        (BackendType.Ascend950, "BF16", "off", False, False, 1, 0),
+        (BackendType.Ascend910, "FP16", "off", False, True, 2, 0),
+        (BackendType.Ascend910, "INT16", "off", True, False, 2, 0),
+        (BackendType.Ascend910, "INT16", "on", False, False, 2, 0),
     ],
-    ids=["a5-tile", "a5-rank-one", "a2a3-buffer", "a2a3-scratch", "a2a3-saturating"],
+    ids=["a5-flat-reader", "a5-saturating", "a5-rank-one", "a2a3-buffer", "a2a3-scratch", "a2a3-saturating"],
     indirect=["ascend_backend"],
 )
 def test_auto_layout_fixed_cast_emission(
@@ -667,6 +681,7 @@ def test_auto_layout_fixed_cast_emission(
     has_scratch: bool,
     buffer_selected: bool,
     rank: int,
+    choices: int,
 ) -> None:
     """The ordinary cast stays unchanged while the selected lowering owns its scratch decision."""
     shape, origin = ([32], [0]) if rank == 1 else ([16, 32], [0, 0])
@@ -704,7 +719,7 @@ class Cast:
     assert function["planner"] == "PyPTO"
     assert function["lowering"] == ("tile" if target == "Ascend950" else "pending")
     (cast,) = [row for row in rows["site"] if row["op"] == ir.get_op("tile.cast").name]
-    assert cast["choices"] == "0"
+    assert cast["choices"] == str(choices)
     assert int(cast["ordinary_bytes"]) == (64 if rank == 1 else 1024)
     assert cast["scratch_unknown"] == str(int(has_scratch))
     assert cast["readable_result"] == str(int(target == "Ascend950" and dtype == "FP16"))
