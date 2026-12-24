@@ -8221,6 +8221,74 @@ class TestCapacityGatedReuse:
         assert f"relaxed pipeline groups {'4, 9' if nested else '0'})." in text
         assert "pipeline_membership" not in ir.python_print(After)
 
+    @pytest.mark.parametrize("trips", [60, 61])
+    def test_dsa_rp_repeating_right_pipeline(self, ascend_backend, trips):
+        """A four-stage main region repeats 15 times. A single tail has no period."""
+        source = f"""
+@pl.program
+class Repeating:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, x: pl.Tensor[[16, 128], pl.BF16], w: pl.Tensor[[128, 80], pl.BF16],
+               out: pl.Out[pl.Tensor[[{trips * 16}, 80], pl.FP32]]) -> pl.Tensor[[{trips * 16}, 80], pl.FP32]:
+        xm = pl.tile.load(x, [0, 0], [16, 128], target_memory=pl.Mem.Mat)
+        lhs = pl.tile.move(xm, target_memory=pl.Mem.Left)
+        for i, (state,) in pl.pipeline(0, {trips}, 1, stage=4, init_values=(out,)):
+            wm = pl.tile.load(w, [0, 0], [128, 80], target_memory=pl.Mem.Mat)
+            r = pl.tile.move(wm, target_memory=pl.Mem.Right)
+            c = pl.tile.matmul(lhs, r)
+            stored = pl.tile.store(c, [i * 16, 0], state)
+            result = pl.yield_(stored)
+        return result
+"""
+        with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+            lowered = passes.lower_pipeline_loops()(pl.parse_program(source))
+            scheduled = passes.canonicalize_io_order()(lowered)
+            prepared = passes.materialize_semantic_aliases()(passes.init_mem_ref()(scheduled))
+            placed = passes.allocate_memory_addr()(prepared)
+
+        def right_tiles(program: ir.Program) -> list[ir.AssignStmt]:
+            function = program.get_function("kernel")
+            assert function is not None
+            result: list[ir.AssignStmt] = []
+
+            class Collector(ir.IRVisitor):
+                def visit_assign_stmt(self, op: ir.AssignStmt) -> None:
+                    tile = op.var.type
+                    if isinstance(tile, ir.TileType) and tile.memory_space == ir.MemorySpace.Right:
+                        result.append(op)
+                    super().visit_assign_stmt(op)
+
+            Collector().visit_stmt(function.body)
+            return result
+
+        kernel = lowered.get_function("kernel")
+        assert kernel is not None
+        loop = next(stmt for stmt in ir.flatten_to_stmts(kernel.body) if isinstance(stmt, ir.ForStmt))
+        assert isinstance(loop.start, ir.ConstInt) and loop.start.value == 0
+        assert isinstance(loop.stop, ir.ConstInt) and loop.stop.value == 60
+        assert isinstance(loop.step, ir.ConstInt) and loop.step.value == 4
+        tags = []
+        for stmt in right_tiles(lowered):
+            assert isinstance(stmt.value, ir.Call)
+            tags.append(stmt.value.attrs["pipeline_membership"])
+        assert tags[:4] == [f"0:{i}" for i in range(4)]
+        assert tags[4:] == (["1:0"] if trips == 61 else [])
+
+        offsets = []
+        for stmt in right_tiles(placed):
+            tile = stmt.var.type
+            assert isinstance(tile, ir.TileType) and tile.memref is not None
+            assert tile.memref.size_ == 20480
+            offset = tile.memref.byte_offset_
+            assert isinstance(offset, ir.ConstInt)
+            assert offset.value % 512 == 0
+            assert 0 <= offset.value <= 65536 - 20480
+            offsets.append(offset.value)
+        assert len(offsets) == len(tags)
+        # Four 20 KiB windows cannot all fit. Check physical overlaps without
+        # fixing which address or stage pair the solver chooses to reuse.
+        assert any(abs(a - b) < 20480 for i, a in enumerate(offsets[:4]) for b in offsets[i + 1 : 4])
+
     def test_dsa_rp_real_pipeline_keeps_first_feasible_partial_relaxation(self, tmp_path):
         """The tight group shares one slot while the other group's affordable pair stays protected."""
         backend.reset_for_testing()
