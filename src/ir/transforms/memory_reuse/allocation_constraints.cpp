@@ -29,6 +29,7 @@
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/backend/common/buffer_axis_recipes.h"
 #include "pypto/backend/common/buffer_conversion_recipes.h"
+#include "pypto/backend/common/buffer_elementwise_recipes.h"
 #include "pypto/backend/common/buffer_indexed_recipes.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/expr.h"
@@ -46,6 +47,7 @@
 #include "pypto/ir/transforms/utils/buffer_tuple_results.h"
 #include "pypto/ir/transforms/utils/buffer_view_analysis.h"
 #include "pypto/ir/transforms/utils/cross_core_pipe.h"
+#include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/transforms/utils/lifetime_analysis.h"
 #include "pypto/ir/transforms/utils/memref_collectors.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
@@ -282,7 +284,126 @@ class HazardInputCollector : public IRVisitor {
 // the output from sharing a buffer with.  Enforcement resolves each operand to
 // the *physical buffer* it ends up on (following both reuse-map reassignment and
 // VIEW inheritance) and blocks the output from landing there — see the use site.
+enum class AliasContract { kPackingOnly, kDisjoint, kExactOrDisjoint };
+enum class WindowRelation { kUnknown, kExact, kPartial, kDisjoint, kOverlap };
+
+// A declared MemRef carries the slot stride even for a smaller tile. Recover
+// the accessed physical extent from the value, retaining inherited row pitch
+// for slices. Dense windows have width == pitch.
+struct AccessWindow {
+  uint64_t bytes;
+  uint64_t width;
+  uint64_t pitch;
+};
+
+std::optional<AccessWindow> GetAccessWindow(const VarPtr& value, const BufferViewAnalysis& views,
+                                            const backend::Backend* target) {
+  const auto tile = GetTileTypeWithMemRef(value->GetType());
+  if (!tile || !tile->GetMemorySpace()) return std::nullopt;
+  const auto bytes = utils::StaticPhysicalAllocationBytes(tile, *tile->GetMemorySpace(), target);
+  if (!bytes || *bytes == 0) return std::nullopt;
+  const auto view = views.Get(value);
+  if (*tile->GetMemorySpace() != MemorySpace::Vec || tile->shape_.size() != 2) {
+    if (view.window) return std::nullopt;
+    return AccessWindow{*bytes, *bytes, *bytes};
+  }
+  const auto rows = As<ConstInt>(tile->shape_[0]);
+  if (!rows || rows->value_ <= 0 || !view.row_bytes) return std::nullopt;
+  const uint64_t pitch = *view.row_bytes;
+  // The pitch belongs to the source, not the result's logical column count.
+  const uint64_t width = *bytes / static_cast<uint64_t>(rows->value_);
+  if (!view.window) return AccessWindow{*bytes, width, width};
+  if (width == 0 || width > pitch || *bytes % rows->value_ != 0) return std::nullopt;
+  const __int128 extent = static_cast<__int128>(rows->value_ - 1) * pitch + width;
+  if (extent > UINT64_MAX) return std::nullopt;
+  return AccessWindow{static_cast<uint64_t>(extent), width, pitch};
+}
+
+// Compare offsets in the same allocation. A symbolic slot is already part of
+// byte_offset_: strip only constant view displacements, never add the slot again.
+struct RelativeOrigin {
+  ExprPtr symbolic;
+  __int128 displacement = 0;
+};
+
+RelativeOrigin SplitOrigin(ExprPtr offset) {
+  RelativeOrigin result;
+  while (const auto add = As<Add>(offset)) {
+    const auto delta = As<ConstInt>(add->right_);
+    if (!delta) break;
+    result.displacement += delta->value_;
+    offset = add->left_;
+  }
+  if (auto constant = As<ConstInt>(offset)) {
+    result.displacement += constant->value_;
+  } else {
+    result.symbolic = offset;
+  }
+  return result;
+}
+
+// The earlier window starts at zero and the later one at delta. For equal
+// pitches the same row phase repeats; for a dense interval only the first
+// intersecting row matters. Avoid a traversal proportional to the tile shape.
+WindowRelation CompareWindows(const AccessWindow& earlier, const AccessWindow& later, __int128 delta) {
+  if (delta >= earlier.bytes) return WindowRelation::kDisjoint;
+  if (delta == 0 && earlier.bytes == later.bytes && earlier.pitch == later.pitch &&
+      earlier.width == later.width) {
+    return WindowRelation::kExact;
+  }
+  if (earlier.width == earlier.bytes || earlier.width == earlier.pitch) return WindowRelation::kPartial;
+  const auto phase = static_cast<uint64_t>(delta % earlier.pitch);
+  const bool dense = later.width == later.pitch || later.width == later.bytes;
+  if (phase < earlier.width || earlier.pitch - phase < (dense ? later.bytes : later.width)) {
+    return WindowRelation::kPartial;
+  }
+  if (dense || earlier.pitch == later.pitch) return WindowRelation::kDisjoint;
+  return WindowRelation::kUnknown;
+}
+
+WindowRelation DeclaredRelation(const VarPtr& input, const VarPtr& output, const BufferViewAnalysis& views,
+                                const backend::Backend* target) {
+  const auto src = GetTileTypeWithMemRef(input->GetType());
+  const auto dst = GetTileTypeWithMemRef(output->GetType());
+  if (!src || !dst || !memory_reuse::SameKnownTileMemorySpace(src, dst)) return WindowRelation::kUnknown;
+  const auto a = GetDefinedMemRef(src);
+  const auto b = GetDefinedMemRef(dst);
+  if (a->base_ != b->base_) return WindowRelation::kDisjoint;
+  if (!a->byte_offset_ || !b->byte_offset_) return WindowRelation::kUnknown;
+  const auto first = SplitOrigin(a->byte_offset_);
+  const auto second = SplitOrigin(b->byte_offset_);
+  if (first.symbolic != second.symbolic &&
+      (!first.symbolic || !second.symbolic || !AreExprsEqual(first.symbolic, second.symbolic))) {
+    return WindowRelation::kUnknown;
+  }
+  const auto x = GetAccessWindow(input, views, target);
+  const auto y = GetAccessWindow(output, views, target);
+  const auto delta = second.displacement - first.displacement;
+  if (!x || !y) {
+    // Even when a boxed or dynamic view has no rectangular pitch proof, the
+    // first byte of a nonempty window is shared at the same origin. A matching
+    // size alone cannot prove an exact alias for such windows.
+    if (delta == 0 && a->size_ && b->size_ && !tile_view_semantics::HasZeroValidExtent(src->shape_) &&
+        !tile_view_semantics::HasZeroValidExtent(dst->shape_)) {
+      return WindowRelation::kOverlap;
+    }
+    return WindowRelation::kUnknown;
+  }
+  return delta >= 0 ? CompareWindows(*x, *y, delta) : CompareWindows(*y, *x, -delta);
+}
+
 class ForbidAliasCollector : public IRVisitor {
+  struct Constraint {
+    VarPtr input;
+    AliasContract contract;
+    bool pack;
+  };
+
+  struct Constraints {
+    CallPtr call;
+    std::vector<Constraint> inputs;
+  };
+
  public:
   // `sharing_groups` (from AnalyzeAllocationLifetimes) maps every var that shares a MemRef
   // to its group. IdentifyReuseOpportunities keys lifetimes on each group's
@@ -293,8 +414,13 @@ class ForbidAliasCollector : public IRVisitor {
   // *values* need no such mapping: enforcement compares physical MemRef bases,
   // which every group member already shares.
   ForbidAliasCollector(const std::map<VarPtr, std::vector<VarPtr>>& sharing_groups,
-                       const BufferViewAnalysis* views, const StmtPtr& body)
-      : views_(views), tuples_(body) {
+                       const BufferViewAnalysis* views, const BufferViewAnalysis* declared_views,
+                       bool buffer_selected, const StmtPtr& body, const std::set<const Var*>& declared_bases)
+      : views_(views),
+        declared_views_(declared_views),
+        buffer_selected_(buffer_selected),
+        tuples_(body),
+        declared_bases_(declared_bases) {
     for (const auto& [var, group] : sharing_groups) {
       if (!group.empty()) member_to_rep_[var.get()] = group[0].get();
     }
@@ -316,10 +442,10 @@ class ForbidAliasCollector : public IRVisitor {
       const auto& reg = OpRegistry::GetInstance();
       if (reg.IsRegistered(call->op_->name_)) {
         const auto& entry = reg.GetEntry(call->op_->name_);
-        std::vector<VarPtr> forbidden_inputs;
-        auto forbid_arg = [&](size_t i) {
+        Constraints constraints{call, {}};
+        auto forbid_arg = [&](size_t i, AliasContract contract = AliasContract::kDisjoint) {
           if (i < call->args_.size()) {
-            if (auto v = AsVarLike(call->args_[i])) forbidden_inputs.push_back(v);
+            if (auto v = AsVarLike(call->args_[i])) constraints.inputs.push_back({v, contract, true});
           }
         };
         const auto rule = GetOutputAliasRule(call);
@@ -333,12 +459,25 @@ class ForbidAliasCollector : public IRVisitor {
         }
         // Buffer conversion contracts constrain packing before lowering. This
         // is scoped to selected kernels, preserving legacy Tile allocation.
-        if (views_) {
-          if (const auto* axis = backend::FindLogicalBufferAxisRecipe(call->op_->name_);
-              axis && axis->reduction) {
-            // Buffer reduction results have a different physical extent. Keep
-            // them disjoint instead of treating a source prefix as an exact alias.
-            forbid_arg(0);
+        if (buffer_selected_) {
+          if (const auto* axis = backend::FindLogicalBufferAxisRecipe(call->op_->name_)) {
+            const bool supported =
+                !declared_bases_.empty() && backend::SupportsLogicalBufferAxis(*axis, call);
+            if (axis->reduction) {
+              // Preserve reduction packing even when a low-level pipeline
+              // supplies operands outside the supported Buffer recipe.
+              forbid_arg(0, supported ? AliasContract::kDisjoint : AliasContract::kPackingOnly);
+            } else if (supported) {
+              if (auto matrix = AsVarLike(call->args_[0])) {
+                constraints.inputs.push_back({matrix, AliasContract::kExactOrDisjoint, false});
+              }
+            }
+            if (supported && axis->InputCount() == 2) {
+              // The repeated vector or scratch cannot alias the destination.
+              if (auto operand = AsVarLike(call->args_[1])) {
+                constraints.inputs.push_back({operand, AliasContract::kDisjoint, false});
+              }
+            }
           }
           if (const auto* indexed = backend::FindLogicalBufferIndexedRecipe(call->op_->name_)) {
             // Gather already forbids every input alias. Scatter's destination
@@ -349,31 +488,41 @@ class ForbidAliasCollector : public IRVisitor {
             }
           }
           if (const auto* conversion = backend::FindLogicalBufferConversionRecipe(call->op_->name_)) {
+            // Low-level pipelines can enable Buffer IR without selecting the
+            // supported operand types. Keep their conservative packing edges,
+            // but only enforce the conversion contract on a realizable recipe.
+            const auto contract =
+                !declared_bases_.empty() && backend::SupportsLogicalBufferConversion(*conversion, call)
+                    ? AliasContract::kDisjoint
+                    : AliasContract::kPackingOnly;
             for (const auto& pair : backend::BufferConversionAliasPairs(*conversion)) {
-              if (pair.second == conversion->input_count && !pair.exact_allowed) forbid_arg(pair.first);
+              if (pair.second == conversion->input_count && !pair.exact_allowed) {
+                forbid_arg(pair.first, contract);
+              }
             }
           }
         }
         // In-place safety permits exact aliases, not a packed output placed
         // inside a strided input window. Constrain the input's whole storage
         // family before either planner chooses addresses.
-        if (views_ && !op_predicates::OutputInheritsSourceBuffer(call->op_->name_)) {
+        if (buffer_selected_ && !op_predicates::OutputInheritsSourceBuffer(call->op_->name_)) {
           for (size_t i = 0; i < call->args_.size(); ++i) {
-            if (views_->IsWindow(call->args_[i])) forbid_arg(i);
+            if (views_->IsWindow(call->args_[i])) forbid_arg(i, AliasContract::kPackingOnly);
           }
         }
-        if (views_ && IsOp(call, "tile.assemble")) {
+        if (buffer_selected_ && IsOp(call, "tile.assemble")) {
           const auto target = GetTypeMemRef(call->args_[0]->GetType()).value_or(nullptr);
           const auto source = GetTypeMemRef(call->args_[1]->GetType()).value_or(nullptr);
-          if (target && source && target->base_ != source->base_) forbid_arg(1);
+          if (target && source && target->base_ != source->base_) forbid_arg(1, AliasContract::kPackingOnly);
         }
-        RecordForOutput(op->var_, forbidden_inputs);
+        if (!declared_bases_.empty()) CollectExactContracts(call, constraints);
+        RecordForOutput(op->var_, constraints);
         if (const auto tuple = tuples_.Get(op->var_)) {
           for (const auto& output : tuple->outputs) {
-            auto forbidden = forbidden_inputs;
+            auto forbidden = constraints;
             // Native outputs are simultaneous writes, including unread ones.
             for (const auto& other : tuple->outputs) {
-              if (other != output) forbidden.push_back(other);
+              if (other != output) forbidden.inputs.push_back({other, AliasContract::kDisjoint, true});
             }
             RecordForOutput(output, forbidden);
           }
@@ -389,23 +538,73 @@ class ForbidAliasCollector : public IRVisitor {
   ForbidAliasMap Take() { return std::move(forbidden_); }
 
  private:
-  void RecordForOutput(const VarPtr& output, const std::vector<VarPtr>& forbidden_inputs) {
-    if (!output || forbidden_inputs.empty()) return;
+  // Exact aliases are legal for these value operands. A shifted or differently
+  // pitched overlap is not. These obligations add no packing edges.
+  void CollectExactContracts(const CallPtr& call, Constraints& constraints) const {
+    auto exact = [&](size_t i) {
+      if (i < call->args_.size()) {
+        if (auto value = AsVarLike(call->args_[i])) {
+          constraints.inputs.push_back({value, AliasContract::kExactOrDisjoint, false});
+        }
+      }
+    };
+    if (const auto* recipe = backend::FindLogicalBufferElementwiseRecipe(call->op_->name_);
+        recipe && recipe->destination_alias == backend::BufferDestinationAliasPolicy::ExactOrDisjoint) {
+      for (const auto& operand : recipe->inputs) exact(operand.logical_index);
+    }
+    if (const auto* recipe = backend::FindLogicalBufferConversionRecipe(call->op_->name_)) {
+      for (const auto& pair : backend::BufferConversionAliasPairs(*recipe)) {
+        if (pair.second == recipe->input_count && pair.exact_allowed) exact(pair.first);
+      }
+    }
+  }
+
+  void ValidateDeclaredAlias(const VarPtr& output, const Constraints& constraints) const {
+    if (declared_bases_.empty()) return;
+    const auto* base = TileMemRefBase(output);
+    if (!declared_bases_.count(base)) return;
+    const auto* context = PassContext::Current();
+    const auto* target = context ? context->TryGetBackend()
+                                 : (backend::BackendConfig::IsConfigured() ? backend::GetBackend() : nullptr);
+    for (const auto& [input, contract, pack] : constraints.inputs) {
+      if (contract == AliasContract::kPackingOnly || TileMemRefBase(input) != base) continue;
+      const auto relation = DeclaredRelation(input, output, *declared_views_, target);
+      // Unknown rotations remain the author's responsibility. They are never
+      // evidence of disjointness for the independent Buffer IR verifier.
+      if (relation == WindowRelation::kUnknown || relation == WindowRelation::kDisjoint) continue;
+      const bool exact_allowed = contract == AliasContract::kExactOrDisjoint;
+      CHECK_SPAN(exact_allowed && relation != WindowRelation::kPartial, output->span_)
+          << constraints.call->op_->name_ << " requires "
+          << (exact_allowed ? "exact or disjoint" : "disjoint") << " storage for input '" << input->name_hint_
+          << "' and output '" << output->name_hint_ << "' in declared allocation '" << base->name_hint_
+          << "'. Use separate allocations or slots.";
+    }
+  }
+
+  void RecordForOutput(const VarPtr& output, const Constraints& constraints) {
+    if (!output || constraints.inputs.empty()) return;
     if (As<TupleType>(output->GetType())) {
-      tuple_forbidden_[output.get()] = forbidden_inputs;
+      tuple_forbidden_[output.get()] = constraints;
       return;
     }
     if (!As<TileType>(output->GetType())) return;
+    // Validate the actual values before representative lookup collapses a
+    // declared input and output onto the same physical allocation.
+    ValidateDeclaredAlias(output, constraints);
     const auto rep_it = member_to_rep_.find(output.get());
     const Var* out_key = rep_it != member_to_rep_.end() ? rep_it->second : output.get();
-    auto& recorded = forbidden_[out_key];
-    recorded.insert(recorded.end(), forbidden_inputs.begin(), forbidden_inputs.end());
+    for (const auto& constraint : constraints.inputs) {
+      if (constraint.pack) forbidden_[out_key].push_back(constraint.input);
+    }
   }
 
   ForbidAliasMap forbidden_;
   const BufferViewAnalysis* views_;
+  const BufferViewAnalysis* declared_views_;
+  bool buffer_selected_;
   BufferTupleResults tuples_;
-  std::map<const Var*, std::vector<VarPtr>> tuple_forbidden_;
+  const std::set<const Var*>& declared_bases_;
+  std::map<const Var*, Constraints> tuple_forbidden_;
   std::map<const Var*, const Var*> member_to_rep_;  ///< sharing-group member -> representative
 };
 
@@ -788,131 +987,248 @@ bool NeedsLoadTpopHazardGuard(const FunctionPtr& func) {
   return split_mode.has_value() && *split_mode != SplitMode::None;
 }
 
-/// One tile independently bound to a declared allocation, with its lifetime.
+// A write lies on the path from a definition to a use when it falls strictly
+// between them in both branch orders. Opposite arms reverse their order.
+// Preserve both coordinates for each use: independent maxima can fabricate
+// a path through mutually exclusive arms.
 struct BoundMember {
-  VarPtr var;
-  int def_point;
-  int last_use_point;
+  const Var* var;
+  int point;
+  int reverse;
+  __int128 begin;
+  __int128 end;
+  uint64_t pitch;
+  uint64_t width;
 };
 
-/// Group the tiles a user *independently bound* to each pinned buffer.
-///
-/// A tile whose defining op inherits its source's buffer (a view, an in-place
-/// op, or a bare SSA alias) lands on the same base without the author binding it
-/// there — it is the same data, so overlapping with its source is expected and
-/// legal. Only independently produced tiles compete for the buffer's bytes, and
-/// only those are checked for lifetime overlap.
-class IndependentlyBoundCollector : public IRVisitor {
- public:
-  IndependentlyBoundCollector(const std::set<const Var*>& pinned_bases,
-                              const std::map<const Var*, std::pair<int, int>>& var_liveness)
-      : pinned_bases_(pinned_bases), var_liveness_(var_liveness) {}
+struct BoundRead {
+  BoundMember origin;
+  int point;
+  int reverse;
+};
 
-  /// One slot of a declared allocation: its base, and the byte offset that tells
-  /// slots of the same allocation apart. `InitMemRef` has already consumed the
-  /// slot index into that offset, so a null offset (a dynamic index) collapses to
-  /// "some slot" — see the note on `by_slot`.
-  struct SlotKey {
-    const Var* base;
-    int64_t byte_offset;
+// All readers and writers in this sweep share a byte of the slot.
+void CheckDeclaredUses(const Var* base, std::vector<BoundMember> writers,
+                       const std::vector<BoundRead>& reads) {
+  if (writers.empty() || reads.empty()) return;
+  std::sort(writers.begin(), writers.end(), [](const auto& a, const auto& b) { return a.point < b.point; });
+  std::vector<int> coordinates;
+  for (const auto& writer : writers) coordinates.push_back(writer.reverse);
+  std::sort(coordinates.begin(), coordinates.end());
 
-    bool operator<(const SlotKey& other) const {
-      if (base != other.base) return base < other.base;
-      return byte_offset < other.byte_offset;
+  // A Fenwick tree counts writes at each else-first coordinate. The two
+  // queries for a use subtract the prefix through its writer from the prefix
+  // strictly before the use. This leaves only intervening writes in O(log N).
+  std::vector<int> counts(coordinates.size() + 1);
+  auto prefix = [&](int bound) {
+    int total = 0;
+    for (size_t i = std::lower_bound(coordinates.begin(), coordinates.end(), bound) - coordinates.begin();
+         i != 0; i &= i - 1) {
+      total += counts[i];
     }
+    return total;
   };
-
-  /// Slot -> the tiles bound to it, with their lifetimes.
-  ///
-  /// Keyed per *slot*, not per allocation: two tiles on different slots of one
-  /// declared allocation are supposed to be live together — that is what a
-  /// ping-pong is — and only tiles landing on the *same* slot can corrupt each
-  /// other. Tiles whose offset is a runtime expression are skipped entirely,
-  /// since which slot they occupy is not a static fact.
-  std::map<SlotKey, std::vector<BoundMember>> by_slot;
-
-  void VisitStmt_(const AssignStmtPtr& op) override {
-    if (op && op->var_) Record(op);
-    IRVisitor::VisitStmt_(op);
+  struct Query {
+    int point;
+    size_t writer;
+    int reverse_end;
+    size_t use;
+    bool starts;
+  };
+  std::vector<Query> queries;
+  for (size_t i = 0; i < reads.size(); ++i) {
+    const auto& read = reads[i];
+    const auto& writer = read.origin;
+    if (read.point <= writer.point + 1 || read.reverse <= writer.reverse + 1) continue;
+    const size_t use = queries.size() / 2;
+    queries.push_back({writer.point + 1, i, read.reverse, use, true});
+    queries.push_back({read.point, i, read.reverse, use, false});
   }
-
- private:
-  void Record(const AssignStmtPtr& op) {
-    auto memref = GetTypeMemRef(op->var_->GetType());
-    if (!memref.has_value() || !(*memref)->base_) return;
-    const Var* base = (*memref)->base_.get();
-    if (pinned_bases_.count(base) == 0) return;
-    if (AsVarLike(op->value_)) return;  // bare SSA alias — same data
-    if (auto call = As<Call>(op->value_);
-        call && call->op_ && op_predicates::OutputInheritsSourceBuffer(call->op_->name_)) {
-      return;
+  std::sort(queries.begin(), queries.end(), [](const auto& a, const auto& b) { return a.point < b.point; });
+  std::vector<int> before(queries.size() / 2);
+  size_t next = 0;
+  for (const auto& query : queries) {
+    while (next < writers.size() && writers[next].point < query.point) {
+      const auto pos = std::lower_bound(coordinates.begin(), coordinates.end(), writers[next++].reverse);
+      for (size_t i = pos - coordinates.begin() + 1; i < counts.size(); i += i & -i) ++counts[i];
     }
-    auto liveness = var_liveness_.find(op->var_.get());
-    if (liveness == var_liveness_.end()) return;
-    // A runtime slot index leaves no static slot to attribute the tile to, so
-    // there is nothing to compare it against. The author owns the rotation in
-    // that case; isolation from other allocations still holds.
-    auto const_offset = As<ConstInt>((*memref)->byte_offset_);
-    if (!const_offset) return;
-    by_slot[{base, const_offset->value_}].push_back(
-        {op->var_, liveness->second.first, liveness->second.second});
+    const auto& writer = reads[query.writer].origin;
+    const int count = prefix(query.reverse_end) - prefix(writer.reverse + 1);
+    if (query.starts) {
+      before[query.use] = count;
+      continue;
+    }
+    if (count == before[query.use]) continue;
+    // The first conflict ends the pass. Recover its witness once for the
+    // diagnostic without storing an allocation-wide set of overlapping pairs.
+    for (const auto& other : writers) {
+      if (writer.point < other.point && other.point < query.point && writer.reverse < other.reverse &&
+          other.reverse < query.reverse_end) {
+        CHECK_SPAN(false, other.var->span_)
+            << "Tiles '" << writer.var->name_hint_ << "' at " << writer.var->span_.to_string() << " and '"
+            << other.var->name_hint_ << "' are both bound to the same slot of the declared allocation '"
+            << base->name_hint_ << "' but are live at the same time. The later write overwrites data still "
+            << "needed by the earlier tile. Use separate allocations or slots.";
+      }
+    }
+  }
+}
+
+// Most declared slots share an origin. Only mixed windows need a second
+// dimension: split the sorted byte endpoints by their highest differing bit, checking a pair
+// as soon as either of its windows covers the current interval. Each window
+// has at most two partial boundaries per level. There are at most 128
+// levels, so even the mixed case costs O(N log N) with fixed-width offsets.
+void CheckDeclaredRanges(const Var* base, const std::vector<BoundMember>& writers,
+                         const std::vector<BoundRead>& reads, const std::vector<__int128>& endpoints,
+                         size_t lo, size_t hi) {
+  if (writers.empty() || reads.empty()) return;
+  if (hi == lo + 1) return CheckDeclaredUses(base, writers, reads);
+  const auto covers = [&](const BoundMember& member) {
+    return member.begin <= endpoints[lo] && endpoints[hi] <= member.end;
+  };
+  std::vector<BoundMember> full_writes, partial_writes;
+  std::vector<BoundRead> full_reads, partial_reads;
+  for (const auto& write : writers) {
+    (covers(write) ? full_writes : partial_writes).push_back(write);
+  }
+  for (const auto& read : reads) {
+    (covers(read.origin) ? full_reads : partial_reads).push_back(read);
+  }
+  CheckDeclaredUses(base, std::move(full_writes), reads);
+  CheckDeclaredUses(base, partial_writes, full_reads);
+  if (partial_writes.empty() || partial_reads.empty()) return;
+  // The elementary segments have distinct starts in [lo, hi). Bias the
+  // sign bit to preserve signed order, then skip the shared prefix.
+  const auto key = [](__int128 value) {
+    return static_cast<unsigned __int128>(value) ^ (static_cast<unsigned __int128>(1) << 127);
+  };
+  const auto high = key(endpoints[hi - 1]);
+  unsigned __int128 bit = 1;
+  for (auto diff = key(endpoints[lo]) ^ high; diff > 1; diff >>= 1) bit <<= 1;
+  const auto split = high & ~(bit - 1);
+  const size_t mid = std::lower_bound(endpoints.begin() + lo, endpoints.begin() + hi, split,
+                                      [&](auto value, auto bound) { return key(value) < bound; }) -
+                     endpoints.begin();
+  for (const auto& [first, last] : {std::pair{lo, mid}, std::pair{mid, hi}}) {
+    const auto intersects = [&](const BoundMember& member) {
+      return member.begin < endpoints[last] && endpoints[first] < member.end;
+    };
+    std::vector<BoundMember> next_writes;
+    std::vector<BoundRead> next_reads;
+    for (const auto& write : partial_writes) {
+      if (intersects(write)) next_writes.push_back(write);
+    }
+    for (const auto& read : partial_reads) {
+      if (intersects(read.origin)) next_reads.push_back(read);
+    }
+    CheckDeclaredRanges(base, next_writes, next_reads, endpoints, first, last);
+  }
+}
+
+struct DeclaredSlot {
+  std::vector<BoundMember> writers;
+  std::vector<BoundRead> reads;
+
+  // When windows share a row, their overlap at a common pitch is exactly
+  // their overlap in that row. This distinguishes disjoint columns whose
+  // enclosing byte ranges overlap, without expanding the rows.
+  void ProjectColumns() {
+    uint64_t pitch = 0;
+    for (const auto& write : writers) {
+      if (write.pitch > write.width) pitch = write.pitch;
+    }
+    for (const auto& read : reads) {
+      if (read.origin.pitch > read.origin.width) pitch = read.origin.pitch;
+    }
+    if (!pitch) return;
+    __int128 first = 0;
+    __int128 last = writers.front().end / pitch;
+    const auto compatible = [&](const BoundMember& member) {
+      if (member.begin < 0) return false;
+      const auto phase = member.begin % pitch;
+      const bool dense = member.pitch == member.width;
+      if (dense ? phase != 0 || member.end % pitch != 0
+                : member.pitch != pitch || phase + member.width > pitch)
+        return false;
+      first = std::max(first, member.begin / pitch);
+      last = std::min(last, (member.end - 1) / pitch);
+      return first <= last;
+    };
+    for (const auto& write : writers)
+      if (!compatible(write)) return;
+    for (const auto& read : reads)
+      if (!compatible(read.origin)) return;
+    const auto project = [&](BoundMember& member) {
+      member.begin %= pitch;
+      member.end = member.begin + (member.pitch == member.width ? pitch : member.width);
+    };
+    for (auto& write : writers) project(write);
+    for (auto& read : reads) project(read.origin);
   }
 
-  const std::set<const Var*>& pinned_bases_;
-  const std::map<const Var*, std::pair<int, int>>& var_liveness_;
+  void Check(const Var* base) {
+    if (writers.empty() || reads.empty()) return;
+    ProjectColumns();
+    std::vector<__int128> endpoints;
+    auto latest = writers.front().begin;
+    auto earliest = writers.front().end;
+    const auto add = [&](const BoundMember& member) {
+      latest = std::max(latest, member.begin);
+      earliest = std::min(earliest, member.end);
+      endpoints.push_back(member.begin);
+      endpoints.push_back(member.end);
+    };
+    for (const auto& writer : writers) add(writer);
+    for (const auto& read : reads) add(read.origin);
+    if (latest < earliest) return CheckDeclaredUses(base, writers, reads);
+    std::sort(endpoints.begin(), endpoints.end());
+    endpoints.erase(std::unique(endpoints.begin(), endpoints.end()), endpoints.end());
+    CheckDeclaredRanges(base, writers, reads, endpoints, 0, endpoints.size() - 1);
+  }
 };
 
-/// Reject a declared allocation whose independently bound tiles are co-live.
-///
-/// Binding two co-live tiles to one buffer is not a reuse decision, it is data
-/// corruption: the later write lands on bytes the earlier tile still needs. The
-/// packer refuses such a pairing among its own candidates; a hand-written
-/// binding bypasses that path, so it is re-checked here. Touching is allowed —
-/// one tile's last read may be the statement that produces the next.
-///
-/// Two definitions on the same structured path keep their relative order
-/// whether then or else is visited first. Only opposite arms reverse. Sweep in
-/// then-first order, indexing earlier writers by else-first order. The smallest
-/// live key suffices to find a reachable conflict in O(N log N) total time.
-void ValidateDeclaredAllocs(const StmtPtr& body, const std::set<const Var*>& pinned_bases,
-                            const LifetimeAnalysisResult& lifetimes) {
-  if (pinned_bases.empty()) return;
-  IndependentlyBoundCollector collector(pinned_bases, lifetimes.var_liveness);
-  collector.VisitStmt(body);
-
-  for (auto& [slot, members] : collector.by_slot) {
-    const Var* base = slot.base;
-    std::sort(members.begin(), members.end(), [](const BoundMember& a, const BoundMember& b) {
-      if (a.def_point != b.def_point) return a.def_point < b.def_point;
-      // Simultaneous multi-result writes must see any still-live sibling output.
-      return a.last_use_point > b.last_use_point;
-    });
-    std::multimap<int, const BoundMember*> writers;
-    for (const BoundMember& cur : members) {
-      int order = cur.def_point;
-      // Asynchronous TPUSH reads can outlive a loop iteration in Scaling memory.
-      if (As<TileType>(cur.var->GetType())->memory_space_ != MemorySpace::Scaling &&
-          static_cast<size_t>(order) < lifetimes.else_first_offsets.size()) {
-        order += lifetimes.else_first_offsets[order];
-      }
-      while (!writers.empty() && writers.begin()->second->last_use_point <= cur.def_point) {
-        writers.erase(writers.begin());
-      }
-      if (!writers.empty()) {
-        const auto& [earlier_order, earlier] = *writers.begin();
-        const BoundMember& prev = *earlier;
-        CHECK_SPAN(earlier_order > order, cur.var->span_)
-            << "Tiles '" << prev.var->name_hint_ << "' and '" << cur.var->name_hint_
-            << "' are both bound to the same slot of the declared allocation '" << base->name_hint_
-            << "' but are live at the same time (" << prev.var->name_hint_ << ": [" << prev.def_point << ", "
-            << prev.last_use_point << "], " << cur.var->name_hint_ << ": [" << cur.def_point << ", "
-            << cur.last_use_point
-            << "]). Sharing one slot would overwrite data that is still needed — put them on different "
-               "slots, declare separate allocations, or bind only tiles whose lifetimes do not overlap.";
-      }
-      writers.emplace(order, &cur);
+void ValidateDeclaredAllocs(const std::set<const Var*>& pinned_bases, const LifetimeAnalysisResult& lifetimes,
+                            const BufferViewAnalysis& views) {
+  const auto* context = PassContext::Current();
+  const auto* target = context ? context->TryGetBackend()
+                               : (backend::BackendConfig::IsConfigured() ? backend::GetBackend() : nullptr);
+  std::map<std::pair<const Var*, int64_t>, DeclaredSlot> slots;
+  for (const auto& [writer, value] : lifetimes.declared_uses) {
+    const auto ref = GetDefinedMemRef(GetTileTypeWithMemRef(writer->GetType()));
+    const auto* base = ref->base_.get();
+    if (!pinned_bases.count(base)) continue;
+    // A view's offset includes its displacement inside the slot. The
+    // declaration's slot index survives that displacement and rebasing.
+    int64_t index = 0;
+    if (ref->slot_count_ != 1) {
+      const auto slot = ref->slot_index_ ? As<ConstInt>(*ref->slot_index_) : nullptr;
+      if (!slot) continue;  // A runtime rotation remains the author's responsibility.
+      index = slot->value_;
+    }
+    auto& slot = slots[{base, index}];
+    const auto member = [&](const VarPtr& view) {
+      const auto tile = GetTileTypeWithMemRef(view->GetType());
+      const auto region = tile ? GetDefinedMemRef(tile) : ref;
+      const auto offset = As<ConstInt>(region->byte_offset_);
+      const auto window = tile ? GetAccessWindow(view, views, target) : std::nullopt;
+      const __int128 begin = offset ? offset->value_ : 0;
+      const uint64_t bytes = window ? window->bytes : std::max<uint64_t>(1, region->size_);
+      const __int128 end = offset ? begin + bytes : static_cast<__int128>(UINT64_MAX) + 1;
+      return BoundMember{writer,
+                         value.definition.first,
+                         value.definition.second,
+                         begin,
+                         end,
+                         window && offset ? window->pitch : 0,
+                         window && offset ? window->width : 0};
+    };
+    if (value.is_write) slot.writers.push_back(member(value.writer));
+    for (const auto& use : value.uses) {
+      slot.reads.push_back({member(use.view), use.point, use.reverse});
     }
   }
+  for (auto& [key, slot] : slots) slot.Check(key.first);
 }
 
 /// Collect the full byte extent of allocations declared by the author.
@@ -953,7 +1269,8 @@ std::map<const Var*, uint64_t> CollectPinnedAllocSizes(const StmtPtr& body, cons
 // retains individual output keys, which selection planning folds by base.
 void CollectAccessConstraints(const FunctionPtr& func,
                               const std::map<VarPtr, std::vector<VarPtr>>& sharing_groups,
-                              AllocationConstraintAnalysis& result) {
+                              AllocationConstraintAnalysis& result,
+                              const LifetimeAnalysisResult* lifetimes = nullptr) {
   result.needs_load_tpop_hazard_guard = NeedsLoadTpopHazardGuard(func);
   if (result.needs_load_tpop_hazard_guard) {
     HazardInputCollector collector;
@@ -974,8 +1291,16 @@ void CollectAccessConstraints(const FunctionPtr& func,
       workspace_collector.TakePipelineScratchBases();
 
   std::optional<BufferViewAnalysis> views;
-  if (context && context->GetEnableBufferIR() && IsBufferIRSelected(func)) views.emplace(func->body_);
-  ForbidAliasCollector forbid_collector(sharing_groups, views ? &*views : nullptr, func->body_);
+  const bool buffer_selected = context && context->GetEnableBufferIR() && IsBufferIRSelected(func);
+  if (buffer_selected) views.emplace(func->body_);
+  std::optional<BufferViewAnalysis> declared_views;
+  if (!result.declared_allocation_bases.empty()) {
+    declared_views.emplace(func->body_, true);
+    if (lifetimes) ValidateDeclaredAllocs(result.declared_allocation_bases, *lifetimes, *declared_views);
+  }
+  ForbidAliasCollector forbid_collector(sharing_groups, views ? &*views : nullptr,
+                                        declared_views ? &*declared_views : nullptr, buffer_selected,
+                                        func->body_, result.declared_allocation_bases);
   forbid_collector.VisitStmt(func->body_);
   result.forbid_alias = forbid_collector.Take();
 }
@@ -991,8 +1316,7 @@ AllocationConstraintAnalysis AnalyzeAllocationConstraints(const FunctionPtr& fun
     static_cast<void>(size);
     result.declared_allocation_bases.insert(base);
   }
-  ValidateDeclaredAllocs(func->body_, result.declared_allocation_bases, lifetimes);
-  CollectAccessConstraints(func, lifetimes.var_sharing_groups, result);
+  CollectAccessConstraints(func, lifetimes.var_sharing_groups, result, &lifetimes);
   // Retirement needs tracked lifetimes and declared-allocation exclusions.
   // Keep this proof out of the shared, lifetime-free storage-selection path.
   if (!result.target_hazard_inputs.retirable_pipeline_scratch_bases.empty()) {

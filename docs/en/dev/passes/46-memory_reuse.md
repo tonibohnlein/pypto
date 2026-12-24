@@ -206,15 +206,39 @@ The cost is the author's to manage: pinning trades capacity for parallelism, and
 over-pinned kernel surfaces as a hard `AllocateMemoryAddr` overflow rather than being
 silently coalesced back.
 
-**Overlap check.** Two tiles independently bound to the **same slot** must not be live at
-the same time — that is not reuse, it is the later write destroying data the earlier tile
-still needs. The check is per slot, not per allocation: two tiles on *different* slots of a
-`pl.MemRef(slots=N)` declaration are meant to be live together (that is the ping-pong), and
-only tiles landing on one slot can corrupt each other. A runtime slot index (`l0c[i % 2]`)
-has no static slot to attribute a tile to, so the check is skipped there — the rotation is
-the author's to get right — while isolation from every other allocation still holds. This pass owns the check because it is where lifetimes are computed
-(`AnalyzeAllocationLifetimes`); the rule matches the packer's own `var_overlap`, so *touching* is
-allowed (one tile's last read may be the statement that produces the next member).
+**Operand contracts.** Before grouping a declared allocation, both planners
+check each operation's original inputs and results, including tuple projections.
+A last read can share its slot with `tile.exp` when the physical windows match.
+`tile.recip` requires disjoint storage even at that last read. A proven partial
+overlap also violates an exact-or-disjoint contract. The comparison uses the
+accessed extent and inherited slice pitch, since a slot can hold a larger tile.
+An identity join or loop carry retains the pitch when it forwards the same
+physical window. Branches may have different producers if their addresses,
+shapes, and pitches agree. A transfer to a different buffer uses its own layout.
+Repeated use of the same symbolic index identifies the same slot. Unresolved
+rotations remain the author's responsibility and do not establish disjointness
+for Buffer IR verification. Packing-only restrictions remain placement rules.
+
+**Overlap check.** Each declared write stays live through the uses of its bare
+SSA aliases and views, including a slice followed by a reshape. A later write
+to the same static slot cannot intervene between the definition and a read
+of overlapping bytes. The slot index identifies the slot even when a view
+starts at a nonzero displacement. A writeback creates a new value with the
+destination's storage, so reads
+of its result keep that write live. The final read may occur in the same
+statement as the next write if the operand contract permits it.
+
+The check uses both branch orders to distinguish exclusive arms. An invariant
+input read inside a repeating loop remains live through the last body write,
+including a read and write in the same final statement. A carried update reads
+the current iteration's value. An inner repeating loop can extend that read
+across its own backedge even when both loops start at the same statement.
+Reuse immediately after the loop is allowed
+once the old value is dead. Different static slots can be live together.
+Runtime slot rotation remains the author's responsibility.
+A branch or loop result becomes live at its join in the destination slot.
+When a yield requires a transfer, later reads keep that destination live
+and allow reuse of the source after the transfer.
 A tile yielded from `then` can share its slot with a tile defined in the matching `else`
 arm. After the join, a write to that slot still conflicts if the yielded value is needed later.
 Scaling buffers retain their asynchronous TPUSH lifetime.
@@ -227,9 +251,14 @@ destination comparisons grows linearly with the number of results.
 To order the copies, the pass groups overlapping source and destination windows into regions.
 Each copy contributes one edge between regions. If a swap would overwrite several slices of one
 tile, the slices can share a snapshot of that tile when it uses at most as much scratch space.
-Tiles that land on the allocation by inheritance rather than by binding — views, in-place
-results, bare SSA aliases — are excluded: they are the same data as their source, so
-overlapping with it is expected.
+The declared-use check retains the individual writer and read positions.
+For N accesses to one slot, the two-order sweep costs O(N log N). When
+windows share a byte, one sweep suffices. Mixed windows split the sorted
+byte endpoints at the highest differing bit, with at most two partial
+boundaries per window at each of at most 128 levels. If every access to the
+slot has compatible pitch and all share a row, the check compares columns
+within that row. Otherwise the check uses enclosing byte intervals.
+The packer continues to use the allocation-wide lifetime.
 
 Because the isolation guarantee lives here, and ptoas replaces this pass wholesale,
 A declared allocation under `memory_planner=PTOAS` is **rejected** at InitMemRef rather than
