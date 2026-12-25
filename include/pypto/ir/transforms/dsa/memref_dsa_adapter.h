@@ -36,7 +36,7 @@ namespace dsa_adapter {
 
 struct PipelinePair {
   dsa::Separation separation;
-  std::vector<PipelineStageOwner> owners;
+  std::vector<int32_t> owners;  // sorted unique pipeline group IDs
   bool has_reuse_hazard;
 };
 
@@ -51,7 +51,6 @@ struct PreparedProblem {
   dsa::DsaProblem strict_problem;
   std::unordered_map<const Var*, dsa::BufferId> buffer_id_by_base;
   std::vector<PipelinePair> pipeline_pairs;
-  PipelineDepths pipeline_depths;
 };
 
 using PreparedProblems = std::map<MemorySpace, PreparedProblem>;
@@ -68,9 +67,12 @@ struct PipelineSolveResult {
   dsa::SolveStatus strict_status;
 };
 
-/// Solve one memory space, preferring strict placement and then retaining as
-/// much pipeline protection as the bounded retry sequence can find.
-[[nodiscard]] PipelineSolveResult SolveWithPipelineIntent(const PreparedProblem& prepared);
+/// Prefer strict placement. On a capacity proof or heuristic miss, relax all
+/// eligible pipeline pairs together before allowing recovery on the final problem.
+/// Each overlapping released pair adds relaxed_pipeline_weight once, regardless
+/// of how many groups own it, in addition to any ordinary reuse penalties.
+[[nodiscard]] PipelineSolveResult SolveWithPipelineIntent(const PreparedProblem& prepared,
+                                                          uint64_t relaxed_pipeline_weight = 10);
 
 }  // namespace dsa_adapter
 }  // namespace ir

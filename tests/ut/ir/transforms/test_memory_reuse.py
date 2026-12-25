@@ -8190,7 +8190,7 @@ class TestCapacityGatedReuse:
 
     @pytest.mark.parametrize(("m", "n", "tight"), [(16, 192, "Right"), (192, 16, "Left")])
     @pytest.mark.parametrize("nested", [False, True])
-    def test_dsa_rp_relaxes_pipeline_only_after_strict_no_fit(self, tmp_path, m, n, tight, nested):
+    def test_dsa_rp_relaxes_only_the_space_with_a_capacity_proof(self, tmp_path, m, n, tight, nested):
         """Only the space with two 48 KiB operands can drop its pipeline separation.
 
         Left and Right have the same stage tags and local buffer IDs. Both 4 KiB
@@ -8289,8 +8289,8 @@ class Repeating:
         # fixing which address or stage pair the solver chooses to reuse.
         assert any(abs(a - b) < 20480 for i, a in enumerate(offsets[:4]) for b in offsets[i + 1 : 4])
 
-    def test_dsa_rp_real_pipeline_keeps_first_feasible_partial_relaxation(self, tmp_path):
-        """The tight group shares one slot while the other group's affordable pair stays protected."""
+    def test_dsa_rp_real_pipeline_releases_both_groups(self, tmp_path):
+        """Both Right pairs are released, but only the two 48 KiB operands need to overlap."""
         backend.reset_for_testing()
         backend.set_backend_type(BackendType.Ascend910)
 
@@ -8352,10 +8352,10 @@ class Repeating:
         assert len(ra) == len(rb) == 2, ranges
         assert len(set(ra)) == 1
         assert abs(rb[0] - rb[1]) >= 16384
-        assert (
-            "in Right. 1 of 1 relaxed pair(s) reuse physical storage (2 eligible"
-            in (tmp_path / "perf_hints.log").read_text()
-        )
+        text = (tmp_path / "perf_hints.log").read_text()
+        assert text.count("PH-DSA-001") == 1
+        assert "in Right. 1 of 2 relaxed pair(s) reuse physical storage (2 eligible" in text
+        assert "relaxed pipeline groups 0, 1)." in text
 
     @staticmethod
     def _three_stage_matmuls() -> ir.Program:
@@ -8430,8 +8430,8 @@ class Repeating:
         assert bases["r0"] is not bases["r1"], "stages 0 and 1 must occupy different ping-pong buffers"
 
     @pytest.mark.parametrize("nested", [False, True])
-    def test_dsa_rp_depth_uses_dense_stage_ordinals_and_all_owners(self, tmp_path, nested):
-        """Sparse labels still have distance one between adjacent observed stages."""
+    def test_dsa_rp_releases_each_pair_once_for_nested_groups(self, tmp_path, nested):
+        """Three sparse stages yield three pairs even when two groups own the outer pair."""
         backend.reset_for_testing()
         backend.set_backend_type(BackendType.Ascend910)
         memberships = ("9:7;4:1", "4:5", "4:200;9:2") if nested else ("4:1", "4:5", "4:200")
@@ -8445,19 +8445,19 @@ class Repeating:
             after = passes.allocate_memory_addr()(passes.init_mem_ref()(Before))
 
         offsets = self._collect_offsets(after, ("r0", "r1", "r2"))
-        assert len(set(offsets.values())) == 2
-        # If both endpoints also belong to a nested group, the first cut on
-        # group 4 releases its adjacent pairs, while group 9 protects r0,r2.
-        assert (offsets["r0"] != offsets["r2"]) == nested
-        relaxed = 2 if nested else 1
-        assert (
-            f"1 of {relaxed} relaxed pair(s) reuse physical storage (3 eligible"
-            in (tmp_path / "perf_hints.log").read_text()
-        )
+        # Two 32 KiB slots fit. Exactly one pair must overlap regardless of
+        # which stages share a slot or how many groups own that pair.
+        first, second, third = sorted(offsets.values())
+        assert third - first == 32768
+        assert second in (first, third)
+        text = (tmp_path / "perf_hints.log").read_text()
+        assert text.count("PH-DSA-001") == 1
+        assert "in Right. 1 of 3 relaxed pair(s) reuse physical storage (3 eligible" in text
+        assert f"relaxed pipeline groups {'4, 9' if nested else '4'})." in text
 
     @pytest.mark.parametrize("mandatory", [False, True])
     def test_dsa_rp_pipeline_fallback_and_mandatory_conflict(self, tmp_path, mandatory):
-        """Only all-soft can place four 48 KiB pairs. A co-live pair is never released."""
+        """All four 48 KiB pairs need to share storage. A co-live pair is never released."""
         backend.reset_for_testing()
         backend.set_backend_type(BackendType.Ascend910)
         source = [
@@ -8508,10 +8508,9 @@ class Repeating:
 
         offsets = self._collect_offsets(after, tuple(f"r{i}" for i in range(8)))
         assert all(offsets[f"r{i}"] == offsets[f"r{i + 1}"] for i in range(0, 8, 2))
-        assert (
-            "4 of 4 relaxed pair(s) reuse physical storage (4 eligible"
-            in (tmp_path / "perf_hints.log").read_text()
-        )
+        text = (tmp_path / "perf_hints.log").read_text()
+        assert "4 of 4 relaxed pair(s) reuse physical storage (4 eligible" in text
+        assert "relaxed pipeline groups 0, 1, 2, 3)." in text
 
     def test_merges_same_stage_operands(self):
         """Within-stage coalescing (the other half of the §5 tie-break): two operands

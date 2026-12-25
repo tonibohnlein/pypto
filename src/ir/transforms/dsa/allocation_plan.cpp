@@ -75,7 +75,7 @@ AllocationPlan BuildDsaAllocationPlan(const FunctionPtr& func) {
   // for every owner of a nested pipeline pair.
   struct SeparationFacts {
     std::set<AllocationSeparationReason> reasons;
-    std::set<PipelineStageOwner> owners;
+    std::set<int32_t> owners;
   };
   std::map<std::pair<size_t, size_t>, SeparationFacts> separations;
   auto add_separation = [&separations](size_t first, size_t second, AllocationSeparationReason reason) {
@@ -104,8 +104,8 @@ AllocationPlan BuildDsaAllocationPlan(const FunctionPtr& func) {
     }
   }
 
-  // Preserve requested software-pipeline depth as hard separations first. The
-  // DSA-RP driver alone may later relax this typed policy under capacity pressure.
+  // Separate distinct stages of each group within one space. Nested groups
+  // can claim the same pair, so record each group once for diagnostics.
   using GroupKey = std::pair<MemorySpace, int32_t>;
   std::map<GroupKey, std::map<int32_t, std::vector<size_t>>> group_members;
   for (size_t index = 0; index < intervals.size(); ++index) {
@@ -117,20 +117,16 @@ AllocationPlan BuildDsaAllocationPlan(const FunctionPtr& func) {
     }
   }
   for (const auto& [key, members_by_stage] : group_members) {
-    plan.pipeline_depths[key.first].emplace(key.second, members_by_stage.size());
-    // Ordinals count observed buckets in this space, so holes in the stage labels
-    // do not increase the distance. A pair can be owned by more than one group.
     for (auto first_bucket = members_by_stage.begin(); first_bucket != members_by_stage.end();
          ++first_bucket) {
-      size_t distance = 1;
       for (auto second_bucket = std::next(first_bucket); second_bucket != members_by_stage.end();
-           ++second_bucket, ++distance) {
+           ++second_bucket) {
         for (size_t first : first_bucket->second) {
           for (size_t second : second_bucket->second) {
             if (first == second) continue;
             auto& separation = separations[std::minmax(first, second)];
             separation.reasons.insert(AllocationSeparationReason::PipelineStage);
-            separation.owners.emplace(key.second, distance);
+            separation.owners.insert(key.second);
           }
         }
       }

@@ -149,7 +149,8 @@ enum class SolveStatus {
   kFeasible,
   // A capacity lower bound or exhaustive search proved that no placement fits.
   kNoFit,
-  kInvalidSolution,
+  // The initial heuristics found no placement and the capacity bound was inconclusive.
+  kHeuristicMiss,
   // The constructive search failed and the exact fallback reached its fixed
   // work budget before proving feasibility or infeasibility.
   kSearchExhausted,
@@ -167,7 +168,7 @@ struct SolverStatistics {
 };
 
 struct DsaResult {
-  SolveStatus status = SolveStatus::kInvalidSolution;
+  SolveStatus status = SolveStatus::kHeuristicMiss;
   std::optional<DsaSolution> solution;
   uint64_t reuse_cost = 0;
   SolverStatistics statistics;
@@ -198,7 +199,7 @@ struct CanonicalGreedyOptions {
  * Size-ordered first fit is another heuristic attempt. It ignores penalties
  * when choosing addresses, then competes under the same objective as every
  * other attempt. Only a strictly lower reuse cost replaces the incumbent.
- * If first fit and all priced orders fail, the solver retries
+ * If first fit and all priced orders fail, Solve retries
  * without soft costs, including orders generated independently of those costs.
  * If no feasible placement has been found, backtracking
  * explores every aligned address up to a fixed candidate budget. It either
@@ -208,9 +209,16 @@ class CanonicalGreedySolver {
  public:
   explicit CanonicalGreedySolver(CanonicalGreedyOptions options = {});
 
+  /// Check the capacity bound and run first fit and the initial priced orders.
+  /// A miss leaves feasibility unresolved. Invalid placements raise InternalError.
+  [[nodiscard]] DsaResult SolveHeuristics(const DsaProblem& problem) const;
+
+  /// On a heuristic miss, also try penalty-free orders and bounded backtracking.
   [[nodiscard]] DsaResult Solve(const DsaProblem& problem) const;
 
  private:
+  [[nodiscard]] DsaResult SolveImpl(const DsaProblem& problem, bool allow_recovery) const;
+
   CanonicalGreedyOptions options_;
 };
 

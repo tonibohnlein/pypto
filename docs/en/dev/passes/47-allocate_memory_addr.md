@@ -77,6 +77,8 @@ compile(program, memory_planner=passes.MemoryPlanner.DSA_RP)
 
 ### DSA-RP policy
 
+See the [DSA-RP design](dsa-rp-design.md) for an example of how the builder groups allocations by space.
+
 The adapter builds one `DsaProblem` per allocated on-chip memory space. Each
 instance owns its capacity, reserved ranges and local buffer IDs. The solver
 orders and places only buffers from that space. Each post-alias allocation
@@ -138,40 +140,30 @@ The solver tries size-ordered first fit first. Canonical greedy then considers a
 of legal base ranges and penalty windows. Within each order it minimizes
 incremental penalty and chooses the lowest address on a tie. Across complete
 placements, only a strictly lower cost replaces the incumbent. Peak usage is
-diagnostic only. If all attempts fail, the solver retries without penalties,
-including orders generated independently of the weights. Every feasible
-retry competes under the original penalties and the same tie rule.
-
-If no constructive order fits, a backtracking search tries aligned addresses
-until it finds a feasible placement, rules out every placement in a pool
-(`kNoFit`), or reaches the candidate budget (`kSearchExhausted`). The default
-limit is 100,000 candidates per space per solve. This fallback seeks
-feasibility only. The allocator validates every selected placement before
-writeback.
+diagnostic only.
 
 Each space solves for pipeline intent independently.
 
-1. Run the solver with all requested pipeline separations hard.
-2. After `kNoFit` or `kSearchExhausted`, try up to two intermediate placements
-   using constructive search only. In each group, sort the observed stages and
-   protect pairs whose ordinal distance is smaller than the group's current
-   depth. Reduce depths monotonically, lowering each owner of a selected pair
-   only as far as necessary to release it. A capacity witness restricts the
-   choice to pairs within that conflicting set. When no such pair can be
-   released, the witness proves failure even if every other pair were relaxed.
-   Without a witness, select among all protected eligible pairs. Prefer distant
-   pairs, then smaller total depth reductions, then larger potential byte relief.
-3. Use the first feasible intermediate placement to preserve its remaining
-   pipeline separations, even if a later retry could have a lower penalty.
-   If the intermediate attempts fail, solve once with all eligible pairs
-   relaxed and the usual 100,000 candidate budget. Each retry starts from the
-   strict problem, charging one unit per relaxed pair regardless of owner count or independent reuse-hazard
-   evidence. Co-live buffers and separations with semantic, declared-allocation,
-   or target-hazard reasons stay hard.
-4. If the selected placement overlaps a relaxed pair, `PH-DSA-001` reports
-   overlapping, relaxed, and eligible pair counts, relevant group IDs, and
-   the overlap count with independently recognized reuse hazards. The
-   diagnostic distinguishes proven strict infeasibility from search exhaustion.
+1. With eligible pipeline pairs, `SolveWithPipelineIntent` calls `SolveHeuristics`
+   on the strict problem. A feasible placement ends the solve. A capacity proof
+   (`kNoFit`) or a miss by all greedy orders (`kHeuristicMiss`) triggers one retry.
+2. The retry converts **all** eligible pairs in that space into whole-buffer
+   penalties. Each pair adds `relaxed_pipeline_weight` once on overlap, regardless
+   of its number of owners. The C++ argument defaults to 10. Existing penalties
+   and their byte windows remain in effect. Co-live buffers and separations
+   required by semantics, declared storage or target correctness stay hard.
+3. The retry uses `Solve` on the relaxed problem. With no eligible pairs, the
+   adapter calls `Solve` directly on the strict problem. After a heuristic miss,
+   `Solve` tries greedy orders without penalty guidance if soft weights exist.
+   It ranks those placements under the original objective. If needed, backtracking
+   tries aligned addresses until it finds a placement, proves infeasibility
+   (`kNoFit`), or exhausts the default 100,000 candidate budget (`kSearchExhausted`).
+4. The allocator validates the placement against the selected problem and writes
+   addresses only after all spaces succeed. A failed validation raises an internal
+   error immediately. When released pairs actually overlap, `PH-DSA-001` reports
+   the strict capacity proof or heuristic miss, the overlapping, released and
+   eligible counts, all owning group IDs, and the number of overlaps with
+   independent reuse-hazard evidence.
 
 > **Toolchain requirement:** `DSA_RP` relies on ptoas InsertSync recognizing
 > physical range overlap across distinct allocation roots. Use a modern ptoas
@@ -272,8 +264,10 @@ passes.def("allocate_memory_addr", &pass::AllocateMemoryAddr,
 
 **Tests**:
 `tests/ut/ir/transforms/test_allocate_memory_addr_pass.py`,
-`tests/ut/ir/transforms/test_dsa_reuse_penalty_recognizer.py`, and
-`tests/ut/cpp/dsa_reuse_penalty_solver_test.cpp`
+`tests/ut/ir/transforms/test_dsa_reuse_penalty_recognizer.py`,
+`tests/ut/ir/transforms/test_memory_reuse.py`,
+`tests/ut/cpp/dsa_reuse_penalty_solver_test.cpp`, and
+`tests/ut/cpp/dsa_pipeline_adapter_test.cpp`
 
 - Tests address allocation with 32-byte alignment
 - Tests multiple MemRef allocations
@@ -285,8 +279,9 @@ passes.def("allocate_memory_addr", &pass::AllocateMemoryAddr,
 - Tests DSA-RP geometry, capacity, hard constraints, penalty activation,
   deterministic canonical-greedy placement, and independent validation
 - Tests exact pre-solver recognized-edge sets as well as their final placement geometry
+- Checks per-space pipeline relaxation, group ownership, overlap counts and mandatory separations
 - Checks paired byte costs, equal-base legality, geometry retries and the distinction between
-  a proved no-fit and an exhausted search budget
+  a capacity proof, a heuristic miss and an exhausted search budget
 
 ## Allocation Policy
 

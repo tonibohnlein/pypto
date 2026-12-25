@@ -110,6 +110,7 @@ Keep the English and Chinese documentation synchronized.
 | Page | What it covers |
 | ---- | -------------- |
 | [Shared Pass Utilities](utils.md) | Reusable helpers in `include/pypto/ir/transforms/utils/` |
+| [DSA-RP Design](dsa-rp-design.md) | How a function's allocations form independent placement problems |
 | [Loop-Carried Compiler Dependency Compression](loop-carried-dep-compression.md) | How loop-carried dependency edges are compressed |
 
 ## See Also

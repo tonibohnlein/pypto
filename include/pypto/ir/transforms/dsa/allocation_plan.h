@@ -15,12 +15,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
-#include <utility>
 #include <vector>
 
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
-#include "pypto/ir/memory_space.h"
 #include "pypto/ir/transforms/utils/lifetime_analysis.h"
 
 namespace pypto {
@@ -34,15 +32,11 @@ enum class AllocationSeparationReason : uint8_t {
   DeclaredAllocation,
 };
 
-/// Pipeline group ID and positive distance between dense, observed stage ordinals.
-using PipelineStageOwner = std::pair<int32_t, size_t>;
-using PipelineDepths = std::map<int32_t, size_t>;
-
 struct AllocationSeparation {
   size_t first;
   size_t second;
   std::vector<AllocationSeparationReason> reasons;
-  std::vector<PipelineStageOwner> pipeline_owners;  // sorted by (group, distance)
+  std::vector<int32_t> pipeline_owners;  // sorted unique pipeline group IDs
 
   [[nodiscard]] bool IsPipelineOnly() const {
     return reasons.size() == 1 && reasons.front() == AllocationSeparationReason::PipelineStage;
@@ -56,8 +50,6 @@ struct AllocationPlan {
   std::vector<LifetimeInterval> intervals;
   /// Unique canonical interval pairs, sorted by (first, second).
   std::vector<AllocationSeparation> separations;
-  /// Initial depth is the number of distinct observed stages in each group and space.
-  std::map<MemorySpace, PipelineDepths> pipeline_depths;
   /// Full byte extent of each author-declared allocation. This can exceed any
   /// member MemRef when the declaration contains multiple runtime-selected
   /// slots.
