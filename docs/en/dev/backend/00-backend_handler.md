@@ -32,6 +32,13 @@ Each registers its singleton getter, serialized type name, and enum name with
    `AscendTargetSpec`. Derive capability descriptors from existing extensions and
    op registrations. Add a target-spec field only when neither represents the fact.
 
+Use `BackendOpRegistryEntry::set_lowering_spec` to attach one owned
+target-specific metadata value to an ordinary operator binding.
+`BackendOpInfo::GetLoweringSpec<T>()` borrows the stored value for the
+lifetime of that binding and returns `nullptr` if the binding supplies a
+different type or omits the metadata. An override supplies its own proof
+alongside its emitter.
+
 ## Ascend extensions
 
 Both targets register the following contracts in `backend/ascend/`.
@@ -213,6 +220,15 @@ action's setup and recurring cycles once. Solving and plan resolution use the
 stored evidence. An explicit zero differential cost is appropriate for an
 invariant action with no alternatives. An absent estimate makes a recipe
 unusable, and unknown scratch prevents capacity certification.
+
+Ascend registers a simple operator's native instruction family and optional
+register instruction together in its ordinary binding. The shared registrar
+in `src/backend/ascend/pto_ops_elementwise.cpp` also installs the native type
+check and emitter. A matrix-only capability lists the supported dtypes and
+proves full, equal-shape operands. Broadcast shapes require their own native
+and register contracts. A proven authored configuration provides ordinary
+storage and reader evidence, and remains fixed when no alternative has
+a matching proof.
 
 A borrowed result, such as an Ascend Mat FIFO receipt, establishes no separate
 owned allocation. Capacity for its memory space still requires evidence for the

@@ -408,6 +408,7 @@ void RegisterCastOps(Backend& backend, AscendPtoTarget target) {
   // Ordinary TCVT needs ND. Layout resolution preserves dense packed FP4 DN
   // casts and the A5 register decoder's direct E2M1-to-E4M3 NZ output.
   backend.RegisterOp("tile.cast")
+      .set_lowering_spec(PointwiseRegisterBinding{1, "reg.convert", PointwiseInstruction::kCast})
       .f_alias_rule([target](const ir::CallPtr& call) {
         return OpAliasRule{
             ir::op_predicates::CastRequiresDisjointSource(call, target == AscendPtoTarget::kA2A3)

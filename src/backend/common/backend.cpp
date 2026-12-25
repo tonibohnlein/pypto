@@ -446,13 +446,18 @@ void Backend::FinalizeOpRegistration(const std::string& op_name, BackendCodegenF
                                      std::optional<BackendOpValidateFunc> validate_func,
                                      std::optional<BackendScratchPlanFunc> scratch_plan_func,
                                      std::optional<BackendOpSupportFunc> check_support_func,
-                                     std::optional<BackendOpAliasRuleFunc> alias_rule_func) {
+                                     std::optional<BackendOpAliasRuleFunc> alias_rule_func,
+                                     std::any lowering_spec) {
   CHECK(backend_op_registry_.find(op_name) == backend_op_registry_.end())
       << "Operator '" << op_name << "' is already registered in this backend";
-  backend_op_registry_[op_name] =
-      BackendOpInfo{std::move(func),           std::move(infer_pipe_func),   std::move(tile_layout_spec),
-                    std::move(validate_func),  std::move(scratch_plan_func), std::move(check_support_func),
-                    std::move(alias_rule_func)};
+  backend_op_registry_[op_name] = BackendOpInfo{std::move(func),
+                                                std::move(infer_pipe_func),
+                                                std::move(tile_layout_spec),
+                                                std::move(validate_func),
+                                                std::move(scratch_plan_func),
+                                                std::move(check_support_func),
+                                                std::move(alias_rule_func),
+                                                std::move(lowering_spec)};
 }
 
 bool Backend::HasCapability(std::string_view capability_id) const {
@@ -746,6 +751,13 @@ BackendOpRegistryEntry& BackendOpRegistryEntry::f_alias_rule(BackendOpAliasRuleF
   return *this;
 }
 
+BackendOpRegistryEntry& BackendOpRegistryEntry::set_lowering_spec(std::any spec) {
+  CHECK(spec.has_value() && !lowering_spec_.has_value())
+      << "Expected one nonempty lowering spec for '" << op_name_ << "'";
+  lowering_spec_ = std::move(spec);
+  return *this;
+}
+
 BackendOpRegistryEntry& BackendOpRegistryEntry::f_plan_scratch(BackendScratchPlanFunc func) {
   CHECK(!scratch_plan_func_ && func) << "Expected one nonempty scratch planner for op '" << op_name_ << "'";
   scratch_plan_func_ = std::move(func);
@@ -776,7 +788,7 @@ BackendOpRegistryEntry::~BackendOpRegistryEntry() {
     backend_->FinalizeOpRegistration(op_name_, std::move(*codegen_func_), std::move(infer_pipe_func_),
                                      std::move(tile_layout_spec_), std::move(validate_func_),
                                      std::move(scratch_plan_func_), std::move(check_support_func_),
-                                     std::move(alias_rule_func_));
+                                     std::move(alias_rule_func_), std::move(lowering_spec_));
   }
 }
 

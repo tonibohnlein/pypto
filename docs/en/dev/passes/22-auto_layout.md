@@ -20,9 +20,12 @@ to explicit `row_expand_mul`, `row_expand_sub`, and two-operand
 `row_expand_add` with a scalar carrier. Packed carriers and calls with
 explicit workspace retain ordinary execution. The register instruction
 receives operands in their original order. The ordinary elementwise binding
-provides the register arithmetic. A row projection also needs a supported
+provides the native instruction family and register arithmetic for the
+registered backend. A matrix-only binding lists verified dtypes and
+supports full, equally shaped inputs. A row projection also needs a supported
 ordinary broadcast binding. A partial chunk gathers valid lanes and writes
-only the occupied panels.
+only the occupied panels. An overridden backend op uses the capability
+supplied with its own binding.
 
 AutoLayout binds the exact plain or padded NZ result on the original logical
 call. Ordinary Ascend lowering checks the current operands, backing and each
@@ -210,8 +213,11 @@ ordinary evidence. Tile and Buffer IR selection still follows the active
 planner and backend support.
 
 A5 pricing counts per-invocation arithmetic, memory instructions, predicates,
-loop work, and FIFO bursts with provisional coefficients. Full chunks load a
-register and partial configured chunks gather the valid elements. A plain NZ
+loop work, and FIFO bursts with provisional coefficients. Pointwise estimation
+uses the work recorded by the checked register traversal and the native
+instruction's traversal, including ordered expansion when required. Ordinary
+lowering builds the writer from the current IR. Full chunks load a register
+and partial configured chunks gather the valid elements. A plain NZ
 store also carries a panel address proxy for repeated addresses within that
 same store. The native FP32-to-FP16/BF16 narrowing path can set and restore
 saturation control bits. The model uses the generic invocation term and gives
@@ -219,6 +225,8 @@ those control operations no separate charge. The instance applies
 `setup_once + executions × recurring_cycles` at the legal placement. A shared
 conversion is charged once per execution of that placement, and each FIFO
 transfer is charged separately. Relative execution counts require zero setup.
+The coverage probe reports the ordered input descriptors, output descriptor,
+native and configured work counts, and unweighted estimates for accepted choices.
 
 An attributable reader rejection can restore all implicated independent
 allocation domains to their ordinary choices in a single step. AutoLayout

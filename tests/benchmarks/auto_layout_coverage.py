@@ -65,6 +65,18 @@ _COLUMNS = {
         "borrowed temporary_count"
     ),
     "action": "site choice step work lowering argument requires_writer modeled_cycles",
+    "action_estimate": "site choice step setup_once recurring_cycles",
+    "pointwise_input": (
+        "site choice slot tensor dtype shape valid_shape memory block scatter fractal pitch_bytes compact"
+    ),
+    "pointwise_output": (
+        "site choice slot tensor dtype shape valid_shape memory block scatter fractal pitch_bytes compact"
+    ),
+    "pointwise_work": (
+        "site choice step row_iterations chunk_iterations predicates matrix_loads row_loads "
+        "coefficient_loads gathers arithmetic scalar_operations flat_stores block_stores index_generations "
+        "unstaggered_panel_addresses selects lane_rearrangements"
+    ),
     "copy": "tensor source target after executions output_bytes requires_writer",
 }
 

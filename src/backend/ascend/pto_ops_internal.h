@@ -61,14 +61,48 @@ namespace backend {
 // signature and registers one op category to the backend (skipping exclude_ops).
 void RegisterElementwiseOps(Backend& backend, AscendPtoTarget target,
                             const std::unordered_set<std::string>& exclude_ops);
-struct PointwiseRegisterBinding {
-  size_t arity;
-  const char* instruction;
+enum class PointwiseInstruction {
+  kNone,
+  kAddSub,
+  kMul,
+  kColumnAddSub,
+  kColumnMul,
+  kMatrixBinary,
+  kAbs,
+  kNeg,
+  kMulScalar,
+  kAddScalar,
+  kSubScalar,
+  kFloatUnary,
+  kColumnExpand,
+  kRowExpand,
+  kCast,
 };
 
-/// The default register arithmetic for an ordinary elementwise operator.
-/// Geometry, typed attributes and broadcast lowering need separate proofs.
-[[nodiscard]] std::optional<PointwiseRegisterBinding> FindPointwiseRegisterBinding(const ir::OpPtr& op);
+struct PointwiseRegisterBinding {
+  size_t arity;
+  // Empty when the binding only certifies native pointwise execution.
+  std::string instruction;
+  PointwiseInstruction native;
+  // Matrix-only capabilities enumerate the equivalently supported dtypes.
+  std::vector<DataType> matrix_dtypes = {};
+
+  [[nodiscard]] bool AllowsColumnBroadcast() const;
+};
+
+/// The actual backend binding, including the operator's native family.
+[[nodiscard]] const PointwiseRegisterBinding* FindPointwiseRegisterBinding(const Backend& backend,
+                                                                           const ir::OpPtr& op);
+
+/// Require both the registered matrix signature and explicit target support.
+[[nodiscard]] bool ProvesNativeMatrixBinary(const Backend& backend, const ir::CallPtr& call,
+                                            const ir::TileTypePtr& result,
+                                            const PointwiseRegisterBinding& binding);
+
+/// Register the native and configured implementations of a simple N-ary op.
+void RegisterSimplePointwiseOp(Backend& backend, AscendPtoTarget target, const char* name, std::string pto_op,
+                               const PointwiseRegisterBinding& binding, bool proof_only, bool row_major,
+                               std::optional<size_t> i32_operand_idx = std::nullopt);
 
 /// The checked native instruction's ordinary binding and valid-domain proof.
 struct SimplePointwiseBinding {
@@ -76,7 +110,7 @@ struct SimplePointwiseBinding {
 };
 
 [[nodiscard]] std::optional<SimplePointwiseBinding> DescribeSimplePointwiseBinding(
-    AscendPtoTarget target, const ir::CallPtr& call, const ir::TileTypePtr& result,
+    const Backend& backend, AscendPtoTarget target, const ir::CallPtr& call, const ir::TileTypePtr& result,
     const ir::PointwiseSiteAccess& access, const layout::OperationFacts& facts);
 void RegisterMemoryOps(Backend& backend, AscendPtoTarget target,
                        const std::unordered_set<std::string>& exclude_ops);

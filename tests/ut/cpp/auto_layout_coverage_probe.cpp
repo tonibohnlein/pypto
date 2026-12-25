@@ -19,6 +19,7 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -40,6 +41,8 @@
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/printer.h"
 #include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
+#include "pypto/ir/type_inference.h"
+#include "src/backend/ascend/ordinary_pointwise.h"
 #include "src/ir/transforms/auto_layout/instance.h"
 #include "src/ir/transforms/auto_layout/materialize.h"
 #include "src/ir/transforms/auto_layout/search.h"
@@ -378,8 +381,65 @@ void ReportMemoryBlockers(std::string_view label, const al::LayoutInstance& inst
   }
 }
 
-void ReportChoices(const al::LayoutInstance& instance, const al::Assignment* selected,
-                   bool include_demands = false) {
+void ReportVectorWork(al::SiteId site, size_t choice, std::string_view step, const b::A5VectorCounts& work) {
+  Record("pointwise_work", site, choice, step, work.row_iterations, work.chunk_iterations, work.predicates,
+         work.matrix_loads, work.row_loads, work.coefficient_loads, work.gathers, work.arithmetic,
+         work.scalar_operations, work.flat_stores, work.block_stores, work.index_generations,
+         work.unstaggered_panel_addresses, work.selects, work.lane_rearrangements);
+}
+
+void ReportPointwiseChoice(const al::LayoutInstance& instance, const b::Backend& target, al::OpId op,
+                           size_t choice) {
+  const auto& binding = instance.Sites()[op];
+  const auto& operation = instance.Numeric().operations[op];
+  const auto& selected = operation.choices[choice];
+  const auto& action = binding.choices[choice].recipe.actions.back();
+  const auto& graph = instance.Analysis();
+  const auto& site = graph.sites[binding.site];
+  const auto call = ir::As<ir::Call>(site.invocation);
+  if (!call || !binding.execution || !site.access ||
+      !std::holds_alternative<ir::PointwiseSiteAccess>(*site.access) ||
+      action.kind != b::layout::WorkKind::Pointwise) {
+    return;
+  }
+  const auto report_layout = [&](std::string_view tag, size_t slot, al::ValueId value, size_t layout) {
+    const auto& shape = graph.tensors[value].descriptor;
+    const auto& representation = *instance.Layouts(value)[layout];
+    Record(tag, binding.site, choice, slot, value, pypto::DataTypeToString(shape->dtype_),
+           Shape(shape->shape_), Shape(ir::GetValidShape(shape)),
+           ir::MemorySpaceToString(representation.space), ir::TileLayoutToString(representation.block),
+           ir::TileLayoutToString(representation.scatter), representation.fractal, representation.pitch_bytes,
+           ir::CompactModeToString(representation.compact));
+  };
+  report_layout("pointwise_output", 0, operation.output, selected.output_layout);
+  for (size_t i = 0; i < selected.inputs.size(); ++i) {
+    const auto slot = site.uses[binding.ports[i].occurrence].slot;
+    report_layout("pointwise_input", slot, selected.inputs[i].value, selected.inputs[i].layout);
+  }
+  // Current Ascend pointwise offers read the authored descriptors. If a
+  // later capability varies input layouts, report its ports without
+  // rebuilding a work plan from a different set of operands.
+  if (std::any_of(selected.inputs.begin(), selected.inputs.end(),
+                  [](const auto& input) { return input.layout != 0; })) {
+    return;
+  }
+  if (action.configured_result) {
+    const auto typed = std::make_shared<ir::Call>(call->op_, call->args_, call->kwargs_, call->attrs_,
+                                                  action.configured_result, call->span_);
+    if (const auto match = b::MatchConfiguredPointwise(target, typed, *binding.execution)) {
+      ReportVectorWork(binding.site, choice, "configured", match->work);
+    }
+  } else if (const auto model = b::AnalyzePointwise(target, call, ir::As<ir::TileType>(call->GetType()));
+             model && model->ordinary_legal && model->native_work) {
+    if (const auto& expansion = model->native_work->expansion) {
+      ReportVectorWork(binding.site, choice, "expansion", *expansion);
+    }
+    ReportVectorWork(binding.site, choice, "arithmetic", model->native_work->arithmetic);
+  }
+}
+
+void ReportChoices(const al::LayoutInstance& instance, const b::Backend& target,
+                   const al::Assignment* selected, bool include_demands = false) {
   const auto& baseline = *instance.Baseline();
   for (size_t i = 0; i < instance.Sites().size(); ++i) {
     const auto& site = instance.Sites()[i];
@@ -403,7 +463,12 @@ void ReportChoices(const al::LayoutInstance& instance, const al::Assignment* sel
                    : Name(action.lowering, {"explicit", "keep_original", "configured"}),
                Number(action.argument), action.lowering == b::layout::Lowering::Configured,
                site.choices[j].weighted_cycles[step]);
+        if (action.estimate) {
+          Record("action_estimate", site.site, j, step, action.estimate->setup_once,
+                 action.estimate->recurring_cycles);
+        }
       }
+      ReportPointwiseChoice(instance, target, i, j);
     }
   }
   for (const auto& copy : instance.Copies()) {
@@ -431,7 +496,7 @@ void ReportPlans(const al::LayoutInstance& instance, const b::Backend& target) {
     ReportCapacity("probe_selected", selected, limits);
     ReportMemoryBlockers("probe_selected", instance, selected, limits);
   }
-  ReportChoices(instance, winner.Feasible() ? &winner.choices : nullptr);
+  ReportChoices(instance, target, winner.Feasible() ? &winner.choices : nullptr);
 
   const auto checked = al::SolveLayout(instance, constraints.Numeric(instance), constraints);
   Record("capacity_solve", Error(checked.error), checked.Feasible(), checked.score.violations,
@@ -536,7 +601,7 @@ void Materialize(const al::LayoutInstance& instance, const b::Backend& target, c
       Record("reserve_c2v", selection, limit.region, Number(limit.fixed_reservation));
     }
   }
-  ReportChoices(instance, &choices, true);
+  ReportChoices(instance, target, &choices, true);
   for (const auto& copy : plan.copies) Record("selected_copy", copy.binding, copy.backing, copy.users.size());
 }
 

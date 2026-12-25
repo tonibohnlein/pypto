@@ -37,21 +37,24 @@ struct MatchedPointwiseWriter {
   bool runtime_scalar;
   bool cast;
   bool widening;
+  A5VectorCounts work = {};
+};
+
+struct NativePointwiseWork {
+  A5VectorCounts arithmetic;
+  std::optional<A5VectorCounts> expansion;
+  bool bounded_loads;
 };
 
 struct PointwiseModel {
   MatchedPointwiseWriter writer;
-  bool row_coefficient;
-  bool broadcast_row;
-  bool ordered_broadcast;
+  std::optional<NativePointwiseWork> native_work;
   bool ordinary_legal;
+  bool ordered_broadcast;
 };
 
-struct PointwiseRegisterBinding;
-
 std::optional<PointwiseModel> AnalyzePointwise(const Backend& backend, const ir::CallPtr& call,
-                                               const ir::TileTypePtr& flat_result,
-                                               const PointwiseRegisterBinding* binding = nullptr);
+                                               const ir::TileTypePtr& flat_result);
 std::optional<MatchedPointwiseWriter> MatchConfiguredPointwise(const Backend& backend,
                                                                const ir::CallPtr& call,
                                                                const layout::ExecutionContext& execution,

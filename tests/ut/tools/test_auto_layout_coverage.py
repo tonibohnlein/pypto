@@ -85,6 +85,26 @@ def test_configuration_counts_record_choices_separately_from_emission() -> None:
     }
 
 
+def test_pointwise_work_keeps_ordered_inputs_and_unweighted_estimate() -> None:
+    rows = _parse_records(
+        "pointwise_input,4,1,0,7,fp16,1 x 144,1 x 144,Vec,row_major,none_box,512,0,none\n"
+        "pointwise_input,4,1,1,3,fp16,32 x 144,32 x 144,Vec,row_major,none_box,512,0,none\n"
+        "pointwise_output,4,1,0,5,fp16,32 x 144,32 x 144,Vec,col_major,row_major,512,0,row_plus_one\n"
+        "pointwise_work,4,1,configured,64,1,2,32,1,0,33,64,0,0,64,1,0,0,0\n"
+        "action,4,1,0,pointwise,configured,,1,1052\n"
+        "action_estimate,4,1,0,0,263\n"
+    )
+    assert [(operand["slot"], operand["shape"]) for operand in rows["pointwise_input"]] == [
+        ("0", "1 x 144"),
+        ("1", "32 x 144"),
+    ]
+    assert rows["pointwise_output"][0]["compact"] == "row_plus_one"
+    assert rows["pointwise_work"][0]["gathers"] == "33"
+    assert rows["pointwise_work"][0]["block_stores"] == "64"
+    assert rows["action"][0]["modeled_cycles"] == "1052"
+    assert rows["action_estimate"][0]["recurring_cycles"] == "263"
+
+
 def test_invariant_site_preserves_evidence_without_a_priced_offer() -> None:
     def site(site_id: int, offered: int, priced: int, choices: int) -> str:
         return (

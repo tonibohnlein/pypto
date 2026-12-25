@@ -14,10 +14,8 @@
 
 #include <cstdint>
 #include <optional>
-#include <vector>
 
 #include "pypto/backend/common/layout_implementation.h"
-#include "pypto/ir/layout_access.h"
 #include "src/backend/ascend/vec_nz_geometry.h"
 
 namespace pypto::backend {
@@ -66,10 +64,8 @@ struct A5FifoCounts {
 [[nodiscard]] A5VectorCounts CountA5UnaryArithmetic(const A5PointwiseTraversal& traversal);
 [[nodiscard]] A5VectorCounts CountA5ColumnArithmetic(const A5PointwiseTraversal& traversal);
 [[nodiscard]] A5VectorCounts CountA5BinaryArithmetic(const A5PointwiseTraversal& traversal);
+[[nodiscard]] A5VectorCounts CountA5OrderedColumnExpansion(const A5PointwiseTraversal& traversal);
 [[nodiscard]] A5VectorCounts CountA5VecNzPack(const VecNzPack& pack);
-[[nodiscard]] A5VectorCounts CountA5DirectPointwise(
-    const VecNzGeometry& geometry, const A5PointwiseTraversal& traversal,
-    const std::vector<std::optional<ir::Projection>>& projections, bool arithmetic = true);
 [[nodiscard]] A5FifoCounts CountA5VecNzTransfer(const VecNzTransfer& transfer);
 
 // A unit coefficient assigns one provisional cycle to each counted issue,
@@ -112,7 +108,8 @@ struct A5LayoutPricing {
 
 [[nodiscard]] std::optional<layout::Estimate> PriceA5Vector(const A5VectorCounts& work,
                                                             const A5VectorRates& rates);
-[[nodiscard]] std::optional<layout::Estimate> PriceA5OrderedColumn(const A5PointwiseTraversal& traversal,
+[[nodiscard]] std::optional<layout::Estimate> PriceA5OrderedColumn(const A5VectorCounts& expansion,
+                                                                   const A5VectorCounts& arithmetic,
                                                                    const A5VectorRates& rates);
 [[nodiscard]] std::optional<layout::Estimate> PriceA5Transpose(uint64_t rows, uint64_t columns,
                                                                uint64_t element_bytes,

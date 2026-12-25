@@ -11,7 +11,6 @@
 
 #include "src/backend/ascend/layout_pointwise.h"
 
-#include <limits>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -34,13 +33,12 @@ std::optional<layout::OperationDescription> DescribeA5Pointwise(
     return std::nullopt;
   const auto& pointwise = *analyzed;
   const auto& geometry = pointwise.writer.geometry;
-  const auto& traversal = pointwise.writer.traversal;
+  const auto& native = pointwise.native_work;
+  const bool expands = pointwise.ordered_broadcast;
 
   const layout::ResultStorage storage{geometry.logical_bytes, false};
   layout::OperationDescription description{
-      {storage, pointwise.ordered_broadcast ? layout::FixedSiteMemory{} : layout::kNoExtraWorkspace,
-       defines_valid_result},
-      {}};
+      {storage, expands ? layout::FixedSiteMemory{} : layout::kNoExtraWorkspace, defines_valid_result}, {}};
 
   std::vector<layout::InputPort> ports;
   std::vector<size_t> disjoint_slots;
@@ -55,38 +53,20 @@ std::optional<layout::OperationDescription> DescribeA5Pointwise(
     disjoint_slots.push_back(slot);
   }
 
-  const auto chunks = traversal.full_chunks + (traversal.tail_columns != 0);
-  const bool ordinary_supported = traversal.rows <= std::numeric_limits<uint16_t>::max() &&
-                                  chunks <= std::numeric_limits<uint16_t>::max();
   std::optional<layout::Estimate> ordinary_price;
   std::vector<layout::Temporary> ordinary_temps;
-  if (pointwise.ordered_broadcast) {
+  if (expands) {
     ordinary_temps.push_back({ir::MemorySpace::Vec, geometry.logical_bytes, 0, 0, std::nullopt});
   }
-  if (ordinary_supported) {
-    if (pointwise.ordered_broadcast) {
-      ordinary_price = PriceA5OrderedColumn(traversal, pricing.vector);
-    } else {
-      auto counts = pointwise.writer.cast       ? CountA5CastArithmetic(traversal, pointwise.writer.widening)
-                    : pointwise.row_coefficient ? CountA5RowArithmetic(traversal, geometry)
-                    : ports.size() == 1         ? CountA5UnaryArithmetic(traversal)
-                    : pointwise.broadcast_row   ? CountA5ColumnArithmetic(traversal)
-                                                : CountA5BinaryArithmetic(traversal);
-      counts.scalar_operations = pointwise.writer.negate_operand && pointwise.writer.runtime_scalar;
-      ordinary_price = PriceA5Vector(counts, pricing.vector);
-    }
+  if (native) {
+    ordinary_price = expands ? PriceA5OrderedColumn(*native->expansion, native->arithmetic, pricing.vector)
+                             : PriceA5Vector(native->arithmetic, pricing.vector);
   }
-  const auto row_group = pointwise.row_coefficient ? GetA5PackedRowGroupSize(geometry) : 0;
-  const auto lanes = traversal.chunk_columns;
-  const bool bounded_loads =
-      pointwise.writer.cast && !pointwise.writer.widening && traversal.rows > 1
-          ? geometry.columns % (2 * lanes) == 0
-          : traversal.tail_columns == 0 || (row_group && traversal.rows % row_group == 0);
   layout::Work original{layout::WorkKind::Pointwise, {}, {}, layout::Lowering::KeepOriginal, ordinary_price};
   description.offers.push_back(
       {ports,
        facts.output->declared,
-       {{original}, storage, std::move(ordinary_temps), ordinary_supported && bounded_loads},
+       {{original}, storage, std::move(ordinary_temps), native && native->bounded_loads},
        true,
        {}});
   if (!ordinary_price) return description;
@@ -98,14 +78,7 @@ std::optional<layout::OperationDescription> DescribeA5Pointwise(
         std::make_shared<ir::Call>(call->op_, call->args_, call->kwargs_, call->attrs_, type, call->span_);
     const auto match = MatchConfiguredPointwise(backend, typed, facts.context, &pointwise);
     if (!match) continue;
-    auto counts = CountA5DirectPointwise(match->geometry, match->traversal, match->projections);
-    counts.scalar_operations = match->negate_operand && match->runtime_scalar;
-    if (match->cast) {
-      counts.lane_rearrangements = match->widening ? counts.gathers : counts.block_stores;
-      counts.predicates = match->widening ? counts.predicates + 1 + (match->traversal.tail_columns != 0)
-                                          : 2 * counts.predicates;
-    }
-    const auto price = PriceA5Vector(counts, pricing.vector);
+    const auto price = PriceA5Vector(match->work, pricing.vector);
     if (!price) continue;
     layout::Work action{layout::WorkKind::Pointwise, {}, {}, layout::Lowering::Configured, price};
     action.configured_result = type;

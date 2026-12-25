@@ -778,8 +778,7 @@ std::optional<layout::Recipe> DescribeAscendConversion(const Backend& backend,
   // transfer. An inserted copy must consume only its source's valid bytes.
   const auto match = MatchConfiguredPointwise(backend, move, placement.context);
   if (!match) return std::nullopt;
-  auto price = PriceA5Vector(
-      CountA5DirectPointwise(match->geometry, match->traversal, match->projections, false), pricing.vector);
+  auto price = PriceA5Vector(match->work, pricing.vector);
   if (!price) return std::nullopt;
   layout::Work action{layout::WorkKind::Repack, {}, {}, layout::Lowering::Configured, price};
   action.call_template = move;
@@ -919,7 +918,7 @@ OperationDescription DescribeAscendOperation(const Backend& backend, const Ascen
         (target->target != AscendPtoTarget::kA5 || !UsesDenseColumnReshape(call, tile, facts, *access))) {
       return {};
     }
-    const auto binding = DescribeSimplePointwiseBinding(target->target, call, tile, *access, facts);
+    const auto binding = DescribeSimplePointwiseBinding(backend, target->target, call, tile, *access, facts);
     if (!binding) return {};
     defines_valid_result = ordinary && binding->defines_valid_result && !prospective_buffer;
     if (configured_writer && ordinary) {

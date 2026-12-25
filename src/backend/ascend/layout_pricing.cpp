@@ -151,38 +151,6 @@ A5VectorCounts CountA5VecNzPack(const VecNzPack& pack) {
   return counts;
 }
 
-A5VectorCounts CountA5DirectPointwise(const VecNzGeometry& geometry, const A5PointwiseTraversal& traversal,
-                                      const std::vector<std::optional<ir::Projection>>& projections,
-                                      bool arithmetic) {
-  // One outer loop over complete register chunks and a separate bounded
-  // tail. Each (0,j) input is read once per chunk, outside the row loop.
-  const bool tail = traversal.tail_columns != 0;
-  const bool full = traversal.full_chunks != 0;
-  const auto full_work = traversal.rows * traversal.full_chunks;
-  const auto work = full_work + (tail ? traversal.rows : 0);
-  constexpr ir::Projection kBroadcastRow{ir::Index::Zero, ir::Index::Column};
-  const auto row_inputs =
-      static_cast<uint64_t>(std::count(projections.begin(), projections.end(), kBroadcastRow));
-  constexpr ir::Projection kMatrix{ir::Index::Row, ir::Index::Column};
-  const auto matrix_inputs =
-      static_cast<uint64_t>(std::count(projections.begin(), projections.end(), kMatrix));
-  A5VectorCounts counts;
-  counts.row_iterations = work;
-  counts.chunk_iterations = traversal.full_chunks;
-  counts.predicates = static_cast<uint64_t>(full) + tail;
-  counts.matrix_loads = full_work * matrix_inputs;
-  counts.row_loads = traversal.full_chunks * row_inputs;
-  // The checked one-lane load and broadcast become one BRC instruction.
-  counts.coefficient_loads =
-      work * static_cast<uint64_t>(std::count(projections.begin(), projections.end(), ir::kRowCoefficient));
-  counts.gathers = tail ? traversal.rows * matrix_inputs + row_inputs : 0;
-  counts.arithmetic = arithmetic ? work : 0;
-  counts.block_stores = work;
-  counts.index_generations = tail;
-  counts.unstaggered_panel_addresses = CountUnstaggeredPanelAddresses(geometry, traversal.full_chunks + tail);
-  return counts;
-}
-
 A5FifoCounts CountA5VecNzTransfer(const VecNzTransfer& transfer) {
   return {transfer.source.logical_bytes, transfer.source.panels,
           transfer.source.logical_bytes / kA5NzBlockBytes, transfer.source_gap_blocks,
@@ -231,8 +199,7 @@ std::optional<layout::Estimate> PriceA5Transpose(uint64_t rows, uint64_t columns
   return PriceA5Vector(counts, rates);
 }
 
-std::optional<layout::Estimate> PriceA5OrderedColumn(const A5PointwiseTraversal& traversal,
-                                                     const A5VectorRates& rates) {
+A5VectorCounts CountA5OrderedColumnExpansion(const A5PointwiseTraversal& traversal) {
   // Default A5 TColExpand.hpp uses PostUpdate. It loads the scale and
   // creates a predicate once per chunk around the row store loop, including
   // the last masked chunk.
@@ -244,8 +211,14 @@ std::optional<layout::Estimate> PriceA5OrderedColumn(const A5PointwiseTraversal&
   expand.row_loads = chunks;
   expand.predicates = chunks;
   expand.flat_stores = row_chunks;
-  const auto first = PriceA5Vector(expand, rates);
-  const auto second = PriceA5Vector(CountA5BinaryArithmetic(traversal), rates);
+  return expand;
+}
+
+std::optional<layout::Estimate> PriceA5OrderedColumn(const A5VectorCounts& expansion,
+                                                     const A5VectorCounts& arithmetic,
+                                                     const A5VectorRates& rates) {
+  const auto first = PriceA5Vector(expansion, rates);
+  const auto second = PriceA5Vector(arithmetic, rates);
   if (!first || !second || !std::isfinite(first->recurring_cycles + second->recurring_cycles)) {
     return std::nullopt;
   }

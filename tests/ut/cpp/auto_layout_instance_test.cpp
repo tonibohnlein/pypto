@@ -3710,6 +3710,46 @@ void TestAscendRecipePricing() {
   }
 }
 
+void TestRegisteredPointwiseBaselinePrice() {
+  const auto& backend = backend::Backend950::Instance();
+  const auto actual = backend::MakeAscendLayoutImplementation(backend);
+  const auto fixture =
+      MakeLoadedFixture(LoadCase::Ordinary, 128, ir::SplitMode::None, "tile.mul", DataType::FP16);
+  const auto graph = al::AnalyzeLayout(fixture.program);
+  const auto writer = graph.tensors[FindValue(graph, fixture.product)].defined_at;
+  ir::PassContext context({}, ir::VerificationLevel::Basic, ir::DiagnosticPhase::PrePipeline, {},
+                          ir::MemoryPlanner::PyPTO, false, ir::kDefaultRuntimeKind, false);
+  context.EnterContext();
+  for (const auto ambiguous : {false, true}) {
+    auto provider = actual;
+    provider.DescribeOperation = [&](const auto& call, const auto& result, const auto& facts) {
+      auto description = actual.DescribeOperation(call, result, facts);
+      if (result == fixture.product) {
+        assert(description.offers.size() == 3 && description.offers.front().declared);
+        if (ambiguous) {
+          const auto duplicate = description.offers.front();
+          description.offers.push_back(duplicate);
+        } else {
+          description.offers.front().recipe.actions.front().estimate = bl::Estimate{0, 0};
+        }
+      }
+      return description;
+    };
+    const auto instance = al::BuildLayoutInstance(graph, provider, true);
+    const auto site = std::find_if(instance.Sites().begin(), instance.Sites().end(),
+                                   [&](const auto& binding) { return binding.site == writer; });
+    assert(instance.Baseline());
+    if (ambiguous) {
+      assert(site == instance.Sites().end() && HasIssue(instance, al::BuildIssue::Baseline));
+    } else {
+      assert(site != instance.Sites().end() && site->choices.size() == 3);
+      const auto id = static_cast<size_t>(site - instance.Sites().begin());
+      assert(instance.Numeric().operations[id].choices[(*instance.Baseline())[id]].cost == 0);
+    }
+  }
+  context.ExitContext();
+}
+
 void TestAscendSharedPacks() {
   const auto& target = backend::Backend950::Instance();
   auto unpriced_gap = backend::A5LayoutPricing{};
@@ -6495,6 +6535,7 @@ int main(int argc, char** argv) {
   TestAscendFixedWorkspace();
   TestFixedCrossingMemory();
   TestAscendRecipePricing();
+  TestRegisteredPointwiseBaselinePrice();
   TestAscendSharedPacks();
   TestExecutableRecipeAdmission();
   TestAscendDirectWriter();

@@ -25,7 +25,6 @@
 #include <string>
 #include <string_view>
 #include <tuple>
-#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -227,25 +226,14 @@ static bool RequiresRowMajorLayout(std::string_view op_name) {
   return RowMajorOps().count(op_name) > 0;
 }
 
-enum class PointwiseInstruction {
-  kNone,
-  kAddSub,
-  kMul,
-  kColumnAddSub,
-  kColumnMul,
-  kAbs,
-  kNeg,
-  kMulScalar,
-  kAddScalar,
-  kSubScalar,
-  kFloatUnary,
-  kColumnExpand,
-  kRowExpand
-};
-
 static bool IsColumnBinaryInstruction(PointwiseInstruction instruction) {
   return instruction == PointwiseInstruction::kColumnAddSub ||
          instruction == PointwiseInstruction::kColumnMul;
+}
+
+bool PointwiseRegisterBinding::AllowsColumnBroadcast() const {
+  return native == PointwiseInstruction::kAddSub || native == PointwiseInstruction::kMul ||
+         IsColumnBinaryInstruction(native);
 }
 
 static bool IsScalarInstruction(PointwiseInstruction instruction) {
@@ -406,12 +394,14 @@ static OpSupportResult CheckPointwiseInstruction(const CallPtr& call, PointwiseI
 static OpSupportResult CheckPointwiseCall(const CallPtr& call, PointwiseInstruction instruction,
                                           AscendPtoTarget target, const ir::TileTypePtr& dst,
                                           bool allow_column_lowering,
-                                          std::optional<bool> static_full_columns = std::nullopt) {
+                                          std::optional<bool> static_full_columns = std::nullopt,
+                                          const std::vector<DataType>& matrix_dtypes = {}) {
   const bool plain_binary =
       instruction == PointwiseInstruction::kAddSub || instruction == PointwiseInstruction::kMul;
   const bool expand = instruction == PointwiseInstruction::kColumnExpand;
   const bool scalar = IsScalarInstruction(instruction);
-  const bool binary = plain_binary || IsColumnBinaryInstruction(instruction);
+  const bool matrix_binary = instruction == PointwiseInstruction::kMatrixBinary;
+  const bool binary = plain_binary || matrix_binary || IsColumnBinaryInstruction(instruction);
   const OpSupportResult unknown{OpSupportStatus::Unknown, "native pointwise binding lacks typed evidence"};
   if (call->args_.size() != (binary || expand || scalar ? 2 : 1) || !call->kwargs_.empty() ||
       !call->attrs_.empty()) {
@@ -420,6 +410,20 @@ static OpSupportResult CheckPointwiseCall(const CallPtr& call, PointwiseInstruct
   std::vector<ir::TileTypePtr> operands;
   for (const auto& arg : call->args_) {
     operands.push_back(arg ? As<ir::TileType>(arg->GetType()) : nullptr);
+  }
+  if (matrix_binary) {
+    // A matrix-only capability certifies one native instruction on full,
+    // equal-shape tiles. A different broadcast or dtype needs its own proof.
+    const auto full = [](const ir::TileTypePtr& type) {
+      return ir::IsElementTile(type) && ir::ValidExtentsEqual(ir::GetValidShape(type), type->shape_);
+    };
+    if (target != AscendPtoTarget::kA5 || !full(dst) ||
+        std::find(matrix_dtypes.begin(), matrix_dtypes.end(), dst->dtype_) == matrix_dtypes.end() ||
+        !std::all_of(operands.begin(), operands.end(), [&](const auto& operand) {
+          return full(operand) && ir::ValidExtentsEqual(operand->shape_, dst->shape_);
+        })) {
+      return unknown;
+    }
   }
   if (expand) operands.erase(operands.begin());  // First slot is the shape model.
   if (scalar) {
@@ -1304,10 +1308,14 @@ struct SimpleOpEntry {
   // available. A typed checker here does not enumerate other legalizations.
   bool proof_only = false;
   const char* register_arithmetic = nullptr;
+  std::vector<DataType> matrix_dtypes = {};
 };
 
-// clang-format off
-static const SimpleOpEntry kSimpleOps[] = {
+static const auto& SimpleOps() {
+  // Backend registrars can run before this translation unit's globals.
+  // Construct the owning dtype lists when the ordinary bindings are installed.
+  // clang-format off
+  static const SimpleOpEntry entries[] = {
     // Tile x Tile arithmetic operations
     {"tile.add",             nullptr,                  2, std::nullopt, PointwiseInstruction::kAddSub, false, kRegAdd},
     {"tile.sub",             nullptr,                  2, std::nullopt, PointwiseInstruction::kAddSub, false, kRegSub},
@@ -1375,8 +1383,8 @@ static const SimpleOpEntry kSimpleOps[] = {
     {"tile.col_expand_min",  nullptr,                2},
     {"tile.col_expand_expdif", "pto.tcolexpandexpdif", 2},
     {"tile.row_expand_div", nullptr,                2},
-    {"tile.row_expand_mul", nullptr,                2, std::nullopt, PointwiseInstruction::kNone, false, kRegMul},
-    {"tile.row_expand_sub", nullptr,                2, std::nullopt, PointwiseInstruction::kNone, false, kRegSub},
+    {"tile.row_expand_mul", nullptr,                2, std::nullopt, PointwiseInstruction::kRowExpand, false, kRegMul},
+    {"tile.row_expand_sub", nullptr,                2, std::nullopt, PointwiseInstruction::kRowExpand, false, kRegSub},
     {"tile.row_expand_max", nullptr,                2},
     {"tile.row_expand_min", nullptr,                2},
     {"tile.row_expand_expdif", "pto.trowexpandexpdif", 2},
@@ -1401,28 +1409,29 @@ static const SimpleOpEntry kSimpleOps[] = {
     {"tile.partadd",         "pto.tpartadd",         2},
     {"tile.partmax",         "pto.tpartmax",         2},
     {"tile.partmin",         "pto.tpartmin",         2},
-};
-// clang-format on
-
-static const SimpleOpEntry* FindSimpleOp(std::string_view name) {
-  static const auto index = [] {
-    std::unordered_map<std::string_view, const SimpleOpEntry*> entries;
-    for (const auto& entry : kSimpleOps) entries.emplace(entry.op_name, &entry);
-    return entries;
-  }();
-  const auto it = index.find(name);
-  return it == index.end() ? nullptr : it->second;
+  };
+  // clang-format on
+  return entries;
 }
 
-std::optional<PointwiseRegisterBinding> FindPointwiseRegisterBinding(const ir::OpPtr& op) {
-  if (!op) return std::nullopt;
-  if (ir::IsOp(op, "tile.row_expand_add")) {
-    // The optional workspace overload has a separate native emitter.
-    return PointwiseRegisterBinding{2, kRegAdd};
-  }
-  const auto* entry = FindSimpleOp(op->name_);
-  if (!entry || !entry->register_arithmetic) return std::nullopt;
-  return PointwiseRegisterBinding{entry->arity, entry->register_arithmetic};
+const PointwiseRegisterBinding* FindPointwiseRegisterBinding(const Backend& backend, const ir::OpPtr& op) {
+  const auto* entry = op ? backend.GetOpInfo(op->name_) : nullptr;
+  const auto* binding = entry ? entry->GetLoweringSpec<PointwiseRegisterBinding>() : nullptr;
+  return binding && binding->native != PointwiseInstruction::kNone ? binding : nullptr;
+}
+
+bool ProvesNativeMatrixBinary(const Backend& backend, const ir::CallPtr& call, const ir::TileTypePtr& result,
+                              const PointwiseRegisterBinding& binding) {
+  const auto* target = backend.GetExtension<AscendTargetSpec>();
+  const auto* entry = backend.GetOpInfo(call->op_->name_);
+  // Generic op support defaults to Supported for a registered emitter. A
+  // matrix capability needs its own checker and the registered dtype/domain proof.
+  return binding.native == PointwiseInstruction::kMatrixBinary && target && entry &&
+         entry->check_support_func &&
+         CheckPointwiseCall(call, binding.native, target->target, result, false, std::nullopt,
+                            binding.matrix_dtypes)
+                 .status == OpSupportStatus::Supported &&
+         (*entry->check_support_func)(call).status == OpSupportStatus::Supported;
 }
 
 static bool HasDensePointwiseDomain(const ir::TileTypePtr& type, const layout::TensorFacts& facts,
@@ -1444,16 +1453,13 @@ static bool HasDensePointwiseDomain(const ir::TileTypePtr& type, const layout::T
   return FitsA2ColumnBroadcastRepeat(static_cast<int64_t>(rows), pitch, pitch, type->dtype_);
 }
 
-std::optional<SimplePointwiseBinding> DescribeSimplePointwiseBinding(AscendPtoTarget target,
-                                                                     const ir::CallPtr& call,
-                                                                     const ir::TileTypePtr& result,
-                                                                     const ir::PointwiseSiteAccess& access,
-                                                                     const layout::OperationFacts& facts) {
-  const auto* registration = ir::LookupOpEntry(call->op_);
-  const auto* logical = registration && registration->GetLogicalAccess()
-                            ? std::get_if<ir::PointwiseAccess>(&*registration->GetLogicalAccess())
-                            : nullptr;
-  if (logical && logical->indexing == ir::PointwiseIndexing::RowExpand) {
+std::optional<SimplePointwiseBinding> DescribeSimplePointwiseBinding(
+    const Backend& backend, AscendPtoTarget target, const ir::CallPtr& call, const ir::TileTypePtr& result,
+    const ir::PointwiseSiteAccess& access, const layout::OperationFacts& facts) {
+  const auto* binding = FindPointwiseRegisterBinding(backend, call->op_);
+  if (!binding) return std::nullopt;
+  const auto native = binding->native;
+  if (native == PointwiseInstruction::kRowExpand) {
     // The A5 two-operand DN form does not allocate scratch. The A2/A3
     // backend and the optional workspace forms have separate contracts.
     if (target != AscendPtoTarget::kA5 || !facts.output || call->args_.size() != 2 ||
@@ -1475,25 +1481,17 @@ std::optional<SimplePointwiseBinding> DescribeSimplePointwiseBinding(AscendPtoTa
     }
     return SimplePointwiseBinding{true};
   }
-  const auto* entry = FindSimpleOp(call->op_->name_);
-  if (!entry || !facts.output || entry->checked == PointwiseInstruction::kNone ||
-      access.inputs.size() != facts.inputs.size() ||
-      CheckPointwiseCall(call, entry->checked, target, result, true, true).status !=
-          OpSupportStatus::Supported) {
+  if (!facts.output || access.inputs.size() != facts.inputs.size()) return std::nullopt;
+  const bool supported =
+      native == PointwiseInstruction::kMatrixBinary
+          ? ProvesNativeMatrixBinary(backend, call, result, *binding)
+          : CheckPointwiseCall(call, native, target, result, true, true).status == OpSupportStatus::Supported;
+  if (!supported) {
     return std::nullopt;
   }
   // These native bindings write all elements under the valid-shape predicate.
   // Register-width tail loads in some ordinary instructions do not prove a
   // safe read for a replacement or a conversion.
-  const bool binary = entry->checked == PointwiseInstruction::kAddSub ||
-                      entry->checked == PointwiseInstruction::kMul ||
-                      IsColumnBinaryInstruction(entry->checked);
-  // The floating unary ops use TUnaryOp. TADDS and TSUBS use the
-  // same BinaryInstr traversal as TMULS, with one Tile and a scalar.
-  const bool single =
-      entry->checked == PointwiseInstruction::kAbs || entry->checked == PointwiseInstruction::kNeg ||
-      entry->checked == PointwiseInstruction::kFloatUnary || IsScalarInstruction(entry->checked);
-  if (!binary && !single) return std::nullopt;
   bool defines_result = HasDensePointwiseDomain(result, *facts.output, target);
   for (size_t slot = 0; slot < access.inputs.size(); ++slot) {
     const auto& projection = access.inputs[slot];
@@ -1505,57 +1503,70 @@ std::optional<SimplePointwiseBinding> DescribeSimplePointwiseBinding(AscendPtoTa
   return SimplePointwiseBinding{defines_result};
 }
 
+void RegisterSimplePointwiseOp(Backend& backend, AscendPtoTarget target, const char* name, std::string pto_op,
+                               const PointwiseRegisterBinding& binding, bool proof_only, bool row_major,
+                               std::optional<size_t> i32_operand_idx) {
+  auto reg_entry = backend.RegisterOp(name);
+  const auto check = [target, binding, proof_only](const CallPtr& op, const ir::TileTypePtr& result,
+                                                   bool allow_column_lowering,
+                                                   std::optional<bool> static_full_columns = std::nullopt) {
+    auto support = CheckPointwiseCall(op, binding.native, target, result, allow_column_lowering,
+                                      static_full_columns, binding.matrix_dtypes);
+    if (proof_only && support.status == OpSupportStatus::Unsupported) {
+      support.status = OpSupportStatus::Unknown;
+    }
+    return support;
+  };
+  // The row coefficient overload has its own ordinary layout and workspace
+  // contract. Its two-operand capability is used only for the corresponding proof.
+  const bool check_native =
+      binding.native != PointwiseInstruction::kNone && binding.native != PointwiseInstruction::kRowExpand;
+  reg_entry.f_codegen([pto_op = std::move(pto_op), arity = binding.arity, i32_operand_idx, check,
+                       check_native](const CallPtr& op, codegen::CodegenBase& codegen) {
+    if (check_native) {
+      auto& pto = AsPto(codegen);
+      RejectUnsupportedPointwise(
+          op, check(op, pto.GetCurrentResultTileType(), false, pto.GetCurrentResultHasStaticFullColumns()));
+    }
+    return MakeNaryCodegenPTO(pto_op, arity, op, codegen, i32_operand_idx);
+  });
+  if (binding.native != PointwiseInstruction::kNone) {
+    reg_entry.set_lowering_spec(binding);
+  }
+  if (check_native) {
+    reg_entry.f_check_support(
+        [check](const CallPtr& op) { return check(op, As<ir::TileType>(op->GetType()), true); });
+    reg_entry.f_validate([check](const CallPtr& op, const ir::TypePtr& result) {
+      RejectUnsupportedPointwise(op, check(op, As<ir::TileType>(result), false));
+    });
+  }
+  if (std::string_view(name) == "tile.gather") {
+    reg_entry.f_check_support([&backend](const CallPtr& call) {
+      for (const auto& arg : call->args_) {
+        if (!arg) return OpSupportResult{OpSupportStatus::Unknown, "missing gather operand"};
+        const auto result = backend.CheckTypeSupport(arg->GetType(), false);
+        if (result.status != OpSupportStatus::Supported) return result;
+      }
+      return OpSupportResult{OpSupportStatus::Supported, ""};
+    });
+  }
+  if (row_major) {
+    for (size_t i = 0; i < binding.arity; ++i) {
+      reg_entry.set_input_layout(i, ir::TileLayout::row_major);
+    }
+    reg_entry.set_output_layout(ir::TileLayout::row_major);
+  }
+}
+
 void RegisterElementwiseOps(Backend& backend, AscendPtoTarget pto_target,
                             const std::unordered_set<std::string>& exclude_ops) {
-  // Register simple N-ary ops
-  for (const auto& entry : kSimpleOps) {
+  for (const auto& entry : SimpleOps()) {
     if (!ShouldRegister(exclude_ops, entry.op_name)) continue;
     std::string pto_op = entry.pto_op_name ? entry.pto_op_name : GetPtoNativeOpSpec(entry.op_name).native_op;
-    size_t arity = entry.arity;
-    std::optional<size_t> i32_operand_idx = entry.i32_operand_idx;
-    auto reg_entry = backend.RegisterOp(entry.op_name);
-    const auto check = [pto_target, checked = entry.checked, proof_only = entry.proof_only](
-                           const CallPtr& op, const ir::TileTypePtr& result, bool allow_column_lowering,
-                           std::optional<bool> static_full_columns = std::nullopt) {
-      auto support =
-          CheckPointwiseCall(op, checked, pto_target, result, allow_column_lowering, static_full_columns);
-      if (proof_only && support.status == OpSupportStatus::Unsupported) {
-        support.status = OpSupportStatus::Unknown;
-      }
-      return support;
-    };
-    reg_entry.f_codegen([pto_op, arity, i32_operand_idx, check, checked = entry.checked](
-                            const CallPtr& op, codegen::CodegenBase& codegen) {
-      if (checked != PointwiseInstruction::kNone) {
-        auto& pto = AsPto(codegen);
-        RejectUnsupportedPointwise(
-            op, check(op, pto.GetCurrentResultTileType(), false, pto.GetCurrentResultHasStaticFullColumns()));
-      }
-      return MakeNaryCodegenPTO(pto_op, arity, op, codegen, i32_operand_idx);
-    });
-    if (entry.checked != PointwiseInstruction::kNone) {
-      reg_entry.f_check_support(
-          [check](const CallPtr& op) { return check(op, As<ir::TileType>(op->GetType()), true); });
-      reg_entry.f_validate([check](const CallPtr& op, const ir::TypePtr& result) {
-        RejectUnsupportedPointwise(op, check(op, As<ir::TileType>(result), false));
-      });
-    }
-    if (std::string_view(entry.op_name) == "tile.gather") {
-      reg_entry.f_check_support([&backend](const CallPtr& call) {
-        for (const auto& arg : call->args_) {
-          if (!arg) return OpSupportResult{OpSupportStatus::Unknown, "missing gather operand"};
-          const auto result = backend.CheckTypeSupport(arg->GetType(), false);
-          if (result.status != OpSupportStatus::Supported) return result;
-        }
-        return OpSupportResult{OpSupportStatus::Supported, ""};
-      });
-    }
-    if (RequiresRowMajorLayout(entry.op_name)) {
-      for (size_t i = 0; i < arity; ++i) {
-        reg_entry.set_input_layout(i, ir::TileLayout::row_major);
-      }
-      reg_entry.set_output_layout(ir::TileLayout::row_major);
-    }
+    RegisterSimplePointwiseOp(backend, pto_target, entry.op_name, std::move(pto_op),
+                              {entry.arity, entry.register_arithmetic ? entry.register_arithmetic : "",
+                               entry.checked, entry.matrix_dtypes},
+                              entry.proof_only, RequiresRowMajorLayout(entry.op_name), entry.i32_operand_idx);
   }
 
   struct RemainderOpEntry {
@@ -1664,6 +1675,7 @@ void RegisterElementwiseOps(Backend& backend, AscendPtoTarget pto_target,
   // backend layout repair may reshape [M, 1] to [1, M], which changes semantics.
   if (ShouldRegister(exclude_ops, "tile.row_expand_add")) {
     auto reg_entry = backend.RegisterOp("tile.row_expand_add");
+    reg_entry.set_lowering_spec(PointwiseRegisterBinding{2, kRegAdd, PointwiseInstruction::kRowExpand});
     reg_entry.f_codegen([](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
       const size_t arity = op->args_.size();
       INTERNAL_CHECK_SPAN(arity == 2 || arity == 3, op->span_)

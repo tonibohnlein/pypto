@@ -12,6 +12,7 @@
 #ifndef PYPTO_BACKEND_COMMON_BACKEND_H_
 #define PYPTO_BACKEND_COMMON_BACKEND_H_
 
+#include <any>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -135,6 +136,9 @@ class BackendOpRegistryEntry {
   BackendOpRegistryEntry& f_check_support(BackendOpSupportFunc func);
   BackendOpRegistryEntry& f_alias_rule(BackendOpAliasRuleFunc func);
 
+  /// Attach target-owned lowering metadata to this operator's ordinary binding.
+  BackendOpRegistryEntry& set_lowering_spec(std::any spec);
+
   /// Register a pure query for compiler-created scratch, independent of codegen.
   BackendOpRegistryEntry& f_plan_scratch(BackendScratchPlanFunc func);
 
@@ -179,6 +183,7 @@ class BackendOpRegistryEntry {
   std::optional<BackendScratchPlanFunc> scratch_plan_func_;
   std::optional<BackendOpSupportFunc> check_support_func_;
   std::optional<BackendOpAliasRuleFunc> alias_rule_func_;
+  std::any lowering_spec_;
 };
 
 // Macro for registering backend operators with fluent interface
@@ -209,6 +214,12 @@ class Backend {
     std::optional<BackendScratchPlanFunc> scratch_plan_func;
     std::optional<BackendOpSupportFunc> check_support_func;
     std::optional<BackendOpAliasRuleFunc> alias_rule_func;
+    std::any lowering_spec;
+
+    template <typename Spec>
+    [[nodiscard]] const Spec* GetLoweringSpec() const {
+      return std::any_cast<Spec>(&lowering_spec);
+    }
   };
 
   virtual ~Backend() = default;
@@ -242,6 +253,7 @@ class Backend {
    * @param scratch_plan_func Optional compiler scratch synthesis query
    * @param check_support_func Optional call-specific support query
    * @param alias_rule_func Optional call-specific output alias constraints
+   * @param lowering_spec Optional owned target-specific metadata for this binding
    */
   void FinalizeOpRegistration(const std::string& op_name, BackendCodegenFunc func,
                               std::optional<BackendPipeInferFunc> infer_pipe_func = std::nullopt,
@@ -249,7 +261,8 @@ class Backend {
                               std::optional<BackendOpValidateFunc> validate_func = std::nullopt,
                               std::optional<BackendScratchPlanFunc> scratch_plan_func = std::nullopt,
                               std::optional<BackendOpSupportFunc> check_support_func = std::nullopt,
-                              std::optional<BackendOpAliasRuleFunc> alias_rule_func = std::nullopt);
+                              std::optional<BackendOpAliasRuleFunc> alias_rule_func = std::nullopt,
+                              std::any lowering_spec = {});
 
   /**
    * @brief Infer pipeline type for a specific call

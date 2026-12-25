@@ -61,12 +61,15 @@
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
+#include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/passes.h"
+#include "pypto/ir/transforms/printer.h"
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/verifier/backend_capabilities.h"
 #include "pypto/ir/verifier/verifier.h"
 #include "pypto/sync/resource_catalog.h"
+#include "src/backend/ascend/ascend_layout_implementation.h"
 #include "src/backend/ascend/layout_pricing.h"
 #include "src/backend/ascend/ordinary_pointwise.h"
 #include "src/backend/ascend/pto_ops_internal.h"
@@ -476,6 +479,13 @@ void TestVecNzCapabilityGuards() {
 void TestA5LayoutPricing() {
   const auto& a5 = b::Backend950::Instance();
   constexpr uint64_t rows = 32;
+  const auto vec = ir::MemorySpace::Vec;
+  const b::layout::ExecutionContext execution{ir::FunctionType::InCore, {}, false, true, true};
+  const auto checked_work = [&](const ir::CallPtr& call) {
+    const auto match = b::MatchConfiguredPointwise(a5, call, execution);
+    if (!match) throw pypto::ValueError("Expected checked pointwise writer for " + ir::PythonPrint(call));
+    return match->work;
+  };
   // Per-invocation coefficient injection: no term shares a value with
   // another term, so replacing one instruction kind with another is visible.
   const b::A5VectorRates rates{2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31};
@@ -490,8 +500,6 @@ void TestA5LayoutPricing() {
   transpose_rates.chunk_loop = 5;
   const auto wide = b::PriceA5Transpose(64, 256, 2, transpose_rates);
   assert(wide && wide->recurring_cycles == 2 + 64 * (3 + 5) + 128 * (29 + 3 * 17 + 11 + 37) + 2 * 7);
-  constexpr ir::Projection matrix{ir::Index::Row, ir::Index::Column};
-  constexpr ir::Projection broadcast_row{ir::Index::Zero, ir::Index::Column};
   const auto single_row = b::CountA5UnaryArithmetic({1, 1, 16});
   assert(single_row.row_iterations == 0 && single_row.chunk_iterations == 2 && single_row.predicates == 2 &&
          single_row.matrix_loads == 2 && single_row.arithmetic == 2 && single_row.flat_stores == 2);
@@ -508,7 +516,9 @@ void TestA5LayoutPricing() {
   assert(narrow_native.matrix_loads == rows && narrow_native.flat_stores == rows &&
          narrow_native.arithmetic == 2 * rows && narrow_native.predicates == rows + 1 &&
          narrow_native.lane_rearrangements == rows);
-  const auto cast_direct = b::CountA5DirectPointwise(*narrowing, cast_chunks, {matrix});
+  const auto cast_direct =
+      checked_work(Call("tile.cast", {NzOperand(NzModel(rows, 96, DataType::FP32, vec))},
+                        {{"target_type", DataType::FP16}, {"mode", 5}, {"saturation_mode", 0}}, narrowed));
   assert(cast_direct.matrix_loads == rows && cast_direct.gathers == rows &&
          cast_direct.block_stores == 2 * rows && cast_direct.unstaggered_panel_addresses == 4 * rows);
   for (const uint64_t panels : {1, 8, 9, 16, 24}) {
@@ -548,7 +558,11 @@ void TestA5LayoutPricing() {
            pack_price->recurring_cycles ==
                2 + chunks * (5 + 7) + row_chunks * (3 + 11 + 23) + unstaggered * 31);
 
-    const auto direct = b::CountA5DirectPointwise(pack->geometry, traversal, {matrix, broadcast_row});
+    const auto row = NzModel(1, panels * 16, DataType::BF16, vec);
+    const auto broadcast = [&](const ir::TileTypePtr& result) {
+      return Call("tile.col_expand_mul", {NzOperand(flat), NzOperand(row)}, {}, result);
+    };
+    const auto direct = checked_work(broadcast(packed));
     const uint64_t masks = (full != 0) + tail;
     assert(direct.predicates == masks && direct.matrix_loads == rows * full && direct.row_loads == full &&
            direct.gathers == tail * (rows + 1) && direct.index_generations == tail);
@@ -561,28 +575,38 @@ void TestA5LayoutPricing() {
                                                  (rows + 1) * (full * 11 + tail * 13) + tail * 29 +
                                                  unstaggered * 31);
 
-    const auto two_matrices = b::CountA5DirectPointwise(pack->geometry, traversal, {matrix, matrix});
+    const auto lhs = NzOperand(flat);
+    const auto two_matrices = checked_work(Call("tile.mul", {lhs, lhs}, {}, packed));
     assert(two_matrices.matrix_loads == 2 * rows * full && two_matrices.row_loads == 0 &&
            two_matrices.gathers == 2 * tail * rows);
     const auto two_matrix_price = b::PriceA5Vector(two_matrices, rates);
     assert(two_matrix_price && two_matrix_price->recurring_cycles ==
                                    direct_price->recurring_cycles + (rows - 1) * (full * 11 + tail * 13));
 
-    const auto bounded_copy = b::CountA5DirectPointwise(pack->geometry, traversal, {matrix}, false);
-    assert(bounded_copy.matrix_loads == rows * full && bounded_copy.row_loads == 0 &&
-           bounded_copy.gathers == rows * tail && bounded_copy.arithmetic == 0 &&
-           bounded_copy.block_stores == row_chunks);
-    const auto copy_price = b::PriceA5Vector(bounded_copy, rates);
-    assert(copy_price && copy_price->recurring_cycles ==
-                             direct_price->recurring_cycles - row_chunks * 17 - full * 11 - tail * 13);
+    if (!pack->reads_within_tile) {
+      const auto bounded_copy = checked_work(NzPack(flat, packed));
+      assert(bounded_copy.matrix_loads == rows * full && bounded_copy.row_loads == 0 &&
+             bounded_copy.gathers == rows * tail && bounded_copy.arithmetic == 0 &&
+             bounded_copy.block_stores == row_chunks);
+      const auto copy_price = b::PriceA5Vector(bounded_copy, rates);
+      assert(copy_price && copy_price->recurring_cycles ==
+                               direct_price->recurring_cycles - row_chunks * 17 - full * 11 - tail * 13);
+    }
     const auto unary = b::CountA5UnaryArithmetic(traversal);
     const auto unary_price = b::PriceA5Vector(unary, rates);
     assert(unary_price && unary_price->recurring_cycles == binary_price->recurring_cycles - row_chunks * 11);
-    const auto unary_direct = b::CountA5DirectPointwise(pack->geometry, traversal, {matrix});
+    // The BF16 multiply uses the two-matrix register instruction. The
+    // unary and scalar register forms use a verified FP16 scalar signature
+    // with the same lane count, shape and destination pitch.
+    const auto fp16 = NzModel(rows, panels * 16, DataType::FP16, vec);
+    const auto fp16_input = NzOperand(fp16);
+    const auto fp16_packed = b::MakeVecNzTile(fp16, ir::CompactMode::null);
+    const auto unary_direct = checked_work(Call("tile.neg", {fp16_input}, {}, fp16_packed));
     assert(unary_direct.matrix_loads == rows * full && unary_direct.gathers == rows * tail &&
            unary_direct.row_loads == 0 && unary_direct.arithmetic == row_chunks &&
            unary_direct.block_stores == row_chunks && unary_direct.predicates == masks);
-    auto scalar_direct = b::CountA5DirectPointwise(pack->geometry, traversal, {matrix, std::nullopt});
+    const auto literal = std::make_shared<ir::ConstFloat>(2.0, DataType::FP16, ir::Span::unknown());
+    auto scalar_direct = checked_work(Call("tile.muls", {fp16_input, literal}, {}, fp16_packed));
     assert(scalar_direct.matrix_loads == unary_direct.matrix_loads &&
            scalar_direct.row_loads == unary_direct.row_loads &&
            scalar_direct.gathers == unary_direct.gathers &&
@@ -593,7 +617,7 @@ void TestA5LayoutPricing() {
     assert(!b::PriceA5Vector(scalar_direct, scalar_rates));
     const auto unary_direct_price = b::PriceA5Vector(unary_direct, rates);
     assert(unary_direct_price &&
-           unary_direct_price->recurring_cycles == copy_price->recurring_cycles + row_chunks * 17);
+           unary_direct_price->recurring_cycles == direct_price->recurring_cycles - full * 11 - tail * 13);
     const auto coefficient = b::CountA5RowArithmetic(traversal, pack->geometry);
     assert(coefficient.coefficient_loads == rows);
     if (panels == 1) {
@@ -605,12 +629,13 @@ void TestA5LayoutPricing() {
       assert(coefficient.matrix_loads == row_chunks && coefficient.flat_stores == row_chunks &&
              coefficient.arithmetic == row_chunks && coefficient.selects == 0);
     }
+    const auto coefficient_type = NzModel(rows, 1, DataType::BF16, vec);
     const auto coefficient_direct =
-        b::CountA5DirectPointwise(pack->geometry, traversal, {matrix, ir::kRowCoefficient});
+        checked_work(Call("tile.row_expand_mul", {lhs, NzOperand(coefficient_type)}, {}, packed));
     assert(coefficient_direct.matrix_loads == unary_direct.matrix_loads &&
            coefficient_direct.gathers == unary_direct.gathers &&
            coefficient_direct.coefficient_loads == row_chunks && coefficient_direct.selects == 0);
-    const auto ordered = b::PriceA5OrderedColumn(traversal, rates);
+    const auto ordered = b::PriceA5OrderedColumn(b::CountA5OrderedColumnExpansion(traversal), binary, rates);
     assert(ordered && ordered->recurring_cycles ==
                           binary_price->recurring_cycles + 2 + chunks * (5 + 7 + 11) + row_chunks * (3 + 19));
 
@@ -632,8 +657,7 @@ void TestA5LayoutPricing() {
       const auto priced_pack = b::DescribeA5VecNzPack(a5, NzPack(flat, pitch));
       assert(priced_pack);
       const auto packed_work = b::CountA5VecNzPack(*priced_pack);
-      const auto direct_work =
-          b::CountA5DirectPointwise(priced_pack->geometry, traversal, {matrix, broadcast_row});
+      const auto direct_work = checked_work(broadcast(pitch));
       assert(packed_work.block_stores == pack_counts.block_stores &&
              direct_work.block_stores == direct.block_stores);
       const auto pack_with_pitch = b::PriceA5Vector(packed_work, rates);
@@ -769,27 +793,250 @@ void TestMatrixArithmeticWithoutColumnFusion() {
   registry.Register(name)
       .set_op_category("Test")
       .set_description("Synthetic matrix arithmetic with no column fusion")
+      .functional_execution_memory_access()
       .add_argument("lhs", "Tile")
       .add_argument("rhs", "Tile")
       .f_deduce_type([](const auto& args, const auto&) { return args[0]->GetType(); })
       .set_logical_access(ir::PointwiseAccess{ir::ObjectKind::Max, ir::PointwiseIndexing::Broadcast});
 
-  TestBackend target;
-  target.RegisterOp(name).f_codegen([](const auto&, auto&) { return std::string{}; });
-  const auto matrix = NzModel(16, 128, DataType::FP16, ir::MemorySpace::Vec);
-  const auto row = NzModel(1, 128, DataType::FP16, ir::MemorySpace::Vec);
-  // This test binding exercises the arithmetic interface without adding an
-  // instruction or a fused column form to the production target tables.
-  const b::PointwiseRegisterBinding binding{2, "reg.maximum"};
-  const auto equal = Call(name, {NzOperand(matrix), NzOperand(matrix)}, {}, matrix);
-  const auto arithmetic = b::AnalyzePointwise(target, equal, matrix, &binding);
-  assert(arithmetic && arithmetic->ordinary_legal && !arithmetic->broadcast_row &&
-         std::string_view(arithmetic->writer.arithmetic) == binding.instruction);
-  assert(!b::AnalyzePointwise(target, equal, matrix));
-  for (const auto& inputs : {std::vector<ir::ExprPtr>{NzOperand(matrix), NzOperand(row)},
-                             std::vector<ir::ExprPtr>{NzOperand(row), NzOperand(matrix)}}) {
-    const auto broadcast = Call(name, inputs, {}, matrix);
-    assert(!b::AnalyzePointwise(target, broadcast, matrix, &binding));
+  class Target final : public b::Backend {
+   public:
+    Target() : Backend(b::Backend950::Instance().GetSoC()) {
+      RegisterExtension(&b::GetAscend950RegSpec());
+      RegisterExtension(&b::GetAscend950TargetSpec());
+      RegisterExtension(b::Backend950::Instance().GetExtension<b::AscendCrossCoreSpec>());
+    }
+    using Backend::RegisterExtension;
+
+    std::string GetTypeName() const override { return "matrix-capability-test"; }
+    std::string GetArchFamily() const override { return "ascend"; }
+
+   protected:
+    b::OpSupportResult CheckLoweredOpSupport(const std::string& op, const ir::CallPtr& call) const override {
+      if (op.rfind("reg.", 0) == 0) return b::Backend950::Instance().CheckOpSupport(call);
+      return Backend::CheckLoweredOpSupport(op, call);
+    }
+  };
+  Target target;
+  const auto* load_info = b::Backend950::Instance().GetOpInfo("tile.load");
+  target.FinalizeOpRegistration("tile.load", load_info->codegen_func, load_info->infer_pipe_func,
+                                load_info->tile_layout_spec, load_info->validate_func,
+                                load_info->scratch_plan_func, load_info->check_support_func,
+                                load_info->alias_rule_func, load_info->lowering_spec);
+  const auto layout = b::MakeAscendLayoutImplementation(target);
+  target.RegisterExtension(&layout);
+  const b::PointwiseRegisterBinding binding{
+      2, "reg.maximum", b::PointwiseInstruction::kMatrixBinary, {DataType::FP16}};
+  b::RegisterSimplePointwiseOp(target, b::AscendPtoTarget::kA5, name, "pto.tmax", binding, true, true);
+  Target native_only;
+  auto native_binding = binding;
+  native_binding.instruction.clear();
+  b::RegisterSimplePointwiseOp(native_only, b::AscendPtoTarget::kA5, name, "pto.tmax", native_binding, true,
+                               true);
+  const auto native_layout = b::MakeAscendLayoutImplementation(native_only);
+  const auto emit = [](const auto&, auto&) { return std::string{}; };
+  Target metadata_only;
+  metadata_only.RegisterOp(name).set_lowering_spec(binding).f_codegen(emit);
+  const auto metadata_layout = b::MakeAscendLayoutImplementation(metadata_only);
+  Target permissive_checker;
+  permissive_checker.RegisterOp(name).set_lowering_spec(binding).f_codegen(emit).f_check_support(
+      [](const auto&) { return b::OpSupportResult{b::OpSupportStatus::Supported, ""}; });
+  TestBackend overridden;
+  overridden.RegisterOp(name).set_lowering_spec(42).f_codegen(
+      [](const auto&, auto&) { return std::string{}; });
+  TestBackend a2;
+  b::RegisterSimplePointwiseOp(a2, b::AscendPtoTarget::kA2A3, name, "pto.tmax", binding, true, true);
+  const auto vec = ir::MemorySpace::Vec;
+  const auto span = ir::Span::unknown();
+  const b::layout::ExecutionContext execution{ir::FunctionType::InCore, {}, false, true, true};
+  const auto accepted = [&](const b::Backend& backend, const ir::CallPtr& call, const ir::TileTypePtr& type) {
+    const auto model = b::AnalyzePointwise(backend, call, type);
+    return model && model->ordinary_legal;
+  };
+  for (const auto& [rows, columns] : {std::pair{16, 128}, std::pair{32, 144}}) {
+    const auto matrix = NzModel(rows, columns, DataType::FP16, vec);
+    const auto lhs = NzOperand(matrix);
+    const auto equal = Call(name, {lhs, lhs}, {}, matrix);
+    assert(accepted(target, equal, matrix) && !accepted(overridden, equal, matrix) &&
+           !accepted(a2, equal, matrix));
+    assert(metadata_only.CheckOpSupport(equal).status == b::OpSupportStatus::Supported);
+    assert(!accepted(metadata_only, equal, matrix) && !b::AnalyzePointwise(native_only, equal, matrix));
+    const std::array shape{static_cast<uint64_t>(rows), static_cast<uint64_t>(columns)};
+    const b::layout::Representation flat{vec, ir::TileLayout::row_major, ir::TileLayout::none_box, 512};
+    const b::layout::TensorFacts tensor{flat, DataType::FP16, shape, shape, true};
+    const ir::Projection indexed{ir::Index::Row, ir::Index::Column};
+    const ir::PointwiseSiteAccess access{ir::ObjectKind::Max, {indexed, indexed}};
+    const b::layout::OperandFacts initialized{tensor, {}, b::layout::OperandInitialization::Defined};
+    const b::layout::OperationFacts facts{access, tensor, {initialized, initialized}, execution};
+    const auto result = NzOperand(matrix);
+    const auto native = native_layout.DescribeOperation(equal, result, facts);
+    assert(native.offers.empty() && native.ordinary.defines_valid_result && native.ordinary.output.bytes &&
+           native.ordinary.memory.workspace && native.ordinary.memory.workspace->bytes == 0);
+    const auto unproved = metadata_layout.DescribeOperation(equal, result, facts);
+    assert(unproved.offers.empty() && !unproved.ordinary.defines_valid_result);
+    const auto offers = layout.DescribeOperation(equal, result, facts).offers;
+    assert(offers.size() == 3 && offers[0].declared && offers[0].recipe.actions.back().estimate);
+    for (const auto& offer : {offers[1], offers[2]}) {
+      const auto& action = offer.recipe.actions.back();
+      assert(!offer.declared && action.estimate && offer.inputs.size() == 2);
+      const auto call = Call(name, equal->args_, {}, action.configured_result);
+      assert(!b::MatchConfiguredPointwise(metadata_only, call, execution));
+      assert(!b::MatchConfiguredPointwise(native_only, call, execution));
+      const auto match = b::MatchConfiguredPointwise(target, call, execution);
+      assert(match && binding.instruction == match->arithmetic && match->work.matrix_loads == 2 * shape[0] &&
+             match->work.gathers == (columns > 128 ? 2 * shape[0] : 0));
+      const auto price = b::PriceA5Vector(match->work, {});
+      assert(price && price->recurring_cycles == action.estimate->recurring_cycles);
+    }
+    const auto row = NzOperand(NzModel(1, columns, DataType::FP16, vec));
+    auto partial_view = ir::tile_view_semantics::GetEffectiveTileView(*matrix);
+    partial_view.valid_shape[1] = ir::MakeIndexConst(columns - 16, span);
+    const auto partial = NzOperand(NzModel(rows, columns, DataType::FP16, vec, partial_view));
+    for (const auto& inputs : {std::vector<ir::ExprPtr>{lhs, row}, std::vector<ir::ExprPtr>{row, lhs},
+                               std::vector<ir::ExprPtr>{lhs, partial}}) {
+      assert(!accepted(target, Call(name, inputs, {}, matrix), matrix));
+    }
+    const auto fp32 = NzModel(rows, columns, DataType::FP32, vec);
+    const auto unproved_type = Call(name, {NzOperand(fp32), NzOperand(fp32)}, {}, fp32);
+    assert(!accepted(target, unproved_type, fp32) && !accepted(metadata_only, unproved_type, fp32) &&
+           !accepted(permissive_checker, unproved_type, fp32));
+    const auto authored_fp32 =
+        Call(name, unproved_type->args_, {}, b::MakeVecNzTile(fp32, ir::CompactMode::null));
+    assert(!b::MatchConfiguredPointwise(metadata_only, authored_fp32, execution));
+    assert(!b::MatchConfiguredPointwise(permissive_checker, authored_fp32, execution));
+    assert(!accepted(target, Call(name, equal->args_, {{"high_precision", true}}, matrix), matrix));
+  }
+
+  // Both programs use ordinary lowering. The authored layout alone selects
+  // the configured writer, and its repeated input keeps both arithmetic slots.
+  const auto dims = [&](int64_t rows, int64_t cols) {
+    return std::make_shared<ir::MakeTuple>(
+        std::vector<ir::ExprPtr>{ir::MakeIndexConst(rows, span), ir::MakeIndexConst(cols, span)}, span);
+  };
+  const auto gm = std::make_shared<ir::Var>(
+      "gm", std::make_shared<ir::TensorType>(std::vector<int64_t>{16, 128}, DataType::FP16, std::nullopt),
+      span);
+  const auto load = registry.Create("tile.load", {gm, dims(0, 0), dims(16, 128), dims(16, 128)},
+                                    {{"target_memory", vec}}, span);
+  const auto input = std::make_shared<ir::Var>("input", load->GetType(), span);
+  const auto native = ir::As<ir::TileType>(load->GetType());
+  ir::PassContext context({}, ir::VerificationLevel::Basic, ir::DiagnosticPhase::PrePipeline, {},
+                          ir::MemoryPlanner::PyPTO, false, ir::kDefaultRuntimeKind, false);
+  context.EnterContext();
+  for (const auto compact : {std::optional<ir::CompactMode>{}, std::optional{ir::CompactMode::null},
+                             std::optional{ir::CompactMode::row_plus_one}}) {
+    const auto type = compact ? b::MakeVecNzTile(native, *compact) : native;
+    const auto call = Call(name, {input, input}, {}, type);
+    const auto result = std::make_shared<ir::Var>("out", type, span);
+    const std::vector<ir::StmtPtr> body{std::make_shared<ir::AssignStmt>(input, load, span),
+                                        std::make_shared<ir::AssignStmt>(result, call, span),
+                                        std::make_shared<ir::ReturnStmt>(std::vector<ir::ExprPtr>{}, span)};
+    const auto function = std::make_shared<ir::Function>(
+        "matrix", std::vector<ir::VarPtr>{gm}, std::vector{ir::ParamDirection::In},
+        std::vector<ir::TypePtr>{}, std::make_shared<ir::SeqStmts>(body, span), span,
+        ir::FunctionType::InCore);
+    const auto program = std::make_shared<ir::Program>(std::vector<ir::FunctionPtr>{function}, "", span);
+    const auto lowered = b::LowerConfiguredPointwise(target)(program);
+    if (!compact) {
+      assert(lowered == program);
+    } else {
+      assert(lowered->functions_.size() == 2);
+      const auto text = ir::PythonPrint(lowered);
+      assert(text.find("reg.maximum(lhs_value, rhs_value") != std::string::npos);
+      assert(text.find("block_stride=" + std::to_string(16 + (*compact == ir::CompactMode::row_plus_one))) !=
+             std::string::npos);
+    }
+  }
+  context.ExitContext();
+}
+
+void TestPointwiseOffersPriceOrderedInputs() {
+  namespace bl = b::layout;
+  const auto& backend = b::Backend950::Instance();
+  const auto vec = ir::MemorySpace::Vec;
+  const auto regular = b::MakeAscendLayoutImplementation(backend);
+  b::A5LayoutPricing gather_rates;
+  gather_rates.vector.gather = 9;
+  const auto gather_priced = b::MakeAscendLayoutImplementation(backend, gather_rates);
+  const bl::ExecutionContext execution{ir::FunctionType::InCore, {}, false, true, true};
+  enum class Inputs { Matrices, RowFirst, RowLast };
+  struct Test {
+    int rows;
+    int columns;
+    Inputs inputs;
+    const char* op;
+  };
+  for (const auto& test :
+       {Test{16, 128, Inputs::Matrices, "tile.mul"}, Test{16, 128, Inputs::RowLast, "tile.mul"},
+        Test{16, 128, Inputs::RowFirst, "tile.sub"}, Test{32, 144, Inputs::RowLast, "tile.mul"}}) {
+    const auto [rows, columns, inputs, op] = test;
+    const auto matrix = NzModel(rows, columns, DataType::FP16, vec);
+    const auto row = NzModel(1, columns, DataType::FP16, vec);
+    const auto call = Call(op,
+                           {NzOperand(inputs == Inputs::RowFirst ? row : matrix),
+                            NzOperand(inputs == Inputs::RowLast ? row : matrix)},
+                           {}, matrix);
+    const auto result = NzOperand(matrix);
+    const auto* entry = ir::LookupOpEntry(call->op_);
+    ir::AccessFailure failure;
+    const auto access = ir::ResolveSiteAccess(*entry, *call, matrix, failure);
+    assert(access);
+    const auto make_facts = [vec, width = columns](uint64_t height) {
+      const std::array shape{height, static_cast<uint64_t>(width)};
+      const bl::Representation layout{vec, ir::TileLayout::row_major, ir::TileLayout::none_box, 512};
+      return bl::TensorFacts{layout, DataType::FP16, shape, shape, true};
+    };
+    const auto matrix_facts = make_facts(rows);
+    const auto operand = [](const auto& tensor) {
+      return bl::OperandFacts{tensor, nullptr, bl::OperandInitialization::Defined};
+    };
+    const bl::OperationFacts facts{access,
+                                   matrix_facts,
+                                   {operand(make_facts(inputs == Inputs::RowFirst ? 1 : rows)),
+                                    operand(make_facts(inputs == Inputs::RowLast ? 1 : rows))},
+                                   execution};
+    const auto native = b::AnalyzePointwise(backend, call, matrix);
+    assert(native && native->ordinary_legal && native->native_work);
+    assert(native->native_work->expansion.has_value() == (inputs == Inputs::RowFirst));
+    const auto offers = regular.DescribeOperation(call, result, facts).offers;
+    const auto repriced = gather_priced.DescribeOperation(call, result, facts).offers;
+    assert(offers.size() == 3 && repriced.size() == offers.size());
+    for (size_t i = 0; i < offers.size(); ++i) {
+      const auto& action = offers[i].recipe.actions.back();
+      const auto& changed = repriced[i].recipe.actions.back();
+      assert(offers[i].declared == (i == 0) && action.estimate && changed.estimate);
+      uint64_t gathers = 0;
+      if (i != 0) {
+        const auto rebound = Call(op, call->args_, {}, action.configured_result);
+        const auto match = b::MatchConfiguredPointwise(backend, rebound, execution);
+        assert(match && match->projections == std::get<ir::PointwiseSiteAccess>(*access).inputs);
+        gathers = columns > 128 ? rows + 1 : 0;
+        assert(match->work.gathers == gathers);
+        if (inputs == Inputs::Matrices) {
+          assert(match->work.matrix_loads == 2 * static_cast<uint64_t>(rows) && match->work.row_loads == 0);
+        } else {
+          assert(match->work.matrix_loads == static_cast<uint64_t>(rows) && match->work.row_loads == 1);
+        }
+      }
+      assert(changed.estimate->recurring_cycles == action.estimate->recurring_cycles + 8 * gathers);
+    }
+    for (const auto rate : {std::optional<double>{}, std::optional{-1.0},
+                            std::optional{std::numeric_limits<double>::infinity()},
+                            std::optional{std::numeric_limits<double>::quiet_NaN()}}) {
+      b::A5LayoutPricing invalid;
+      invalid.vector.arithmetic = rate;
+      const auto missing =
+          b::MakeAscendLayoutImplementation(backend, invalid).DescribeOperation(call, result, facts).offers;
+      assert(missing.size() == 1 && missing[0].declared && !missing[0].recipe.actions.back().estimate);
+    }
+    b::A5LayoutPricing zero;
+    zero.vector.arithmetic = 0;
+    const auto zero_arithmetic =
+        b::MakeAscendLayoutImplementation(backend, zero).DescribeOperation(call, result, facts).offers;
+    assert(zero_arithmetic.size() == 3 && zero_arithmetic[0].recipe.actions.back().estimate &&
+           zero_arithmetic[0].recipe.actions.back().estimate->recurring_cycles ==
+               offers[0].recipe.actions.back().estimate->recurring_cycles -
+                   native->native_work->arithmetic.arithmetic);
   }
 }
 
@@ -1263,6 +1510,7 @@ int main(int argc, char** argv) {
     TestConfiguredHelperEligibility();
     TestA5EqualShapeWriterTypeSupport();
     TestMatrixArithmeticWithoutColumnFusion();
+    TestPointwiseOffersPriceOrderedInputs();
     TestCheckedOperationFields();
     using pypto::backend::Backend910;
     using pypto::backend::Backend950;

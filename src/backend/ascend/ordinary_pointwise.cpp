@@ -125,10 +125,10 @@ class DirectWriter {
     formals_.push_back(std::make_shared<ir::Var>("destination", destination, span));
   }
 
-  bool Check() {
+  std::optional<A5VectorCounts> Check() {
     emit_ = false;
     (void)Chunks();
-    return supported_;
+    return supported_ ? std::optional{work_} : std::nullopt;
   }
 
   FunctionPtr Build(const std::string& name) {
@@ -157,21 +157,32 @@ class DirectWriter {
       if (emit_) scope.push_back(std::make_shared<ir::AssignStmt>(negated_operand_, negated, span_));
     }
     if (traversal_.full_chunks != 0) {
+      ++work_.predicates;
+      work_.chunk_iterations += traversal_.full_chunks;
       const auto mask = Bind(scope, "full_mask", "reg.full_mask", {}, {{"lanes", lanes_}});
       const auto chunk = Index("chunk");
       std::vector<StmtPtr> chunks;
       const auto column = ir::MakeMul(chunk, Constant(lanes_), span_);
-      EmitChunk(chunks, column, mask, nullptr);
+      EmitChunk(chunks, column, mask, nullptr, traversal_.full_chunks);
       if (emit_) scope.push_back(Loop(chunk, traversal_.full_chunks, std::move(chunks)));
     }
     if (traversal_.tail_columns != 0) {
+      ++work_.predicates;
+      ++work_.index_generations;
       const auto tail = static_cast<int>(traversal_.tail_columns);
       const auto index_dtype = source_dtype_.GetByte() == 4 ? DataType::UINT32 : DataType::UINT16;
       const auto zero = std::make_shared<ir::ConstInt>(0, index_dtype, span_);
       const auto mask = Bind(scope, "tail_mask", "reg.active_mask", {Constant(tail)}, {{"lanes", tail}});
       const auto indices =
           Bind(scope, "tail_indices", "reg.index_gen", {zero}, {{"lanes", tail}, {"dtype", index_dtype}});
-      EmitChunk(scope, Constant(traversal_.full_chunks * lanes_), mask, indices);
+      EmitChunk(scope, Constant(traversal_.full_chunks * lanes_), mask, indices, 1);
+    }
+    if (source_dtype_.GetByte() != dtype_.GetByte()) {
+      // VMI expands or packs the element widths in the register read/write path.
+      const bool widening = source_dtype_.GetByte() < dtype_.GetByte();
+      work_.lane_rearrangements = widening ? work_.gathers : work_.block_stores;
+      work_.predicates =
+          widening ? work_.predicates + 1 + (traversal_.tail_columns != 0) : 2 * work_.predicates;
     }
     return scope;
   }
@@ -202,13 +213,19 @@ class DirectWriter {
   }
 
   VarPtr Load(std::vector<StmtPtr>& statements, const char* name, const VarPtr& source, const ExprPtr& offset,
-              const VarPtr& mask, const VarPtr& indices) {
-    if (indices) return Bind(statements, name, "reg.gather", {source, indices, mask, offset});
+              const VarPtr& mask, const VarPtr& indices, uint64_t repetitions, uint64_t& dense_loads) {
+    if (indices) {
+      work_.gathers += repetitions;
+      return Bind(statements, name, "reg.gather", {source, indices, mask, offset});
+    }
+    dense_loads += repetitions;
     return Bind(statements, name, "reg.load", {source, offset}, {{"lanes", lanes_}});
   }
 
   void EmitChunk(std::vector<StmtPtr>& chunk, const ExprPtr& column, const VarPtr& mask,
-                 const VarPtr& indices) {
+                 const VarPtr& indices, uint64_t repetitions) {
+    const auto row_repetitions = repetitions * traversal_.rows;
+    work_.row_iterations += row_repetitions;
     const auto row = Index("row");
     std::vector<StmtPtr> body;
     const auto input_offset =
@@ -221,18 +238,23 @@ class DirectWriter {
       if (!projections_[slot]) {
         ordered[slot] = negated_operand_ ? negated_operand_ : formals_[slot];
       } else if (projections_[slot] == ir::kRowCoefficient) {
+        // PTOAS combines the one-lane load and its broadcast into BRC.
+        work_.coefficient_loads += row_repetitions;
         const auto lanes = indices ? static_cast<int>(traversal_.tail_columns) : lanes_;
         const auto scalar = Bind(body, "coefficient", "reg.load", {formals_[slot], row}, {{"lanes", 1}});
         ordered[slot] =
             Bind(body, names[slot], "reg.broadcast", {scalar}, {{"lanes", lanes}, {"dtype", dtype_}});
       } else if (projections_[slot] == kBroadcastRow) {
-        ordered[slot] = Load(chunk, names[slot], formals_[slot], column, mask, indices);
+        ordered[slot] =
+            Load(chunk, names[slot], formals_[slot], column, mask, indices, repetitions, work_.row_loads);
       } else {
-        ordered[slot] = Load(body, names[slot], formals_[slot], input_offset, mask, indices);
+        ordered[slot] = Load(body, names[slot], formals_[slot], input_offset, mask, indices, row_repetitions,
+                             work_.matrix_loads);
       }
     }
     auto computed = ordered.front();
     if (arithmetic_) {
+      work_.arithmetic += row_repetitions;
       if (scalar_) ordered.push_back(scalar_);
       // Widen the bounded FP16 result without a convert mask. A widening
       // mask would select a VMI source layout incompatible with tail gathers.
@@ -245,6 +267,11 @@ class DirectWriter {
     // write is observable through the captured destination itself.
     Bind(body, "written", "reg.store", {formals_.back(), output_offset, computed, mask},
          {{"block_stride", static_cast<int>(geometry_.panel_rows)}});
+    work_.block_stores += row_repetitions;
+    if (geometry_.representation.compact == ir::CompactMode::null) {
+      const auto columns = indices ? traversal_.tail_columns : traversal_.chunk_columns;
+      work_.unstaggered_panel_addresses += row_repetitions * (columns / geometry_.panel_columns - 1);
+    }
     if (emit_) chunk.push_back(Loop(row, traversal_.rows, std::move(body)));
   }
 
@@ -262,6 +289,7 @@ class DirectWriter {
   int lanes_;
   std::vector<VarPtr> formals_;
   VarPtr negated_operand_;
+  A5VectorCounts work_;
   bool supported_ = true;
   bool emit_ = true;
 };
@@ -290,7 +318,8 @@ DirectWriter MakeWriter(const Backend& backend, const CallPtr& call, const Match
                       match.arithmetic_attributes);
 }
 
-bool CheckWriter(const Backend& backend, const CallPtr& call, const MatchedPointwiseWriter& match) {
+std::optional<A5VectorCounts> CheckWriter(const Backend& backend, const CallPtr& call,
+                                          const MatchedPointwiseWriter& match) {
   constexpr auto max_trip_count = std::numeric_limits<int16_t>::max();
   const auto& traversal = match.traversal;
   const auto& destination = As<TileType>(call->GetType());
@@ -301,14 +330,14 @@ bool CheckWriter(const Backend& backend, const CallPtr& call, const MatchedPoint
       std::any_of(call->args_.begin(), call->args_.end(), [&](const auto& arg) {
         return backend.CheckTypeSupport(arg->GetType(), true).status != OpSupportStatus::Supported;
       })) {
-    return false;
+    return std::nullopt;
   }
   try {
     return MakeWriter(backend, call, match).Check();
   } catch (const ValueError&) {
-    return false;
+    return std::nullopt;
   } catch (const TypeError&) {
-    return false;
+    return std::nullopt;
   }
 }
 
@@ -316,23 +345,47 @@ CallPtr WithResult(const CallPtr& call, const TypePtr& result) {
   return std::make_shared<ir::Call>(call->op_, call->args_, call->kwargs_, call->attrs_, result, call->span_);
 }
 
+std::optional<NativePointwiseWork> DescribeNativeWork(const MatchedPointwiseWriter& writer, bool coefficient,
+                                                      bool broadcast, bool ordered) {
+  const auto& traversal = writer.traversal;
+  constexpr auto max_count = std::numeric_limits<uint16_t>::max();
+  if (traversal.rows > max_count || traversal.full_chunks + (traversal.tail_columns != 0) > max_count) {
+    return std::nullopt;
+  }
+  A5VectorCounts counts;
+  if (writer.cast) {
+    counts = CountA5CastArithmetic(traversal, writer.widening);
+  } else if (coefficient) {
+    counts = CountA5RowArithmetic(traversal, writer.geometry);
+  } else if (writer.projections.size() == 1 || !writer.projections[1]) {
+    counts = CountA5UnaryArithmetic(traversal);
+  } else {
+    counts = broadcast && !ordered ? CountA5ColumnArithmetic(traversal) : CountA5BinaryArithmetic(traversal);
+  }
+  counts.scalar_operations = writer.negate_operand && writer.runtime_scalar;
+  const auto row_group = coefficient ? GetA5PackedRowGroupSize(writer.geometry) : 0;
+  const bool bounded = writer.cast && !writer.widening && traversal.rows > 1
+                           ? writer.geometry.columns % (2 * traversal.chunk_columns) == 0
+                           : traversal.tail_columns == 0 || (row_group && traversal.rows % row_group == 0);
+  return NativePointwiseWork{
+      counts, ordered ? std::optional{CountA5OrderedColumnExpansion(traversal)} : std::nullopt, bounded};
+}
+
 }  // namespace
 
 std::optional<PointwiseModel> AnalyzePointwise(const Backend& backend, const CallPtr& call,
-                                               const TileTypePtr& result,
-                                               const PointwiseRegisterBinding* binding) {
+                                               const TileTypePtr& result) {
   const auto* entry = LookupOpEntry(call->op_);
   const auto* indexing = entry && entry->GetLogicalAccess()
                              ? std::get_if<ir::PointwiseAccess>(&*entry->GetLogicalAccess())
                              : nullptr;
-  if (!indexing || !FullDenseVec(result)) return std::nullopt;
+  const auto* binding = FindPointwiseRegisterBinding(backend, call->op_);
+  if (!indexing || !binding || binding->instruction.empty() || !FullDenseVec(result)) return std::nullopt;
   auto access = ResolvePointwiseAccess(*indexing, *call, result);
   if (!access) return std::nullopt;
-  const auto ordinary_arithmetic = binding ? std::nullopt : FindPointwiseRegisterBinding(call->op_);
-  const auto* register_binding = binding ? binding : ordinary_arithmetic ? &*ordinary_arithmetic : nullptr;
-  const bool exact_cast = !access->scalar_op && ir::IsOp(call, "tile.cast");
-  if (!exact_cast && (!register_binding || !register_binding->instruction)) return std::nullopt;
-  const auto arity = exact_cast ? size_t{1} : register_binding->arity;
+  const bool exact_cast = binding->native == PointwiseInstruction::kCast;
+  if (exact_cast && access->scalar_op) return std::nullopt;
+  const auto arity = binding->arity;
   if (arity == 0 || arity > 2 || call->args_.size() != arity || access->inputs.size() != arity) {
     return std::nullopt;
   }
@@ -344,7 +397,7 @@ std::optional<PointwiseModel> AnalyzePointwise(const Backend& backend, const Cal
           : nullptr;
   const bool subs = scalar_type && access->scalar_op == ir::ObjectKind::Sub;
   const auto dtype = result->dtype_;
-  const char* arithmetic = exact_cast ? "reg.convert" : register_binding->instruction;
+  const char* arithmetic = binding->instruction.c_str();
   ExprPtr scalar;
   Kwargs arithmetic_attrs;
   auto source_dtype = dtype;
@@ -392,8 +445,9 @@ std::optional<PointwiseModel> AnalyzePointwise(const Backend& backend, const Cal
       continue;
     }
     const auto tile = As<TileType>(argument->GetType());
-    const bool row = binary_tiles && projection == kBroadcastRow;
-    const bool column = binary_tiles && projection == ir::kRowCoefficient;
+    const bool row = binary_tiles && binding->AllowsColumnBroadcast() && projection == kBroadcastRow;
+    const bool column = binary_tiles && binding->native == PointwiseInstruction::kRowExpand &&
+                        projection == ir::kRowCoefficient;
     if ((!row && !column && projection != kMatrix) ||
         !(column ? IsDenseRowCoefficient(tile) : FullDenseVec(tile)) || tile->dtype_ != source_dtype) {
       return std::nullopt;
@@ -422,12 +476,15 @@ std::optional<PointwiseModel> AnalyzePointwise(const Backend& backend, const Cal
                                         std::vector{call->args_[1 - row], call->args_[row]}, call->kwargs_,
                                         call->attrs_, result, call->span_);
   }
-  const bool ordinary_legal = backend.CheckOpSupport(native).status == OpSupportStatus::Supported;
+  const bool ordinary_legal = binding->native == PointwiseInstruction::kMatrixBinary
+                                  ? ProvesNativeMatrixBinary(backend, native, result, *binding)
+                                  : backend.CheckOpSupport(native).status == OpSupportStatus::Supported;
   MatchedPointwiseWriter writer{*plain,     traversal,         std::move(access->inputs),
                                 arithmetic, std::move(scalar), std::move(arithmetic_attrs),
                                 subs,       runtime_scalar,    exact_cast,
                                 widening};
-  return PointwiseModel{std::move(writer), coefficient, broadcast, ordered, ordinary_legal};
+  auto work = DescribeNativeWork(writer, coefficient, broadcast, ordered);
+  return PointwiseModel{std::move(writer), std::move(work), ordinary_legal, ordered};
 }
 
 bool MayHaveConfiguredPointwise(const CallPtr& call) {
@@ -480,7 +537,8 @@ std::optional<MatchedPointwiseWriter> MatchConfiguredPointwise(const Backend& ba
                                                  ir::MemorySpace::Vec);
     const auto local = analyzed ? std::nullopt : AnalyzePointwise(backend, call, flat);
     const auto* pointwise = analyzed ? analyzed : local ? &*local : nullptr;
-    if (!pointwise || !pointwise->ordinary_legal) {
+    if (!pointwise || !pointwise->ordinary_legal || !pointwise->writer.arithmetic ||
+        !*pointwise->writer.arithmetic) {
       return std::nullopt;
     }
     const auto& source = As<TileType>(call->args_.front()->GetType());
@@ -491,7 +549,11 @@ std::optional<MatchedPointwiseWriter> MatchConfiguredPointwise(const Backend& ba
     match = pointwise->writer;
     match->geometry = *geometry;
   }
-  return CheckWriter(backend, call, *match) ? match : std::nullopt;
+  const auto work = CheckWriter(backend, call, *match);
+  if (!work) return std::nullopt;
+  match->work = *work;
+  match->work.scalar_operations = match->negate_operand && match->runtime_scalar;
+  return match;
 }
 
 namespace {
