@@ -27,6 +27,12 @@ ordinary broadcast binding. A partial chunk gathers valid lanes and writes
 only the occupied panels. An overridden backend op uses the capability
 supplied with its own binding.
 
+On A5, `tile.maximum` can write either NZ pitch through the same pointwise
+writer for two full, equally shaped FP16 matrices with initialized dense Vec
+storage. Repeated inputs still occupy two ordered argument slots. The writer
+uses the registered VMAX instruction, and ordinary tile emission uses TMAX.
+Broadcast, partial validity and other dtypes retain the ordinary binding.
+
 AutoLayout binds the exact plain or padded NZ result on the original logical
 call. Ordinary Ascend lowering checks the current operands, backing and each
 reader, then emits the addressed vector helper. The same path lowers a

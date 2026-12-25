@@ -787,6 +787,59 @@ void TestA5EqualShapeWriterTypeSupport() {
   }
 }
 
+void TestA5MaximumRegistration() {
+  namespace bl = b::layout;
+  const auto& backend = b::Backend950::Instance();
+  const auto& layout = backend.RequireExtension<b::LayoutImplementation>();
+  const auto& registry = ir::OpRegistry::GetInstance();
+  const auto vec = ir::MemorySpace::Vec;
+  const auto span = ir::Span::unknown();
+  const auto& entry = registry.GetEntry("tile.maximum");
+  const bl::ExecutionContext execution{ir::FunctionType::InCore, {}, false, true, true};
+  enum class Case { Full, Broadcast, OtherDtype, Partial };
+  for (const auto test : {Case::Full, Case::Broadcast, Case::OtherDtype, Case::Partial}) {
+    const auto dtype = test == Case::OtherDtype ? DataType::FP32 : DataType::FP16;
+    const auto matrix = NzModel(16, 128, dtype, vec);
+    const auto lhs = NzOperand(matrix);
+    const auto rhs = test == Case::Broadcast ? NzOperand(NzModel(1, 128, dtype, vec)) : lhs;
+    auto call = registry.Create("tile.maximum", {lhs, rhs}, span);
+    if (test == Case::Partial) {
+      auto view = ir::tile_view_semantics::GetEffectiveTileView(*matrix);
+      view.valid_shape[1] = ir::MakeIndexConst(112, span);
+      const auto partial = NzOperand(NzModel(16, 128, dtype, vec, view));
+      call = registry.Create("tile.maximum", {partial, partial}, span);
+    }
+    const auto result = ir::As<ir::TileType>(call->GetType());
+    ir::AccessFailure failure;
+    const auto access = ir::ResolveSiteAccess(entry, *call, result, failure);
+    assert(access && std::get<ir::PointwiseSiteAccess>(*access).scalar_op == ir::ObjectKind::Max);
+    assert(backend.CheckOpSupport(call).status != b::OpSupportStatus::Unsupported);
+    const bl::Representation flat{vec, ir::TileLayout::row_major, ir::TileLayout::none_box, 512};
+    const std::array<uint64_t, 2> shape{16, 128};
+    const std::array<uint64_t, 2> valid{16, test == Case::Partial ? 112u : 128u};
+    const bl::TensorFacts model{flat, dtype, shape, valid, true};
+    const bl::TensorFacts row{flat, dtype, {1, 128}, {1, 128}, true};
+    const bl::OperandFacts left{model, {}, bl::OperandInitialization::Defined};
+    const bl::OperandFacts right{
+        test == Case::Broadcast ? row : model, {}, bl::OperandInitialization::Defined};
+    const auto description =
+        layout.DescribeOperation(call, NzOperand(result), {access, model, {left, right}, execution});
+    if (test != Case::Full) {
+      assert(description.offers.empty());
+      continue;
+    }
+    assert(description.offers.size() == 3 && description.offers.front().declared);
+    for (const auto& offer : description.offers) {
+      const auto& action = offer.recipe.actions.back();
+      assert(action.estimate && action.estimate->recurring_cycles > 0);
+      if (offer.declared) continue;
+      const auto configured = Call("tile.maximum", call->args_, {}, action.configured_result);
+      const auto writer = b::MatchConfiguredPointwise(backend, configured, execution);
+      assert(writer && std::string_view(writer->arithmetic) == "reg.maximum");
+    }
+  }
+}
+
 void TestMatrixArithmeticWithoutColumnFusion() {
   constexpr auto name = "test.matrix_only_arithmetic";
   auto& registry = ir::OpRegistry::GetInstance();
@@ -1509,6 +1562,7 @@ int main(int argc, char** argv) {
     TestA5LayoutPricing();
     TestConfiguredHelperEligibility();
     TestA5EqualShapeWriterTypeSupport();
+    TestA5MaximumRegistration();
     TestMatrixArithmeticWithoutColumnFusion();
     TestPointwiseOffersPriceOrderedInputs();
     TestCheckedOperationFields();

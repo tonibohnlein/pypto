@@ -25,7 +25,15 @@ from pypto.language.diagnostics import ParserTypeError
 from test_reg_bundle import compile_vf_bundle
 from test_reg_codegen import compile_review_pto
 
-from tests.auto_layout_cases import coverage, emit, materialize, pipeline, probe_path, selected_writer_count
+from tests.auto_layout_cases import (
+    coverage,
+    emit,
+    materialize,
+    maximum_matmul,
+    pipeline,
+    probe_path,
+    selected_writer_count,
+)
 
 _PLAIN_BYTES = 128 * 128 * 4
 _BINARY_MATMUL_HEADER = "@pl.program\nclass BF16BinaryMatmul:\n"
@@ -1806,6 +1814,102 @@ def test_pointwise_keeps_ordinary_writer(
     assert not bundle.helpers
     assert f"pto.t{operation} " in pto and "pto.tmatmul " in pto
     assert pto.count("pto.tstore ") == 1 + int(side_reader)
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize(("rows", "repeated"), [(16, True), (32, False)], ids=["16x128-repeat", "32x128"])
+def test_maximum_joins_registered_pointwise_choices(
+    ascend_backend: BackendType, tmp_path: Path, rows: int, repeated: bool
+) -> None:
+    probe = probe_path()
+    source = tmp_path / "maximum.msgpack"
+    program = maximum_matmul(rows, repeated=repeated)
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=False):
+        default = PassManager.get_strategy()
+        split = default.pass_names.index("InferTileMemorySpace") + 1
+        ir.serialize_to_file(pipeline(default.passes[:split]).run(program), str(source))
+        suffix = pipeline(default.passes[split:])
+        declared, ledger = materialize(probe, source, tmp_path / "declared.msgpack", "Ascend950", "declared")
+        producer, (consumer,) = _producer_and_readers(ledger, "tile.maximum", reader_count=1)
+        [declared_choice] = [row[1] for row in ledger["choice"] if row[0] == producer and row[2] == "1"]
+        assert any(
+            row[:2] == [producer, declared_choice] and float(row[4]) > 0 for row in ledger["action_estimate"]
+        )
+        inputs = [row for row in ledger["pointwise_input"] if row[:2] == [producer, declared_choice]]
+        assert [row[2] for row in inputs] == ["0", "1"]
+        assert (inputs[0][3] == inputs[1][3]) == repeated
+        ordinary, _ = emit(declared, suffix)
+        default_bundle, _ = emit(default.run_passes(program))
+        assert ordinary.caller_source == default_bundle.caller_source
+        assert not ordinary.helpers and "pto.tmax " in ordinary.caller_source
+
+        configured = {row[1] for row in ledger["action"] if row[0] == producer and row[6] == "1"}
+        outputs = [row for row in ledger["pointwise_output"] if row[0] == producer and row[1] in configured]
+        assert len(outputs) == 2
+        by_pitch = {}
+        for record in outputs:
+            choice, compact = record[1], record[-1]
+            [layout] = [row[4] for row in ledger["choice"] if row[:2] == [producer, choice]]
+            [reader_choice] = [row[1] for row in ledger["demand"] if row[0] == consumer and row[3] == layout]
+            selected, forced = materialize(
+                probe,
+                source,
+                tmp_path / f"forced_{compact}.msgpack",
+                "Ascend950",
+                "forced",
+                f"{producer}={choice}",
+                f"{consumer}={reader_choice}",
+            )
+            assert not forced["selected_copy"]
+            bundle, vec = emit(selected, suffix)
+            assert len(bundle.helpers) == selected_writer_count(forced) == 1
+            (helper,) = bundle.helpers
+            assert helper.source.count("pto.vmi.vload ") == 2
+            assert helper.source.count("pto.vmi.vmax ") == helper.source.count("pto.vmi.vstore ") == 1
+            pitch = "row_plus_one" if compact == "row_plus_one" else "null"
+            stride = rows + int(pitch == "row_plus_one")
+            assert f"arith.constant {stride} : i16" in helper.source
+            assert "pto.tmax " not in bundle.caller_source
+            _assert_authored_lowering_matches(
+                maximum_matmul(rows, repeated=repeated, pitch=pitch), bundle, vec
+            )
+            if find_ptoas_binary() is not None:
+                ptoas_dir = tmp_path / pitch
+                ptoas_dir.mkdir()
+                compile_vf_bundle(bundle, ptoas_dir)
+            by_pitch[pitch] = bundle
+        assert set(by_pitch) == {"null", "row_plus_one"}
+
+        auto = PassManager.get_strategy(OptimizationStrategy.AutoLayout)
+        selected, solved = materialize(probe, source, tmp_path / "solver.msgpack", "Ascend950", "solver")
+        solved_bundle, _ = emit(selected, suffix)
+        auto_bundle, _ = emit(auto.run_passes(program))
+        assert len(solved_bundle.helpers) == selected_writer_count(solved) == len(auto_bundle.helpers) == 1
+        assert auto_bundle.caller_source == solved_bundle.caller_source
+        assert auto_bundle.caller_source == by_pitch["row_plus_one"].caller_source
+        assert auto_bundle.helpers[0].source == by_pitch["row_plus_one"].helpers[0].source
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize(
+    ("dtype", "broadcast"), [("FP16", True), ("FP32", False)], ids=["broadcast-row", "unproved-dtype"]
+)
+def test_maximum_retains_ordinary_binding_outside_proved_signature(
+    ascend_backend: BackendType, tmp_path: Path, dtype: str, broadcast: bool
+) -> None:
+    program = maximum_matmul(16, dtype=dtype, broadcast=broadcast)
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=False):
+        default = PassManager.get_strategy()
+        split = default.pass_names.index("InferTileMemorySpace") + 1
+        source = tmp_path / "maximum.msgpack"
+        ir.serialize_to_file(pipeline(default.passes[:split]).run(program), str(source))
+        trace = coverage(probe_path(), source, "Ascend950", mode="tile")
+        [maximum] = [row for row in trace["site"] if row["op"] == "tile.maximum"]
+        assert maximum["offered"] == maximum["priced"] == "0"
+        ordinary, _ = emit(default.run_passes(program))
+        auto, _ = emit(PassManager.get_strategy(OptimizationStrategy.AutoLayout).run_passes(program))
+        assert not ordinary.helpers and not auto.helpers
+        assert "pto.tmax " in ordinary.caller_source and "pto.tmax " in auto.caller_source
 
 
 @pytest.mark.parametrize(

@@ -453,6 +453,33 @@ void TestPointwiseAccesses() {
   }
 }
 
+void TestMaximumUsesDefaultBroadcastValidity() {
+  const auto rows = Extent(16);
+  const auto width = Extent(128);
+  const auto valid_rows = Extent(12);
+  const auto valid_width = Extent(112);
+  const auto one = Extent(1);
+  const auto matrix = Variable("matrix", TileGeometry({rows, width}, {valid_rows, valid_width}));
+  const auto row = Variable("row", TileGeometry({one, width}, {one, valid_width}));
+  constexpr ir::Projection dense{ir::Index::Row, ir::Index::Column};
+  constexpr ir::Projection broadcast{ir::Index::Zero, ir::Index::Column};
+  const auto& entry = ir::OpRegistry::GetInstance().GetEntry("tile.maximum");
+  for (const bool row_first : {false, true}) {
+    const auto call = DeduceCall("tile.maximum", row_first ? std::vector<ir::ExprPtr>{row, matrix}
+                                                           : std::vector<ir::ExprPtr>{matrix, row});
+    const auto result = ir::As<ir::TileType>(call->GetType());
+    assert(ir::ValidExtentsEqual(result->shape_, {rows, width}));
+    assert(ir::ValidExtentsEqual(ir::GetValidShape(result), {row_first ? one : valid_rows, valid_width}));
+    ir::AccessFailure failure;
+    const auto access = ir::ResolveSiteAccess(entry, *call, result, failure);
+    assert(access && failure == ir::AccessFailure::None);
+    const auto& pointwise = std::get<ir::PointwiseSiteAccess>(*access);
+    assert(pointwise.scalar_op == ir::ObjectKind::Max);
+    assert(pointwise.inputs[0] == (row_first ? broadcast : dense));
+    assert(pointwise.inputs[1] == (row_first ? dense : broadcast));
+  }
+}
+
 void TestExplicitRowCoefficients() {
   const auto height = Extent(16);
   const auto padded = Extent(32);
@@ -906,11 +933,11 @@ void AuditPublicTileAccess(bool report) {
          {"tile.fillpad", "tile.fillpad_expand", "tile.fillpad_inplace", "tile.part_add", "tile.part_max",
           "tile.part_min", "tile.part_mul"});
   review("pending pointwise operand and output proof",
-         {"tile.and",  "tile.ands",  "tile.div",     "tile.divs",     "tile.fmod",    "tile.fmods",
-          "tile.log",  "tile.lrelu", "tile.maximum", "tile.maximums", "tile.minimum", "tile.minimums",
-          "tile.not",  "tile.or",    "tile.ors",     "tile.prelu",    "tile.recip",   "tile.rem",
-          "tile.rems", "tile.rsqrt", "tile.shl",     "tile.shls",     "tile.shr",     "tile.shrs",
-          "tile.xor",  "tile.xors"});
+         {"tile.and",      "tile.ands", "tile.div",   "tile.divs",     "tile.fmod",
+          "tile.fmods",    "tile.log",  "tile.lrelu", "tile.maximums", "tile.minimum",
+          "tile.minimums", "tile.not",  "tile.or",    "tile.ors",      "tile.prelu",
+          "tile.recip",    "tile.rem",  "tile.rems",  "tile.rsqrt",    "tile.shl",
+          "tile.shls",     "tile.shr",  "tile.shrs",  "tile.xor",      "tile.xors"});
   review("pending predicate, operand or workspace proof",
          {"tile.addc", "tile.addsc", "tile.cmp", "tile.cmps", "tile.sel", "tile.sels", "tile.subc",
           "tile.subsc"});
@@ -983,6 +1010,7 @@ int main(int argc, char** argv) {
   TestCallAndTupleBoundaries();
   TestControlFlowAndSubmitBoundaries();
   TestPointwiseAccesses();
+  TestMaximumUsesDefaultBroadcastValidity();
   TestExplicitRowCoefficients();
   TestAccessOnlyPointwise();
   TestTransferAccesses();

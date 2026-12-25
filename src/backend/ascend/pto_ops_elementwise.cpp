@@ -1332,7 +1332,7 @@ static const auto& SimpleOps() {
     {"tile.shl",             "pto.tshl",             2},
     {"tile.shr",             "pto.tshr",             2},
     // Tile x Tile comparison/selection operations
-    {"tile.maximum",         nullptr,                  2},
+    {"tile.maximum",         nullptr,                  2, std::nullopt, PointwiseInstruction::kMatrixBinary, true, "reg.maximum", {DataType::FP16}},
     {"tile.minimum",         nullptr,                  2},
     // Unary operations
     {"tile.abs",             nullptr,                  1, std::nullopt, PointwiseInstruction::kAbs, false, "reg.abs"},
