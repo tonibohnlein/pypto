@@ -213,6 +213,11 @@ Pass 源文件中的关键 helper：
 - `BackendLayoutRepairMutator::VisitStmt_(const AssignStmtPtr&)` / `VisitStmt_(const EvalStmtPtr&)` —— 发射 call 前的 reshape/move，重建 call，并在 `AssignStmt` 需要时发射 call 后的 reshape/move。
 - `RewriteFunction` —— 跳过非 `InCore` 函数和未配置后端的情况，再调用 mutator。
 
+经过检查的 A5 稠密 DN GM 窗口写回与 [AutoLayout](22-auto_layout.md#有副作用的写回输入)
+使用同一种物理转换。源为拥有独立存储的 ND Tile 时，该 Pass 插入带显式临时空间的转置，
+并通过 DN 视图引用转置后的底层存储。读取同一已初始化版本的赋值和求值写回可以共享视图，
+每次写入及原目标操作数均保持不变。输入已满足 DN 要求的写回无需修复。
+
 ## Pass 属性
 
 | 属性 | 取值 |

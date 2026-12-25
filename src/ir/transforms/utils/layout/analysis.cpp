@@ -407,13 +407,24 @@ class Analyzer final : public IRVisitor {
             tile_result && As<TileType>(call->GetType())) {
           site.boundary = Boundary::None;
           site.load_coverage = ResolveLoadCoverage(call, *entry, tile_result);
+        } else if (entry->GetLogicalAccess() &&
+                   std::holds_alternative<StoreAccess>(*entry->GetLogicalAccess())) {
+          site.access = ResolveSiteAccess(*entry, *call, nullptr, site.access_failure);
+          if (site.access) site.boundary = Boundary::None;
         }
       }
-      RecordOperands(call->args_, UseKind::Argument);
+      if (site.access && std::holds_alternative<StoreSiteAccess>(*site.access)) {
+        // Static window offsets are scalar metadata, not a Tile tuple boundary.
+        RecordOperand(call->args_[0], UseKind::Argument, 0);
+        RecordOperand(call->args_[1], UseKind::Metadata, 1);
+        RecordOperand(call->args_[2], UseKind::Argument, 2);
+      } else {
+        RecordOperands(call->args_, UseKind::Argument);
+      }
       RecordAttributes(call->attrs_, 0);
       RecordAttributes(call->kwargs_, call->attrs_.size());
       if (entry) {
-        if (site.boundary == Boundary::None) {
+        if (site.boundary == Boundary::None && !site.access) {
           site.access = ResolveSiteAccess(*entry, *call, As<TileType>(result_type), site.access_failure);
           if (!site.access) site.boundary = Boundary::Opaque;
         }

@@ -212,6 +212,12 @@ preserves the input IR and supplies no selection baseline.
   the ordinary lowering and may offer alternative layouts with their recipes.
 - `DescribeConversion` receives the value's tile facts, source and destination
   layouts, and placement facts. Returning no recipe rules out that conversion.
+- `DescribeFixedInput` specifies the layout for a checked effectful reader whose
+  work and scratch are invariant with that input. A conversion recipe can
+  provide a typed expansion with a distinct backing, explicit scratch, and
+  an alias of the backing as its visible result. The ordinary resolver and
+  AutoLayout bind the same expansion. For the A5 DN store this is a physical
+  transpose followed by its inverse metadata view.
 - `ValidateRetainedConfiguration` validates a target attribute added to a typed
   template of the original call. Binding preserves the original SSA operand,
   result descriptor and all other call fields. Revalidation receives facts from

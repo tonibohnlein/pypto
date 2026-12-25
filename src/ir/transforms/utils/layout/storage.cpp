@@ -651,7 +651,15 @@ class StorageAnalysis {
             }
           } else if (!writeback) {
             const auto valid = ValidShape(*result.descriptor);
-            if (SliceIsInitialized(storage, original, valid)) storage.initialized = valid;
+            // A flat transpose dual permutes indices over the same storage.
+            // Carry the initialized rectangle through this checked view.
+            const SiteAccess swap = AxisSwapSiteAccess{std::nullopt, true, {0, 1}};
+            if (SliceIsInitialized(storage, original, valid) ||
+                (IsOp(call, "tile.transpose_view") &&
+                 ValidExtentsEqual(original.initialized, ValidShape(*alias_of.descriptor)) &&
+                 ProvesTypedView(swap, alias_of.descriptor, result.descriptor))) {
+              storage.initialized = valid;
+            }
           }
         }
       } else if ((site.boundary == Boundary::Entry && !region.enclosing_site &&

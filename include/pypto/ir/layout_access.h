@@ -14,6 +14,7 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <variant>
 #include <vector>
@@ -47,7 +48,14 @@ struct AxisSwapSiteAccess {
   bool view_allowed;
   std::array<size_t, 2> axes;
 };
-using SiteAccess = std::variant<PointwiseSiteAccess, TransferSiteAccess, AxisSwapSiteAccess>;
+struct StoreSiteAccess {
+  TensorLayout layout;
+  std::array<int64_t, 2> destination;
+  std::array<int64_t, 2> offsets;
+  std::array<int64_t, 2> extents;
+  std::array<int64_t, 2> strides;
+};
+using SiteAccess = std::variant<PointwiseSiteAccess, TransferSiteAccess, AxisSwapSiteAccess, StoreSiteAccess>;
 
 inline bool ReadsDataArgument(const SiteAccess& access, size_t slot) {
   if (const auto* pointwise = std::get_if<PointwiseSiteAccess>(&access)) {

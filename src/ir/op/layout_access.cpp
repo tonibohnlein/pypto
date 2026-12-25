@@ -12,16 +12,20 @@
 #include "pypto/ir/layout_access.h"
 
 #include <algorithm>
+#include <any>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <tuple>
 
 #include "pypto/core/dtype.h"
+#include "pypto/ir/comm.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/tile_view_semantics.h"
+#include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/type_inference.h"
 
@@ -81,6 +85,12 @@ bool SameLogicalAccess(const SiteAccess& original, const SiteAccess& rebound) {
     return swap->axes == replacement.axes && swap->temporary == replacement.temporary &&
            swap->view_allowed == replacement.view_allowed;
   }
+  if (const auto* store = std::get_if<StoreSiteAccess>(&original)) {
+    const auto& replacement = std::get<StoreSiteAccess>(rebound);
+    return std::tie(store->layout, store->destination, store->offsets, store->extents, store->strides) ==
+           std::tie(replacement.layout, replacement.destination, replacement.offsets, replacement.extents,
+                    replacement.strides);
+  }
   // Resolved transfers have one source at slot zero with identity indexing.
   return std::holds_alternative<TransferSiteAccess>(original);
 }
@@ -132,12 +142,78 @@ std::optional<ColumnBroadcastDomain> GetColumnBroadcastDomain(const TileTypePtr&
   return ColumnBroadcastDomain{lhs_row ? size_t{0} : size_t{1}, coverage};
 }
 
+static std::optional<StoreSiteAccess> ResolveStoreAccess(const OpRegistryEntry& entry, const Call& call) {
+  if (call.args_.size() != 3 || !call.attrs_.empty() || entry.GetIRStage() != OpIRStage::Functional ||
+      !entry.GetMemorySpec() || entry.GetMemorySpec()->output_reuses_input_arg != 2 ||
+      std::any_of(call.args_.begin(), call.args_.end(), [](const auto& arg) { return !arg; })) {
+    return std::nullopt;
+  }
+  for (const auto& [key, value] : call.kwargs_) {
+    const auto* setting = std::any_cast<int>(&value);
+    if (!setting ||
+        (key != "cache" && (key != "atomic" || *setting != static_cast<int>(AtomicType::kNone)))) {
+      return std::nullopt;
+    }
+  }
+  if (entry.GetArgEffect(0, call.kwargs_) != ArgEffect::Read ||
+      entry.GetArgEffect(2, call.kwargs_) != ArgEffect::Write) {
+    return std::nullopt;
+  }
+  const auto tile = As<TileType>(call.args_[0]->GetType());
+  const auto output = AsVarLike(call.args_[2]);
+  // Match TensorType exactly. Distributed windows need separate proof of pitch and handle provenance.
+  const auto tensor = output ? As<TensorType>(output->GetType()) : nullptr;
+  const auto result = As<TensorType>(call.GetType());
+  const auto offsets = As<MakeTuple>(call.args_[1]);
+  if (!IsElementTile(tile) || !tensor || !result || !offsets || offsets->elements_.size() != 2 ||
+      tensor->shape_.size() != 2 || tile->dtype_ != tensor->dtype_ || !structural_equal(tensor, result) ||
+      !ValidExtentsEqual(GetValidShape(tile), tile->shape_)) {
+    return std::nullopt;
+  }
+  const auto view = tensor->tensor_view_.value_or(TensorView{});
+  if (view.layout != TensorLayout::DN || (!view.stride.empty() && view.stride.size() != 2) ||
+      view.pad != PadValue::null || view.c0) {
+    return std::nullopt;
+  }
+  StoreSiteAccess window{view.layout, {}, {}, {}, {}};
+  const auto valid = GetEffectiveTensorValidShape(*tensor);
+  if (valid.size() != 2) return std::nullopt;
+  for (size_t axis = 0; axis < 2; ++axis) {
+    const auto offset = As<ConstInt>(offsets->elements_[axis]);
+    const auto extent = As<ConstInt>(tile->shape_[axis]);
+    const auto bound = As<ConstInt>(tensor->shape_[axis]);
+    const auto live = As<ConstInt>(valid[axis]);
+    if (!offset || !extent || !bound || !live || offset->value_ < 0 || extent->value_ <= 0 ||
+        live->value_ > bound->value_ || offset->value_ > live->value_ ||
+        extent->value_ > live->value_ - offset->value_) {
+      return std::nullopt;
+    }
+    window.destination[axis] = bound->value_;
+    window.offsets[axis] = offset->value_;
+    window.extents[axis] = extent->value_;
+    if (!view.stride.empty()) {
+      const auto stride = As<ConstInt>(view.stride[axis]);
+      if (!stride || stride->value_ <= 0) return std::nullopt;
+      window.strides[axis] = stride->value_;
+    }
+  }
+  if (view.stride.empty()) {
+    window.strides = {1, window.destination[0]};
+  }
+  return window;
+}
+
 std::optional<SiteAccess> ResolveSiteAccess(const OpRegistryEntry& entry, const Call& call,
                                             const TileTypePtr& result, AccessFailure& failure) {
   const auto& semantics = entry.GetLogicalAccess();
   if (!semantics) {
     failure = AccessFailure::Undeclared;
     return std::nullopt;
+  }
+  if (std::holds_alternative<StoreAccess>(*semantics)) {
+    const auto window = ResolveStoreAccess(entry, call);
+    failure = window ? AccessFailure::None : AccessFailure::IncompatibleCall;
+    return window ? std::optional<SiteAccess>{*window} : std::nullopt;
   }
   if (!IsElementTile(result)) {
     failure = AccessFailure::NonElementResult;

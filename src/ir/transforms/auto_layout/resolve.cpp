@@ -156,6 +156,11 @@ class Resolver {
     for (const auto& boundary : instance_.Boundaries()) {
       if (!DemandFor(boundary.use, boundary.demand)) return false;
     }
+    for (auto& copy : plan_.copies) {
+      std::sort(copy.users.begin(), copy.users.end(), [](const UseId& a, const UseId& b) {
+        return std::tie(a.site, a.occurrence) < std::tie(b.site, b.occurrence);
+      });
+    }
     for (ValueId value = 0; value < demands_.size(); ++value) {
       const auto mask = demands_[value];
       if (problem_.values[value].single_representation && (mask & (mask - 1))) return false;
@@ -696,12 +701,12 @@ SelectedPlan LayoutInstance::Resolve(const Assignment& selected) const {
 std::optional<Exclusion> LayoutInstance::UniqueChangedStorageOwner(const SelectedPlan& plan, RegionId region,
                                                                    MemorySpace space) const {
   if (!Baseline() || plan.error != SolveError::None) return std::nullopt;
-  const auto ordinary = Resolve(*Baseline());
+  const auto& ordinary = OrdinaryPlan();
   if (ordinary.error != SolveError::None) return std::nullopt;
 
   std::set<CopyKey> ordinary_copies;
-  for (const auto& copy : ordinary.copies) {
-    ordinary_copies.insert(Key(Copies()[copy.binding].conversion));
+  for (const auto& copy : plan.copies) {
+    if (IsOrdinaryCopy(copy)) ordinary_copies.insert(Key(Copies()[copy.binding].conversion));
   }
   std::optional<Exclusion> changed;
   for (const auto& storage : plan.storage) {

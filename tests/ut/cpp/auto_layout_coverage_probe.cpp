@@ -115,6 +115,7 @@ std::string Access(const al::LayoutSite& site) {
   if (!site.access) return "";
   if (std::holds_alternative<ir::TransferSiteAccess>(*site.access)) return "transfer";
   if (std::holds_alternative<ir::AxisSwapSiteAccess>(*site.access)) return "axis_swap";
+  if (std::holds_alternative<ir::StoreSiteAccess>(*site.access)) return "store_window";
   const auto* pointwise = std::get_if<ir::PointwiseSiteAccess>(&*site.access);
   if (!pointwise) throw std::logic_error("Unreported site access variant");
   std::string result = "pointwise";
@@ -485,7 +486,7 @@ void ReportPlans(const al::LayoutInstance& instance, const b::Backend& target) {
   const auto limits = CoverageMemoryLimits(instance, target, raw_limits);
   const auto constraints = al::BuildLayoutMemoryConstraints(instance, target);
   ReportLimitScopes(instance, constraints, raw_limits, limits);
-  const auto declared = instance.Resolve(baseline);
+  const auto& declared = instance.OrdinaryPlan();
   ReportCapacity("declared", declared, limits);
   ReportMemoryBlockers("declared", instance, declared, limits);
   const auto winner = al::Solve(constraints.Numeric(instance), al::Algorithm::Auto, {}, baseline);

@@ -82,7 +82,9 @@ struct TransferAccess {
 
 struct AxisSwapAccess {};  ///< Source followed by the two axis indices and optional temporary.
 
-using LogicalAccess = std::variant<PointwiseAccess, TransferAccess, AxisSwapAccess>;
+struct StoreAccess {};  ///< Full rectangular tile written to an in-bounds GM window.
+
+using LogicalAccess = std::variant<PointwiseAccess, TransferAccess, AxisSwapAccess, StoreAccess>;
 
 /// Access to buffer data or descriptor metadata. None is explicit: an
 /// unclassified buffer argument must never silently become a read-only one.

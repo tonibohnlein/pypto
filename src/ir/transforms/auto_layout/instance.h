@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
@@ -26,6 +27,10 @@
 #include "src/ir/transforms/auto_layout/capacity.h"
 #include "src/ir/transforms/auto_layout/problem.h"
 #include "src/ir/transforms/utils/layout/analysis.h"
+
+namespace pypto::ir::layout_analysis {
+class LayoutOperationEvidence;
+}
 
 namespace pypto::backend {
 class Backend;
@@ -130,7 +135,18 @@ struct CopyBinding {
 struct BoundaryBinding {
   UseId use;
   Demand demand;
+  bool rebind = false;
 };
+
+struct FixedInputBinding {
+  UseId use;
+  InputPort port;
+  std::shared_ptr<const Recipe> ordinary_repair;
+};
+
+[[nodiscard]] std::vector<std::optional<FixedInputBinding>> CollectFixedInputs(
+    const LayoutAnalysis& graph, const backend::LayoutImplementation& target,
+    const layout_analysis::LayoutOperationEvidence& evidence);
 
 using BufferId = size_t;
 using EventId = size_t;
@@ -269,6 +285,14 @@ class LayoutInstance {
   [[nodiscard]] const LayoutAnalysis& Analysis() const { return analysis_; }
   [[nodiscard]] const Problem& Numeric() const { return numeric_; }
   [[nodiscard]] const std::optional<Assignment>& Baseline() const { return baseline_; }
+  [[nodiscard]] const SelectedPlan& OrdinaryPlan() const { return ordinary_; }
+  [[nodiscard]] bool IsOrdinaryCopy(const PlanCopy& copy) const {
+    return copy.binding < ordinary_copies_.size() && ordinary_copies_[copy.binding] &&
+           ordinary_.copies[*ordinary_copies_[copy.binding]].users == copy.users;
+  }
+  [[nodiscard]] bool HasOrdinaryCopy(size_t binding) const {
+    return binding < ordinary_copies_.size() && ordinary_copies_[binding].has_value();
+  }
   [[nodiscard]] const std::vector<std::optional<Representation>>& Layouts(ValueId value) const {
     return layouts_.at(value);
   }
@@ -292,6 +316,8 @@ class LayoutInstance {
   LayoutAnalysis analysis_;
   Problem numeric_;
   std::optional<Assignment> baseline_;
+  SelectedPlan ordinary_;
+  std::vector<std::optional<size_t>> ordinary_copies_;
   std::vector<std::vector<std::optional<Representation>>> layouts_;
   std::vector<SiteBinding> sites_;
   std::vector<CopyBinding> copies_;

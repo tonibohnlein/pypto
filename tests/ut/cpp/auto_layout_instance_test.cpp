@@ -4787,6 +4787,233 @@ class ConfiguredGateBackend final : public backend::Backend {
   std::string GetArchFamily() const override { return "ascend"; }
 };
 
+void TestCheckedStoreBoundary() {
+  const auto& registry = ir::OpRegistry::GetInstance();
+  const auto& backend = backend::Backend950::Instance();
+  const auto vec = ir::MemorySpace::Vec;
+  const auto shape = [](int64_t rows, int64_t cols) {
+    return std::make_shared<ir::MakeTuple>(
+        std::vector<ir::ExprPtr>{ir::MakeIndexConst(rows, kSpan), ir::MakeIndexConst(cols, kSpan)}, kSpan);
+  };
+  const auto input = Var(
+      "input", std::make_shared<ir::TensorType>(std::vector<int64_t>{16, 128}, DataType::FP16, std::nullopt));
+  const auto dn = ir::TensorView(std::vector<int64_t>{1, 32}, ir::TensorLayout::DN);
+  const auto output = Var("output", std::make_shared<ir::TensorType>(std::vector<int64_t>{32, 144},
+                                                                     DataType::FP16, std::nullopt, dn));
+  const auto load = registry.Create("tile.load", {input, shape(0, 0), shape(16, 128), shape(16, 128)},
+                                    {{"target_memory", vec}}, kSpan);
+  const auto source = Var("source", load->GetType());
+  const auto store = registry.Create("tile.store", {source, shape(16, 8), output}, {}, kSpan);
+  const auto assigned = Var("assigned", store->GetType());
+  const auto second = registry.Create("tile.store", {source, shape(0, 0), assigned}, {}, kSpan);
+  const auto make = [&](const ir::CallPtr& first, const ir::CallPtr& last,
+                        const ir::CallPtr& intervening = nullptr) {
+    std::vector<ir::StmtPtr> statements{std::make_shared<ir::AssignStmt>(source, load, kSpan),
+                                        std::make_shared<ir::AssignStmt>(assigned, first, kSpan)};
+    if (intervening) statements.push_back(std::make_shared<ir::EvalStmt>(intervening, kSpan));
+    statements.push_back(std::make_shared<ir::EvalStmt>(last, kSpan));
+    statements.push_back(std::make_shared<ir::ReturnStmt>(std::vector<ir::ExprPtr>{assigned}, kSpan));
+    const auto body = std::make_shared<ir::SeqStmts>(std::move(statements), kSpan);
+    const auto function = std::make_shared<ir::Function>(
+        "store", std::vector{input, output}, std::vector{ir::ParamDirection::In, ir::ParamDirection::Out},
+        std::vector{output->GetType()}, body, kSpan, ir::FunctionType::InCore);
+    return std::make_shared<ir::Program>(std::vector<ir::FunctionPtr>{function}, "stores", kSpan);
+  };
+  const auto program = make(store, second);
+  const auto instance = al::BuildLayoutInstance(al::AnalyzeLayout(program), backend);
+  assert(instance.Baseline() && instance.OrdinaryPlan().copies.size() == 1);
+  const auto& plan = instance.OrdinaryPlan();
+  const auto& stored = plan.copies.front();
+  assert(stored.users.size() == 2 && instance.IsOrdinaryCopy(stored));
+  auto wrong_users = stored;
+  wrong_users.users.pop_back();
+  assert(!instance.IsOrdinaryCopy(wrong_users));
+  const auto& binding = instance.Copies()[stored.binding];
+  const auto& recipe = binding.recipe.recipe;
+  constexpr uint64_t footprint = 16 * 128 * 2;
+  assert(recipe.expanded_copy && recipe.output.bytes == footprint && recipe.temporaries->size() == 1 &&
+         recipe.temporaries->front().bytes == footprint);
+  const auto limits = al::LayoutMemoryLimits(instance, backend);
+  assert(limits.size() == 1);
+  assert(al::CheckCapacity(plan.MemoryRegions(limits).front()).peak == 3 * footprint);
+  auto restricted = al::BuildLayoutMemoryConstraints(instance, backend);
+  restricted.RestrictToOrdinaryRoots(instance, {true});
+  assert(al::CheckLayoutAssignment(instance, plan, restricted));
+  auto wrong_plan = plan;
+  wrong_plan.copies.front() = wrong_users;
+  assert(!restricted.RespectsPinnedDomains(instance, wrong_plan));
+  assert(*al::MaterializeLayout(instance, plan, backend) == program);
+  const auto& from = *instance.Layouts(binding.conversion.value)[binding.conversion.source];
+  const auto& to = *instance.Layouts(binding.conversion.value)[binding.conversion.target];
+  assert(al::CheckCopyBinding(recipe, source, from, to));
+  for (int change : {0, 1, 2}) {
+    auto malformed = recipe;
+    auto& copy = *malformed.expanded_copy;
+    if (change == 0) {
+      copy.backing = copy.scratch.front();
+    } else if (change == 1) {
+      copy.statements.push_back(copy.statements.back());
+    } else {
+      // The footprint matches, but TTRANS scratch requires the source's axes.
+      const auto& scratch = copy.statements.front();
+      const auto call = ir::As<ir::Call>(scratch->value_);
+      const auto wrong = registry.Create(call->op_->name_, {shape(32, 64)}, call->kwargs_, kSpan);
+      const auto wrong_var = Var("same_size", wrong->GetType());
+      copy.scratch.front() = wrong_var;
+      copy.statements.front() = std::make_shared<ir::AssignStmt>(wrong_var, wrong, kSpan);
+      auto transposed = ir::MutableCopy(copy.statements[1]);
+      auto physical = ir::MutableCopy(ir::As<ir::Call>(transposed->value_));
+      physical->args_[3] = wrong_var;
+      transposed->value_ = physical;
+      copy.statements[1] = transposed;
+    }
+    assert(!al::CheckCopyBinding(malformed, source, from, to));
+  }
+
+  const auto update =
+      registry.Create("tile.set_validshape",
+                      {source, ir::MakeIndexConst(8, kSpan), ir::MakeIndexConst(128, kSpan)}, {}, kSpan);
+  const auto stale = al::BuildLayoutInstance(al::AnalyzeLayout(make(store, second, update)), backend);
+  assert(stale.Baseline() && stale.OrdinaryPlan().copies.size() == 1);
+  const auto& users = stale.OrdinaryPlan().copies.front().users;
+  assert(users.size() == 1 && stale.Analysis().sites[users.front().site].invocation == store);
+
+  // The registry rejects these offsets at construction. Check a stale typed
+  // call as it could appear in a transformed or deserialized snapshot.
+  auto invalid = ir::MutableCopy(store);
+  invalid->args_[1] = shape(16, 17);
+  const auto unsafe = al::BuildLayoutInstance(al::AnalyzeLayout(make(invalid, invalid)), backend);
+  assert(unsafe.Baseline() && unsafe.OrdinaryPlan().copies.empty());
+}
+
+void TestStoreRepairRecovery() {
+  const auto& registry = ir::OpRegistry::GetInstance();
+  const auto& ascend = backend::Backend950::Instance();
+  const auto vec = ir::MemorySpace::Vec;
+  const auto dims = [](int64_t rows, int64_t cols) {
+    return std::make_shared<ir::MakeTuple>(
+        std::vector<ir::ExprPtr>{ir::MakeIndexConst(rows, kSpan), ir::MakeIndexConst(cols, kSpan)}, kSpan);
+  };
+  const auto make = [&](const std::string& name) {
+    const auto input = Var("input", std::make_shared<ir::TensorType>(std::vector<int64_t>{128, 16},
+                                                                     DataType::FP16, std::nullopt));
+    const auto view = ir::TensorView(std::vector<int64_t>{1, 32}, ir::TensorLayout::DN);
+    const auto output = Var("output", std::make_shared<ir::TensorType>(std::vector<int64_t>{32, 144},
+                                                                       DataType::FP16, std::nullopt, view));
+    const auto shape = dims(128, 16);
+    std::vector<ir::StmtPtr> body;
+    const auto bind = [&](const char* local, const ir::CallPtr& call) {
+      const auto result = Var(local, call->GetType());
+      body.push_back(std::make_shared<ir::AssignStmt>(result, call, kSpan));
+      return result;
+    };
+    const auto input_tile = bind("loaded", registry.Create("tile.load", {input, dims(0, 0), shape, shape},
+                                                           {{"target_memory", vec}}, kSpan));
+    const auto scratch = bind(
+        "scratch",
+        registry.Create("tile.create", {shape}, {{"target_memory", vec}, {"dtype", DataType::FP16}}, kSpan));
+    auto transpose = ir::MutableCopy(registry.Create(
+        "tile.transpose", {input_tile, ir::MakeIndexConst(0, kSpan), ir::MakeIndexConst(1, kSpan), scratch},
+        {}, kSpan));
+    transpose->attrs_.emplace_back(ir::kCompilerTransposeTemporaryAttr, true);
+    const auto result = bind("result", transpose);
+    const auto stored =
+        bind("saved", registry.Create("tile.store", {result, dims(16, 8), output}, {}, kSpan));
+    body.push_back(std::make_shared<ir::ReturnStmt>(std::vector<ir::ExprPtr>{stored}, kSpan));
+    return std::make_shared<ir::Function>(
+        name, std::vector{input, output}, std::vector{ir::ParamDirection::In, ir::ParamDirection::Out},
+        std::vector{output->GetType()}, std::make_shared<ir::SeqStmts>(std::move(body), kSpan), kSpan,
+        ir::FunctionType::InCore);
+  };
+  const auto first = make("first");
+  const auto independent = make("independent");
+  const auto program = std::make_shared<ir::Program>(std::vector<ir::FunctionPtr>{first, independent},
+                                                     "store_recovery", kSpan);
+  ir::PassContext context({}, ir::VerificationLevel::Basic, ir::DiagnosticPhase::PrePipeline, {},
+                          ir::MemoryPlanner::PyPTO, false, ir::kDefaultRuntimeKind, false);
+  backend::BackendConfig::ResetForTesting();
+  context.EnterContext();
+  const auto check_repair = [&](const ir::ProgramPtr& candidate) {
+    assert(candidate->GetFunction(first->name_) == first);
+    assert(candidate->GetFunction(independent->name_) != independent);
+    backend::BackendConfig::SetBackendType(backend::BackendType::Ascend950);
+    const auto ordinary = ir::pass::ResolveBackendOpLayouts()(candidate);
+    backend::BackendConfig::ResetForTesting();
+    const auto graph = al::AnalyzeLayout(ordinary);
+    const auto count = [&](const std::string& function, const char* op) {
+      return std::count_if(graph.sites.begin(), graph.sites.end(), [&](const auto& site) {
+        return graph.regions[site.region].function->name_ == function &&
+               ir::IsOp(ir::As<ir::Call>(site.invocation), op);
+      });
+    };
+    assert(count(first->name_, "tile.store") == 1 && count(independent->name_, "tile.store") == 1);
+    assert(count(first->name_, "tile.transpose") == 2 && count(first->name_, "tile.transpose_view") == 1);
+    assert(count(independent->name_, "tile.transpose") == 0 &&
+           count(independent->name_, "tile.transpose_view") == 1);
+  };
+
+  auto rejecting = ascend.RequireExtension<backend::LayoutImplementation>();
+  size_t late_rejections = 0;
+  rejecting.DescribeFixedInput = [&, describe = rejecting.DescribeFixedInput](const auto& call,
+                                                                              const auto& facts) {
+    const auto port = describe(call, facts);
+    if (port && call->args_[2] == first->params_[1] &&
+        al::HasLayout(call->args_[0]->GetType(), port->layout)) {
+      ++late_rejections;
+      return std::optional<bl::InputPort>{};
+    }
+    return port;
+  };
+  const ConfiguredGateBackend target(rejecting);
+  check_repair(ir::pass::AutoLayout(&target)(program));
+  assert(late_rejections == 1);
+
+  size_t preflights = 0;
+  const auto retry = ir::pass::AutoLayoutWithPreflight(
+      &ascend, [&](const ir::ProgramPtr& candidate) -> std::optional<ir::pass::LayoutPreflightFailure> {
+        ++preflights;
+        if (preflights == 1) {
+          assert(candidate->GetFunction(first->name_) != first);
+          assert(candidate->GetFunction(independent->name_) != independent);
+          return ir::pass::LayoutPreflightFailure{{vec, first->name_}, candidate};
+        }
+        check_repair(candidate);
+        return std::nullopt;
+      });
+  check_repair(retry(program));
+  assert(preflights == 2);
+
+  for (const bool confined : {false, true}) {
+    auto reservation = ascend.RequireExtension<backend::LayoutImplementation>();
+    reservation.DescribeExternalStorage = [&, describe = reservation.DescribeExternalStorage](
+                                              const auto& domain, const auto& sites, auto space) {
+      if (&domain == first.get() && space == vec) {
+        return bl::ExternalStorageReservation{std::nullopt, {}, confined};
+      }
+      return describe(domain, sites, space);
+    };
+    const ConfiguredGateBackend unknown(reservation);
+    const auto instance = al::BuildLayoutInstance(al::AnalyzeLayout(program), unknown);
+    assert(instance.Baseline());
+    const auto& backings = instance.OrdinaryPlan().storage;
+    assert(
+        std::none_of(backings.begin(), backings.end(), [](const auto& storage) { return storage.borrowed; }));
+    const auto constraints = al::BuildLayoutMemoryConstraints(instance, unknown);
+    const auto rewritten = ir::pass::AutoLayout(&unknown)(program);
+    if (confined) {
+      assert(!constraints.pinned_sites.empty());
+      check_repair(rewritten);
+    } else {
+      assert(constraints.pinned_sites.empty());
+      assert(std::any_of(constraints.limits.begin(), constraints.limits.end(),
+                         [](const auto& limit) { return !limit.fixed_reservation; }));
+      assert(rewritten == program);
+    }
+  }
+  context.ExitContext();
+  backend::BackendConfig::ResetForTesting();
+}
+
 void TestExternalDescriptorReservation() {
   const auto& registry = ir::OpRegistry::GetInstance();
   const auto vec = ir::MemorySpace::Vec;
@@ -6795,6 +7022,8 @@ int main(int argc, char** argv) {
   TestAscendRealProviderOracle();
   TestAscendProviderFanoutAndConfiguredOffers();
   TestIndependentLayoutBackend();
+  TestCheckedStoreBoundary();
+  TestStoreRepairRecovery();
   TestExternalDescriptorReservation();
   TestOwnedMoveConfiguration();
   TestConfiguredBatchRecovery();

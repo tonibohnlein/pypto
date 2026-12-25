@@ -779,11 +779,116 @@ OperationDescription DescribeCrossing(const Backend& backend, const AscendCrossC
   return description;
 }
 
+bool FitsA5Transpose(uint64_t rows, uint64_t cols, uint64_t bytes) {
+  if ((bytes != 1 && bytes != 2 && bytes != 4) || rows == 0 || cols == 0 || rows > UINT16_MAX ||
+      cols > UINT16_MAX || rows % (32 / bytes) || cols % (32 / bytes)) {
+    return false;
+  }
+  // TTRANS uses uint16 loop counters and B8/B16 or B32 indices.
+  const auto index_limit = bytes == 4 ? UINT32_MAX : UINT16_MAX;
+  return rows * cols - 1 <= index_limit;
+}
+
+bool CanTransposeFlatVec(const Backend& backend, const layout::TensorFacts& tile,
+                         const layout::ExecutionContext& context) {
+  const auto* target = backend.GetExtension<AscendTargetSpec>();
+  if (!target || target->target != AscendPtoTarget::kA5 ||
+      context.function_type != ir::FunctionType::InCore || context.split_axis || context.has_split_aiv ||
+      context.buffer_selected || tile.shape != tile.valid ||
+      (tile.dtype != DataType::FP16 && tile.dtype != DataType::FP32)) {
+    return false;
+  }
+  const auto [rows, cols] = tile.shape;
+  const uint64_t bytes = tile.dtype.GetByte();
+  return FitsA5Transpose(rows, cols, bytes) && (rows >= cols || cols % (256 / bytes) == 0);
+}
+
+std::optional<layout::InputPort> DescribeAscendStoreInput(const Backend& backend, const ir::CallPtr& call,
+                                                          const OperationFacts& facts) {
+  const auto* window = facts.access ? std::get_if<ir::StoreSiteAccess>(&*facts.access) : nullptr;
+  if (!window || window->layout != ir::TensorLayout::DN ||
+      window->strides != std::array<int64_t, 2>{1, window->destination[0]} || facts.inputs.size() != 3 ||
+      !facts.inputs[0].tensor || !CanTransposeFlatVec(backend, *facts.inputs[0].tensor, facts.context) ||
+      backend.CheckOpSupport(call).status != OpSupportStatus::Supported) {
+    return std::nullopt;
+  }
+  const auto& tile = *facts.inputs[0].tensor;
+  const auto& from = tile.declared;
+  const auto bytes = tile.dtype.GetByte();
+  const int64_t align = 32 / bytes;
+  const uint64_t max_pitch = ((uint64_t{1} << 40) - 1) / bytes;
+  if (from.space != MemorySpace::Vec || from.scatter != ir::TileLayout::none_box || from.pitch_bytes ||
+      from.pad != ir::PadValue::null || from.compact != ir::CompactMode::null ||
+      (from.block != ir::TileLayout::row_major && from.block != ir::TileLayout::col_major) ||
+      window->strides[1] % align || window->offsets[0] % align ||
+      static_cast<uint64_t>(window->strides[1]) > max_pitch ||
+      static_cast<uint64_t>(window->destination[0]) >
+          INT64_MAX / bytes / static_cast<uint64_t>(window->destination[1])) {
+    return std::nullopt;
+  }
+  auto dn = from;
+  dn.block = ir::TileLayout::col_major;
+  auto nd = dn;
+  nd.block = ir::TileLayout::row_major;
+  return layout::InputPort{dn, false, std::vector{nd, dn}};
+}
+
+std::optional<layout::Recipe> DescribeFlatVecTransposeCopy(
+    const Backend& backend, const layout::TensorFacts& tensor, const Representation& from,
+    const Representation& to, const layout::PlacementFacts& placement, const A5LayoutPricing& pricing) {
+  auto dn = from;
+  dn.block = ir::TileLayout::col_major;
+  if (!tensor.fresh || !placement.source || !placement.source_storage || placement.source_storage->borrowed ||
+      placement.source_storage->alias_argument || !placement.source_storage->bytes || !FlatVec(from) ||
+      !(to == dn) || !CanTransposeFlatVec(backend, tensor, placement.context)) {
+    return std::nullopt;
+  }
+  const auto type = As<ir::TileType>(placement.source->GetType());
+  if (!type || type->memref_ || type->memory_space_ != MemorySpace::Vec) return std::nullopt;
+  const auto& span = placement.source->span_;
+  const auto& registry = ir::OpRegistry::GetInstance();
+  layout::CopyExpansion copy{placement.source, {}, {}, {}};
+  const auto bind = [&](const char* name, const ir::CallPtr& call) -> ir::VarPtr {
+    if (backend.CheckOpSupport(call).status != OpSupportStatus::Supported) return nullptr;
+    auto value = std::make_shared<ir::Var>(name, call->GetType(), span);
+    copy.statements.push_back(std::make_shared<ir::AssignStmt>(value, call, span));
+    return value;
+  };
+  const auto shape = std::make_shared<ir::MakeTuple>(type->shape_, span);
+  const auto scratch =
+      bind("scratch", registry.Create("tile.create", {shape},
+                                      {{"dtype", type->dtype_}, {"target_memory", MemorySpace::Vec}}, span));
+  if (!scratch) return std::nullopt;
+  const auto transposed = bind("transposed", registry.Create("tile.transpose",
+                                                             {placement.source, ir::MakeIndexConst(0, span),
+                                                              ir::MakeIndexConst(1, span), scratch},
+                                                             {}, span));
+  if (!transposed || !bind("column_view", registry.Create("tile.transpose_view", {transposed}, {}, span))) {
+    return std::nullopt;
+  }
+  copy.backing = transposed;
+  copy.scratch.push_back(scratch);
+  const auto storage = ir::utils::StaticPhysicalAllocationBytes(type, MemorySpace::Vec, backend);
+  const auto [rows, cols] = tensor.shape;
+  const auto price = PriceA5Transpose(rows, cols, type->dtype_.GetByte(), pricing.vector);
+  if (!storage || *storage > *placement.source_storage->bytes || !price) return std::nullopt;
+  layout::Work action{layout::WorkKind::Repack, {}, {}, layout::Lowering::Explicit, price};
+  layout::Recipe recipe{{std::move(action)},
+                        {*storage},
+                        std::vector<layout::Temporary>{{MemorySpace::Vec, *storage, 0, 0, {}}},
+                        true};
+  recipe.expanded_copy = std::move(copy);
+  return recipe;
+}
+
 std::optional<layout::Recipe> DescribeAscendConversion(const Backend& backend,
                                                        const layout::TensorFacts& tensor,
                                                        const Representation& from, const Representation& to,
                                                        const layout::PlacementFacts& placement,
                                                        const A5LayoutPricing& pricing) {
+  if (to.block == ir::TileLayout::col_major && to.scatter == ir::TileLayout::none_box) {
+    return DescribeFlatVecTransposeCopy(backend, tensor, from, to, placement, pricing);
+  }
   if (!placement.source || placement.context.buffer_selected ||
       placement.context.function_type != ir::FunctionType::InCore || placement.context.split_axis ||
       placement.context.has_split_aiv || !tensor.fresh || !(from == tensor.declared) || !FlatVec(from) ||
@@ -841,11 +946,8 @@ OperationDescription DescribeA5Transpose(const Backend& backend, const ir::CallP
     return {};
   }
   const auto [rows, cols] = input.shape;
-  // TTrans.hpp uses uint16 loop counters and B8/B16 indices, and requires
-  // whole 32B rows in both physical tiles.
-  const auto index_limit = bytes == 4 ? UINT32_MAX : UINT16_MAX;
-  if (rows > UINT16_MAX || cols > UINT16_MAX || rows % (32 / bytes) || cols % (32 / bytes) ||
-      rows * cols - 1 > index_limit || backend.CheckOpSupport(call).status != OpSupportStatus::Supported) {
+  if (!FitsA5Transpose(rows, cols, bytes) ||
+      backend.CheckOpSupport(call).status != OpSupportStatus::Supported) {
     return {};
   }
   const auto output_bytes = ir::utils::StaticPhysicalAllocationBytes(result, MemorySpace::Vec, backend);
@@ -1058,6 +1160,13 @@ bool CanReadA5DirectFlatLoad(const Backend& backend, const ir::CallPtr& load) {
 
 LayoutImplementation MakeAscendLayoutImplementation(const Backend& backend, A5LayoutPricing pricing) {
   const auto& cross_core = backend.RequireExtension<AscendCrossCoreSpec>();
+  decltype(LayoutImplementation::DescribeFixedInput) fixed_reader;
+  const auto* target = backend.GetExtension<AscendTargetSpec>();
+  if (target && target->target == AscendPtoTarget::kA5) {
+    fixed_reader = [&backend](const auto& call, const auto& facts) {
+      return DescribeAscendStoreInput(backend, call, facts);
+    };
+  }
   return {[&backend, &cross_core, pricing](const auto& call, const auto& result, const auto& facts) {
             return DescribeAscendOperation(backend, cross_core, call, result, facts, pricing);
           },
@@ -1087,7 +1196,9 @@ LayoutImplementation MakeAscendLayoutImplementation(const Backend& backend, A5La
                 ir::cross_core_pipe::DescribeAutomaticPipeReservation(domain, endpoints, backend, space);
             return layout::ExternalStorageReservation{reserve.bytes, std::move(reserve.receipts),
                                                       reserve.domain_local};
-          }};
+          },
+          {},
+          std::move(fixed_reader)};
 }
 
 }  // namespace pypto::backend

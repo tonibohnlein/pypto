@@ -93,6 +93,7 @@ std::optional<std::vector<bool>> ReaderFailureRoots(const LayoutInstance& instan
     }
   }
   for (const auto& copy : plan.copies) {
+    if (instance.IsOrdinaryCopy(copy)) continue;
     const auto site = instance.Copies()[copy.binding].placement.after;
     changed[constraints.roots[graph.sites[site].region]] = true;
   }

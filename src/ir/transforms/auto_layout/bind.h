@@ -12,6 +12,7 @@
 #ifndef PYPTO_SRC_IR_TRANSFORMS_AUTO_LAYOUT_BIND_H_
 #define PYPTO_SRC_IR_TRANSFORMS_AUTO_LAYOUT_BIND_H_
 
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -50,6 +51,14 @@ struct BoundOperation {
 [[nodiscard]] TileTypePtr CheckCopyBinding(const backend::layout::Recipe& recipe, const ExprPtr& source,
                                            const backend::layout::Representation& from,
                                            const backend::layout::Representation& to);
+
+/// Instantiate a checked conversion expansion with fresh SSA names.
+[[nodiscard]] VarPtr BindExpandedCopy(const backend::layout::CopyExpansion& copy, const ExprPtr& source,
+                                      const std::function<std::string()>& fresh_name,
+                                      std::vector<StmtPtr>& statements);
+
+/// Find the result descriptor described by the conversion recipe.
+[[nodiscard]] TileTypePtr CopyResultType(const backend::layout::Recipe& recipe);
 
 /// Materialize a checked one-source template with its final SSA operand.
 [[nodiscard]] CallPtr BindCallTemplate(const CallPtr& prototype, const ExprPtr& source, const Span& span);

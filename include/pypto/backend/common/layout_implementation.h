@@ -145,6 +145,14 @@ struct ExternalResultProof {
   ir::StmtPtr release_after;
 };
 
+// A target-owned, fully typed expansion for one conversion action.
+struct CopyExpansion {
+  ir::VarPtr source;
+  std::vector<ir::AssignStmtPtr> statements;
+  ir::VarPtr backing;  ///< The final result may be a view of this owned allocation.
+  std::vector<ir::VarPtr> scratch;
+};
+
 struct Recipe {
   std::vector<Work> actions;
   ResultStorage output;
@@ -158,6 +166,7 @@ struct Recipe {
   // cannot establish that the backing or release point is unchanged.
   ir::VarPtr preserved_external_result = nullptr;
   std::optional<ExternalResultProof> changed_external_result = std::nullopt;
+  std::optional<CopyExpansion> expanded_copy = std::nullopt;
 };
 
 struct Offer {
@@ -311,6 +320,10 @@ struct LayoutImplementation {
   std::function<bool(const ir::layout_analysis::LayoutAnalysis&, const ir::CallPtr&,
                      const layout::ExternalResultProof&)>
       ValidateExternalResult = {};
+
+  // A fixed effectful reader with invariant work once it has this input.
+  std::function<std::optional<layout::InputPort>(const ir::CallPtr&, const layout::OperationFacts&)>
+      DescribeFixedInput = {};
 
   [[nodiscard]] bool SupportsConfiguredLowering() const {
     return CanLowerConfiguredOperation && CheckConfiguredResults;

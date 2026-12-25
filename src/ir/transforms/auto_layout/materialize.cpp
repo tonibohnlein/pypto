@@ -70,7 +70,8 @@ class Materializer final : public IRMutator {
     if (changed_functions_.empty()) return graph_.program;
     if (!IndexReservations()) return std::nullopt;
     auto program = VisitProgram(graph_.program);
-    if (!valid_ || !operations_.empty() || !copies_at_.empty() || !omitted_temporaries_.empty()) {
+    if (!valid_ || !operations_.empty() || !copies_at_.empty() || !fixed_inputs_.empty() ||
+        !omitted_temporaries_.empty()) {
       return std::nullopt;
     }
     if (reader_rejections) {
@@ -144,6 +145,12 @@ class Materializer final : public IRMutator {
     SiteId site;
   };
 
+  struct FixedInputCheck {
+    SiteId site;
+    StmtPtr statement;
+    CallPtr call;
+  };
+
   struct ReservationCheck {
     RegionId domain;
     MemorySpace space;
@@ -189,13 +196,16 @@ class Materializer final : public IRMutator {
   }
 
   bool CheckSnapshotBindings(const ProgramPtr& program, std::vector<SiteId>* rejected) const {
-    if (retained_checks_.empty() && external_checks_.empty() && reservations_.empty()) return true;
+    if (retained_checks_.empty() && external_checks_.empty() && reservations_.empty() &&
+        fixed_input_checks_.empty()) {
+      return true;
+    }
     const auto* implementation = backend_.GetExtension<backend::LayoutImplementation>();
     if (!implementation) return false;
     const auto snapshot = AnalyzeLayout(program);
     ExternalStorageIndex inventory(snapshot);
     std::optional<layout_analysis::LayoutOperationEvidence> evidence;
-    if (!retained_checks_.empty()) evidence.emplace(snapshot);
+    if (!retained_checks_.empty() || !fixed_input_checks_.empty()) evidence.emplace(snapshot);
     bool valid = true;
     const auto reject = [&](SiteId site) {
       valid = false;
@@ -224,6 +234,28 @@ class Materializer final : public IRMutator {
           !implementation->ValidateRetainedConfiguration(check.original, check.call, check.result, facts)) {
         reject(check.site);
       }
+    }
+    for (const auto& check : fixed_input_checks_) {
+      const auto& original_site = graph_.sites[check.site];
+      const auto& function = graph_.regions[original_site.region].function;
+      const auto domain = inventory.Domain(program->GetFunction(function->name_).get());
+      const auto site = domain ? inventory.FindSite(*domain, check.statement.get()) : std::nullopt;
+      if (!site || snapshot.sites[*site].invocation != check.call || !snapshot.sites[*site].access ||
+          !SameLogicalAccess(*original_site.access, *snapshot.sites[*site].access) ||
+          !implementation->DescribeFixedInput) {
+        reject(check.site);
+        continue;
+      }
+      std::optional<TensorId> result;
+      const auto facts = evidence->ForCall(*site, check.call, result);
+      const auto port = implementation->DescribeFixedInput(check.call, facts);
+      const auto& uses = snapshot.sites[*site].uses;
+      const auto& operand = check.call->args_.front();
+      const auto current_read = std::any_of(uses.begin(), uses.end(), [&](const auto& use) {
+        return use.kind == UseKind::Argument && use.slot == 0 && use.tensor && use.operand == operand &&
+               use.HasCurrentInitialization(snapshot.tensors[*use.tensor].storage.versions);
+      });
+      if (!port || !current_read || !HasLayout(operand->GetType(), port->layout)) reject(check.site);
     }
     for (const auto& check : external_checks_) {
       auto proof = *check.proof;
@@ -292,6 +324,19 @@ class Materializer final : public IRMutator {
         }
       }
     }
+    for (const auto& boundary : instance_.Boundaries()) {
+      if (!boundary.rebind) continue;
+      const auto& site = graph_.sites[boundary.use.site];
+      if (!changed_functions_.count(graph_.regions[site.region].function.get())) continue;
+      const auto& use = site.uses[boundary.use.occurrence];
+      const auto read = reads[boundary.use.site].find(boundary.use.occurrence);
+      if (!site.statement || !site.access || !site.invocation ||
+          use.operand != graph_.tensors[boundary.demand.value].definition ||
+          read == reads[boundary.use.site].end() ||
+          !fixed_inputs_.emplace(site.statement.get(), &boundary).second) {
+        return false;
+      }
+    }
     std::unordered_set<size_t> seen_copies;
     for (size_t i = 0; i < plan_.copies.size(); ++i) {
       const auto& copy = plan_.copies[i];
@@ -312,6 +357,10 @@ class Materializer final : public IRMutator {
       if (!source || pack.reads.size() != 1 || pack.reads.front() != *source || copy.backing == *source) {
         return false;
       }
+      if (!changed_functions_.count(graph_.regions[site.region].function.get())) {
+        if (!instance_.IsOrdinaryCopy(copy)) return false;
+        continue;
+      }
       copies_at_[site.statement.get()].push_back(i);
       for (const auto use : copy.users) {
         if (use.site >= graph_.sites.size() || use.occurrence >= graph_.sites[use.site].uses.size()) {
@@ -321,9 +370,10 @@ class Materializer final : public IRMutator {
         const auto& occurrence = reader.uses[use.occurrence];
         const auto assign = As<AssignStmt>(reader.statement);
         const auto read = reads[use.site].find(use.occurrence);
-        if (!assign || !operations_.count(assign.get()) || occurrence.kind != UseKind::Argument ||
-            occurrence.tensor != binding.conversion.value || read == reads[use.site].end() ||
-            read->second->backing != copy.backing ||
+        const bool bound =
+            (assign && operations_.count(assign.get())) || fixed_inputs_.count(reader.statement.get());
+        if (!bound || occurrence.kind != UseKind::Argument || occurrence.tensor != binding.conversion.value ||
+            read == reads[use.site].end() || read->second->backing != copy.backing ||
             graph_.CheckPlacement(binding.conversion.value, anchor, use) != PlacementFailure::None ||
             !copy_uses_[use.site].emplace(use.occurrence, i).second) {
           return false;
@@ -411,7 +461,20 @@ class Materializer final : public IRMutator {
       valid_ = BindOperation(found->second, statement, replacement);
       operations_.erase(found);
     } else if (!omitted_temporaries_.erase(statement.get())) {
-      replacement.push_back(IRMutator::VisitStmt_(statement));
+      auto current = As<AssignStmt>(IRMutator::VisitStmt_(statement));
+      if (const auto found = fixed_inputs_.find(statement.get()); found != fixed_inputs_.end()) {
+        const auto call = RebindFixedInput(*found->second, As<Call>(current->value_));
+        if (!call) {
+          valid_ = false;
+          return statement;
+        }
+        auto rebound = MutableCopy(current);
+        rebound->value_ = call;
+        current = rebound;
+        fixed_input_checks_.push_back({found->second->use.site, current, call});
+        fixed_inputs_.erase(found);
+      }
+      replacement.push_back(current);
     }
     if (const auto anchor = release_anchors_.find(statement.get());
         valid_ && anchor != release_anchors_.end() && replacement.size() == 1) {
@@ -429,6 +492,47 @@ class Materializer final : public IRMutator {
     if (!valid_) return statement;
     return replacement.size() == 1 ? replacement.front()
                                    : std::make_shared<SeqStmts>(std::move(replacement), statement->span_);
+  }
+
+  StmtPtr VisitStmt_(const EvalStmtPtr& statement) override {
+    const auto current = As<EvalStmt>(IRMutator::VisitStmt_(statement));
+    StmtPtr result = current;
+    const auto found = fixed_inputs_.find(statement.get());
+    if (found != fixed_inputs_.end()) {
+      const auto call = RebindFixedInput(*found->second, As<Call>(current->expr_));
+      if (!call) {
+        valid_ = false;
+        return statement;
+      }
+      auto rebound = MutableCopy(current);
+      rebound->expr_ = call;
+      fixed_input_checks_.push_back({found->second->use.site, rebound, call});
+      fixed_inputs_.erase(found);
+      result = rebound;
+    }
+    if (const auto anchor = release_anchors_.find(statement.get()); anchor != release_anchors_.end()) {
+      anchor->second = result;
+    }
+    return result;
+  }
+
+  CallPtr RebindFixedInput(const BoundaryBinding& boundary, const CallPtr& visited) {
+    const auto [site, index] = boundary.use;
+    const auto& use = graph_.sites[site].uses[index];
+    const auto& demand = boundary.demand;
+    if (!visited || use.slot >= visited->args_.size()) return nullptr;
+    auto rebound = MutableCopy(visited);
+    const auto found = copy_uses_[site].find(index);
+    if (found != copy_uses_[site].end()) {
+      const auto& conversion = instance_.Copies()[plan_.copies[found->second].binding].conversion;
+      if (!copy_vars_[found->second] || conversion.value != demand.value ||
+          conversion.target != demand.layout || demand.native) {
+        return nullptr;
+      }
+      rebound->args_[use.slot] = copy_vars_[found->second];
+    }
+    const auto& layout = instance_.Layouts(demand.value)[demand.layout];
+    return layout && HasLayout(rebound->args_[use.slot]->GetType(), *layout) ? rebound : nullptr;
   }
 
   ControlFlowBodyPtr VisitControlFlowBody(const ControlFlowBodyPtr& body) override {
@@ -472,6 +576,11 @@ class Materializer final : public IRMutator {
     if (!OwnsAllocation(copy.backing, to_layout, recipe, target)) return false;
 
     const auto span = graph_.sites[binding.placement.after].statement->span_;
+    if (recipe.expanded_copy) {
+      copy_vars_[id] = BindExpandedCopy(
+          *recipe.expanded_copy, source, [&] { return FreshLocal("auto_layout_copy_"); }, statements);
+      return true;
+    }
     const auto& action = recipe.actions.front();
     const auto result = std::make_shared<Var>(FreshLocal("auto_layout_copy_"), target, span);
     const auto move = BindCallTemplate(action.call_template, source, span);
@@ -624,6 +733,8 @@ class Materializer final : public IRMutator {
   std::vector<LocalCheck> local_checks_;
   std::vector<RetainedCheck> retained_checks_;
   std::vector<ExternalCheck> external_checks_;
+  std::unordered_map<const Stmt*, const BoundaryBinding*> fixed_inputs_;
+  std::vector<FixedInputCheck> fixed_input_checks_;
   std::unordered_map<const Stmt*, StmtPtr> release_anchors_;
   std::unordered_set<std::string> local_names_;
   size_t next_local_ = 0;
@@ -842,10 +953,6 @@ void PinUnprovedDomains(LayoutMemoryConstraints& constraints, const LayoutInstan
       return;
     }
   }
-  for (const auto& copy : baseline.copies) {
-    if (pinned[roots[graph.sites[instance.Copies()[copy.binding].placement.after].region]]) return;
-  }
-
   constraints.RestrictToOrdinaryRoots(instance, pinned);
   auto& limits = constraints.limits;
   limits.erase(
@@ -861,7 +968,7 @@ LayoutMemoryConstraints DescribeLayoutMemory(const LayoutInstance& instance, con
   // Ordinary resolution supplies the physical region at each insertion
   // site. Missing anchors use an invalid region so capacity cannot pass.
   std::vector<RegionId> domains(graph.sites.size(), graph.regions.size());
-  const auto baseline = instance.Resolve(*instance.Baseline());
+  const auto& baseline = instance.OrdinaryPlan();
   for (const auto& event : baseline.events) domains[event.anchor] = event.region;
 
   // Compare every available binding against the ordinary one to find the
@@ -909,6 +1016,8 @@ LayoutMemoryConstraints DescribeLayoutMemory(const LayoutInstance& instance, con
     const auto [value, from, to] = binding.conversion;
     affected.emplace(domain, instance.Layouts(value)[from]->space);
     affected.emplace(domain, instance.Layouts(value)[to]->space);
+    for (const auto& temporary : *binding.recipe.recipe.temporaries)
+      affected.emplace(domain, temporary.space);
   }
   LayoutMemoryConstraints constraints;
   auto& limits = constraints.limits;
@@ -961,9 +1070,11 @@ void LayoutMemoryConstraints::RestrictToOrdinaryRoots(const LayoutInstance& inst
       if (i != (*instance.Baseline())[op]) choices[i].incompatible = true;
     }
   }
-  for (const auto& binding : instance.Copies()) {
+  for (size_t index = 0; index < instance.Copies().size(); ++index) {
+    const auto& binding = instance.Copies()[index];
     const auto& [value, source, target] = binding.conversion;
-    if (!pinned_sites[binding.placement.after] || source == target) continue;
+    if (!pinned_sites[binding.placement.after] || source == target || instance.HasOrdinaryCopy(index))
+      continue;
     auto& numeric = problem.values[value];
     if (numeric.forbidden_targets.empty()) numeric.forbidden_targets.resize(numeric.boundary_counts.size());
     numeric.forbidden_targets[source] |= uint64_t{1} << target;
@@ -978,9 +1089,18 @@ bool LayoutMemoryConstraints::RespectsPinnedDomains(const LayoutInstance& instan
     if (pinned_sites[instance.Sites()[op].site] && plan.choices[op] != (*instance.Baseline())[op])
       return false;
   }
-  return std::none_of(plan.copies.begin(), plan.copies.end(), [&](const auto& copy) {
+  const auto pinned_copy = [&](const PlanCopy& copy) {
     return pinned_sites[instance.Copies()[copy.binding].placement.after];
-  });
+  };
+  const auto expected = std::count_if(instance.OrdinaryPlan().copies.begin(),
+                                      instance.OrdinaryPlan().copies.end(), pinned_copy);
+  std::unordered_set<size_t> actual;
+  for (const auto& copy : plan.copies) {
+    if (pinned_copy(copy) && (!instance.IsOrdinaryCopy(copy) || !actual.insert(copy.binding).second)) {
+      return false;
+    }
+  }
+  return actual.size() == static_cast<size_t>(expected);
 }
 
 bool CheckLayoutAssignment(const LayoutInstance& instance, const SelectedPlan& plan,
@@ -1011,6 +1131,10 @@ LayoutSolverResult SolveLayout(const LayoutInstance& instance, const Problem& pr
     return result;
   }
   const auto memory = [&](const Assignment& choices) {
+    if (choices == *instance.Baseline() &&
+        constraints.RespectsPinnedDomains(instance, instance.OrdinaryPlan())) {
+      return instance.OrdinaryPlan().MemoryRegions(constraints.limits);
+    }
     auto plan = instance.Resolve(choices);
     if (!constraints.RespectsPinnedDomains(instance, plan)) plan.error = SolveError::InvalidLifetime;
     return plan.MemoryRegions(constraints.limits);

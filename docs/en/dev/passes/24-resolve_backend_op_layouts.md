@@ -235,6 +235,14 @@ Key helpers in the pass source:
 - `BackendLayoutRepairMutator::VisitStmt_(const AssignStmtPtr&)` / `VisitStmt_(const EvalStmtPtr&)` — emit the pre-call reshape/move repairs, rebuild the call, and (for `AssignStmt`) emit the post-call reshape/move restoration when needed.
 - `RewriteFunction` — bypasses non-`InCore` functions and the unconfigured-backend case before invoking the mutator.
 
+Checked A5 stores into a dense DN GM window use the same physical conversion
+as [AutoLayout](22-auto_layout.md#effectful-store-input). For an owned ND source,
+the pass inserts a typed transpose with explicit scratch and exposes the
+transposed backing through a DN view. It can share that view among assignment
+and evaluation stores of the same initialized version, preserving each write
+and the original destination operand. A store that already reads the required
+DN layout needs no repair.
+
 ## Pass Properties
 
 | Property | Value |

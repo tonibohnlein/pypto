@@ -86,6 +86,7 @@ It exempts only the external SSA backings covered by that evidence. After rewrit
 the target confirms the same number of bytes and continued coverage for every live
 backing that received this exemption in an affected space. Ascend derives this
 evidence from its mixed-kernel pipe rules, including the largest fixed endpoint.
+An implicit A5 pipe can have known local scope while its size is still unknown.
 In a multistage loop, lowering can replicate owned allocations. An unknown bound
 on that storage in an affected space, on scratch, or on a FIFO reservation can
 prevent changes in its allocation domain. An author-declared allocation whose
@@ -93,15 +94,15 @@ size will be resolved by `InitMemRef` can also keep its domain on the ordinary
 path when the backing, space, and slot declarations agree and the members have
 statically bounded sizes. The largest member contributes a lower bound once per
 backing. With proved independence, AutoLayout
-pins the domain's original choices, excludes inserted copies there, and checks
-capacity in the remaining domains. It preserves those restrictions on retry.
+pins the domain's original choices and retains only its exact ordinary copies.
+It checks capacity in the remaining domains. It preserves those restrictions on retry.
 The check accounts for nested bodies, device calls, groups, peer imports, and
 shared backing. A malformed lifetime or an already over-budget ordinary lower
 bound prevents unchecked pinning. An affected allocation with ambiguous ownership
 or an uncovered borrowed receipt retains its capacity check unless the target
 confines the unresolved backing to a proved independent domain and that domain
-stays ordinary. Without confinement evidence the pass cannot drop the capacity
-check. The normal allocator still checks the program.
+stays ordinary. An unknown reservation also requires confinement evidence,
+even when all visible allocations are owned. The normal allocator still checks the program.
 
 An unchanged A5 Vec-to-Left/Right move can have a known private Vec
 pack even when its payload lacks initialization proof. For an unsplit
@@ -273,6 +274,33 @@ ordinary allocation still reports the allocator's error. Other lowering errors
 propagate. Preflight emits no pass callbacks, dumps, reports, or diagnostics.
 Calling `passes.auto_layout()` as a standalone pass runs only layout selection
 and materialization.
+
+## Effectful store input
+
+A checked A5 Vec store into a dense DN GM window supplies a fixed DN input
+demand. The source Tile must be fully valid and the static rank-two window,
+destination strides, element type and byte alignment must be proved. A store
+can cover a subrectangle at an aligned nonzero offset. The binder changes only
+the Tile at argument zero and retains the original offsets, destination alias,
+attributes and write position. Rank changes, atomic updates, scales, partial
+tiles, unproved data and unmatched destination handles retain ordinary lowering.
+
+A native DN value satisfies the demand on its existing backing. For a proved
+owned ND value, Ascend implements the conversion with a physical transpose into
+a new allocation and a transpose view that restores the logical axes over that
+allocation. The transpose requires an explicit scratch Tile. Capacity counts
+the source, scratch and new backing at the transpose, then keeps the backing
+through the last shared reader. The estimate uses the native transpose work.
+The store itself has the same write and workspace requirements for either
+delivery once its input is DN.
+
+The ordinary assignment includes this conversion when needed. Ordinary layout
+resolution and AutoLayout use the same typed expansion, and the ordinary
+resolver leaves a store with a checked DN input in place. An allocation domain
+that falls back can retain the identical ordinary conversion with the same
+source, placement and reader occurrences. Its work and storage stay in the
+resolved plan, and ordinary layout resolution emits it when that domain stays
+unchanged during materialization.
 
 ## Design principles
 

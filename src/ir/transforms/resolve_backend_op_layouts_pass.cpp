@@ -14,6 +14,8 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -30,6 +32,8 @@
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/base/mutator.h"
+#include "pypto/ir/transforms/base/visitor.h"
+#include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/utils/auto_name_utils.h"
@@ -38,6 +42,9 @@
 #include "pypto/ir/transforms/utils/packed_fp4_cast.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
+#include "src/ir/transforms/auto_layout/bind.h"
+#include "src/ir/transforms/auto_layout/instance.h"
+#include "src/ir/transforms/utils/layout/operation_evidence.h"
 
 namespace pypto {
 namespace ir {
@@ -181,20 +188,110 @@ std::vector<ExprPtr> ExpectedRepairedResultShape(const TileTypePtr& result_tile_
   return result_tile_type->shape_;
 }
 
+class FixedInputProbe : public IRVisitor {
+ public:
+  bool found = false;
+
+  void VisitExpr_(const CallPtr& call) override {
+    if (found) return;
+    const auto* entry = LookupOpEntry(call->op_);
+    if (entry && entry->GetLogicalAccess() &&
+        std::holds_alternative<StoreAccess>(*entry->GetLogicalAccess())) {
+      AccessFailure failure;
+      found = ResolveSiteAccess(*entry, *call, nullptr, failure).has_value();
+    }
+  }
+};
+
 class BackendLayoutRepairMutator : public IRMutator {
  public:
+  BackendLayoutRepairMutator(const FunctionPtr& function, const backend::Backend& backend)
+      : backend_(backend) {
+    const auto* target = backend.GetExtension<backend::LayoutImplementation>();
+    if (!target || !target->DescribeFixedInput || !target->DescribeOperation || !target->DescribeConversion) {
+      return;
+    }
+    FixedInputProbe probe;
+    probe.VisitStmt(function->body_);
+    if (!probe.found) return;
+    const auto graph = layout_analysis::AnalyzeLayoutFunction(function);
+    layout_analysis::LayoutOperationEvidence evidence(graph);
+    for (layout_analysis::SiteId id = 0; id < graph.sites.size(); ++id) {
+      evidence.Begin(id);
+      const auto& site = graph.sites[id];
+      const auto call = As<Call>(site.invocation);
+      const auto result = As<AssignStmt>(site.statement);
+      if (!call || !result || site.results.empty() || !LookupOpEntry(call->op_) || site.opaque_execution)
+        continue;
+      std::optional<layout_analysis::TensorId> output;
+      auto facts = evidence.ForCall(id, call, output);
+      if (!output) continue;
+      facts.ordinary_only = true;
+      const auto ordinary = target->DescribeOperation(call, result->var_, facts).ordinary;
+      const auto defined = layout_analysis::LayoutOperationEvidence::InputsDefined(facts);
+      evidence.Publish(id, *output, facts, ordinary, defined);
+    }
+    const auto inputs = auto_layout::CollectFixedInputs(graph, *target, evidence);
+    std::unordered_set<const backend::layout::Recipe*> seen;
+    for (const auto& input : inputs) {
+      if (!input || !input->ordinary_repair) continue;
+      const auto& site = graph.sites[input->use.site];
+      const auto& use = site.uses[input->use.occurrence];
+      const auto anchor = graph.tensors[*use.tensor].defined_at;
+      if (seen.insert(input->ordinary_repair.get()).second) {
+        copies_[graph.sites[anchor].statement.get()].push_back(input->ordinary_repair);
+      }
+      readers_.emplace(site.statement.get(), input->ordinary_repair.get());
+    }
+  }
+
+  StmtPtr ApplyFixedInputRepair(const StmtPtr& statement, StmtPtr current) {
+    if (const auto reader = readers_.find(statement.get()); reader != readers_.end()) {
+      const auto& source = results_.at(reader->second);
+      if (const auto assign = As<AssignStmt>(current)) {
+        auto rebound = MutableCopy(assign);
+        auto call = MutableCopy(As<Call>(rebound->value_));
+        call->args_[0] = source;
+        rebound->value_ = std::move(call);
+        current = std::move(rebound);
+      } else {
+        auto rebound = MutableCopy(As<EvalStmt>(current));
+        auto call = MutableCopy(As<Call>(rebound->expr_));
+        call->args_[0] = source;
+        rebound->expr_ = std::move(call);
+        current = std::move(rebound);
+      }
+    }
+    if (const auto anchor = copies_.find(statement.get()); anchor != copies_.end()) {
+      std::vector<StmtPtr> emitted{current};
+      for (const auto& recipe : anchor->second) {
+        const auto& copy = *recipe->expanded_copy;
+        const auto source = VisitExpr(copy.source);
+        auto output = auto_layout::BindExpandedCopy(
+            copy, source, [&] { return NextTempName(copy.source->name_hint_, {"layout_copy"}); }, emitted);
+        results_.emplace(recipe.get(), std::move(output));
+      }
+      return MakeSeqOrSingle(std::move(emitted), statement->span_);
+    }
+    return current;
+  }
+
   std::string NextTempName(const std::string& base, const std::vector<std::string>& qualifiers) {
     return auto_name::BuildName(auto_name::GetBaseName(base), qualifiers, "tmp",
                                 static_cast<int>(temp_var_id_++));
   }
 
   StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
+    return ApplyFixedInputRepair(op, RepairAssignment(op));
+  }
+
+  StmtPtr RepairAssignment(const AssignStmtPtr& op) {
     auto call = As<Call>(op->value_);
     if (!call) {
       return IRMutator::VisitStmt_(op);
     }
 
-    auto* layout_spec = backend::GetBackend()->GetTileLayoutSpec(call->op_->name_);
+    auto* layout_spec = backend_.GetTileLayoutSpec(call->op_->name_);
     auto result_tile_type = As<TileType>(op->var_->GetType());
     if (!layout_spec || !NeedsRepair(call, result_tile_type, *layout_spec)) {
       return IRMutator::VisitStmt_(op);
@@ -295,12 +392,16 @@ class BackendLayoutRepairMutator : public IRMutator {
   }
 
   StmtPtr VisitStmt_(const EvalStmtPtr& op) override {
+    return ApplyFixedInputRepair(op, RepairEvaluation(op));
+  }
+
+  StmtPtr RepairEvaluation(const EvalStmtPtr& op) {
     auto call = As<Call>(op->expr_);
     if (!call) {
       return IRMutator::VisitStmt_(op);
     }
 
-    auto* layout_spec = backend::GetBackend()->GetTileLayoutSpec(call->op_->name_);
+    auto* layout_spec = backend_.GetTileLayoutSpec(call->op_->name_);
     if (!layout_spec || !NeedsInputRepair(call, *layout_spec)) {
       return IRMutator::VisitStmt_(op);
     }
@@ -342,6 +443,10 @@ class BackendLayoutRepairMutator : public IRMutator {
   }
 
  private:
+  const backend::Backend& backend_;
+  std::unordered_map<const Stmt*, std::vector<std::shared_ptr<const backend::layout::Recipe>>> copies_;
+  std::unordered_map<const Stmt*, const backend::layout::Recipe*> readers_;
+  std::unordered_map<const backend::layout::Recipe*, VarPtr> results_;
   size_t temp_var_id_ = 0;
 };
 
@@ -349,11 +454,12 @@ FunctionPtr RewriteFunction(const FunctionPtr& func) {
   if (!IsInCoreType(func->func_type_)) {
     return func;
   }
-  if (!backend::BackendConfig::IsConfigured()) {
-    return func;
-  }
+  const auto* context = PassContext::Current();
+  const auto* target = context ? context->TryGetBackend() : nullptr;
+  if (!target && backend::BackendConfig::IsConfigured()) target = backend::GetBackend();
+  if (!target) return func;
 
-  BackendLayoutRepairMutator mutator;
+  BackendLayoutRepairMutator mutator(func, *target);
   auto new_body = mutator.VisitStmt(func->body_);
   if (new_body.get() == func->body_.get()) {
     return func;

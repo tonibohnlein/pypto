@@ -89,6 +89,10 @@ enum class PlacementFailure {
 struct UseId {
   SiteId site;
   size_t occurrence;
+
+  [[nodiscard]] bool operator==(const UseId& other) const {
+    return site == other.site && occurrence == other.occurrence;
+  }
 };
 
 struct LayoutUse {

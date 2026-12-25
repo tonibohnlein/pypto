@@ -948,7 +948,7 @@ void AuditPublicTileAccess(bool report) {
   review("pending sorting domain and workspace proof",
          {"tile.mrgsort_format1", "tile.mrgsort_format2", "tile.sort32"});
   review("pending transfer or window initialization proof",
-         {"tile.assemble", "tile.concat", "tile.extract", "tile.extract_into", "tile.load", "tile.store"});
+         {"tile.assemble", "tile.concat", "tile.extract", "tile.extract_into", "tile.load"});
   review("pending numeric conversion and packed storage proof",
          {"tile.dequant", "tile.quant", "tile.tmov_x2zz", "tile.tquant_mx_raw"});
   review("pending metadata and alias proof", {"tile.reinterpret_view", "tile.reshape", "tile.set_validshape",
@@ -973,6 +973,8 @@ void AuditPublicTileAccess(bool report) {
         kind = "TransferAccess";
       } else if (std::holds_alternative<ir::AxisSwapAccess>(*access)) {
         kind = "AxisSwapAccess";
+      } else if (std::holds_alternative<ir::StoreAccess>(*access)) {
+        kind = "StoreAccess";
       } else {
         std::cerr << "Unreviewed logical access variant: " << name << '\n';
         assert(false);

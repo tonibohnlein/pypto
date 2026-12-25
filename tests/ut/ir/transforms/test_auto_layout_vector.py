@@ -783,5 +783,131 @@ class Bias:
         assert site["ordinary_bytes"] == (str(footprint) if columns == 64 else "")
 
 
+def _dn_store_kernels(*, pinned: bool = False, unproved: bool = False, mixed: bool = False) -> ir.Program:
+    out = "pl.Tensor[[32, 144], pl.FP16, pl.TensorView(stride=[1, 32], layout=pl.DN)]"
+    mirror = ", mirror: pl.Out[pl.Tensor[[16, 128], pl.FP16]]" if mixed else ""
+    side = "\n        saved = pl.tile.store(result, [0, 0], mirror)" if mixed else ""
+    result_type = f"tuple[{out}, pl.Tensor[[16, 128], pl.FP16]]" if mixed else out
+    returned = "stored, saved" if mixed else "stored"
+
+    def kernel(name: str, pitch: int, blocker: str = "") -> str:
+        return f"""
+    @pl.function(type=pl.FunctionType.InCore)
+    def {name}(self, a: pl.Tensor[[128, {pitch}], pl.FP16], out: pl.Out[{out}]{mirror}) -> {result_type}:
+        source = pl.tile.load(a, [0, 0], [128, 16], target_memory=pl.Mem.Vec)
+        result = pl.tile.transpose(source, axis1=0, axis2=1){side}
+        stored = pl.tile.store(result, [16, 8], out)
+{blocker}        return {returned}
+"""
+
+    header = "@pl.program\nclass DnStore:\n"
+    problem = ""
+    if pinned:
+        problem = kernel("blocked", 16, "        unused = pl.tile.log(source)\n")
+    elif unproved:
+        problem = f"""
+    @pl.function(type=pl.FunctionType.InCore)
+    def blocked(self, a: pl.Tensor[[16, 129], pl.FP16], out: pl.Out[{out}]) -> {out}:
+        source = pl.tile.load(a, [0, 0], [16, 128], target_memory=pl.Mem.Vec)
+        return pl.tile.store(source, [16, 8], out)
+"""
+    return pl.parse_program(header + problem + kernel("eligible", 16))
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("case", ["plain", "mixed", "pinned", "unproved"])
+def test_dn_store_selection(ascend_backend: BackendType, tmp_path: Path, case: str) -> None:
+    program = _dn_store_kernels(pinned=case == "pinned", unproved=case == "unproved", mixed=case == "mixed")
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO):
+        default = PassManager.get_strategy(OptimizationStrategy.Default)
+        auto = PassManager.get_strategy(OptimizationStrategy.AutoLayout)
+        boundary = auto.pass_names.index("AutoLayout")
+        snapshot = pipeline(auto.passes[:boundary]).run(program)
+        selected = auto.passes[boundary](snapshot)
+        source = tmp_path / "dn_snapshot.msgpack"
+        ir.serialize_to_file(snapshot, str(source))
+        declared, ordinary = materialize(
+            probe_path(), source, tmp_path / "declared.msgpack", "Ascend950", "declared"
+        )
+        ir.assert_structural_equal(declared, snapshot, enable_auto_mapping=True)
+        assert len(ordinary["selected_copy"]) == (2 if case == "pinned" else 1)
+        if case in ("pinned", "unproved"):
+            ir.assert_structural_equal(snapshot["blocked"], selected["blocked"], enable_auto_mapping=True)
+        if case == "mixed":
+            ir.assert_structural_equal(snapshot["eligible"], selected["eligible"], enable_auto_mapping=True)
+        else:
+            assert str(selected["eligible"]).count("pl.tile.transpose_view(") == 1
+            assert "pl.tile.transpose(" not in str(selected["eligible"])
+        if case == "plain":
+            rows = coverage(probe_path(), source, "Ascend950")
+            (transpose,) = [row["id"] for row in rows["site"] if row["op"] == "tile.transpose"]
+            (choice,) = [
+                row["id"] for row in rows["choice"] if row["site"] == transpose and row["declared"] == "0"
+            ]
+            forced, chosen = materialize(
+                probe_path(),
+                source,
+                tmp_path / "forced.msgpack",
+                "Ascend950",
+                "forced",
+                f"{transpose}={choice}",
+            )
+            ir.assert_structural_equal(forced, selected, enable_auto_mapping=True)
+            assert not chosen["selected_copy"]
+        if case == "unproved":
+            return
+        default_bundle, _ = emit(default.run_passes(program))
+        auto_bundle, _ = emit(auto.run_passes(program))
+    default_pto = default_bundle.caller_source
+    auto_pto = auto_bundle.caller_source
+    assert default_pto.count("pto.tstore ") == auto_pto.count("pto.tstore ") == (1 if case == "plain" else 2)
+    total = {"plain": (2, 0), "mixed": (2, 2), "pinned": (4, 2)}
+    assert (default_pto.count("pto.ttrans "), auto_pto.count("pto.ttrans ")) == total[case]
+    assert "pto.tmov " not in default_pto and "pto.tmov " not in auto_pto
+    if find_ptoas_binary() is not None:
+        pto_backend._compile_pto_module(default_pto, "dn_default", str(tmp_path))
+        pto_backend._compile_pto_module(auto_pto, "dn_auto", str(tmp_path))
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+def test_dn_store_shared_assign_and_eval(ascend_backend: BackendType, tmp_path: Path) -> None:
+    out = "pl.Tensor[[48, 128], pl.FP16, pl.TensorView(stride=[1, 48], layout=pl.DN)]"
+    program = pl.parse_program(f"""
+@pl.program
+class SharedStore:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        self, a: pl.Tensor[[16, 128], pl.FP16], b: pl.Tensor[[128, 16], pl.FP16], out: pl.Out[{out}]
+    ) -> {out}:
+        x = pl.tile.load(a, [0, 0], [16, 128], target_memory=pl.Mem.Vec)
+        y = pl.tile.load(b, [0, 0], [128, 16], target_memory=pl.Mem.Vec)
+        t = pl.tile.transpose(y, axis1=0, axis2=1)
+        first = pl.tile.store(x, [0, 0], out)
+        second = pl.tile.store(t, [16, 0], first)
+        pl.tile.store(x, [32, 0], second)
+        return second
+""")
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO):
+        default = PassManager.get_strategy(OptimizationStrategy.Default)
+        auto = PassManager.get_strategy(OptimizationStrategy.AutoLayout)
+        boundary = auto.pass_names.index("AutoLayout")
+        snapshot = pipeline(auto.passes[:boundary]).run(program)
+        source = tmp_path / "shared_snapshot.msgpack"
+        ir.serialize_to_file(snapshot, str(source))
+        _, chosen = materialize(probe_path(), source, tmp_path / "chosen.msgpack", "Ascend950", "solver")
+        assert [row[2] for row in chosen["selected_copy"]] == ["2"]
+        default_bundle, _ = emit(default.run_passes(program))
+        auto_bundle, _ = emit(auto.run_passes(program))
+    assert (
+        default_bundle.caller_source.count("pto.tstore ")
+        == auto_bundle.caller_source.count("pto.tstore ")
+        == 3
+    )
+    assert default_bundle.caller_source.count("pto.ttrans ") == 3
+    assert auto_bundle.caller_source.count("pto.ttrans ") == 1
+    if find_ptoas_binary() is not None:
+        pto_backend._compile_pto_module(auto_bundle.caller_source, "shared_dn_store", str(tmp_path))
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

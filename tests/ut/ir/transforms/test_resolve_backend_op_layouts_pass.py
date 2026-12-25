@@ -656,5 +656,61 @@ class Before:
         ir.assert_structural_equal(After, Expected)
 
 
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("form", ["assign", "eval"])
+@pytest.mark.parametrize(("rows", "dtype"), [(16, "FP16"), (32, "FP32")])
+def test_resolves_dense_dn_store(ascend_backend, form, rows, dtype):
+    tensor = f"pl.Tensor[[{rows * 2}, 144], pl.{dtype}, pl.TensorView(stride=[1, {rows * 2}], layout=pl.DN)]"
+    for direct in (False, True):
+        load = [128, rows] if direct else [rows, 128]
+        view = "\n        column = pl.tile.transpose_view(source)" if direct else ""
+        operand = "column" if direct else "source"
+        prefix = "stored = " if form == "assign" else ""
+        result = "stored" if form == "assign" else "out"
+        program = pl.parse_program(f"""
+@pl.program
+class DnStore:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, a: pl.Tensor[{load}, pl.{dtype}], out: pl.Out[{tensor}]) -> {tensor}:
+        source = pl.tile.load(a, [0, 0], {load}, target_memory=pl.Mem.Vec){view}
+        {prefix}pl.tile.store({operand}, [{rows}, 8], out)
+        return {result}
+""")
+        resolved = passes.resolve_backend_op_layouts()(program)
+        text = str(resolved)
+        assert text.count("pl.tile.store(") == 1
+        assert text.count("pl.tile.transpose(") == (0 if direct else 1)
+        assert text.count("pl.tile.transpose_view(") == 1
+        assert text.count("pl.tile.create(") == (0 if direct else 1)
+        assert f"[{rows}, 8], out" in text
+        ir.assert_structural_equal(passes.resolve_backend_op_layouts()(resolved), resolved)
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("case", ["rank_three", "atomic", "pitch", "misaligned"])
+def test_preserves_unproved_dn_store(ascend_backend, case):
+    dims, strides, offset = [16, 128], [1, 16], [0, 0]
+    shape = [16, 128]
+    if case == "rank_three":
+        dims, strides, offset = [1, 16, 128], [2048, 1, 16], [0, 0, 0]
+    elif case == "pitch":
+        dims, strides = [1 << 38, 128], [1, 1 << 38]
+    elif case == "misaligned":
+        dims, strides, offset = [32, 128], [1, 32], [1, 0]
+    kwargs = ", atomic=pl.AtomicType.Add" if case == "atomic" else ""
+    if case == "rank_three":
+        kwargs = ", shapes=[1, 16, 128]"
+    view = f"pl.TensorView(stride={strides}, layout=pl.DN)"
+    program = pl.parse_program(f"""
+@pl.program
+class DnStore:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, a: pl.Tensor[{shape}, pl.FP32], out: pl.Out[pl.Tensor[{dims}, pl.FP32, {view}]]):
+        source = pl.tile.load(a, {[0] * len(shape)}, {shape}, target_memory=pl.Mem.Vec)
+        pl.tile.store(source, {offset}, out{kwargs})
+""")
+    ir.assert_structural_equal(passes.resolve_backend_op_layouts()(program), program)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
