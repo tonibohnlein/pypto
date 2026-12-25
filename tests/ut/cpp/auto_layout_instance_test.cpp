@@ -49,6 +49,7 @@
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/cross_core_pipe.h"
+#include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
@@ -1599,6 +1600,19 @@ void TestAutomaticC2VReserve() {
   const auto evidence = pipe::DescribeAutomaticPipeReservation(*function, sites, target, vec);
   // The earlier, larger V2C move sets the reservation and only C2V results have receipts.
   assert(evidence.bytes == 8192 && evidence.receipts == std::vector({first->var_.get(), second->var_.get()}));
+
+  const auto cube = crossing("cube", mat->var_, ir::MemorySpace::Left);
+  const std::vector<pipe::PipeSite> implicit{{cube, cube->value_, false}};
+  const auto local = pipe::DescribeAutomaticPipeReservation(*function, implicit, target, vec);
+  const auto global =
+      pipe::DescribeAutomaticPipeReservation(*function, implicit, backend::Backend910::Instance(), vec);
+  assert(!local.bytes && local.receipts.empty() && local.domain_local);
+  assert(!global.bytes && !global.domain_local);
+  auto opaque = implicit;
+  opaque.push_back({first, first->value_, true});
+  const auto unproved = pipe::DescribeAutomaticPipeReservation(*function, opaque, target, vec);
+  assert(!unproved.bytes && !unproved.domain_local);
+
   function->attrs_.emplace_back("split", static_cast<int>(ir::SplitMode::UpDown));
   assert(!pipe::DescribeAutomaticPipeReservation(*function, sites, target, vec).bytes);
 
@@ -4773,6 +4787,244 @@ class ConfiguredGateBackend final : public backend::Backend {
   std::string GetArchFamily() const override { return "ascend"; }
 };
 
+void TestExternalDescriptorReservation() {
+  const auto& registry = ir::OpRegistry::GetInstance();
+  const auto vec = ir::MemorySpace::Vec;
+  const auto row = ir::TileLayout::row_major;
+  const auto col = ir::TileLayout::col_major;
+  const auto none = ir::TileLayout::none_box;
+  constexpr uint64_t bytes = 16 * 128 * 2;
+  constexpr uint64_t reserve = 4 * bytes;
+  const bl::Representation flat{vec, row, none, 512};
+  const bl::Representation dn{vec, col, none, 512};
+  const auto dims = [](int64_t rows, int64_t cols) {
+    return std::make_shared<ir::MakeTuple>(
+        std::vector<ir::ExprPtr>{ir::MakeIndexConst(rows, kSpan), ir::MakeIndexConst(cols, kSpan)}, kSpan);
+  };
+  const auto move = [&](const ir::ExprPtr& source, std::optional<ir::TileLayout> block = std::nullopt) {
+    if (!block) return registry.Create("tile.move", {source}, {{"target_memory", vec}}, kSpan);
+    return registry.Create("tile.move", {source},
+                           {{"target_memory", vec}, {"blayout", *block}, {"slayout", none}}, kSpan);
+  };
+  struct Fixture {
+    ir::FunctionPtr function;
+    ir::VarPtr changed;
+    ir::VarPtr fixed;
+    ir::StmtPtr release;
+    ir::StmtPtr first_reader;
+    ir::StmtPtr fixed_site;
+  };
+  const auto make = [&](const std::string& name) {
+    const auto gm = Var(
+        "gm", std::make_shared<ir::TensorType>(std::vector<int64_t>{32, 128}, DataType::FP16, std::nullopt));
+    std::vector<ir::StmtPtr> body;
+    const auto assign = [&](const char* var, const ir::CallPtr& call) {
+      auto statement = std::make_shared<ir::AssignStmt>(Var(var, call->GetType()), call, kSpan);
+      body.push_back(statement);
+      return statement;
+    };
+    const auto load = [&](int64_t rows) {
+      const auto shape = dims(rows, 128);
+      return assign(rows == 16 ? "small_input" : "large_input",
+                    registry.Create("tile.load", {gm, dims(0, 0), shape, shape}, {{"target_memory", vec}},
+                                    kSpan))
+          ->var_;
+    };
+    const auto changed = assign("external_small", move(load(16)))->var_;
+    const auto first = assign("first_reader", move(changed, row));
+    const auto release = assign("last_reader", move(changed, row));
+    const auto fixed = assign("external_large", move(load(32)));
+    body.push_back(std::make_shared<ir::ReturnStmt>(std::vector<ir::ExprPtr>{}, kSpan));
+    const auto function = std::make_shared<ir::Function>(
+        name, std::vector{gm}, std::vector{ir::ParamDirection::In}, std::vector<ir::TypePtr>{},
+        std::make_shared<ir::SeqStmts>(std::move(body), kSpan), kSpan, ir::FunctionType::InCore);
+    return Fixture{function, changed, fixed->var_, release, first, fixed};
+  };
+  const auto left = make("left");
+  const auto right = make("right");
+  const auto program =
+      std::make_shared<ir::Program>(std::vector{left.function, right.function}, "external", kSpan);
+  class Target final : public backend::Backend {
+   public:
+    Target(const backend::SoC& soc, const backend::LayoutImplementation& implementation) : Backend(soc) {
+      RegisterExtension(&implementation);
+    }
+    std::string GetTypeName() const override { return "test-external-storage"; }
+    std::string GetArchFamily() const override { return "test"; }
+  };
+  const backend::SoC soc(
+      backend::Die(backend::Cluster(
+                       backend::Core(ir::CoreType::VECTOR, {backend::Mem(vec, reserve + 2 * bytes, 1)}), 1),
+                   1),
+      1);
+  enum class Control {
+    Both,
+    WrongBacking,
+    WrongScope,
+    LateRelease,
+    SlotOverflow,
+    Readable,
+    UncoveredReader,
+    UnknownReservation,
+    UnknownScope,
+    UnknownConfinement,
+    ReboundProtocol,
+    ReboundReservation,
+    DroppedFixedPeer,
+    RetainedDroppedPeer
+  };
+  for (const auto control :
+       {Control::Both, Control::WrongBacking, Control::WrongScope, Control::LateRelease,
+        Control::SlotOverflow, Control::Readable, Control::UncoveredReader, Control::UnknownReservation,
+        Control::UnknownScope, Control::UnknownConfinement, Control::ReboundProtocol,
+        Control::ReboundReservation, Control::DroppedFixedPeer, Control::RetainedDroppedPeer}) {
+    backend::LayoutImplementation provider;
+    provider.DescribeOperation = [&](const auto& call, const auto& result, const bl::OperationFacts& facts) {
+      if (!facts.output) return bl::OperationDescription{};
+      const auto footprint = AllocationBytes(*facts.output, facts.output->declared);
+      bl::OperationDescription description{{{footprint}, bl::kNoExtraWorkspace, true}, {}};
+      const Fixture* owner = result == left.changed || result == left.fixed     ? &left
+                             : result == right.changed || result == right.fixed ? &right
+                                                                                : nullptr;
+      if (owner) description.ordinary.output = {std::nullopt, true};
+      if (facts.ordinary_only || !facts.access) return description;
+      assert(facts.inputs.size() == 1 && facts.inputs[0].tensor);
+      const std::vector<bl::InputPort> ports{{flat, true, {}}};
+      const bl::Work ordinary{
+          bl::WorkKind::Transfer, {}, {}, bl::Lowering::KeepOriginal, bl::Estimate{0, 20}};
+      auto baseline = MakeRecipe(ordinary, footprint);
+      if (owner) {
+        baseline.output = description.ordinary.output;
+        baseline.preserved_external_result = result;
+      }
+      description.offers.push_back({ports, flat, baseline, true, {}});
+      if (!owner) {
+        // A shared owned copy can feed both readers of the lease.
+        description.offers.push_back({{{flat, false, std::vector{flat, dn}}}, flat, baseline, false, {}});
+      } else if (result == left.changed && control == Control::RetainedDroppedPeer) {
+        auto retained = baseline;
+        auto marked = ir::MutableCopy(call);
+        marked->attrs_.emplace_back("test_retain_lease", true);
+        retained.actions.back().call_template = marked;
+        retained.actions.back().estimate = bl::Estimate{0, 1};
+        description.offers.push_back({ports, flat, std::move(retained), false, {}});
+      } else if (result == owner->changed) {
+        bl::Work configured{bl::WorkKind::Transfer, {}, {}, bl::Lowering::Configured, bl::Estimate{0, 1}};
+        configured.configured_result = ir::As<ir::TileType>(move(call->args_.front(), col)->GetType());
+        configured.layout_kwargs = {{"blayout", col}, {"slayout", none}};
+        auto recipe = MakeRecipe(configured, footprint);
+        recipe.output = baseline.output;
+        auto proof = bl::ExternalResultProof{result, owner->function, vec,          reserve,
+                                             bytes,  bytes,           "test-lease", owner->release};
+        if (owner == &left) {
+          if (control == Control::WrongBacking) proof.backing = Var(result->name_hint_, result->GetType());
+          if (control == Control::WrongScope) proof.domain = right.function;
+          if (control == Control::LateRelease) proof.release_after = left.fixed_site;
+          if (control == Control::SlotOverflow) proof.covered_bytes = reserve + 1;
+          if (control == Control::Readable) --proof.readable_bytes;
+          if (control == Control::UncoveredReader) proof.release_after = left.first_reader;
+        }
+        recipe.changed_external_result = std::move(proof);
+        description.offers.push_back({ports, dn, std::move(recipe), false, {}});
+      }
+      return description;
+    };
+    provider.DescribeConversion = [&](const auto&, const auto& from, const auto& to,
+                                      const bl::PlacementFacts& facts) -> std::optional<bl::Recipe> {
+      if (!(from == dn && to == flat)) return std::nullopt;
+      assert(facts.source_storage && facts.source_storage->borrowed);
+      bl::Work copy{bl::WorkKind::Repack, {}, {}, bl::Lowering::Explicit, bl::Estimate{0, 2}};
+      copy.call_template = move(facts.source, row);
+      return MakeRecipe(std::move(copy), bytes);
+    };
+    provider.DescribeExternalStorage = [&](const auto& function, const auto& sites, auto space) {
+      assert(space == vec);
+      uint64_t extent = 0;
+      bool rebound = false;
+      std::vector<const ir::Var*> coverage;
+      for (const auto& site : sites) {
+        const auto assign = ir::As<ir::AssignStmt>(site.statement);
+        if (!assign || assign->var_->name_hint_.rfind("external_", 0) != 0) continue;
+        coverage.push_back(assign->var_.get());
+        const auto type = ir::As<ir::TileType>(assign->var_->GetType());
+        extent = std::max(extent, *ir::utils::StaticPhysicalAllocationBytes(type, space));
+        const auto call = ir::As<ir::Call>(assign->value_);
+        rebound |= al::HasLayout(type, dn) || (call && call->HasAttr("test_retain_lease"));
+      }
+      // A fixed, larger neighbour determines the size of both reserved slots.
+      assert(coverage.size() == 2 && 2 * extent == reserve);
+      const bool lhs = function.name_ == "left";
+      if (lhs && control == Control::UnknownReservation) {
+        return bl::ExternalStorageReservation{std::nullopt, {}, true};
+      }
+      if (lhs && control == Control::UnknownScope) {
+        return bl::ExternalStorageReservation{reserve, {}, true};
+      }
+      if (lhs && rebound &&
+          (control == Control::DroppedFixedPeer || control == Control::RetainedDroppedPeer)) {
+        coverage.pop_back();
+      }
+      const auto total = lhs && rebound && control == Control::ReboundReservation ? reserve + 1 : reserve;
+      return bl::ExternalStorageReservation{total, std::move(coverage),
+                                            !(lhs && control == Control::UnknownConfinement)};
+    };
+    provider.ValidateRetainedConfiguration = [](const auto&, const auto& call, const auto&, const auto&) {
+      return call->HasAttr("test_retain_lease");
+    };
+    provider.ValidateExternalResult = [&](const auto&, const auto& call,
+                                          const bl::ExternalResultProof& proof) {
+      const auto release = ir::As<ir::AssignStmt>(proof.release_after);
+      return proof.protocol == "test-lease" && release && release->var_->name_hint_ == "last_reader" &&
+             al::HasLayout(call->GetType(), dn) &&
+             (control != Control::ReboundProtocol || proof.domain->name_ != "left" ||
+              proof.backing == left.changed);
+    };
+    const Target backend(soc, provider);
+    const auto instance = al::BuildLayoutInstance(al::AnalyzeLayout(program), backend);
+    assert(instance.Baseline());
+    const auto chosen = al::SolveLayout(instance, backend);
+    if (control == Control::UnknownConfinement) {
+      assert(!chosen.Feasible());
+      assert(ir::pass::AutoLayout(&backend)(program) == program);
+      continue;
+    }
+    assert(chosen.Feasible());
+    const auto selected = instance.Resolve(chosen.choices);
+    assert(selected.error == al::SolveError::None);
+    if (control == Control::Both || control == Control::ReboundProtocol ||
+        control == Control::ReboundReservation || control == Control::DroppedFixedPeer) {
+      assert(selected.copies.size() == 2);
+    }
+    if (control == Control::RetainedDroppedPeer) {
+      const auto changed = FindValue(instance.Analysis(), left.changed);
+      const auto& operations = instance.Numeric().operations;
+      const auto op = std::find_if(operations.begin(), operations.end(),
+                                   [&](const auto& operation) { return operation.output == changed; });
+      assert(op != operations.end());
+      const auto index = std::distance(operations.begin(), op);
+      assert(chosen.choices[index] != (*instance.Baseline())[index]);
+      assert(selected.copies.size() == 1);
+    }
+    if (control == Control::Both) {
+      const auto limits = al::LayoutMemoryLimits(instance, backend);
+      assert(limits.size() == 2);
+      for (auto limit : limits) {
+        assert(limit.fixed_reservation == reserve && limit.covered_external_backings.size() == 2);
+        const auto exact = al::CheckCapacity(selected.MemoryRegions({limit}).front());
+        assert(exact.error == al::SolveError::None && exact.peak == limit.bytes);
+        --limit.bytes;
+        assert(al::CheckCapacity(selected.MemoryRegions({limit}).front()).error != al::SolveError::None);
+      }
+      for (const auto& copy : selected.copies) {
+        assert(copy.users.size() == 2 && selected.storage[copy.backing].bytes == bytes);
+      }
+    }
+    const auto rewritten = ir::pass::AutoLayout(&backend)(program);
+    assert((rewritten->GetFunction("left") == left.function) == (control != Control::Both));
+    assert(rewritten->GetFunction("right") != right.function);
+  }
+}
+
 void TestOwnedMoveConfiguration() {
   const auto& registry = ir::OpRegistry::GetInstance();
   const auto vec = ir::MemorySpace::Vec;
@@ -6543,6 +6795,7 @@ int main(int argc, char** argv) {
   TestAscendRealProviderOracle();
   TestAscendProviderFanoutAndConfiguredOffers();
   TestIndependentLayoutBackend();
+  TestExternalDescriptorReservation();
   TestOwnedMoveConfiguration();
   TestConfiguredBatchRecovery();
   TestMixedOperandEqualCostChoices();

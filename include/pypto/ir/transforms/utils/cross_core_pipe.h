@@ -162,6 +162,7 @@ struct AutomaticPipeReservation {
   std::optional<uint64_t> bytes;
   // Only direct receipts proved to use this ring have coverage.
   std::vector<const Var*> receipts;
+  bool domain_local = false;
 };
 
 [[nodiscard]] AutomaticPipeReservation DescribeAutomaticPipeReservation(const Function& function,

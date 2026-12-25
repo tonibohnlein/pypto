@@ -15,7 +15,6 @@
 #include <cstdint>
 #include <vector>
 
-#include "pypto/backend/common/layout_implementation.h"
 #include "pypto/core/dtype.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/memory_space.h"
@@ -27,7 +26,7 @@ class Backend;
 
 /// A selected flat Vec handoff. Mixed-kernel lowering revalidates the
 /// transport against the current tile and consumes this marker.
-inline constexpr const char* kAttrDirectFlatTransfer = layout::kAttrRetainedLayoutHint;
+inline constexpr const char* kAttrDirectFlatTransfer = "auto_layout_direct_flat_transfer";
 
 struct AscendCrossCoreSpec {
   /// Reserve GM storage for cross-core transport slots.

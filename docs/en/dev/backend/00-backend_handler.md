@@ -212,10 +212,28 @@ preserves the input IR and supplies no selection baseline.
   the ordinary lowering and may offer alternative layouts with their recipes.
 - `DescribeConversion` receives the value's tile facts, source and destination
   layouts, and placement facts. Returning no recipe rules out that conversion.
+- `ValidateRetainedConfiguration` validates a target attribute added to a typed
+  template of the original call. Binding preserves the original SSA operand,
+  result descriptor and all other call fields. Revalidation receives facts from
+  the rewritten program. Check the current producer if a padding read requires
+  initialization beyond the logical elements.
+- `DescribeExternalStorage` receives the complete site inventory of an allocation
+  domain and the queried memory space. Return the reserved byte count or unknown,
+  the exact covered SSA backings, and whether even unproved storage is confined to
+  that domain. Confinement and proved allocation independence allow fallback in
+  that domain when the reservation size or a backing's coverage is unknown.
+  Include fixed users of the reservation. Ascend owns its pipe sizing and protocol.
+- `ValidateExternalResult` checks a proposed descriptor on an existing external
+  backing. The separate `changed_external_result` proof identifies the backing,
+  domain, space, reserved and covered extents, readable bytes, protocol and
+  release point. The target validates access and release semantics against each
+  snapshot. Use `preserved_external_result` when the authored descriptor and
+  external storage contract are preserved.
 
 Register an immutable `LayoutImplementation` with `RegisterExtension` in the
-backend constructor. Implement both queries using that target's lowering rules
-and allocation sizes. The builder validates their answers and weights each
+backend constructor. Implement the required queries `DescribeOperation` and
+`DescribeConversion` using the target's lowering rules and allocation sizes.
+The other hooks are optional. The builder validates the answers and weights each
 action's setup and recurring cycles once. Solving and plan resolution use the
 stored evidence. An explicit zero differential cost is appropriate for an
 invariant action with no alternatives. An absent estimate makes a recipe

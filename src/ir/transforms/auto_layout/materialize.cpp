@@ -31,7 +31,6 @@
 #include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/structural_comparison.h"
-#include "pypto/ir/transforms/utils/cross_core_pipe.h"
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
@@ -41,19 +40,27 @@
 #include "pypto/ir/verifier/property_verifier_registry.h"
 #include "src/ir/transforms/auto_layout/bind.h"
 #include "src/ir/transforms/auto_layout/search.h"
+#include "src/ir/transforms/utils/layout/operation_evidence.h"
 
 namespace pypto::ir::auto_layout {
 namespace {
+
+enum class MemoryDescription { Reservations, Limits, Constraints };
+
+LayoutMemoryConstraints DescribeLayoutMemory(const LayoutInstance& instance, const backend::Backend& backend,
+                                             MemoryDescription description);
 
 // The selection remains immutable. The mutator builds a private replacement
 // and publishes it only after every selected insertion and substitution binds.
 class Materializer final : public IRMutator {
  public:
-  Materializer(const LayoutInstance& instance, const SelectedPlan& plan, const backend::Backend& backend)
+  Materializer(const LayoutInstance& instance, const SelectedPlan& plan, const backend::Backend& backend,
+               const std::vector<MemoryLimit>* limits)
       : instance_(instance),
         graph_(instance.Analysis()),
         plan_(plan),
         backend_(backend),
+        limits_(limits),
         copy_vars_(plan.copies.size()),
         copy_uses_(graph_.sites.size()),
         writes_(plan.storage.size(), nullptr) {}
@@ -61,6 +68,7 @@ class Materializer final : public IRMutator {
   std::optional<ProgramPtr> Run(std::vector<SiteId>* reader_rejections) {
     if (!Index()) return std::nullopt;
     if (changed_functions_.empty()) return graph_.program;
+    if (!IndexReservations()) return std::nullopt;
     auto program = VisitProgram(graph_.program);
     if (!valid_ || !operations_.empty() || !copies_at_.empty() || !omitted_temporaries_.empty()) {
       return std::nullopt;
@@ -78,6 +86,7 @@ class Materializer final : public IRMutator {
         return std::nullopt;
       }
     }
+    if (!CheckSnapshotBindings(program, reader_rejections)) return std::nullopt;
     // Choices and new copies can change the inputs or readers of an
     // unchanged authored result. Submit those results in the same batch.
     std::unordered_set<const Var*> seen;
@@ -121,6 +130,116 @@ class Materializer final : public IRMutator {
     SiteId site;
   };
 
+  struct RetainedCheck {
+    CallPtr original;
+    CallPtr call;
+    VarPtr result;
+    SiteId site;
+  };
+
+  struct ExternalCheck {
+    const backend::layout::ExternalResultProof* proof;
+    CallPtr call;
+    VarPtr result;
+    SiteId site;
+  };
+
+  struct ReservationCheck {
+    RegionId domain;
+    MemorySpace space;
+    std::optional<uint64_t> bytes;
+    SiteId site;
+    std::vector<VarPtr> backings;
+  };
+
+  bool IndexReservations() {
+    const auto* target = backend_.GetExtension<backend::LayoutImplementation>();
+    if (!target || !target->DescribeExternalStorage) return true;
+    const auto inferred =
+        limits_ ? std::vector<MemoryLimit>{}
+                : DescribeLayoutMemory(instance_, backend_, MemoryDescription::Reservations).limits;
+    const auto& limits = limits_ ? *limits_ : inferred;
+    std::map<std::pair<RegionId, MemorySpace>, std::pair<size_t, const MemoryLimit*>> affected;
+    for (const auto& limit : limits) {
+      if (limit.region >= graph_.regions.size()) return false;
+      const auto* function = graph_.regions[limit.region].function.get();
+      const auto changed = changed_functions_.find(function);
+      if (changed == changed_functions_.end()) continue;
+      const auto index = reservations_.size();
+      affected.emplace(std::pair{limit.region, limit.space}, std::pair{index, &limit});
+      function_reservations_[function].push_back(index);
+      reservations_.push_back({limit.region, limit.space, limit.fixed_reservation, changed->second, {}});
+    }
+    if (reservations_.empty()) return true;
+    std::unordered_map<const Var*, VarPtr> definitions;
+    for (const auto& tensor : graph_.tensors) {
+      if (tensor.field.empty()) definitions.emplace(tensor.definition.get(), tensor.definition);
+    }
+    for (const auto& storage : plan_.storage) {
+      if (!storage.external_backing || !storage.space) continue;
+      const auto found = affected.find({storage.region, *storage.space});
+      if (found == affected.end()) continue;
+      const auto [index, limit] = found->second;
+      if (!limit->CoversExternalBacking(storage)) continue;
+      const auto definition = definitions.find(storage.external_backing);
+      if (definition == definitions.end()) return false;
+      reservations_[index].backings.push_back(definition->second);
+    }
+    return true;
+  }
+
+  bool CheckSnapshotBindings(const ProgramPtr& program, std::vector<SiteId>* rejected) const {
+    if (retained_checks_.empty() && external_checks_.empty() && reservations_.empty()) return true;
+    const auto* implementation = backend_.GetExtension<backend::LayoutImplementation>();
+    if (!implementation) return false;
+    const auto snapshot = AnalyzeLayout(program);
+    ExternalStorageIndex inventory(snapshot);
+    std::optional<layout_analysis::LayoutOperationEvidence> evidence;
+    if (!retained_checks_.empty()) evidence.emplace(snapshot);
+    bool valid = true;
+    const auto reject = [&](SiteId site) {
+      valid = false;
+      if (rejected) rejected->push_back(site);
+    };
+    for (const auto& check : reservations_) {
+      const auto& function = graph_.regions[check.domain].function;
+      const auto domain = inventory.Domain(program->GetFunction(function->name_).get());
+      if (!domain ||
+          !inventory.CoversReservation(*implementation, *domain, check.space, check.bytes, check.backings)) {
+        reject(check.site);
+      }
+    }
+    for (const auto& check : retained_checks_) {
+      const auto& function = graph_.regions[graph_.sites[check.site].region].function;
+      const auto domain = inventory.Domain(program->GetFunction(function->name_).get());
+      const auto result = domain ? inventory.FindResult(*domain, check.result.get()) : std::nullopt;
+      if (!result || !implementation->ValidateRetainedConfiguration) {
+        reject(check.site);
+        continue;
+      }
+      const auto site = snapshot.tensors[*result].defined_at;
+      std::optional<TensorId> output;
+      const auto facts = evidence->ForCall(site, check.call, output);
+      if (snapshot.sites[site].invocation != check.call || output != result ||
+          !implementation->ValidateRetainedConfiguration(check.original, check.call, check.result, facts)) {
+        reject(check.site);
+      }
+    }
+    for (const auto& check : external_checks_) {
+      auto proof = *check.proof;
+      proof.backing = check.result;
+      proof.domain = program->GetFunction(proof.domain->name_);
+      proof.release_after = release_anchors_.at(proof.release_after.get());
+      const auto domain = inventory.Domain(proof.domain.get());
+      const auto result = domain ? inventory.FindResult(*domain, check.result.get()) : std::nullopt;
+      if (!result || snapshot.sites[snapshot.tensors[*result].defined_at].invocation != check.call ||
+          !inventory.CheckChangedResult(*implementation, proof, check.call)) {
+        reject(check.site);
+      }
+    }
+    return valid;
+  }
+
   void SubmitConfiguredResult(const VarPtr& result, SiteId site) {
     configured_results_.push_back(result);
     configured_sites_.push_back(site);
@@ -158,9 +277,13 @@ class Materializer final : public IRMutator {
       if (plan_.choices[op] == (*instance_.Baseline())[op]) continue;
       const auto assign = As<AssignStmt>(graph_.sites[binding.site].statement);
       if (!assign || !operations_.emplace(assign.get(), op).second) return false;
-      changed_functions_.insert(graph_.regions[graph_.sites[binding.site].region].function.get());
+      changed_functions_.emplace(graph_.regions[graph_.sites[binding.site].region].function.get(),
+                                 binding.site);
       if (binding.captured_external_backing && !CheckCapturedBacking(op, reads)) return false;
       const auto& recipe = binding.choices[plan_.choices[op]].recipe;
+      if (const auto& external = recipe.changed_external_result) {
+        release_anchors_.emplace(external->release_after.get(), nullptr);
+      }
       if (recipe.output.alias_argument && recipe.actions.back().call_template) {
         if (const auto temporary = FindPrivateTemporary(graph_, binding.site)) {
           if (plan_.tensor_backings[*temporary]) return false;
@@ -245,6 +368,12 @@ class Materializer final : public IRMutator {
     for (const auto* var : collector.var_defs) local_names_.insert(var->name_hint_);
     for (const auto& param : function->params_) local_names_.insert(param->name_hint_);
     auto rebuilt = IRMutator::VisitFunction(function);
+    if (const auto checks = function_reservations_.find(function.get());
+        checks != function_reservations_.end()) {
+      for (const auto index : checks->second) {
+        for (auto& backing : reservations_[index].backings) backing = AsVarLike(VisitExpr(backing));
+      }
+    }
     // The base normalization may unwrap a singleton. Preserve the
     // function's original statement container when it used a sequence.
     if (As<SeqStmts>(function->body_) && !As<SeqStmts>(rebuilt->body_)) {
@@ -263,6 +392,15 @@ class Materializer final : public IRMutator {
     return name;
   }
 
+  StmtPtr VisitStmt(const StmtPtr& statement) override {
+    auto result = IRMutator::VisitStmt(statement);
+    if (const auto found = release_anchors_.find(statement.get());
+        found != release_anchors_.end() && !As<AssignStmt>(statement)) {
+      found->second = result;
+    }
+    return result;
+  }
+
   // Using statement dispatch puts a replacement at the original assignment
   // even when it is the sole statement in a scope. Control nodes use the
   // mutator's ordinary metadata handling for conditions, carries and attrs.
@@ -274,6 +412,10 @@ class Materializer final : public IRMutator {
       operations_.erase(found);
     } else if (!omitted_temporaries_.erase(statement.get())) {
       replacement.push_back(IRMutator::VisitStmt_(statement));
+    }
+    if (const auto anchor = release_anchors_.find(statement.get());
+        valid_ && anchor != release_anchors_.end() && replacement.size() == 1) {
+      anchor->second = replacement.front();
     }
     if (const auto found = copies_at_.find(statement.get()); valid_ && found != copies_at_.end()) {
       for (const auto copy : found->second) {
@@ -391,8 +533,15 @@ class Materializer final : public IRMutator {
     if (lowering->kind == OperationBinding::ConfiguredCall) {
       const auto& action = recipe.actions.front();
       const auto& typed = lowering->configured_call;
-      if (!binding.execution || !OwnsAllocation(*backing, output, recipe, action.configured_result) ||
-          !writes_[*backing] || writes_[*backing]->anchor != binding.site || !writes_[*backing]->owner ||
+      const auto& proof = recipe.changed_external_result;
+      const auto& storage = plan_.storage[*backing];
+      const bool destination = proof ? storage.HasExternalBacking(statement->var_.get()) &&
+                                           storage.space == output.space &&
+                                           storage.external_reservation_bytes == proof->reservation_bytes &&
+                                           HasLayout(typed->GetType(), output)
+                                     : OwnsAllocation(*backing, output, recipe, action.configured_result);
+      if (!binding.execution || !destination || !writes_[*backing] ||
+          writes_[*backing]->anchor != binding.site || !writes_[*backing]->owner ||
           !std::holds_alternative<OpId>(*writes_[*backing]->owner) ||
           std::get<OpId>(*writes_[*backing]->owner) != op) {
         return false;
@@ -401,8 +550,12 @@ class Materializer final : public IRMutator {
       replacement->var_ =
           std::make_shared<Var>(statement->var_->name_hint_, typed->GetType(), statement->var_->span_);
       replacement->value_ = typed;
-      SubmitConfiguredResult(replacement->var_, binding.site);
-      local_checks_.push_back({typed, *binding.execution, binding.site});
+      if (proof) {
+        external_checks_.push_back({&*proof, typed, replacement->var_, binding.site});
+      } else {
+        SubmitConfiguredResult(replacement->var_, binding.site);
+        local_checks_.push_back({typed, *binding.execution, binding.site});
+      }
       var_remap_[statement->var_.get()] = replacement->var_;
       statements.push_back(std::move(replacement));
       return true;
@@ -441,7 +594,13 @@ class Materializer final : public IRMutator {
     }
     auto updated = MutableCopy(statement);
     const auto& prototype = recipe.actions.front().call_template;
-    updated->value_ = prototype ? BindCallTemplate(prototype, call->args_.front(), call->span_) : call;
+    if (prototype) {
+      const auto retained = BindCallTemplate(prototype, call->args_.front(), call->span_);
+      updated->value_ = retained;
+      retained_checks_.push_back({original, retained, updated->var_, binding.site});
+    } else {
+      updated->value_ = call;
+    }
     statements.push_back(std::move(updated));
     return true;
   }
@@ -450,7 +609,10 @@ class Materializer final : public IRMutator {
   const LayoutAnalysis& graph_;
   const SelectedPlan& plan_;
   const backend::Backend& backend_;
-  std::unordered_set<const Function*> changed_functions_;
+  const std::vector<MemoryLimit>* limits_;
+  std::unordered_map<const Function*, SiteId> changed_functions_;
+  std::unordered_map<const Function*, std::vector<size_t>> function_reservations_;
+  std::vector<ReservationCheck> reservations_;
   std::unordered_map<const Stmt*, OpId> operations_;
   std::unordered_set<const Stmt*> omitted_temporaries_;
   std::unordered_map<const Stmt*, std::vector<size_t>> copies_at_;
@@ -460,6 +622,9 @@ class Materializer final : public IRMutator {
   std::vector<VarPtr> configured_results_;
   std::vector<SiteId> configured_sites_;
   std::vector<LocalCheck> local_checks_;
+  std::vector<RetainedCheck> retained_checks_;
+  std::vector<ExternalCheck> external_checks_;
+  std::unordered_map<const Stmt*, StmtPtr> release_anchors_;
   std::unordered_set<std::string> local_names_;
   size_t next_local_ = 0;
   bool valid_ = true;
@@ -469,10 +634,11 @@ class Materializer final : public IRMutator {
 
 std::optional<ProgramPtr> MaterializeLayout(const LayoutInstance& instance, const SelectedPlan& plan,
                                             const backend::Backend& backend,
-                                            std::vector<SiteId>* reader_rejections) {
+                                            std::vector<SiteId>* reader_rejections,
+                                            const std::vector<MemoryLimit>* limits) {
   if (reader_rejections) reader_rejections->clear();
   if (!instance.HasExecutableBindings()) return std::nullopt;
-  return Materializer(instance, plan, backend).Run(reader_rejections);
+  return Materializer(instance, plan, backend, limits).Run(reader_rejections);
 }
 
 namespace {
@@ -628,6 +794,9 @@ void PinUnprovedDomains(LayoutMemoryConstraints& constraints, const LayoutInstan
         !IsInCoreType(graph.regions[limit.region].function->func_type_)) {
       return;
     }
+    // A hidden reservation can exist without a visible borrowed SSA result.
+    // Dropping its limit requires target-owned confinement evidence.
+    if (!limit.fixed_reservation && !limit.external_storage_is_local) return;
     pinned[limit.region] =
         pinned[limit.region] || !limit.fixed_reservation ||
         std::binary_search(baseline.unknown_scratch.begin(), baseline.unknown_scratch.end(), limit.region);
@@ -646,7 +815,16 @@ void PinUnprovedDomains(LayoutMemoryConstraints& constraints, const LayoutInstan
     const auto lower_bound = storage.bytes ? storage.bytes : deferred_minimums[backing];
     // A missing ordinary owner or uncovered receipt must still fail the
     // checked capacity test, even if another allocation would pin this root.
-    if (!lower_bound) return;
+    if (!lower_bound) {
+      if (!constraints.limits[found->second].external_storage_is_local ||
+          !storage.HasExternalBacking(storage.external_backing)) {
+        return;
+      }
+      // Known local but unmatched external backing prevents changes in
+      // this domain. Its unproved bytes contribute no certified minimum.
+      pinned[storage.region] = true;
+      continue;
+    }
     minimums[found->second].push_back({storage.first, storage.last, *lower_bound, 0, {}});
     if (!storage.bytes || storage.unbounded_stage_storage) pinned[storage.region] = true;
   }
@@ -676,7 +854,7 @@ void PinUnprovedDomains(LayoutMemoryConstraints& constraints, const LayoutInstan
 }
 
 LayoutMemoryConstraints DescribeLayoutMemory(const LayoutInstance& instance, const backend::Backend& backend,
-                                             bool allow_pinning) {
+                                             MemoryDescription description) {
   if (!instance.Baseline()) return {};
   const auto& graph = instance.Analysis();
   const auto& numeric = instance.Numeric();
@@ -735,36 +913,22 @@ LayoutMemoryConstraints DescribeLayoutMemory(const LayoutInstance& instance, con
   LayoutMemoryConstraints constraints;
   auto& limits = constraints.limits;
   limits.reserve(affected.size());
-  // Mixed expansion sizes one ring from the entire function, including
-  // fixed regions whose sites have no individual resolved event.
-  auto& pipe_domains = constraints.roots;
-  pipe_domains.reserve(graph.regions.size());
-  for (RegionId region = 0; region < graph.regions.size(); ++region) {
-    const auto parent = graph.regions[region].enclosing_site;
-    pipe_domains.push_back(parent ? pipe_domains[graph.sites[*parent].region] : region);
-  }
-  std::vector<std::vector<cross_core_pipe::PipeSite>> pipe_sites(graph.regions.size());
-  std::vector<bool> affected_domains(graph.regions.size(), false);
-  for (const auto& entry : affected) {
-    if (entry.first < affected_domains.size()) affected_domains[entry.first] = true;
-  }
-  for (const auto& site : graph.sites) {
-    const auto region = pipe_domains[site.region];
-    if (!affected_domains[region]) continue;
-    pipe_sites[region].push_back(
-        {site.statement, site.invocation, site.opaque_execution || site.boundary == Boundary::Submit});
-  }
+  ExternalStorageIndex inventory(graph);
+  constraints.roots = inventory.Roots();
+  const auto* target = backend.GetExtension<backend::LayoutImplementation>();
   for (const auto& [region, space] : affected) {
-    MemoryLimit limit{region, space, backend.GetMemSize(space)};
-    if (region < pipe_sites.size()) {
-      const auto reserve = cross_core_pipe::DescribeAutomaticPipeReservation(
-          *graph.regions[region].function, pipe_sites[region], backend, space);
+    const auto budget = description == MemoryDescription::Reservations ? 0 : backend.GetMemSize(space);
+    MemoryLimit limit{region, space, budget};
+    if (target) {
+      const auto& reserve = inventory.Reservation(*target, region, space);
       limit.fixed_reservation = reserve.bytes;
-      limit.covered_external_backings.insert(reserve.receipts.begin(), reserve.receipts.end());
+      limit.covered_external_backings.insert(reserve.covered_backings.begin(),
+                                             reserve.covered_backings.end());
+      limit.external_storage_is_local = reserve.domain_local;
     }
     limits.push_back(std::move(limit));
   }
-  if (allow_pinning) {
+  if (description == MemoryDescription::Constraints) {
     constraints.independent_roots = IndependentAllocationRoots(graph, baseline, constraints);
     PinUnprovedDomains(constraints, instance, baseline, backend);
   }
@@ -774,12 +938,12 @@ LayoutMemoryConstraints DescribeLayoutMemory(const LayoutInstance& instance, con
 }  // namespace
 
 std::vector<MemoryLimit> LayoutMemoryLimits(const LayoutInstance& instance, const backend::Backend& backend) {
-  return DescribeLayoutMemory(instance, backend, false).limits;
+  return DescribeLayoutMemory(instance, backend, MemoryDescription::Limits).limits;
 }
 
 LayoutMemoryConstraints BuildLayoutMemoryConstraints(const LayoutInstance& instance,
                                                      const backend::Backend& backend) {
-  return DescribeLayoutMemory(instance, backend, true);
+  return DescribeLayoutMemory(instance, backend, MemoryDescription::Constraints);
 }
 
 void LayoutMemoryConstraints::RestrictToOrdinaryRoots(const LayoutInstance& instance,

@@ -79,10 +79,13 @@ The capacity check uses the target's budgets for the affected memory spaces.
 Nested serial bodies contribute events to their function's allocation domain.
 Known trip counts weight work. Shared copies are emitted at their original
 placement once per execution of that body. The pass keeps control-flow
-conditions, carried values, and yields in place. Existing FIFO allocation and
-protocol decisions remain with mixed-kernel lowering. The cross-core analysis
-provides the fixed reservation and the exact Cube-to-Vec receipts that use it.
-Capacity accounts for the reservation once in its allocation domain and memory space.
+conditions, carried values, and yields in place. The target describes reservations
+from the complete site inventory of each allocation domain, including fixed and
+opaque sites. Capacity counts each reservation once per domain and memory space.
+It exempts only the external SSA backings covered by that evidence. After rewriting,
+the target confirms the same number of bytes and continued coverage for every live
+backing that received this exemption in an affected space. Ascend derives this
+evidence from its mixed-kernel pipe rules, including the largest fixed endpoint.
 In a multistage loop, lowering can replicate owned allocations. An unknown bound
 on that storage in an affected space, on scratch, or on a FIFO reservation can
 prevent changes in its allocation domain. An author-declared allocation whose
@@ -95,8 +98,10 @@ capacity in the remaining domains. It preserves those restrictions on retry.
 The check accounts for nested bodies, device calls, groups, peer imports, and
 shared backing. A malformed lifetime or an already over-budget ordinary lower
 bound prevents unchecked pinning. An affected allocation with ambiguous ownership
-or an uncovered borrowed receipt retains its capacity check. The normal allocator
-still checks the program.
+or an uncovered borrowed receipt retains its capacity check unless the target
+confines the unresolved backing to a proved independent domain and that domain
+stays ordinary. Without confinement evidence the pass cannot drop the capacity
+check. The normal allocator still checks the program.
 
 An unchanged A5 Vec-to-Left/Right move can have a known private Vec
 pack even when its payload lacks initialization proof. For an unsplit
@@ -149,7 +154,8 @@ independently proved GM coverage. Mixed-kernel expansion rechecks the current
 payload and the transport geometry before lowering the selected move. The
 backend supplies the transport hint in a typed template of the original move.
 Binding requires the original SSA source and preserves the move's other
-attributes and destination type.
+attributes and destination type. Ascend validates the added hint both when offering
+the move and on the rewritten snapshot.
 
 On A5, a checked native FP16/FP32 cast can define its valid result with
 the authored rounding and saturation. Eligible dense casts can write NZ
@@ -171,6 +177,14 @@ For an unsplit Vec-to-Mat transfer captured by a fixed extract in a nested
 loop, the pass can change the Vec input layout when the borrowed Mat result,
 FIFO slot size, and read and release behavior are all preserved. The target
 identifies the original borrowed result by its SSA backing.
+
+A different descriptor on borrowed storage requires separate evidence for the exact
+backing, allocation domain, memory space, reserved and readable extents, protocol,
+and release point. The pass checks ownership, placement and all reads against those
+bounds. The target validates its protocol and access rules before selection and after
+binding the new SSA descriptor. An owned conversion from that result incurs its own
+allocation until its final reader. The normal allocator still checks the lowered IR.
+
 An unchanged rank-one A5 load can provide the footprint of its dense Vec
 destination. A full flat reshape of such a vector or a fresh cast result can
 feed a native column broadcast through the same allocation.

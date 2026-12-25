@@ -590,7 +590,7 @@ void Materialize(const al::LayoutInstance& instance, const b::Backend& target, c
                                std::string(Error(capacity.error)));
     }
   }
-  const auto result = al::MaterializeLayout(instance, plan, target);
+  const auto result = al::MaterializeLayout(instance, plan, target, nullptr, &limits);
   if (!result || !*result) throw std::runtime_error("Materializer rejected the selected assignment");
   ir::serialization::SerializeToFile(*result, output);
 

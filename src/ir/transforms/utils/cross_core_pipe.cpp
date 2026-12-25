@@ -536,11 +536,15 @@ AutomaticPipeReservation DescribeAutomaticPipeReservation(const Function& functi
     AccumulateSlotSize(c2v ? metadata.c2v : metadata.v2c, *bytes);
     if (c2v) receipts.push_back(assignment->var_.get());
   }
+  const auto* spec = backend.GetExtension<backend::AscendCrossCoreSpec>();
+  const bool domain_local = spec && !spec->requires_gm_pipe_buffer;
   // Mixed expansion may promote Cube GM stores consumed by the vector side
-  // when there are no authored boundary moves.
-  if (cube_work && !metadata.HasCrossCoreOps()) return {};
+  // when there are no authored boundary moves. The full inventory rules out
+  // explicit or opaque protocols, so a generated local ring stays in this
+  // domain even though its size and receipts are still unknown.
+  if (cube_work && !metadata.HasCrossCoreOps()) return {std::nullopt, {}, domain_local};
   const auto bytes = TryGetAutomaticVecReserve(function, metadata, backend);
-  return bytes ? AutomaticPipeReservation{bytes, std::move(receipts)} : AutomaticPipeReservation{};
+  return {bytes, bytes && *bytes ? std::move(receipts) : std::vector<const Var*>{}, domain_local};
 }
 
 std::string BuildPipeBufferName(const std::string& func_name, core_affinity::PipeDirection direction) {

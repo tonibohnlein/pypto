@@ -41,6 +41,130 @@
 
 namespace pypto::ir::auto_layout {
 
+ExternalStorageIndex::ExternalStorageIndex(const LayoutAnalysis& graph) : graph_(graph) {
+  roots_.reserve(graph.regions.size());
+  sites_.resize(graph.regions.size());
+  for (RegionId region = 0; region < graph.regions.size(); ++region) {
+    const auto& scope = graph.regions[region];
+    roots_.push_back(scope.enclosing_site ? roots_[graph.sites[*scope.enclosing_site].region] : region);
+    if (!scope.enclosing_site) domains_.emplace(scope.function.get(), region);
+  }
+  for (SiteId id = 0; id < graph.sites.size(); ++id) {
+    const auto& site = graph.sites[id];
+    const auto domain = roots_[site.region];
+    sites_[domain].push_back(
+        {site.statement, site.invocation, site.opaque_execution || site.boundary == Boundary::Submit});
+    if (site.statement) {
+      auto [entry, first] = statements_.emplace(std::pair{domain, site.statement.get()}, id);
+      if (!first) entry->second.reset();
+    }
+  }
+  for (TensorId id = 0; id < graph.tensors.size(); ++id) {
+    const auto& tensor = graph.tensors[id];
+    if (!tensor.field.empty()) continue;
+    const auto domain = roots_[graph.sites[tensor.defined_at].region];
+    auto [entry, first] = results_.emplace(std::pair{domain, tensor.definition.get()}, id);
+    if (!first) entry->second.reset();
+  }
+}
+
+std::optional<RegionId> ExternalStorageIndex::Domain(const Function* function) const {
+  const auto found = domains_.find(function);
+  return found == domains_.end() ? std::nullopt : std::optional{found->second};
+}
+
+std::optional<TensorId> ExternalStorageIndex::FindResult(RegionId domain, const Var* result) const {
+  const auto found = results_.find({domain, result});
+  return found == results_.end() ? std::nullopt : found->second;
+}
+
+std::optional<SiteId> ExternalStorageIndex::FindSite(RegionId domain, const Stmt* statement) const {
+  const auto found = statements_.find({domain, statement});
+  return found == statements_.end() ? std::nullopt : found->second;
+}
+
+const backend::layout::ExternalStorageReservation& ExternalStorageIndex::Reservation(
+    const backend::LayoutImplementation& target, RegionId domain, MemorySpace space) {
+  auto [cached, first] = reservations_.try_emplace({domain, space});
+  auto& result = cached->second;
+  if (!first || domain >= roots_.size() || roots_[domain] != domain) return result.evidence;
+  if (!target.DescribeExternalStorage) {
+    result.evidence.bytes = 0;
+    return result.evidence;
+  }
+  result.evidence = target.DescribeExternalStorage(*graph_.regions[domain].function, sites_[domain], space);
+  auto& evidence = result.evidence;
+  if ((evidence.bytes.value_or(0) && !evidence.domain_local) ||
+      (!evidence.covered_backings.empty() && !evidence.bytes.value_or(0))) {
+    evidence = {};
+    return evidence;
+  }
+  for (const auto* backing : evidence.covered_backings) {
+    const auto id = FindResult(domain, backing);
+    if (!id || graph_.tensors[*id].descriptor->memory_space_ != space ||
+        !result.covered.insert(backing).second) {
+      evidence = {};
+      result.covered.clear();
+      break;
+    }
+  }
+  return evidence;
+}
+
+bool ExternalStorageIndex::CoversReservation(const backend::LayoutImplementation& target, RegionId domain,
+                                             MemorySpace space, std::optional<uint64_t> bytes,
+                                             const std::vector<VarPtr>& backings) {
+  const auto& evidence = Reservation(target, domain, space);
+  if (!bytes || evidence.bytes != bytes) return false;
+  const auto& covered = reservations_.at({domain, space}).covered;
+  return std::all_of(backings.begin(), backings.end(),
+                     [&](const VarPtr& backing) { return covered.count(backing.get()) != 0; });
+}
+
+bool ExternalStorageIndex::CheckChangedResult(const backend::LayoutImplementation& target,
+                                              const backend::layout::ExternalResultProof& proof,
+                                              const CallPtr& configured) {
+  const auto domain = Domain(proof.domain.get());
+  if (!domain || !configured || !target.DescribeExternalStorage || !target.ValidateExternalResult ||
+      proof.protocol.empty() || !proof.readable_bytes || proof.readable_bytes > proof.covered_bytes ||
+      proof.covered_bytes > proof.reservation_bytes) {
+    return false;
+  }
+  const auto value = FindResult(*domain, proof.backing.get());
+  const auto release = FindSite(*domain, proof.release_after.get());
+  if (!value || !release) return false;
+  const auto& tensor = graph_.tensors[*value];
+  const auto& site = graph_.sites[tensor.defined_at];
+  const auto type = As<TileType>(configured->GetType());
+  if (!type || type->memory_space_ != proof.space) return false;
+  const auto bytes = utils::StaticPhysicalAllocationBytes(type, proof.space);
+  if (!bytes || !*bytes || *bytes > proof.readable_bytes || type->memref_ ||
+      tensor.descriptor->memory_space_ != proof.space || tensor.storage.root != proof.backing ||
+      tensor.storage.memref || tensor.storage.alias_of || tensor.storage.window ||
+      graph_.sites[*release].region != site.region ||
+      graph_.sites[*release].interval_start != site.interval_start || *release < tensor.defined_at) {
+    return false;
+  }
+  const auto& reserve = Reservation(target, *domain, proof.space);
+  if (!reserve.domain_local || reserve.bytes != proof.reservation_bytes ||
+      !reservations_.at({*domain, proof.space}).covered.count(proof.backing.get())) {
+    return false;
+  }
+  for (const auto reader : tensor.users) {
+    const auto& reader_site = graph_.sites[reader.site];
+    const auto& use = reader_site.uses[reader.occurrence];
+    const auto call = As<Call>(reader_site.invocation);
+    const auto* entry = call ? LookupOpEntry(call->op_) : nullptr;
+    if (reader.site > *release || use.kind != UseKind::Argument || use.workspace ||
+        use.operand != proof.backing || !entry || entry->GetIRStage() != OpIRStage::Functional ||
+        entry->GetArgEffect(use.slot, call->kwargs_) != ArgEffect::Read ||
+        graph_.CheckPlacement(*value, tensor.defined_at, reader) != PlacementFailure::None) {
+      return false;
+    }
+  }
+  return target.ValidateExternalResult(graph_, configured, proof);
+}
+
 namespace {
 
 using backend::layout::Lowering;
@@ -118,6 +242,10 @@ bool ValidRecipeStructure(const Offer& offer, const std::vector<std::optional<si
                                 offer.recipe.output.alias_argument)) {
     return false;
   }
+  if (offer.recipe.changed_external_result) {
+    return !offer.declared && offer.recipe.output.borrowed && !offer.recipe.preserved_external_result &&
+           main.lowering == Lowering::Configured;
+  }
   if (const auto alias = offer.recipe.output.alias_argument) {
     return !offer.declared && actions.size() == 1 && offer.recipe.temporaries->empty() &&
            offer.inputs.size() == 1 && *alias < port_for_slot.size() && port_for_slot[*alias] &&
@@ -179,7 +307,7 @@ bool CostModelRecipe(const Offer& offer, const SiteAccess& access,
 
 bool CostModelConversion(const Recipe& recipe, const Representation& from, const Representation& to) {
   if (!CompleteRecipe(recipe) || recipe.actions.size() != 1 || recipe.output.borrowed ||
-      recipe.output.alias_argument) {
+      recipe.output.alias_argument || recipe.changed_external_result) {
     return false;
   }
   if (std::any_of(recipe.temporaries->begin(), recipe.temporaries->end(),
@@ -346,7 +474,8 @@ class InstanceBuilder {
       return false;
     }
     if (!(offer.output == facts.output->declared) &&
-        (!facts.output->fresh || offer.declared || offer.recipe.output.borrowed ||
+        (!facts.output->fresh || offer.declared ||
+         (offer.recipe.output.borrowed && !offer.recipe.changed_external_result) ||
          (!offer.recipe.actions.empty() && offer.recipe.actions.back().lowering == Lowering::KeepOriginal) ||
          storage.initialized.empty())) {
       return false;
@@ -413,12 +542,26 @@ class InstanceBuilder {
       if (slot != 0 || !port.native || !Accepts(port, facts.inputs[slot].tensor->declared)) {
         return false;
       }
+      if (!cost_model_only &&
+          (!target_.ValidateRetainedConfiguration ||
+           !target_.ValidateRetainedConfiguration(original, main.call_template, result, facts))) {
+        return false;
+      }
     }
     if (main.lowering == Lowering::Configured && !cost_model_only) {
-      if (!target_.SupportsConfiguredLowering() || !facts.output->fresh || storage.memref ||
-          storage.alias_of || storage.window || !HasLayout(main.configured_result, offer.output) ||
-          utils::StaticPhysicalAllocationBytes(main.configured_result, offer.output.space) !=
-              offer.recipe.output.bytes) {
+      if (!facts.output->fresh || storage.memref || storage.alias_of || storage.window ||
+          !HasLayout(main.configured_result, offer.output)) {
+        return false;
+      }
+      if (const auto& proof = offer.recipe.changed_external_result) {
+        if (offer.output == facts.output->declared || proof->space != offer.output.space ||
+            proof->domain != instance_.analysis_.regions[site.region].function ||
+            !CheckChangedExternal(*proof, configured)) {
+          return false;
+        }
+      } else if (!target_.SupportsConfiguredLowering() ||
+                 utils::StaticPhysicalAllocationBytes(main.configured_result, offer.output.space) !=
+                     offer.recipe.output.bytes) {
         return false;
       }
       // When every port uses the authored backing, the target can already
@@ -428,7 +571,8 @@ class InstanceBuilder {
         const auto& port = offer.inputs[*port_for_slot[use.slot]];
         return port.native && port.layout == facts.inputs[use.slot].tensor->declared;
       });
-      if (authored && (!configured || !target_.CanLowerConfiguredOperation(configured, facts.context))) {
+      if (!offer.recipe.changed_external_result && authored &&
+          (!configured || !target_.CanLowerConfiguredOperation(configured, facts.context))) {
         return false;
       }
     }
@@ -442,6 +586,11 @@ class InstanceBuilder {
       }
     }
     return true;
+  }
+
+  bool CheckChangedExternal(const backend::layout::ExternalResultProof& proof, const CallPtr& call) const {
+    if (!external_storage_) external_storage_.emplace(instance_.analysis_);
+    return external_storage_->CheckChangedResult(target_, proof, call);
   }
 
   bool AliasLegal(const PendingSite& pending, const OperationFacts& facts, const Offer& offer) const {
@@ -687,20 +836,26 @@ class InstanceBuilder {
       const bool external = ordinary.borrowed || ordinary.alias_argument || fixed.borrowed_receipt ||
                             ordinary_recipe->output.borrowed || ordinary_recipe->output.alias_argument ||
                             ordinary_recipe->actions.back().borrowed_receipt;
-      legal_offers.erase(std::remove_if(legal_offers.begin(), legal_offers.end(),
-                                        [&](const Offer* offer) {
-                                          if (offer->declared) return false;
-                                          const auto lowering = offer->recipe.actions.back().lowering;
-                                          const bool replaces_external =
-                                              lowering == Lowering::Configured && external;
-                                          const bool changes_retained =
-                                              lowering == Lowering::KeepOriginal &&
-                                              !RetainsResultStorage(*ordinary_recipe, offer->recipe);
-                                          if (!replaces_external && !changes_retained) return false;
-                                          Note(id, BuildIssue::Offer);
-                                          return true;
-                                        }),
-                         legal_offers.end());
+      legal_offers.erase(
+          std::remove_if(legal_offers.begin(), legal_offers.end(),
+                         [&](const Offer* offer) {
+                           if (offer->declared) return false;
+                           const auto lowering = offer->recipe.actions.back().lowering;
+                           const bool changes_descriptor = offer->recipe.changed_external_result.has_value();
+                           const bool keeps_backing =
+                               changes_descriptor && ordinary_recipe->output.borrowed &&
+                               !fixed.borrowed_receipt && !ordinary_recipe->actions.back().borrowed_receipt &&
+                               ordinary_recipe->preserved_external_result == value.definition;
+                           const bool replaces_external = lowering == Lowering::Configured &&
+                                                          (changes_descriptor ? !keeps_backing : external);
+                           const bool changes_retained =
+                               lowering == Lowering::KeepOriginal &&
+                               !RetainsResultStorage(*ordinary_recipe, offer->recipe);
+                           if (!replaces_external && !changes_retained) return false;
+                           Note(id, BuildIssue::Offer);
+                           return true;
+                         }),
+          legal_offers.end());
     }
     const bool preserves_borrowed_backing = legal_declared == 1 && ordinary_recipe->output.borrowed &&
                                             ordinary_recipe->proves_valid_access &&
@@ -923,11 +1078,13 @@ class InstanceBuilder {
       }
       // A retained receipt can be read only when the backend proves coverage
       // and preserves its original backing. The allocation remains borrowed.
-      const bool readable = recipe.output.borrowed
-                                ? recipe.preserved_external_result == authored.definition &&
-                                      recipe.proves_valid_access && evidence_->Readable(value)
-                            : choice.declared ? evidence_->Readable(value)
-                                              : recipe.proves_valid_access;
+      const bool readable =
+          recipe.output.borrowed
+              ? recipe.proves_valid_access &&
+                    (recipe.changed_external_result ||
+                     (recipe.preserved_external_result == authored.definition && evidence_->Readable(value)))
+          : choice.declared ? evidence_->Readable(value)
+                            : recipe.proves_valid_access;
       if (first) {
         result = {descriptor, recipe.output, readable};
         first = false;
@@ -1128,7 +1285,8 @@ class InstanceBuilder {
   bool MatchesConfiguredInputs(const PendingSite& model, const PendingChoice& choice) const {
     const auto& action = choice.recipe.recipe.actions.back();
     if (action.lowering != Lowering::Configured || instance_.cost_model_only_) return true;
-    if (!target_.SupportsConfiguredLowering()) return false;
+    const auto& proof = choice.recipe.recipe.changed_external_result;
+    if (!proof && !target_.SupportsConfiguredLowering()) return false;
     const auto& graph = instance_.analysis_;
     const auto& site = graph.sites[model.site];
     const auto original = As<Call>(site.invocation);
@@ -1160,7 +1318,9 @@ class InstanceBuilder {
     const auto binding = CheckOperationBinding(choice.recipe.recipe, original,
                                                graph.tensors[model.output].definition, *site.access, call);
     return binding && binding->configured_call &&
-           target_.CanLowerConfiguredOperation(binding->configured_call, evidence_->Context(site.region));
+           (proof ? CheckChangedExternal(*proof, binding->configured_call)
+                  : target_.CanLowerConfiguredOperation(binding->configured_call,
+                                                        evidence_->Context(site.region)));
   }
 
   void ValidateConfiguredChoices() {
@@ -1272,6 +1432,7 @@ class InstanceBuilder {
   // Published once in definition order. A reader still needs the original
   // version and region proof, including when it reuses a materialized copy.
   std::optional<layout_analysis::LayoutOperationEvidence> evidence_;
+  mutable std::optional<ExternalStorageIndex> external_storage_;
   std::vector<std::optional<backend::layout::ConfiguredOrdinaryEvidence>> configured_ordinary_;
   std::vector<bool> stable_alias_sources_;
   std::vector<std::optional<size_t>> fixed_reads_;

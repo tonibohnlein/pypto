@@ -424,7 +424,18 @@ class Resolver {
           }
         }
       }
-      if (op && !result.borrowed) plan_.events[*event].write = *backing;
+      if (op) {
+        const auto& proof = SelectedRecipe(*op).recipe.changed_external_result;
+        if (proof) {
+          auto& storage = plan_.storage[*backing];
+          if (existing || !storage.HasExternalBacking(proof->backing.get()) || space != proof->space) {
+            plan_.error = SolveError::InvalidLifetime;
+            continue;
+          }
+          storage.external_reservation_bytes = proof->reservation_bytes;
+        }
+        if (proof || !result.borrowed) plan_.events[*event].write = *backing;
+      }
     }
   }
 

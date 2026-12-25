@@ -50,11 +50,7 @@ bool ValidateRetainedTemplate(const CallPtr& prototype, const CallPtr& original,
     return false;
   }
   const auto& marker = prototype->attrs_.back();
-  const auto* enabled = std::any_cast<bool>(&marker.second);
-  if (marker.first != backend::layout::kAttrRetainedLayoutHint || !enabled || !*enabled ||
-      original->HasAttr(marker.first)) {
-    return false;
-  }
+  if (original->HasAttr(marker.first)) return false;
   // Removing the backend's marker must recover the original typed call.
   // The source must remain the same SSA value even after other rewrites.
   auto unmarked = MutableCopy(prototype);
@@ -125,8 +121,7 @@ CallPtr BindConfiguredCall(const CallPtr& call, const VarPtr& original_result,
   const auto& configured_result = configuration.configured_result;
   const auto original_type = original_result ? As<TileType>(original_result->GetType()) : nullptr;
   if (!call || !SameLogicalTile(original_type, configured_result) || original_type->memref_ ||
-      configured_result->memref_ || call->args_.size() != selected_args.size() ||
-      call->HasAttr(backend::layout::kAttrRetainedLayoutHint)) {
+      configured_result->memref_ || call->args_.size() != selected_args.size()) {
     return nullptr;
   }
   const auto* entry = LookupOpEntry(call->op_);
@@ -191,9 +186,11 @@ std::optional<BoundOperation> CheckOperationBinding(const backend::layout::Recip
   if (action.argument || action.execution_layout) return std::nullopt;
   const auto alias = recipe.output.alias_argument;
   if (action.lowering == Lowering::Configured) {
-    if (action.call_template || action.borrowed_receipt || alias || recipe.output.borrowed ||
-        recipe.preserved_external_result || !recipe.output.bytes || !*recipe.output.bytes ||
-        !recipe.temporaries->empty()) {
+    const auto& external = recipe.changed_external_result;
+    if (action.call_template || action.borrowed_receipt || alias || recipe.preserved_external_result ||
+        !recipe.temporaries->empty() ||
+        (external ? (!recipe.output.borrowed || recipe.output.bytes || external->backing != result)
+                  : (recipe.output.borrowed || !recipe.output.bytes || !*recipe.output.bytes))) {
       return std::nullopt;
     }
     if (routed && !original->attrs_.empty()) {
@@ -211,7 +208,9 @@ std::optional<BoundOperation> CheckOperationBinding(const backend::layout::Recip
     if (!configured) return std::nullopt;
     return BoundOperation{OperationBinding::ConfiguredCall, configured};
   }
-  if (action.configured_result || !action.layout_kwargs.empty()) return std::nullopt;
+  if (action.configured_result || !action.layout_kwargs.empty() || recipe.changed_external_result) {
+    return std::nullopt;
+  }
   if (action.lowering == Lowering::KeepOriginal) {
     if (alias || std::any_of(recipe.temporaries->begin(), recipe.temporaries->end(),
                              [](const auto& temporary) { return temporary.adapted_argument.has_value(); })) {
@@ -315,7 +314,7 @@ TileTypePtr CheckCopyBinding(const backend::layout::Recipe& recipe, const ExprPt
   // scratch. The backend proves the actual accesses for either binding.
   if (!source || recipe.actions.size() != 1 || !recipe.proves_valid_access || !recipe.temporaries ||
       !recipe.temporaries->empty() || !recipe.output.bytes || recipe.output.borrowed ||
-      recipe.output.alias_argument || !HasLayout(source->GetType(), from)) {
+      recipe.output.alias_argument || recipe.changed_external_result || !HasLayout(source->GetType(), from)) {
     return {};
   }
   const auto& action = recipe.actions.front();

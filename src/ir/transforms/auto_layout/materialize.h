@@ -58,11 +58,13 @@ struct LayoutMemoryConstraints {
 
 /// Rebuild the instance's snapshot from a capacity-validated selection.
 /// An unbound action or inconsistent physical binding rejects the entire
-/// replacement. Ordinary assignments return the original program.
+/// replacement. Ordinary assignments return the original program. Pass the
+/// checked limits to reuse their original external reservation evidence.
 [[nodiscard]] std::optional<ProgramPtr> MaterializeLayout(const LayoutInstance& instance,
                                                           const SelectedPlan& plan,
                                                           const backend::Backend& backend,
-                                                          std::vector<SiteId>* reader_rejections = nullptr);
+                                                          std::vector<SiteId>* reader_rejections = nullptr,
+                                                          const std::vector<MemoryLimit>* limits = nullptr);
 
 }  // namespace pypto::ir::auto_layout
 

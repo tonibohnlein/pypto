@@ -14,7 +14,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <optional>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -54,6 +56,40 @@ using layout_analysis::SiteId;
 using layout_analysis::TensorId;
 using layout_analysis::UseId;
 using layout_analysis::UseKind;
+
+// Index the complete site inventory of one immutable program snapshot.
+// Targets see ordinary, changed, and opaque sites in allocation-domain order.
+class ExternalStorageIndex {
+ public:
+  explicit ExternalStorageIndex(const LayoutAnalysis& graph);
+
+  [[nodiscard]] const std::vector<RegionId>& Roots() const { return roots_; }
+  [[nodiscard]] std::optional<RegionId> Domain(const Function* function) const;
+  [[nodiscard]] std::optional<TensorId> FindResult(RegionId domain, const Var* result) const;
+  [[nodiscard]] std::optional<SiteId> FindSite(RegionId domain, const Stmt* statement) const;
+  [[nodiscard]] const backend::layout::ExternalStorageReservation& Reservation(
+      const backend::LayoutImplementation& target, RegionId domain, MemorySpace space);
+  [[nodiscard]] bool CoversReservation(const backend::LayoutImplementation& target, RegionId domain,
+                                       MemorySpace space, std::optional<uint64_t> bytes,
+                                       const std::vector<VarPtr>& backings);
+  [[nodiscard]] bool CheckChangedResult(const backend::LayoutImplementation& target,
+                                        const backend::layout::ExternalResultProof& proof,
+                                        const CallPtr& configured);
+
+ private:
+  struct IndexedReservation {
+    backend::layout::ExternalStorageReservation evidence;
+    std::unordered_set<const Var*> covered;
+  };
+
+  const LayoutAnalysis& graph_;
+  std::vector<RegionId> roots_;
+  std::unordered_map<const Function*, RegionId> domains_;
+  std::vector<std::vector<backend::layout::ExternalStorageSite>> sites_;
+  std::map<std::pair<RegionId, const Var*>, std::optional<TensorId>> results_;
+  std::map<std::pair<RegionId, const Stmt*>, std::optional<SiteId>> statements_;
+  std::map<std::pair<RegionId, MemorySpace>, IndexedReservation> reservations_;
+};
 
 struct Placement {
   SiteId after;
@@ -137,6 +173,9 @@ struct LiveStorage {
   const Var* external_backing = nullptr;
   // One tile's bytes do not bound the backing replicated by a staged loop.
   bool unbounded_stage_storage = false;
+  // Total reservation in this allocation domain and memory space.
+  // Borrowed results still contribute only through their reservation.
+  std::optional<uint64_t> external_reservation_bytes = std::nullopt;
 
   [[nodiscard]] bool HasExternalBacking(const Var* owner) const {
     return owner && external_backing == owner && borrowed && !bytes;
@@ -150,11 +189,14 @@ struct MemoryLimit {
   std::optional<uint64_t> fixed_reservation = 0;  ///< Absent when the allocator floor cannot be proved.
   // Index the SSA identities once for all capacity checks using this limit.
   std::unordered_set<const Var*> covered_external_backings;
+  bool external_storage_is_local = false;
 
   [[nodiscard]] bool CoversExternalBacking(const LiveStorage& allocation) const {
     const auto owner = allocation.external_backing;
     return allocation.HasExternalBacking(owner) && allocation.region == region && allocation.space == space &&
-           fixed_reservation.value_or(0) != 0 && covered_external_backings.count(owner) != 0;
+           fixed_reservation.value_or(0) != 0 && covered_external_backings.count(owner) != 0 &&
+           (!allocation.external_reservation_bytes ||
+            allocation.external_reservation_bytes == fixed_reservation);
   }
 };
 

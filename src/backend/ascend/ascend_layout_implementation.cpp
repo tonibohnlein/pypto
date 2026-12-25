@@ -579,6 +579,42 @@ layout::Work TransferWork(const VecNzTransfer& transfer, const A5LayoutPricing& 
           PriceA5VecNzTransfer(transfer, pricing.fifo)};
 }
 
+bool CanUseDirectFlatTransfer(const Backend& backend, const ir::CallPtr& call, const ir::TileTypePtr& receipt,
+                              const OperationFacts& facts) {
+  if (facts.inputs.size() != 1 || facts.inputs[0].initialization == layout::OperandInitialization::Unproved ||
+      (!facts.inputs[0].full_padding && !(facts.inputs[0].independent_full_load &&
+                                          CanReadA5DirectFlatLoad(backend, facts.inputs[0].definition)))) {
+    return false;
+  }
+  const auto push = ir::OpRegistry::GetInstance().Create("tile.tpush_to_aic", {call->args_.front()},
+                                                         {{"split", 0}}, call->span_);
+  return CanA5TransferFlatPanel(backend, push, receipt);
+}
+
+bool ValidateRetainedTransfer(const Backend& backend, const AscendCrossCoreSpec& cross_core,
+                              const ir::CallPtr& original, const ir::CallPtr& candidate,
+                              const ir::VarPtr& result, const OperationFacts& facts) {
+  if (!ir::IsOp(original, "tile.move") || original->args_.size() != 1 || !result ||
+      ir::core_affinity::ClassifyMoveDirection(original) != ir::core_affinity::CVDirection::VECTOR_TO_CUBE ||
+      facts.context.function_type != ir::FunctionType::InCore || facts.context.split_axis ||
+      facts.context.has_split_aiv || original->HasAttr(kAttrDirectFlatTransfer) ||
+      original->GetKwarg<int>("split", 0) != 0 || original->GetKwarg<int>("lane_stride", 0) != 0 ||
+      !facts.access || !std::holds_alternative<ir::TransferSiteAccess>(*facts.access) || !candidate ||
+      candidate->attrs_.empty()) {
+    return false;
+  }
+  const auto& marker = candidate->attrs_.back();
+  const auto* enabled = std::any_cast<bool>(&marker.second);
+  if (marker.first != kAttrDirectFlatTransfer || !enabled || !*enabled) return false;
+  const auto tile = As<ir::TileType>(result->GetType());
+  if (!tile || !tile->memory_space_) return false;
+  const auto transfer =
+      BuildAscendCrossCoreTransferView(cross_core, *tile->memory_space_, view::GetEffectiveTileView(*tile));
+  const auto receipt =
+      std::make_shared<ir::TileType>(tile->shape_, tile->dtype_, std::nullopt, transfer, MemorySpace::Mat);
+  return CanUseDirectFlatTransfer(backend, original, receipt, facts);
+}
+
 OperationDescription DescribeCrossing(const Backend& backend, const AscendCrossCoreSpec& cross_core,
                                       const ir::CallPtr& call, const ir::VarPtr& assigned,
                                       const ir::TileTypePtr& target, const OperationFacts& facts,
@@ -693,25 +729,20 @@ OperationDescription DescribeCrossing(const Backend& backend, const AscendCrossC
   };
   OperationDescription description{evidence, {}};
   if (flat && defined_input) {
-    if (!call->HasAttr(kAttrDirectFlatTransfer) &&
-        (full_padding || (facts.inputs[0].independent_full_load &&
-                          CanReadA5DirectFlatLoad(backend, facts.inputs[0].definition)))) {
-      const auto push = ir::OpRegistry::GetInstance().Create("tile.tpush_to_aic", {call->args_[0]},
-                                                             {{"split", 0}}, call->span_);
-      if (CanA5TransferFlatPanel(backend, push, mat)) {
-        // One flat panel and the NZ receipt have the same bytes, one burst
-        // and no gaps. The alternate pays for the same transfer, without the
-        // retained ordinary recipe's private Vec repack.
-        auto direct = work(*transfer);
-        auto marked = ir::MutableCopy(call);
-        marked->attrs_.emplace_back(kAttrDirectFlatTransfer, true);
-        direct.call_template = std::move(marked);
-        description.offers.push_back({{{from, true, std::nullopt}},
-                                      to,
-                                      {{std::move(direct)}, result, std::vector<layout::Temporary>{}, true},
-                                      false,
-                                      {}});
-      }
+    if (!call->HasAttr(kAttrDirectFlatTransfer) && call->GetKwarg<int>("split", 0) == 0 &&
+        call->GetKwarg<int>("lane_stride", 0) == 0 && CanUseDirectFlatTransfer(backend, call, mat, facts)) {
+      // One flat panel and the NZ receipt have the same bytes, one burst
+      // and no gaps. The alternate pays for the same transfer, without the
+      // retained ordinary recipe's private Vec repack.
+      auto direct = work(*transfer);
+      auto marked = ir::MutableCopy(call);
+      marked->attrs_.emplace_back(kAttrDirectFlatTransfer, true);
+      direct.call_template = std::move(marked);
+      description.offers.push_back({{{from, true, std::nullopt}},
+                                    to,
+                                    {{std::move(direct)}, result, std::vector<layout::Temporary>{}, true},
+                                    false,
+                                    {}});
     }
     if (!full_padding) {
       const auto add_nz_input = [&](const VecNzTransfer& candidate) {
@@ -1034,12 +1065,29 @@ LayoutImplementation MakeAscendLayoutImplementation(const Backend& backend, A5La
             return DescribeAscendConversion(backend, tensor, from, to, placement, pricing);
           },
           [&backend](const auto& call, const auto& context) {
-            return MatchConfiguredPointwise(backend, call, context).has_value();
+            return !call->HasAttr(kAttrDirectFlatTransfer) &&
+                   MatchConfiguredPointwise(backend, call, context).has_value();
           },
           [&backend](const auto& program, const auto& results) {
             return CheckConfiguredPointwiseResults(backend, program, results);
           },
-          [&backend](const auto& analysis) { return AnalyzeConfiguredPointwiseOrdinary(backend, analysis); }};
+          [&backend](const auto& analysis) { return AnalyzeConfiguredPointwiseOrdinary(backend, analysis); },
+          [&backend, &cross_core](const auto& original, const auto& candidate, const auto& result,
+                                  const auto& facts) {
+            return ValidateRetainedTransfer(backend, cross_core, original, candidate, result, facts);
+          },
+          [&backend](const auto& domain, const auto& sites, MemorySpace space) {
+            if (space != MemorySpace::Vec) return layout::ExternalStorageReservation{0, {}};
+            std::vector<ir::cross_core_pipe::PipeSite> endpoints;
+            endpoints.reserve(sites.size());
+            for (const auto& site : sites) {
+              endpoints.push_back({site.statement, site.invocation, site.opaque_execution});
+            }
+            auto reserve =
+                ir::cross_core_pipe::DescribeAutomaticPipeReservation(domain, endpoints, backend, space);
+            return layout::ExternalStorageReservation{reserve.bytes, std::move(reserve.receipts),
+                                                      reserve.domain_local};
+          }};
 }
 
 }  // namespace pypto::backend

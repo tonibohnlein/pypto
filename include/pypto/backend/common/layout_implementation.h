@@ -81,9 +81,6 @@ struct Estimate {
 
 enum class Lowering { Explicit, KeepOriginal, Configured };
 
-// Reserved metadata on a checked retained-call template. The target owns
-// the meaning. Keep the existing spelling for serialized pass snapshots.
-inline constexpr const char* kAttrRetainedLayoutHint = "auto_layout_direct_flat_transfer";
 struct Work {
   WorkKind kind;  ///< Label for pricing and diagnostics, independent of the binding.
   // A private adapter consumes the current binding of this original slot.
@@ -102,7 +99,7 @@ struct Work {
   // A transfer can land in a borrowed FIFO receipt before delivering its
   // owned final result. Its actual reservation belongs to the transport.
   std::optional<ir::MemorySpace> borrowed_receipt = std::nullopt;
-  // Exact owned result of a checked ordinary backend configuration.
+  // Exact result descriptor of a checked ordinary backend configuration.
   ir::TileTypePtr configured_result = nullptr;
   // Destination fields the operator authorizes the binder to supply when
   // absent. An explicitly authored field remains pinned to its original
@@ -135,6 +132,19 @@ struct ResultStorage {
   }
 };
 
+// A candidate changes the descriptor of an existing external result. The
+// target checks the protocol and release anchor on both snapshots.
+struct ExternalResultProof {
+  ir::VarPtr backing;
+  ir::FunctionPtr domain;
+  ir::MemorySpace space;
+  uint64_t reservation_bytes;  ///< Total reservation in this domain and space.
+  uint64_t covered_bytes;      ///< Actual extent reserved for this backing.
+  uint64_t readable_bytes;     ///< Initialized address extent in this backing.
+  std::string protocol;
+  ir::StmtPtr release_after;
+};
+
 struct Recipe {
   std::vector<Work> actions;
   ResultStorage output;
@@ -147,6 +157,7 @@ struct Recipe {
   // external backing, descriptor, and protocol. The result's bytes alone
   // cannot establish that the backing or release point is unchanged.
   ir::VarPtr preserved_external_result = nullptr;
+  std::optional<ExternalResultProof> changed_external_result = std::nullopt;
 };
 
 struct Offer {
@@ -243,6 +254,21 @@ struct OperationDescription {
   std::vector<Offer> offers;
 };
 
+struct ExternalStorageSite {
+  ir::StmtPtr statement;
+  ir::ExprPtr invocation;
+  bool opaque_execution;
+};
+
+struct ExternalStorageReservation {
+  // Total reservation for the requested domain and space, counted once.
+  std::optional<uint64_t> bytes;
+  // Keys are direct SSA results of sites in the supplied snapshot.
+  std::vector<const ir::Var*> covered_backings;
+  // True when any unproved portion is confined to the requested domain.
+  bool domain_local = false;
+};
+
 }  // namespace pypto::backend::layout
 
 namespace pypto::backend {
@@ -267,6 +293,24 @@ struct LayoutImplementation {
   std::function<std::vector<std::optional<layout::ConfiguredOrdinaryEvidence>>(
       const ir::layout_analysis::LayoutAnalysis&)>
       AnalyzeConfiguredOrdinary = {};
+  // A retained template may add one target-owned attribute. The generic
+  // binder establishes the original call, operands, and result descriptor.
+  // At revalidation facts come from the rebuilt graph without published
+  // producer choices. A target must justify any padding reads using current
+  // producers if these facts certify only the logical elements.
+  std::function<bool(const ir::CallPtr&, const ir::CallPtr&, const ir::VarPtr&,
+                     const layout::OperationFacts&)>
+      ValidateRetainedConfiguration = {};
+  std::function<layout::ExternalStorageReservation(
+      const ir::Function&, const std::vector<layout::ExternalStorageSite>&, ir::MemorySpace)>
+      DescribeExternalStorage = {};
+  // At admission the requested call has the candidate descriptor and the
+  // proof refers to the authored snapshot. After rewriting all identities
+  // refer to the actual candidate. The target checks exact protocol,
+  // release point and access bounds of the particular descriptor and uses.
+  std::function<bool(const ir::layout_analysis::LayoutAnalysis&, const ir::CallPtr&,
+                     const layout::ExternalResultProof&)>
+      ValidateExternalResult = {};
 
   [[nodiscard]] bool SupportsConfiguredLowering() const {
     return CanLowerConfiguredOperation && CheckConfiguredResults;

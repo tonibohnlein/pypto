@@ -120,7 +120,7 @@ std::optional<Candidate> BuildCandidate(const LayoutInstance& instance, const ba
   auto plan = instance.Resolve(choices);
   if (!CheckLayoutAssignment(instance, plan, constraints)) return std::nullopt;
   std::vector<SiteId> rejected;
-  auto replacement = MaterializeLayout(instance, plan, backend, &rejected);
+  auto replacement = MaterializeLayout(instance, plan, backend, &rejected, &constraints.limits);
   if (replacement) return Candidate{std::move(plan), *replacement};
   if (rejected.empty() || reader_roots) return std::nullopt;
   reader_roots = ReaderFailureRoots(instance, constraints, plan, rejected);
@@ -130,7 +130,7 @@ std::optional<Candidate> BuildCandidate(const LayoutInstance& instance, const ba
   constraints.RestrictToOrdinaryRoots(instance, *reader_roots);
   plan = instance.Resolve(choices);
   if (!CheckLayoutAssignment(instance, plan, constraints)) return std::nullopt;
-  replacement = MaterializeLayout(instance, plan, backend, &rejected);
+  replacement = MaterializeLayout(instance, plan, backend, &rejected, &constraints.limits);
   if (!replacement) return std::nullopt;
   return Candidate{std::move(plan), *replacement};
 }
