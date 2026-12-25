@@ -65,7 +65,7 @@ void TestFeasiblePackingAndTemporalConflict() {
 }
 
 // The deterministic greedy orders miss this placement. Disable shuffled
-// restarts in both tests so the standard library cannot bypass exact search.
+// restarts so the standard library cannot bypass exact search.
 dsa::DsaProblem GreedyMissProblem() {
   auto problem = MakeProblem(16, {{0, 6, 2, {3, 5}},
                                   {1, 6, 2, {2, 7}},
@@ -77,6 +77,15 @@ dsa::DsaProblem GreedyMissProblem() {
   return problem;
 }
 
+void RequireHeuristicMiss(const dsa::DsaResult& result) {
+  Require(result.status == dsa::SolveStatus::kHeuristicMiss && !result.solution && !result.capacity_conflict,
+          "a greedy miss must leave feasibility undecided");
+  Require(!result.statistics.first_fit_seed_feasible && result.statistics.orders_evaluated > 0 &&
+              !result.statistics.exact_fallback_used && !result.statistics.exact_search_complete &&
+              result.statistics.exact_candidates_evaluated == 0,
+          "a heuristic miss must stop after the initial placement attempts");
+}
+
 void TestExactFallbackRecoversGreedyMiss() {
   const auto problem = GreedyMissProblem();
   dsa::DsaSolution witness;
@@ -84,7 +93,12 @@ void TestExactFallbackRecoversGreedyMiss() {
   Require(dsa::ValidateSolution(problem, witness).empty(),
           "strict witness must prove that the characterization instance fits");
 
-  const dsa::DsaResult result = dsa::CanonicalGreedySolver({0, 0}).Solve(problem);
+  const dsa::CanonicalGreedySolver solver({0, 0});
+  const auto initial = solver.SolveHeuristics(problem);
+  RequireHeuristicMiss(initial);
+  const auto result = solver.Solve(problem);
+  Require(initial.statistics.orders_evaluated == result.statistics.orders_evaluated,
+          "without penalties the full solve must go directly from the initial orders to exact search");
   Require(result.status == dsa::SolveStatus::kFeasible && result.solution.has_value(),
           "exact fallback must recover a witness missed by canonical greedy");
   Require(result.statistics.exact_fallback_used && result.statistics.exact_search_complete,
@@ -159,7 +173,14 @@ void TestWeightedPenaltyAvoidance() {
   Require(problem.AddReusePenalty({0, 2, 1}), "valid reuse penalties");
   Require(problem.AddReusePenalty({1, 2, 1}), "valid reuse penalties");
 
-  const dsa::DsaResult result = dsa::CanonicalGreedySolver().Solve(problem);
+  const dsa::CanonicalGreedySolver solver;
+  const auto initial = solver.SolveHeuristics(problem);
+  const auto result = solver.Solve(problem);
+  Require(initial.status == dsa::SolveStatus::kFeasible && initial.solution &&
+              initial.solution->offsets == RequireSolution(result, "expected weighted placement").offsets &&
+              initial.reuse_cost == result.reuse_cost && initial.statistics.orders_evaluated <= 7 &&
+              !initial.statistics.exact_fallback_used,
+          "both entry points must select the same placement from first fit and the initial priced orders");
   Require(result.status == dsa::SolveStatus::kFeasible && result.solution.has_value(),
           "expected weighted instance to fit");
   Require(result.statistics.first_fit_seed_feasible && !result.statistics.selected_first_fit_seed,
@@ -233,7 +254,12 @@ void TestPenaltyFreeRetryPreservesGeometryOrders() {
     Require(problem.AddReusePenalty(penalty), "valid retry edge");
     Require(dsa::ValidateSolution(problem, RequireSolution(baseline, "geometry alone must fit")).empty(),
             "the new preference must leave the baseline placement feasible");
+    // A zero exact budget still permits penalty-free recovery in the full solver.
+    const auto initial = solver.SolveHeuristics(problem);
+    RequireHeuristicMiss(initial);
     const auto priced = solver.Solve(problem);
+    Require(priced.statistics.orders_evaluated > initial.statistics.orders_evaluated,
+            "only the full solver should retry orders without penalty guidance");
     const auto& solution = RequireSolution(priced, "geometry-only orders must recover feasible placement");
     Require(!priced.statistics.exact_fallback_used && dsa::ValidateSolution(problem, solution).empty(),
             "constructive retry must succeed with a valid placement");
@@ -263,7 +289,14 @@ void TestPenaltyFreeRetryRanksAllRecoveredPlacements() {
 }
 
 dsa::DsaResult RequireCapacityProof(const dsa::DsaProblem& problem) {
-  const auto result = dsa::CanonicalGreedySolver({0, 0, 0}).Solve(problem);
+  const dsa::CanonicalGreedySolver solver({0, 0, 0});
+  const auto result = solver.Solve(problem);
+  const auto initial = solver.SolveHeuristics(problem);
+  Require(initial.status == dsa::SolveStatus::kNoFit && !initial.solution &&
+              initial.capacity_conflict == result.capacity_conflict &&
+              initial.statistics.orders_evaluated == 0 &&
+              initial.statistics.candidate_offsets_evaluated == 0 && !initial.statistics.exact_fallback_used,
+          "the heuristic entry point must return the same capacity proof before placement");
   Require(result.status == dsa::SolveStatus::kNoFit && !result.solution && result.capacity_conflict,
           "the capacity bound must prove infeasibility with no backtracking budget");
   Require(result.statistics.orders_evaluated == 0 && result.statistics.candidate_offsets_evaluated == 0 &&
@@ -307,6 +340,7 @@ void TestInconclusiveCapacityBound() {
   for (dsa::BufferId i = 0; i < 5; ++i) {
     Require(problem.AddSeparation({i, (i + 1) % 5}), "valid cycle edge");
   }
+  RequireHeuristicMiss(dsa::CanonicalGreedySolver().SolveHeuristics(problem));
   const auto bounded = dsa::CanonicalGreedySolver({0, 0, 0}).Solve(problem);
   Require(bounded.status == dsa::SolveStatus::kSearchExhausted && !bounded.capacity_conflict &&
               bounded.statistics.exact_candidates_evaluated == 0,
@@ -360,7 +394,11 @@ void TestEqualCostKeepsFirstFit() {
   auto problem =
       MakeProblem(13, {{0, 5, 1, {2, 8}}, {1, 5, 1, {5, 8}}, {2, 2, 1, {5, 8}}, {3, 6, 1, {3, 5}}});
 
-  const dsa::DsaResult result = dsa::CanonicalGreedySolver({0, 0}).Solve(problem);
+  const dsa::CanonicalGreedySolver solver({0, 0});
+  const auto initial = solver.SolveHeuristics(problem);
+  Require(initial.status == dsa::SolveStatus::kFeasible && initial.statistics.selected_first_fit_seed,
+          "the heuristic entry point must keep first fit on an exact penalty tie");
+  const auto result = solver.Solve(problem);
   Require(result.status == dsa::SolveStatus::kFeasible && result.solution.has_value(), "tie case must fit");
   Require(result.reuse_cost == 0, "instance has no reuse penalties");
   const dsa::DsaSolution compact{{{0, 0}, {1, 5}, {2, 10}, {3, 5}}};

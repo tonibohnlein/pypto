@@ -17,8 +17,6 @@
 #include <limits>
 #include <map>
 #include <optional>
-#include <set>
-#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -100,9 +98,7 @@ PreparedProblems BuildProblems(const FunctionPtr& func, const AllocationPlan& al
     auto problem = dsa::DsaProblem::Create(capacity);
     INTERNAL_CHECK_SPAN(problem && (!prefix || problem->Reserve({0, prefix})), func->span_)
         << "Invalid DSA-RP capacity or reservation in " << MemorySpaceToString(space);
-    PreparedProblem prepared{std::move(*problem), {}, {}, {}};
-    const auto depths = allocation_plan.pipeline_depths.find(space);
-    if (depths != allocation_plan.pipeline_depths.end()) prepared.pipeline_depths = depths->second;
+    PreparedProblem prepared{std::move(*problem), {}, {}};
     for (size_t index : indices) {
       const auto& lifetime = allocation_plan.intervals[index];
       const size_t local = prepared.strict_problem.Buffers().size();
@@ -158,7 +154,7 @@ PreparedProblems BuildProblems(const FunctionPtr& func, const AllocationPlan& al
     const dsa::Buffer& second = prepared.strict_problem.Buffers()[pair.second];
     // A pipeline relation between co-live buffers is redundant with ordinary
     // DSA interference. It can never become legal physical reuse, so do not
-    // turn it into a soft edge during the bounded fallback.
+    // turn it into a soft edge during relaxation.
     if (separation.IsPipelineOnly() && !first.lifetime.Overlaps(second.lifetime)) {
       INTERNAL_CHECK(!separation.pipeline_owners.empty()) << "DSA-RP pipeline separation has no stage owner";
       const bool has_hazard = std::binary_search(pipeline_hazards.begin(), pipeline_hazards.end(),
@@ -187,113 +183,29 @@ PreparedProblems BuildProblems(const FunctionPtr& func, const AllocationPlan& al
   return problems;
 }
 
-namespace {
-
-std::vector<dsa::Separation> AllPipelineSeparations(const PreparedProblem& prepared) {
-  std::vector<dsa::Separation> separations;
-  separations.reserve(prepared.pipeline_pairs.size());
-  for (const auto& pair : prepared.pipeline_pairs) separations.push_back(pair.separation);
-  return separations;
-}
-
-// Lower depths just enough to release one still-protected pair. A witness
-// restricts the choice to pairs internal to the conflicting clique.
-bool LowerPipelineDepth(const PreparedProblem& prepared,
-                        const std::optional<std::vector<dsa::BufferId>>& capacity_conflict,
-                        PipelineDepths& depths) {
-  std::set<dsa::BufferId> clique;
-  if (capacity_conflict) clique.insert(capacity_conflict->begin(), capacity_conflict->end());
-
-  const PipelinePair* chosen = nullptr;
-  std::tuple<size_t, size_t, uint64_t> best_rank{};
-  for (const auto& pair : prepared.pipeline_pairs) {
-    const auto [first, second] = pair.separation;
-    if (capacity_conflict && (!clique.count(first) || !clique.count(second))) continue;
-
-    size_t nearest = std::numeric_limits<size_t>::max();
-    size_t depth_loss = 0;
-    std::optional<int32_t> previous_group;
-    for (const auto& [group, distance] : pair.owners) {
-      // Owners are sorted by (group, distance). The smallest distance in
-      // a group determines the greatest depth that releases all its claims.
-      if (previous_group == group) continue;
-      previous_group = group;
-      // Distance describes physical adjacency across all owners, even
-      // when an earlier cut has already lifted one of their protections.
-      nearest = std::min(nearest, distance);
-      const size_t depth = depths.at(group);
-      depth_loss += depth - std::min(depth, distance);
-    }
-    if (depth_loss == 0) continue;
-
-    const auto relief =
-        std::min(prepared.strict_problem.Find(first)->size, prepared.strict_problem.Find(second)->size);
-    // Prefer distant pairs, then smaller depth reductions, then larger
-    // potential byte relief. Canonical pair order breaks any remaining tie.
-    const auto rank = std::tuple{nearest, std::numeric_limits<size_t>::max() - depth_loss, relief};
-    if (!chosen || rank > best_rank) {
-      chosen = &pair;
-      best_rank = rank;
-    }
-  }
-  if (!chosen) return false;
-  for (const auto& [group, distance] : chosen->owners) {
-    auto& depth = depths.at(group);
-    depth = std::min(depth, distance);
-  }
-  return true;
-}
-
-std::vector<dsa::Separation> ReleasedPipelineSeparations(const PreparedProblem& prepared,
-                                                         const PipelineDepths& depths) {
-  std::vector<dsa::Separation> released;
-  for (const auto& pair : prepared.pipeline_pairs) {
-    if (std::none_of(pair.owners.begin(), pair.owners.end(),
-                     [&](const auto& owner) { return owner.second < depths.at(owner.first); })) {
-      released.push_back(pair.separation);
-    }
-  }
-  return released;
-}
-
-}  // namespace
-
-PipelineSolveResult SolveWithPipelineIntent(const PreparedProblem& prepared) {
+PipelineSolveResult SolveWithPipelineIntent(const PreparedProblem& prepared,
+                                            uint64_t relaxed_pipeline_weight) {
   const dsa::CanonicalGreedySolver solver;
-  PipelineSolveResult selected{
-      solver.Solve(prepared.strict_problem), std::nullopt, {}, dsa::SolveStatus::kInvalidSolution};
-  selected.strict_status = selected.result.status;
-  if (prepared.pipeline_pairs.empty()) return selected;
-
-  const auto needs_relaxation = [](dsa::SolveStatus status) {
-    return status == dsa::SolveStatus::kNoFit || status == dsa::SolveStatus::kSearchExhausted;
-  };
-  if (!needs_relaxation(selected.result.status)) return selected;
-
-  constexpr size_t kMaxIntermediateAttempts = 2;
-  dsa::CanonicalGreedyOptions constructive_options;
-  constructive_options.exact_search_candidate_budget = 0;
-  const dsa::CanonicalGreedySolver constructive(constructive_options);
-  auto depths = prepared.pipeline_depths;
-  for (size_t attempt = 0; attempt <= kMaxIntermediateAttempts && needs_relaxation(selected.result.status);
-       ++attempt) {
-    const auto& witness = selected.result.capacity_conflict;
-    const bool lowered = LowerPipelineDepth(prepared, witness, depths);
-    // Removing constraints outside the clique cannot invalidate this proof.
-    if (!lowered && witness) break;
-
-    selected.released = lowered && attempt < kMaxIntermediateAttempts
-                            ? ReleasedPipelineSeparations(prepared, depths)
-                            : AllPipelineSeparations(prepared);
-    const bool all_soft = selected.released.size() == prepared.pipeline_pairs.size();
-    // Always derive the retry from the original hard problem so it adds only
-    // one unit per pair, even when several group cuts release that pair.
-    selected.relaxed_problem = prepared.strict_problem.RelaxSeparationsToPenalties(selected.released, 1);
-    INTERNAL_CHECK(selected.relaxed_problem) << "Invalid DSA-RP pipeline relaxation";
-    selected.result = (all_soft ? solver : constructive).Solve(*selected.relaxed_problem);
-    if (all_soft) break;
+  // Only the final problem gets penalty-free retries and bounded backtracking.
+  auto strict = prepared.pipeline_pairs.empty() ? solver.Solve(prepared.strict_problem)
+                                                : solver.SolveHeuristics(prepared.strict_problem);
+  const auto strict_status = strict.status;
+  if (prepared.pipeline_pairs.empty() ||
+      (strict_status != dsa::SolveStatus::kNoFit && strict_status != dsa::SolveStatus::kHeuristicMiss)) {
+    return {std::move(strict), std::nullopt, {}, strict_status};
   }
-  return selected;
+
+  // Each eligible pair appears once, even when several pipeline groups own it.
+  std::vector<dsa::Separation> released;
+  released.reserve(prepared.pipeline_pairs.size());
+  for (const auto& pair : prepared.pipeline_pairs) released.push_back(pair.separation);
+
+  auto relaxed = prepared.strict_problem.RelaxSeparationsToPenalties(released, relaxed_pipeline_weight);
+  INTERNAL_CHECK(relaxed) << "DSA-RP pipeline relaxation failed for " << released.size()
+                          << " pairs at weight " << relaxed_pipeline_weight
+                          << ": invalid separation or total penalty weight overflow";
+  auto result = solver.Solve(*relaxed);
+  return {std::move(result), std::move(relaxed), std::move(released), strict_status};
 }
 
 }  // namespace dsa_adapter

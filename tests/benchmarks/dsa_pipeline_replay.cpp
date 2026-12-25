@@ -9,36 +9,9 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
-// Host-only diagnostic. Link with the native PyPTO objects containing
-// SolveWithPipelineIntent. No compiler pass, device runtime or Python binding
-// is needed. The replay changes only the owner distances of a copied problem.
-//
-// Manual run from the repository root, after a normal Ninja build. Use the
-// C++ compiler configured for the build and its matching ABI flags.
-//   flags="-std=c++17 -Iinclude -I. -Iruntime/src/common -I3rdparty/msgpack-c/include"
-//   flags="$flags -isystem build/3rdparty/libbacktrace/include -DMSGPACK_NO_BOOST -UNDEBUG"
-//   c++ $flags -c tests/benchmarks/dsa_pipeline_replay.cpp -o build/p4b-manual.o
-// In build/, obtain the last link command from
-//   ninja -t commands pypto_backend_extension_test
-// Replace the backend_extension_test.cpp.o input with p4b-manual.o and the
-// -o target with p4b-manual. Keep all other inputs and libraries. Execute
-// that link command and run ./p4b-manual.
-//
-// Each output row lists the strict witness, final released stage pairs,
-// physical overlaps (including last-to-first wrap), cost and final solve
-// statistics. Intermediate retries are observable only via separate tracing.
-// Across the eight snapshots the linear and cyclic arms respectively released
-// 20 and 25 pairs. Both placed 13 overlaps, with three versus two wrap
-// overlaps. The cyclic four-stage 20 KiB case released both opposite pairs,
-// while the three- and five-stage 32 KiB cases released every eligible pair.
-// In the traced runs, six cases required relaxation in each arm. Linear
-// distance found six feasible intermediate placements. Cyclic distance
-// found four. Both 32 KiB cases (three and five stages) succeeded with
-// all pairs released. Each first cut used a capacity witness. The second
-// cut for five stages at 32 KiB had no witness.
-// These are host placement observations, with no device latency implication.
-#include <algorithm>
-#include <cstddef>
+// Host-only replay. With BUILD_TESTING enabled, build the
+// pypto_dsa_pipeline_replay target and run tests/ut/cpp/pypto_dsa_pipeline_replay
+// from the build directory.
 #include <cstdint>
 #include <iostream>
 #include <set>
@@ -73,7 +46,7 @@ constexpr Snapshot kRight[] = {{20480, 3, 33}, {20480, 4, 41}, {20480, 5, 49}, {
 adapter::PreparedProblem MakeProblem(const Snapshot& snapshot) {
   Require(snapshot.period >= 2 && 60 % snapshot.period == 0 && 60 / snapshot.period >= 2,
           "expected two or more complete visits");
-  adapter::PreparedProblem result{dsa::DsaProblem::Create(65536).value(), {}, {}, {{0, snapshot.period}}};
+  adapter::PreparedProblem result{dsa::DsaProblem::Create(65536).value(), {}, {}};
   for (dsa::BufferId i = 0; i < snapshot.period; ++i) {
     const auto start = snapshot.first + 6 * static_cast<int64_t>(i);
     Require(result.strict_problem.AddBuffer({i, snapshot.bytes, 512, {start, start + 2}}), "buffer");
@@ -81,34 +54,22 @@ adapter::PreparedProblem MakeProblem(const Snapshot& snapshot) {
   for (dsa::BufferId i = 0; i < snapshot.period; ++i) {
     for (dsa::BufferId j = i + 1; j < snapshot.period; ++j) {
       Require(result.strict_problem.AddSeparation({i, j}), "pipeline separation");
-      result.pipeline_pairs.push_back({{i, j}, {{0, j - i}}, false});
+      result.pipeline_pairs.push_back({{i, j}, {0}, false});
     }
   }
   return result;
-}
-
-adapter::PreparedProblem WithWraparound(adapter::PreparedProblem copy, size_t period) {
-  Require(copy.pipeline_depths.at(0) == period, "period mismatch");
-  for (auto& pair : copy.pipeline_pairs) {
-    for (auto& [group, distance] : pair.owners) {
-      // Only group zero has the independently verified repeating period.
-      if (group != 0) continue;
-      Require(distance > 0 && distance < period, "invalid stage distance");
-      distance = std::min(distance, period - distance);
-    }
-  }
-  return copy;
 }
 
 void PrintEdges(const std::set<Edge>& edges) {
   for (const auto& [a, b] : edges) std::cout << ' ' << a << '/' << b;
 }
 
-void Replay(const char* label, const adapter::PreparedProblem& problem) {
+void Replay(const char* label, const adapter::PreparedProblem& problem, dsa::SolveStatus expected_strict) {
   const auto& strict = problem.strict_problem;
-  const auto initial = dsa::CanonicalGreedySolver().Solve(strict);
   const auto result = adapter::SolveWithPipelineIntent(problem);
-  Require(initial.status == result.strict_status, "strict status mismatch");
+  Require(result.strict_status == expected_strict, "strict status mismatch");
+  const bool retry = expected_strict != dsa::SolveStatus::kFeasible;
+  Require(result.relaxed_problem.has_value() == retry, "wrong problem selected");
   Require(result.result.status == dsa::SolveStatus::kFeasible && result.result.solution.has_value(),
           "expected feasible replay");
   const auto& final_problem = result.relaxed_problem ? *result.relaxed_problem : strict;
@@ -120,24 +81,30 @@ void Replay(const char* label, const adapter::PreparedProblem& problem) {
   for (const auto& pair : problem.pipeline_pairs) {
     eligible.emplace(pair.separation.first, pair.separation.second);
   }
+  Require(eligible.size() == problem.pipeline_pairs.size(), "duplicate eligible pair");
   std::set<Edge> released;
-  for (const auto& pair : result.released) released.emplace(pair.first, pair.second);
-  Require(std::includes(eligible.begin(), eligible.end(), released.begin(), released.end()),
-          "released mandatory pair");
+  for (const auto& pair : result.released) {
+    Require(released.emplace(pair.first, pair.second).second, "pair released more than once");
+  }
+  Require(retry ? released == eligible : released.empty(), "expected all or none of the eligible pairs");
+  Require(final_problem.ReusePenalties().size() == released.size(), "expected one penalty per released pair");
+
+  // Check the remaining constraints directly. A dropped hard pair could
+  // happen to land at disjoint addresses even if its constraint was lost.
+  std::set<Edge> hard;
+  for (const auto& pair : final_problem.Separations()) hard.emplace(pair.first, pair.second);
   std::set<Edge> overlaps;
   for (const auto& pair : strict.Separations()) {
-    if (dsa::CountOverlappingPairs(strict, solution, {pair}) == 0) continue;
     const Edge edge{pair.first, pair.second};
+    Require(hard.count(edge) + released.count(edge) == 1, "incorrect remaining hard separations");
+    if (dsa::CountOverlappingPairs(strict, solution, {pair}) == 0) continue;
     Require(released.count(edge) != 0, "overlap of protected pair");
     overlaps.insert(edge);
   }
-  const auto period = static_cast<dsa::BufferId>(problem.pipeline_depths.at(0));
+  const auto period = static_cast<dsa::BufferId>(strict.Buffers().size());
   const auto& stats = result.result.statistics;
   std::cout << label << " bytes=" << strict.Buffers().front().size << " stages=" << period
-            << " strict=" << static_cast<int>(initial.status) << " witness";
-  if (initial.capacity_conflict) {
-    for (const auto id : *initial.capacity_conflict) std::cout << ' ' << id;
-  }
+            << " strict=" << (retry ? "no fit" : "feasible");
   std::cout << " released=" << released.size() << '/' << eligible.size();
   PrintEdges(released);
   std::cout << " overlaps=" << overlaps.size();
@@ -150,31 +117,26 @@ void Replay(const char* label, const adapter::PreparedProblem& problem) {
   std::cout << '\n';
 }
 
-// Synthetic controls are separate from the captured problems. A second owner
-// with distance one protects an opposite pair during the first cut. A hard
-// separation stays excluded from every round, including all-soft fallback.
+// Both controls use the same four-stage snapshot. The second owner must
+// not duplicate the release. A mandatory pair must remain hard through retry.
 void Controls() {
   auto nested = MakeProblem(kRight[1]);
-  nested.pipeline_depths.emplace(1, 2);
-  for (auto& pair : nested.pipeline_pairs) {
-    if (pair.separation.first == 0 && pair.separation.second == 2) pair.owners.emplace_back(1, 1);
-  }
-  Replay("nested", WithWraparound(nested, 4));
+  // The canonical order starts with 0/1, 0/2.
+  nested.pipeline_pairs.at(1).owners.push_back(1);
+  Replay("nested", nested, dsa::SolveStatus::kNoFit);
+
   auto mandatory = MakeProblem(kRight[1]);
-  mandatory.pipeline_pairs.erase(
-      std::remove_if(
-          mandatory.pipeline_pairs.begin(), mandatory.pipeline_pairs.end(),
-          [](const auto& pair) { return pair.separation.first == 0 && pair.separation.second == 2; }),
-      mandatory.pipeline_pairs.end());
-  Replay("hard", WithWraparound(mandatory, 4));
+  mandatory.pipeline_pairs.erase(mandatory.pipeline_pairs.begin() + 1);
+  Replay("hard", mandatory, dsa::SolveStatus::kNoFit);
 }
 }  // namespace
 
 int main() {
   for (const auto& snapshot : kRight) {
-    const auto linear = MakeProblem(snapshot);
-    Replay("linear", linear);
-    Replay("cyclic", WithWraparound(linear, snapshot.period));
+    // All stages are mutually separated and each size is alignment-multiple.
+    const auto expected =
+        snapshot.bytes * snapshot.period <= 65536 ? dsa::SolveStatus::kFeasible : dsa::SolveStatus::kNoFit;
+    Replay("Right", MakeProblem(snapshot), expected);
   }
   Controls();
 }

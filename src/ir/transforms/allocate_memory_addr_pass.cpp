@@ -407,9 +407,6 @@ dsa::DsaSolution SolveDsaSpace(const FunctionPtr& func, MemorySpace space,
                                const dsa_adapter::PreparedProblem& prepared) {
   auto [result, relaxed, released, strict_status] = dsa_adapter::SolveWithPipelineIntent(prepared);
 
-  INTERNAL_CHECK_SPAN(result.status != dsa::SolveStatus::kInvalidSolution, func->span_)
-      << "DSA-RP produced an invalid solution for '" << func->name_ << "' in " << MemorySpaceToString(space)
-      << (result.diagnostics.empty() ? std::string() : ": " + result.diagnostics.front());
   CHECK_SPAN(result.status == dsa::SolveStatus::kFeasible, func->span_)
       << "DSA-RP could not find a placement for '" << func->name_ << "' within the "
       << MemorySpaceToString(space) << " capacity"
@@ -432,22 +429,17 @@ dsa::DsaSolution SolveDsaSpace(const FunctionPtr& func, MemorySpace space,
   if (active_pipeline_pairs != 0) {
     std::set<int32_t> groups;
     std::vector<dsa::Separation> hazard_pairs;
-    // Both lists are in canonical pair order. Gather the groups and hazard
-    // evidence only for pairs released by the selected solve.
-    auto next = released.begin();
+    // Any overlap here implies that the retry released every eligible pair.
     for (const auto& pair : prepared.pipeline_pairs) {
-      if (next == released.end()) break;
-      if (pair.separation.first != next->first || pair.separation.second != next->second) continue;
-      for (const auto& owner : pair.owners) groups.insert(owner.first);
-      if (pair.has_reuse_hazard) hazard_pairs.push_back(*next);
-      ++next;
+      groups.insert(pair.owners.begin(), pair.owners.end());
+      if (pair.has_reuse_hazard) hazard_pairs.push_back(pair.separation);
     }
     const size_t active_hazards =
         dsa::CountOverlappingPairs(prepared.strict_problem, *result.solution, hazard_pairs);
     std::ostringstream message;
     message << (strict_status == dsa::SolveStatus::kNoFit
                     ? "DSA-RP proved that the requested pipeline separations cannot fit for '"
-                    : "DSA-RP exhausted the strict search budget for '")
+                    : "DSA-RP strict heuristics found no placement for '")
             << func->name_ << "' in " << MemorySpaceToString(space) << ". " << active_pipeline_pairs << " of "
             << released.size() << " relaxed pair(s) reuse physical storage ("
             << prepared.pipeline_pairs.size() << " eligible, " << active_hazards

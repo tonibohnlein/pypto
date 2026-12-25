@@ -24,6 +24,8 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/core/logging.h"
+
 namespace pypto {
 namespace ir {
 namespace dsa {
@@ -784,7 +786,15 @@ size_t CountOverlappingPairs(const DsaProblem& problem, const DsaSolution& solut
 
 CanonicalGreedySolver::CanonicalGreedySolver(CanonicalGreedyOptions options) : options_(options) {}
 
+DsaResult CanonicalGreedySolver::SolveHeuristics(const DsaProblem& problem) const {
+  return SolveImpl(problem, /*allow_recovery=*/false);
+}
+
 DsaResult CanonicalGreedySolver::Solve(const DsaProblem& problem) const {
+  return SolveImpl(problem, /*allow_recovery=*/true);
+}
+
+DsaResult CanonicalGreedySolver::SolveImpl(const DsaProblem& problem, bool allow_recovery) const {
   DsaResult result;
   SearchSpace search = BuildSearchSpace(problem);
   result.capacity_conflict = FindCapacityConflict(problem, search);
@@ -796,80 +806,73 @@ DsaResult CanonicalGreedySolver::Solve(const DsaProblem& problem) const {
 
   // First fit has no canonical order index. All heuristic attempts, including
   // geometry retries, compete under the original reuse penalties.
-  const auto consider = [&](std::optional<DsaSolution> placement, std::optional<size_t> order) {
-    if (!placement) return true;
-    const auto errors = ValidateSolution(problem, *placement);
-    if (!errors.empty()) {
-      result.status = SolveStatus::kInvalidSolution;
-      result.solution.reset();
-      result.diagnostics.emplace_back("heuristic placement failed independent validation");
-      result.diagnostics.insert(result.diagnostics.end(), errors.begin(), errors.end());
-      return false;
-    }
-    if (!order) result.statistics.first_fit_seed_feasible = true;
-    const auto cost = EvaluateReuseCost(problem, *placement);
-    if (!result.solution || cost < result.reuse_cost) {
-      result.status = SolveStatus::kFeasible;
-      result.solution = std::move(placement);
-      result.reuse_cost = cost;
-      result.statistics.selected_order = order.value_or(0);
-      result.statistics.selected_first_fit_seed = !order;
-    }
-    return true;
-  };
+  const auto consider =
+      [&](std::optional<DsaSolution> placement, std::optional<size_t> order) {
+        if (!placement) return;
+        const auto errors = ValidateSolution(problem, *placement);
+        INTERNAL_CHECK(errors.empty())
+            << "Internal error: DSA-RP heuristic placement failed independent validation: " << errors.front();
+        if (!order) result.statistics.first_fit_seed_feasible = true;
+        const auto cost = EvaluateReuseCost(problem, *placement);
+        if (!result.solution || cost < result.reuse_cost) {
+          result.status = SolveStatus::kFeasible;
+          result.solution = std::move(placement);
+          result.reuse_cost = cost;
+          result.statistics.selected_order = order.value_or(0);
+          result.statistics.selected_first_fit_seed = !order;
+        }
+      };
 
-  if (!consider(PlaceFirstFit(problem, search), std::nullopt)) return result;
+  consider(PlaceFirstFit(problem, search), std::nullopt);
   auto orders = CanonicalOrders(search, options_);
-  for (bool geometry_pass : {false, true}) {
-    if (geometry_pass) {
-      if (result.solution || search.soft_weights.empty()) break;
-      // Soft weights influence both the chosen offsets and the seeded order
-      // of buffers. Preserve the existing retry orders and also try every
-      // order that a solve without penalties would have used.
-      search.soft_weights.clear();
-      for (auto& neighbors : search.soft_neighbors) neighbors.clear();
-      std::set<std::vector<size_t>> seen(orders.begin(), orders.end());
-      for (auto& order : CanonicalOrders(search, options_)) {
-        if (seen.insert(order).second) orders.push_back(std::move(order));
-      }
-    }
+  const auto run_orders = [&] {
     for (size_t order_index = 0; order_index < orders.size(); ++order_index) {
       ++result.statistics.orders_evaluated;
       auto placement = PlaceCanonicalOrder(problem, search, orders[order_index],
                                            &result.statistics.candidate_offsets_evaluated);
-      if (!consider(std::move(placement), order_index)) return result;
+      consider(std::move(placement), order_index);
     }
-    if (geometry_pass && result.solution) {
+  };
+  run_orders();
+  if (result.solution || !allow_recovery) return result;
+
+  if (!search.soft_weights.empty()) {
+    // Soft weights influence both the chosen offsets and the seeded order
+    // of buffers. Preserve the existing retry orders and also try every
+    // order that a solve without penalties would have used.
+    search.soft_weights.clear();
+    for (auto& neighbors : search.soft_neighbors) neighbors.clear();
+    std::set<std::vector<size_t>> seen(orders.begin(), orders.end());
+    for (auto& order : CanonicalOrders(search, options_)) {
+      if (seen.insert(order).second) orders.push_back(std::move(order));
+    }
+    run_orders();
+    if (result.solution) {
       result.diagnostics.emplace_back(
           "canonical greedy fell back to a penalty-free order to stay within capacity");
+      return result;
     }
   }
 
-  if (!result.solution) {
-    result.statistics.exact_fallback_used = true;
-    DsaSolution exact_solution;
-    const ExactSearchStatus exact_status =
-        ExactFeasibilityFallback(problem, search, options_.exact_search_candidate_budget,
-                                 &result.statistics.exact_candidates_evaluated, &exact_solution);
-    result.statistics.exact_search_complete = exact_status != ExactSearchStatus::kExhausted;
-    if (exact_status == ExactSearchStatus::kFound) {
-      const std::vector<std::string> errors = ValidateSolution(problem, exact_solution);
-      if (!errors.empty()) {
-        result.status = SolveStatus::kInvalidSolution;
-        result.diagnostics.emplace_back("exact fallback produced a placement that failed validation");
-        result.diagnostics.insert(result.diagnostics.end(), errors.begin(), errors.end());
-        return result;
-      }
-      result.status = SolveStatus::kFeasible;
-      result.solution = std::move(exact_solution);
-      result.reuse_cost = EvaluateReuseCost(problem, *result.solution);
-    } else if (exact_status == ExactSearchStatus::kNoFit) {
-      result.status = SolveStatus::kNoFit;
-      result.diagnostics.emplace_back("exact fallback proved that no capacity-fitting placement exists");
-    } else {
-      result.status = SolveStatus::kSearchExhausted;
-      result.diagnostics.emplace_back("exact fallback reached its candidate budget before resolving fit");
-    }
+  result.statistics.exact_fallback_used = true;
+  DsaSolution exact_solution;
+  const ExactSearchStatus exact_status =
+      ExactFeasibilityFallback(problem, search, options_.exact_search_candidate_budget,
+                               &result.statistics.exact_candidates_evaluated, &exact_solution);
+  result.statistics.exact_search_complete = exact_status != ExactSearchStatus::kExhausted;
+  if (exact_status == ExactSearchStatus::kFound) {
+    const auto errors = ValidateSolution(problem, exact_solution);
+    INTERNAL_CHECK(errors.empty()) << "Internal error: DSA-RP exact fallback failed independent validation: "
+                                   << errors.front();
+    result.status = SolveStatus::kFeasible;
+    result.solution = std::move(exact_solution);
+    result.reuse_cost = EvaluateReuseCost(problem, *result.solution);
+  } else if (exact_status == ExactSearchStatus::kNoFit) {
+    result.status = SolveStatus::kNoFit;
+    result.diagnostics.emplace_back("exact fallback proved that no capacity-fitting placement exists");
+  } else {
+    result.status = SolveStatus::kSearchExhausted;
+    result.diagnostics.emplace_back("exact fallback reached its candidate budget before resolving fit");
   }
   return result;
 }

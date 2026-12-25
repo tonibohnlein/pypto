@@ -9,17 +9,32 @@
 
 add_executable(pypto_dsa_reuse_penalty_solver_test
     dsa_reuse_penalty_solver_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/core/backtrace.cpp
+    ${CMAKE_SOURCE_DIR}/src/core/error.cpp
+    ${CMAKE_SOURCE_DIR}/src/ir/core.cpp
     ${CMAKE_SOURCE_DIR}/src/ir/transforms/dsa/dsa_reuse_penalty_solver.cpp
 )
 
 target_include_directories(pypto_dsa_reuse_penalty_solver_test PRIVATE
     ${CMAKE_SOURCE_DIR}/include
 )
+target_link_libraries(pypto_dsa_reuse_penalty_solver_test PRIVATE libbacktrace)
 
 add_test(
     NAME pypto_dsa_reuse_penalty_solver_test
     COMMAND pypto_dsa_reuse_penalty_solver_test
 )
+
+add_executable(pypto_dsa_pipeline_adapter_test dsa_pipeline_adapter_test.cpp)
+target_link_libraries(pypto_dsa_pipeline_adapter_test PRIVATE pypto_native_objects)
+target_compile_options(pypto_dsa_pipeline_adapter_test PRIVATE -UNDEBUG)
+add_test(NAME pypto_dsa_pipeline_adapter_test COMMAND pypto_dsa_pipeline_adapter_test)
+
+# Host-only replay of captured pipeline placement problems.
+add_executable(pypto_dsa_pipeline_replay EXCLUDE_FROM_ALL
+    ${CMAKE_SOURCE_DIR}/tests/benchmarks/dsa_pipeline_replay.cpp
+)
+target_link_libraries(pypto_dsa_pipeline_replay PRIVATE pypto_native_objects)
 
 add_executable(pypto_structural_comparison_arena_test structural_comparison_arena_test.cpp)
 target_include_directories(pypto_structural_comparison_arena_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
