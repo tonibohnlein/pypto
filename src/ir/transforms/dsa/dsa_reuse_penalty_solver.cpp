@@ -804,33 +804,32 @@ DsaResult CanonicalGreedySolver::SolveImpl(const DsaProblem& problem, bool allow
     return result;
   }
 
-  // First fit has no canonical order index. All heuristic attempts, including
-  // geometry retries, compete under the original reuse penalties.
+  // All heuristic attempts, including geometry retries, compete under the
+  // original reuse penalties. The first placement wins ties.
   const auto consider =
-      [&](std::optional<DsaSolution> placement, std::optional<size_t> order) {
+      [&](std::optional<DsaSolution> placement, bool first_fit) {
         if (!placement) return;
         const auto errors = ValidateSolution(problem, *placement);
         INTERNAL_CHECK(errors.empty())
             << "Internal error: DSA-RP heuristic placement failed independent validation: " << errors.front();
-        if (!order) result.statistics.first_fit_seed_feasible = true;
+        if (first_fit) result.statistics.first_fit_seed_feasible = true;
         const auto cost = EvaluateReuseCost(problem, *placement);
         if (!result.solution || cost < result.reuse_cost) {
           result.status = SolveStatus::kFeasible;
           result.solution = std::move(placement);
           result.reuse_cost = cost;
-          result.statistics.selected_order = order.value_or(0);
-          result.statistics.selected_first_fit_seed = !order;
+          result.statistics.selected_first_fit_seed = first_fit;
         }
       };
 
-  consider(PlaceFirstFit(problem, search), std::nullopt);
+  consider(PlaceFirstFit(problem, search), /*first_fit=*/true);
   auto orders = CanonicalOrders(search, options_);
   const auto run_orders = [&] {
-    for (size_t order_index = 0; order_index < orders.size(); ++order_index) {
+    for (const auto& order : orders) {
       ++result.statistics.orders_evaluated;
-      auto placement = PlaceCanonicalOrder(problem, search, orders[order_index],
-                                           &result.statistics.candidate_offsets_evaluated);
-      consider(std::move(placement), order_index);
+      auto placement =
+          PlaceCanonicalOrder(problem, search, order, &result.statistics.candidate_offsets_evaluated);
+      consider(std::move(placement), /*first_fit=*/false);
     }
   };
   run_orders();

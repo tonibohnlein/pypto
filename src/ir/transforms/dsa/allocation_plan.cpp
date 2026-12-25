@@ -41,7 +41,6 @@ AllocationPlan BuildDsaAllocationPlan(const FunctionPtr& func) {
 
   AllocationPlan plan;
   plan.intervals = std::move(analysis.lifetimes);
-  plan.declared_allocation_sizes = constraints.declared_allocation_sizes;
 
   // DSA places a physical allocation identity. Its extent must cover every
   // mandatory alias/view and the full author-declared allocation, not merely

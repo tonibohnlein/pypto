@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <set>
 #include <unordered_map>
 #include <vector>
 
@@ -34,12 +35,6 @@ class MemoryAllocatorPolicy;
 
 namespace dsa_adapter {
 
-struct PipelinePair {
-  dsa::Separation separation;
-  std::vector<int32_t> owners;  // sorted unique pipeline group IDs
-  bool has_reuse_hazard;
-};
-
 /**
  * @brief One memory space and its transient IR correspondence.
  *
@@ -50,7 +45,9 @@ struct PipelinePair {
 struct PreparedProblem {
   dsa::DsaProblem strict_problem;
   std::unordered_map<const Var*, dsa::BufferId> buffer_id_by_base;
-  std::vector<PipelinePair> pipeline_pairs;
+  std::vector<dsa::Separation> pipeline_pairs;
+  std::vector<dsa::Separation> pipeline_hazard_pairs;  // Eligible pairs with independent reuse hazards.
+  std::set<int32_t> pipeline_groups;  // Owners of all eligible pairs, including disjoint placements.
 };
 
 using PreparedProblems = std::map<MemorySpace, PreparedProblem>;
@@ -62,8 +59,7 @@ using PreparedProblems = std::map<MemorySpace, PreparedProblem>;
 
 struct PipelineSolveResult {
   dsa::DsaResult result;
-  std::optional<dsa::DsaProblem> relaxed_problem;
-  std::vector<dsa::Separation> released;
+  std::optional<dsa::DsaProblem> relaxed_problem;  // Present exactly when all eligible pairs were relaxed.
   dsa::SolveStatus strict_status;
 };
 

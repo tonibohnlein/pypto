@@ -159,7 +159,6 @@ enum class SolveStatus {
 struct SolverStatistics {
   uint64_t candidate_offsets_evaluated = 0;
   size_t orders_evaluated = 0;
-  size_t selected_order = 0;
   bool first_fit_seed_feasible = false;
   bool selected_first_fit_seed = false;
   uint64_t exact_candidates_evaluated = 0;

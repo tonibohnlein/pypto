@@ -12,7 +12,9 @@
 #include <cassert>
 #include <cstdint>
 #include <limits>
+#include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "pypto/core/error.h"
@@ -25,13 +27,12 @@ namespace adapter = pypto::ir::dsa_adapter;
 namespace dsa = pypto::ir::dsa;
 
 adapter::PreparedProblem MakeProblem() {
-  adapter::PreparedProblem prepared{
-      dsa::DsaProblem::Create(4).value(), {}, {{{0, 1}, {0, 1}, false}, {{0, 2}, {0}, false}}};
+  adapter::PreparedProblem prepared{dsa::DsaProblem::Create(4).value(), {}, {{0, 1}, {0, 2}}, {}, {0, 1}};
   auto& strict = prepared.strict_problem;
   for (dsa::BufferId id = 0; id < 4; ++id) {
     assert(strict.AddBuffer({id, 2, 2, {id, id + 1}}));
   }
-  for (const auto& pair : prepared.pipeline_pairs) assert(strict.AddSeparation(pair.separation));
+  for (const auto& pair : prepared.pipeline_pairs) assert(strict.AddSeparation(pair));
   // Only two slots fit. The mandatory separations force 0 and 1 into one
   // slot and 2 and 3 into the other, so just one released pair overlaps.
   assert(strict.AddSeparation({0, 3}));
@@ -47,11 +48,15 @@ void TestPipelineWeight() {
   const auto result = adapter::SolveWithPipelineIntent(prepared);
   assert(result.strict_status == dsa::SolveStatus::kNoFit);
   assert(result.result.status == dsa::SolveStatus::kFeasible);
-  assert(result.released.size() == 2);
+  assert(result.relaxed_problem.has_value());
+  assert(prepared.pipeline_pairs.size() == 2);
   const auto& relaxed = result.relaxed_problem.value();
   const auto& solution = result.result.solution.value();
   assert(relaxed.Separations().size() == 3);
-  assert(dsa::CountOverlappingPairs(relaxed, solution, result.released) == 1);
+  std::set<std::pair<dsa::BufferId, dsa::BufferId>> hard;
+  for (const auto& pair : relaxed.Separations()) hard.emplace(pair.first, pair.second);
+  assert(hard.size() == 3 && hard.count({0, 3}) && hard.count({1, 3}) && hard.count({1, 2}));
+  assert(dsa::CountOverlappingPairs(relaxed, solution, prepared.pipeline_pairs) == 1);
   // The shared pair adds 10 to its ordinary unit penalty once. The window
   // on 2/3 still costs one and the disjoint pair 0/2 costs zero.
   assert(relaxed.ReusePenalties().at(1).windows.size() == 1);
@@ -61,7 +66,7 @@ void TestPipelineWeight() {
 }
 
 void TestStrictHeuristicMiss() {
-  adapter::PreparedProblem prepared{dsa::DsaProblem::Create(2).value(), {}, {}};
+  adapter::PreparedProblem prepared{dsa::DsaProblem::Create(2).value(), {}, {}, {}, {0}};
   auto& strict = prepared.strict_problem;
   for (dsa::BufferId id = 0; id < 5; ++id) {
     assert(strict.AddBuffer({id, 1, 1, {id, id + 1}}));
@@ -72,16 +77,17 @@ void TestStrictHeuristicMiss() {
   for (dsa::BufferId id = 0; id < 5; ++id) {
     const dsa::Separation edge{id, (id + 1) % 5};
     assert(strict.AddSeparation(edge));
-    prepared.pipeline_pairs.push_back({edge, {0}, false});
+    prepared.pipeline_pairs.push_back(edge);
   }
 
   const auto result = adapter::SolveWithPipelineIntent(prepared);
   assert(result.strict_status == dsa::SolveStatus::kHeuristicMiss);
   assert(result.result.status == dsa::SolveStatus::kFeasible);
-  assert(result.released.size() == 5);
+  assert(result.relaxed_problem.has_value());
+  assert(prepared.pipeline_pairs.size() == 5);
   const auto& relaxed = result.relaxed_problem.value();
   assert(relaxed.Separations().empty());
-  assert(dsa::CountOverlappingPairs(relaxed, result.result.solution.value(), result.released) == 1);
+  assert(dsa::CountOverlappingPairs(relaxed, result.result.solution.value(), prepared.pipeline_pairs) == 1);
   assert(result.result.reuse_cost == 10);
 }
 

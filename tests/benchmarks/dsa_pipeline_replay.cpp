@@ -46,7 +46,7 @@ constexpr Snapshot kRight[] = {{20480, 3, 33}, {20480, 4, 41}, {20480, 5, 49}, {
 adapter::PreparedProblem MakeProblem(const Snapshot& snapshot) {
   Require(snapshot.period >= 2 && 60 % snapshot.period == 0 && 60 / snapshot.period >= 2,
           "expected two or more complete visits");
-  adapter::PreparedProblem result{dsa::DsaProblem::Create(65536).value(), {}, {}};
+  adapter::PreparedProblem result{dsa::DsaProblem::Create(65536).value(), {}, {}, {}, {0}};
   for (dsa::BufferId i = 0; i < snapshot.period; ++i) {
     const auto start = snapshot.first + 6 * static_cast<int64_t>(i);
     Require(result.strict_problem.AddBuffer({i, snapshot.bytes, 512, {start, start + 2}}), "buffer");
@@ -54,7 +54,7 @@ adapter::PreparedProblem MakeProblem(const Snapshot& snapshot) {
   for (dsa::BufferId i = 0; i < snapshot.period; ++i) {
     for (dsa::BufferId j = i + 1; j < snapshot.period; ++j) {
       Require(result.strict_problem.AddSeparation({i, j}), "pipeline separation");
-      result.pipeline_pairs.push_back({{i, j}, {0}, false});
+      result.pipeline_pairs.push_back({i, j});
     }
   }
   return result;
@@ -79,28 +79,27 @@ void Replay(const char* label, const adapter::PreparedProblem& problem, dsa::Sol
 
   std::set<Edge> eligible;
   for (const auto& pair : problem.pipeline_pairs) {
-    eligible.emplace(pair.separation.first, pair.separation.second);
+    eligible.emplace(pair.first, pair.second);
   }
   Require(eligible.size() == problem.pipeline_pairs.size(), "duplicate eligible pair");
-  std::set<Edge> released;
-  for (const auto& pair : result.released) {
-    Require(released.emplace(pair.first, pair.second).second, "pair released more than once");
-  }
-  Require(retry ? released == eligible : released.empty(), "expected all or none of the eligible pairs");
-  Require(final_problem.ReusePenalties().size() == released.size(), "expected one penalty per released pair");
-
   // Check the remaining constraints directly. A dropped hard pair could
   // happen to land at disjoint addresses even if its constraint was lost.
   std::set<Edge> hard;
-  for (const auto& pair : final_problem.Separations()) hard.emplace(pair.first, pair.second);
+  for (const auto& pair : final_problem.Separations()) {
+    Require(hard.emplace(pair.first, pair.second).second, "duplicate final hard pair");
+  }
+  std::set<Edge> released;
   std::set<Edge> overlaps;
   for (const auto& pair : strict.Separations()) {
     const Edge edge{pair.first, pair.second};
-    Require(hard.count(edge) + released.count(edge) == 1, "incorrect remaining hard separations");
+    if (!hard.erase(edge)) released.insert(edge);
     if (dsa::CountOverlappingPairs(strict, solution, {pair}) == 0) continue;
     Require(released.count(edge) != 0, "overlap of protected pair");
     overlaps.insert(edge);
   }
+  Require(hard.empty(), "unexpected new hard pair");
+  Require(retry ? released == eligible : released.empty(), "expected all or none of the eligible pairs");
+  Require(final_problem.ReusePenalties().size() == released.size(), "expected one penalty per released pair");
   const auto period = static_cast<dsa::BufferId>(strict.Buffers().size());
   const auto& stats = result.result.statistics;
   std::cout << label << " bytes=" << strict.Buffers().front().size << " stages=" << period
@@ -117,14 +116,14 @@ void Replay(const char* label, const adapter::PreparedProblem& problem, dsa::Sol
   std::cout << '\n';
 }
 
-// Both controls use the same four-stage snapshot. The second owner must
-// not duplicate the release. A mandatory pair must remain hard through retry.
 void Controls() {
-  auto nested = MakeProblem(kRight[1]);
-  // The canonical order starts with 0/1, 0/2.
-  nested.pipeline_pairs.at(1).owners.push_back(1);
-  Replay("nested", nested, dsa::SolveStatus::kNoFit);
+  // Keep the affordable three-stage snapshot's hard constraints without any eligible pairs.
+  auto no_eligible = MakeProblem(kRight[0]);
+  no_eligible.pipeline_pairs.clear();
+  no_eligible.pipeline_groups.clear();
+  Replay("no-eligible", no_eligible, dsa::SolveStatus::kFeasible);
 
+  // The canonical order starts with 0/1, 0/2. Keep 0/2 hard through retry.
   auto mandatory = MakeProblem(kRight[1]);
   mandatory.pipeline_pairs.erase(mandatory.pipeline_pairs.begin() + 1);
   Replay("hard", mandatory, dsa::SolveStatus::kNoFit);
