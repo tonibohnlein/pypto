@@ -59,6 +59,7 @@ Keep the English and Chinese documentation synchronized.
 | 21 | [NormalizeColumnBroadcasts](21-canonicalize_tile_slice.md#normalizecolumnbroadcasts), [CanonicalizeTileSlice](21-canonicalize_tile_slice.md) | Selects fused column arithmetic, then canonicalizes tile slices |
 | 22 | [InferTileMemorySpace](22-infer_tile_memory_space.md) | Legalizes on-chip memory spaces |
 | 22 | [AutoLayout](22-auto_layout.md) (optional) | Selects target-proved Tile layouts within memory budgets |
+| 22 | [LowerConfiguredPointwise](22-infer_tile_memory_space.md#lowerconfiguredpointwise) | Lowers checked A5 NZ arithmetic and bounded packs |
 | 22 | [LowerOrderedColumnBroadcasts](22-infer_tile_memory_space.md#lowerorderedcolumnbroadcasts) | Expands the row for ordered column arithmetic |
 | 23 | [InsertMxScaleAddr](23-insert_mx_scale_addr.md) | Inserts `tile.tget_scale_addr` before MX matmul consumers after memory spaces are resolved |
 | 24 | [ResolveBackendOpLayouts](24-resolve_backend_op_layouts.md) | Repairs backend-required tile layouts for elementwise ops |

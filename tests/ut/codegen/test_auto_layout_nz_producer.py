@@ -16,15 +16,16 @@ from pathlib import Path
 
 import pypto.language as pl
 import pytest
-from pypto import ir, passes
+from pypto import codegen, ir, passes
 from pypto.backend import BackendType, pto_backend
 from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.ir.instruments import make_roundtrip_instrument
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
+from pypto.language.diagnostics import ParserTypeError
 from test_reg_bundle import compile_vf_bundle
 from test_reg_codegen import compile_review_pto
 
-from tests.auto_layout_cases import coverage, emit, materialize, pipeline, probe_path
+from tests.auto_layout_cases import coverage, emit, materialize, pipeline, probe_path, selected_writer_count
 
 _PLAIN_BYTES = 128 * 128 * 4
 _BINARY_MATMUL_HEADER = "@pl.program\nclass BF16BinaryMatmul:\n"
@@ -46,7 +47,7 @@ def _binary_matmul_kernel(
     lhs, rhs = ("y", "x") if reverse else ("x", "y")
     if repeated:
         rhs = lhs
-    unary = operation in ("abs", "neg", "exp")
+    unary = operation in ("abs", "neg", "exp", "sqrt", "relu")
     operands = lhs if unary else f"{lhs}, {rhs}"
     product = f"        scaled = pl.tile.{operation}({operands})"
     row_expand = operation.startswith("row_expand_")
@@ -96,6 +97,29 @@ def _binary_matmul_kernel(
         stored = pl.tile.store(result, [0, 0], out)
         return {returned}
 """
+
+
+def _with_authored_nz_result(
+    kernel: str, *, pitch: str = "row_plus_one", width: int = 128, dtype: str = "BF16"
+) -> str:
+    return kernel.replace(
+        "scaled = ",
+        f"""scaled: pl.Tile[
+            [16, {width}], pl.{dtype}, pl.Mem.Vec,
+            pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major,
+                        fractal=512, compact=pl.CompactMode.{pitch}),
+        ] = """,
+    )
+
+
+def _assert_authored_lowering_matches(
+    program: ir.Program, expected: codegen.PTOCodegenBundle, expected_vec: int
+) -> None:
+    for strategy in (OptimizationStrategy.Default, OptimizationStrategy.AutoLayout):
+        bundle, actual_vec = emit(PassManager.get_strategy(strategy).run_passes(program))
+        assert actual_vec == expected_vec
+        assert bundle.caller_source == expected.caller_source
+        assert [helper.source for helper in bundle.helpers] == [helper.source for helper in expected.helpers]
 
 
 def _row_dependent_loads(source: str) -> dict[str, bool]:
@@ -164,6 +188,682 @@ def test_bf16_mul_matmul_pipeline(
         compile_vf_bundle(bundle, tmp_path)
 
 
+class _MultiplyAssignments(ir.IRVisitor):
+    def __init__(self) -> None:
+        super().__init__()
+        self.assignments: list[ir.AssignStmt] = []
+
+    def visit_assign_stmt(self, statement: ir.AssignStmt) -> None:
+        value = statement.value
+        if isinstance(value, ir.Call) and value.op.name == ir.get_op("tile.mul").name:
+            self.assignments.append(statement)
+        super().visit_assign_stmt(statement)
+
+
+def _multiply_result(program: ir.Program, *, configured: bool, pitch: ir.CompactMode) -> None:
+    visitor = _MultiplyAssignments()
+    visitor.visit_program(program)
+    (assignment,) = visitor.assignments
+    call = assignment.value
+    assert isinstance(call, ir.Call)
+    assert isinstance(call.type, ir.TileType)
+    assert call.args[0] is call.args[1]
+    assert not call.kwargs
+    ir.assert_structural_equal(call.type, assignment.var.type, enable_auto_mapping=True)
+    assert not any(function.func_type == ir.FunctionType.VF for function in program.functions.values())
+    if configured:
+        assert call.type.tile_view is not None
+        assert call.type.tile_view.blayout == ir.TileLayout.col_major
+        assert call.type.tile_view.slayout == ir.TileLayout.row_major
+        assert call.type.tile_view.fractal == 512
+        assert call.type.tile_view.compact == pitch
+    else:
+        assert call.type.tile_view is None or call.type.tile_view.slayout == ir.TileLayout.none_box
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("width", [48, 128, 256])
+@pytest.mark.parametrize("authored_pitch", ["null", "row_plus_one"])
+def test_authored_and_selected_mul_use_ordinary_lowering(
+    ascend_backend: BackendType, tmp_path: Path, width: int, authored_pitch: str
+) -> None:
+    plain = pl.parse_program(_BINARY_MATMUL_HEADER + _binary_matmul_kernel(16, width=width, repeated=True))
+    authored = pl.parse_program(
+        _BINARY_MATMUL_HEADER
+        + _with_authored_nz_result(
+            _binary_matmul_kernel(16, width=width, repeated=True), width=width, pitch=authored_pitch
+        )
+    )
+    pitch = getattr(ir.CompactMode, authored_pitch)
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=True):
+        default = PassManager.get_strategy(OptimizationStrategy.Default)
+        auto = PassManager.get_strategy(OptimizationStrategy.AutoLayout)
+        flattened = default.pass_names.index("FlattenTileNdTo2D") + 1
+        configured = default.pass_names.index("LowerConfiguredPointwise")
+        boundary = auto.pass_names.index("AutoLayout")
+        suffix = pipeline(default.passes[configured:])
+        _multiply_result(pipeline(default.passes[:flattened]).run(authored), configured=True, pitch=pitch)
+        ordinary = pipeline(default.passes[:configured]).run(plain)
+        typed = pipeline(default.passes[:configured]).run(authored)
+        typed_auto = pipeline(auto.passes[: boundary + 1]).run(authored)
+        _multiply_result(ordinary, configured=False, pitch=pitch)
+        for program in (typed, typed_auto):
+            _multiply_result(program, configured=True, pitch=pitch)
+
+        source = tmp_path / "implicit.msgpack"
+        ir.serialize_to_file(ordinary, str(source))
+        _, rows = materialize(
+            probe_path(), source, tmp_path / "declared.msgpack", "Ascend950", "declared", mode="buffer"
+        )
+        producer, (reader,) = _producer_and_readers(rows, "tile.mul", reader_count=1)
+        physical_bytes = (16 + int(authored_pitch == "row_plus_one")) * width * 2
+        [(choice, layout)] = [
+            (row[1], row[4])
+            for row in rows["choice"]
+            if row[0] == producer
+            and row[2] == "0"
+            and int(row[6]) == physical_bytes
+            and any(demand[0] == reader and demand[3] == row[4] for demand in rows["demand"])
+        ]
+        [(reader_choice,)] = [(row[1],) for row in rows["demand"] if row[0] == reader and row[3] == layout]
+        selected, ledger = materialize(
+            probe_path(),
+            source,
+            tmp_path / "selected.msgpack",
+            "Ascend950",
+            "forced",
+            f"{producer}={choice}",
+            f"{reader}={reader_choice}",
+            mode="buffer",
+        )
+        assert not ledger["selected_copy"]
+        for program in (typed, typed_auto, selected):
+            _multiply_result(program, configured=True, pitch=pitch)
+            for explicit_layout in (False, True):
+                printed = ir.python_print(program, explicit_layout=explicit_layout)
+                ir.assert_structural_equal(program, pl.parse_program(printed), enable_auto_mapping=True)
+
+        ordinary_bundle, _ = emit(ordinary, suffix)
+        assert not ordinary_bundle.helpers
+        assert "pto.tmul " in ordinary_bundle.caller_source
+        assert (
+            sum(
+                "pto.tmov " in line and line.count("loc=vec") == 2
+                for line in ordinary_bundle.caller_source.splitlines()
+            )
+            == 1
+        )
+
+        authored_bundle, authored_vec = emit(typed, suffix)
+        (helper,) = authored_bundle.helpers
+        assert helper.source.count("pto.vmi.vmul ") == 1
+        assert f"arith.constant {16 + int(authored_pitch == 'row_plus_one')} : i16" in helper.source
+        assert not any(
+            "pto.tmov " in line and line.count("loc=vec") == 2
+            for line in authored_bundle.caller_source.splitlines()
+        )
+        for program in (typed_auto, selected):
+            bundle, actual_vec = emit(program, suffix)
+            assert actual_vec == authored_vec
+            assert bundle.caller_source == authored_bundle.caller_source
+            assert [entry.source for entry in bundle.helpers] == [helper.source]
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize(
+    "reader", ["transfer", "flat-store", "physical", "mixed", "ordered", "ordered-physical", "stale"]
+)
+def test_authored_ordinary_evidence_matches_configured_eligibility(
+    ascend_backend: BackendType, tmp_path: Path, reader: str
+) -> None:
+    side_reader = reader in ("flat-store", "mixed", "ordered", "stale")
+    ordered = reader.startswith("ordered")
+    kernel = _binary_matmul_kernel(
+        1 if ordered else 16,
+        dtype="FP16",
+        operation="sub" if ordered else "mul",
+        reverse=ordered,
+        side_reader=side_reader,
+    )
+    if reader in ("physical", "mixed", "ordered", "ordered-physical"):
+        kernel = kernel.replace(
+            "        result = pl.tile.matmul(scaled, right)",
+            "        values = (scaled, x)\n        result = pl.tile.matmul(values[0], right)",
+        )
+    if reader == "stale":
+        kernel = kernel.replace(
+            "        side = pl.tile.store(scaled, [0, 0], mirror)",
+            """        with pl.reg_scope():
+            val = pl.reg.load(x, 0, lanes=128)
+            written = pl.reg.store(scaled, 0, val, block_stride=17)
+        side = pl.tile.store(scaled, [0, 0], mirror)""",
+        )
+    program = pl.parse_program(_BINARY_MATMUL_HEADER + _with_authored_nz_result(kernel, dtype="FP16"))
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=False):
+        manager = PassManager.get_strategy(OptimizationStrategy.Default)
+        boundary = manager.pass_names.index("LowerConfiguredPointwise")
+        snapshot = pipeline(manager.passes[:boundary]).run(program)
+    path = tmp_path / "authored.msgpack"
+    ir.serialize_to_file(snapshot, str(path))
+    rows = coverage(probe_path(), path, "Ascend950", mode="tile")
+    (arithmetic,) = [site for site in rows["site"] if site["op"] in ("tile.mul", "tile.sub")]
+    assert arithmetic["readable_result"] == str(int(reader == "transfer"))
+    assert arithmetic["scratch_unknown"] == str(int(reader in ("mixed", "ordered", "stale")))
+    expected_bytes = {"flat-store": "4096", "stale": ""}
+    assert arithmetic["ordinary_bytes"] == expected_bytes.get(reader, "4352")
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("strategy", [OptimizationStrategy.Default, OptimizationStrategy.AutoLayout])
+@pytest.mark.parametrize("side_reader", [False, True], ids=["flat-pointwise", "flat-store-and-fifo"])
+def test_authored_mul_retains_flat_reader(
+    ascend_backend: BackendType, tmp_path: Path, strategy: OptimizationStrategy, side_reader: bool
+) -> None:
+    kernel = _binary_matmul_kernel(16, side_reader=side_reader)
+    if not side_reader:
+        kernel = kernel.replace(
+            "pl.tile.matmul(scaled, right)", "pl.tile.matmul(pl.tile.add(scaled, x), right)"
+        )
+    program = pl.parse_program(_BINARY_MATMUL_HEADER + _with_authored_nz_result(kernel))
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=True):
+        lowered = PassManager.get_strategy(strategy).run_passes(program)
+        bundle, _ = emit(lowered)
+    assert "pto.tmul " in bundle.caller_source
+    assert "pto.tmatmul " in bundle.caller_source
+    assert all("pto.vmi.vmul " not in helper.source for helper in bundle.helpers)
+    for line in bundle.caller_source.splitlines():
+        if "pto.tmov " in line and line.count("loc=vec") == 2:
+            source, destination = line.split(" outs(")
+            assert "slayout=none_box" in source and "slayout=row_major" in destination
+    if find_ptoas_binary() is not None:
+        compile_vf_bundle(bundle, tmp_path)
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("strategy", [OptimizationStrategy.Default, OptimizationStrategy.AutoLayout])
+@pytest.mark.parametrize(
+    "reader",
+    [
+        "final = pl.tile.log(scaled)",
+        "final = pl.tile.log(pl.tile.sqrt(scaled))",
+        "final = pl.tile.log(pl.tile.relu(scaled))",
+        "final = pl.tile.set_validshape(scaled, 16, 128)",
+        "final = pl.tile.log(pl.tile.log(scaled))",
+        "final = scaled",
+        "for i, (carry,) in pl.range(4, init_values=(scaled,)):\n"
+        "            final = pl.yield_(pl.tile.log(carry))",
+        "if width != 0:\n"
+        "            final = pl.yield_(pl.tile.log(scaled))\n"
+        "        else:\n"
+        "            final = pl.yield_(scaled)",
+    ],
+    ids=["log", "sqrt", "relu", "valid-shape", "chain", "alias", "carry", "join"],
+)
+def test_authored_fallback_rebinds_inherited_layouts(
+    ascend_backend: BackendType, strategy: OptimizationStrategy, reader: str
+) -> None:
+    kernel = _binary_matmul_kernel(16, dtype="FP16").replace(
+        "result = pl.tile.matmul(scaled, right)", reader + "\n        result = pl.tile.matmul(final, right)"
+    )
+    if "width != 0" in reader:
+        kernel = kernel.replace("        self,", "        self,\n        width: pl.Scalar[pl.INDEX],")
+    implicit = pl.parse_program(_BINARY_MATMUL_HEADER + kernel)
+    authored = pl.parse_program(_BINARY_MATMUL_HEADER + _with_authored_nz_result(kernel, dtype="FP16"))
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=False):
+        manager = PassManager.get_strategy(strategy)
+        boundary = manager.pass_names.index("LowerConfiguredPointwise") + 1
+        prefix, suffix = pipeline(manager.passes[:boundary]), pipeline(manager.passes[boundary:])
+        after_implicit = prefix.run(implicit)
+        after_authored = prefix.run(authored)
+        ir.assert_structural_equal(after_implicit, after_authored, enable_auto_mapping=True)
+        lowered = suffix.run(after_authored)
+        ir.assert_structural_equal(suffix.run(after_implicit), lowered, enable_auto_mapping=True)
+        functions = [
+            function
+            for function in lowered.functions.values()
+            if ir.is_incore_type(function.func_type) or function.func_type == ir.FunctionType.VF
+        ]
+        bundle = codegen.PTOCodegen().generate_bundle(
+            ir.Program(functions, lowered.name, lowered.span), emit_source_loc=False
+        )
+    assert not bundle.helpers
+    pushes = [line for line in bundle.caller_source.splitlines() if "pto.tpush_to_aic(" in line]
+    assert len(pushes) == 1 and "compact=2" not in pushes[0]
+    assert "blayout=col_major, slayout=row_major" in pushes[0]
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("strategy", [OptimizationStrategy.Default, OptimizationStrategy.AutoLayout])
+@pytest.mark.parametrize("pitch", ["null", "row_plus_one"])
+@pytest.mark.parametrize(
+    "reader",
+    ["register", "alias", "mixed-alias", "shaped-store", "branch", "reverse-branch", "carry", "tuple"],
+)
+def test_authored_fallback_restores_physical_layout(
+    ascend_backend: BackendType,
+    tmp_path: Path,
+    strategy: OptimizationStrategy,
+    pitch: str,
+    reader: str,
+) -> None:
+    stride = 17 if pitch == "row_plus_one" else 16
+    side_reader = reader in ("register", "mixed-alias", "shaped-store")
+    kernel = _binary_matmul_kernel(16, dtype="FP16", side_reader=side_reader).replace(
+        "        self,", "        self,\n        count: pl.Scalar[pl.INDEX],"
+    )
+    authored = _with_authored_nz_result(kernel, pitch=pitch, dtype="FP16")
+    other = authored[authored.index("        scaled:") : authored.index(" = pl.tile.mul")]
+    other = other.replace("scaled:", "other:") + (
+        " = pl.tile.move(x, target_memory=pl.Mem.Vec, "
+        "blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major)\n"
+    )
+    if reader in ("register", "alias", "mixed-alias", "shaped-store"):
+        source = "scaled" if reader in ("register", "shaped-store") else "alias"
+        prelude = "" if reader in ("register", "shaped-store") else "        alias = scaled\n"
+        prelude += f"""        v = pl.tile.create([16, 128], pl.FP16, target_memory=pl.Mem.Vec)
+        with pl.reg_scope():
+            for i in pl.hardware_loop(16):
+                val = pl.reg.load({source}, i * 16, lanes=128, block_stride={stride})
+                written = pl.reg.store(v, i * 128, val)
+"""
+        # This ND store must consume the flat computation while the raw
+        # register load keeps the original physical address calculation.
+        if reader == "mixed-alias":
+            authored = authored.replace(
+                "pl.tile.store(scaled, [0, 0], mirror)", "pl.tile.store(alias, [0, 0], mirror)"
+            )
+        if reader == "shaped-store":
+            authored = authored.replace(
+                "pl.tile.store(scaled, [0, 0], mirror)", "pl.tile.store(scaled, [0, 0], mirror, [16, 128])"
+            )
+        if side_reader:
+            authored = authored.replace("        side =", prelude + "        side =")
+            prelude = ""
+    elif reader in ("branch", "reverse-branch"):
+        arms = ("scaled", "other") if reader == "branch" else ("other", "scaled")
+        prelude = (
+            other
+            + f"""        if count != 0:
+            v = pl.yield_({arms[0]})
+        else:
+            v = pl.yield_({arms[1]})
+"""
+        )
+    elif reader == "carry":
+        prelude = (
+            other
+            + """        for i, (carry,) in pl.range(count, init_values=(other,)):
+            v = pl.yield_(scaled)
+"""
+        )
+    else:
+        prelude = """        z = ((scaled, x), y)
+        v = z[0][0]
+"""
+
+    program = pl.parse_program(
+        _BINARY_MATMUL_HEADER
+        + authored.replace(
+            "        result = pl.tile.matmul(scaled, right)",
+            prelude + "        result = pl.tile.matmul(v, right)",
+        )
+    )
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=False):
+        lowered = PassManager.get_strategy(strategy).run_passes(program)
+        bundle, _ = emit(lowered)
+    source = bundle.caller_source
+    assert "pto.tmul " in source
+    (restore,) = [
+        line
+        for line in source.splitlines()
+        if "pto.tmov " in line and re.search(r"ins\(%scaled[^ :]+_flat :", line)
+    ]
+    flat, physical = restore.split(" outs(")
+    assert "slayout=none_box" in flat and "slayout=row_major" in physical
+    assert ("compact=2" in physical) == (pitch == "row_plus_one")
+    packed = re.search(r"^(%[\w.]+) :", physical)[1]
+
+    class FindPackedAllocation(ir.IRVisitor):
+        def visit_assign_stmt(self, stmt: ir.AssignStmt) -> None:
+            if f"%{stmt.var.name_hint}" == packed:
+                self.type = stmt.var.type
+            super().visit_assign_stmt(stmt)
+
+    allocation = FindPackedAllocation()
+    allocation.visit_program(lowered)
+    assert isinstance(allocation.type, ir.TileType) and allocation.type.memref is not None
+    assert allocation.type.memref.size_ == 8 * stride * 32
+    if reader in ("register", "alias", "mixed-alias", "shaped-store"):
+        (helper,) = bundle.helpers
+        load = re.search(r"pto\.vmi\.vload (%\w+)\[(%\w+)\], (%\w+)", helper.source)
+        assert load
+        assert re.search(rf"{load[2]} = arith\.muli %i[^,]*, %c16_index", helper.source)
+        assert f"{load[3]} = arith.constant {stride} : i16" in helper.source
+        adapter = re.search(rf"func\.call @(\w+_tile_adapter)\(({packed}, %\w+)\)", source)
+        assert adapter
+        args = adapter[2].split(", ")
+        adapter_body = source.split(f"func.func private @{adapter[1]}(", 1)[1].split("\n  }", 1)[0]
+        base = re.search(r"pto\.tile_buf_addr %arg([01])", adapter_body)
+        assert base
+
+        def address(tile: str) -> int:
+            match = re.search(rf"{tile} = pto\.alloc_tile addr = %c(\d+)_i64", source)
+            assert match
+            return int(match[1])
+
+        offset = 0
+        if load[1] != "%arg0":
+            capture = re.search(rf"{load[1]} = pto\.addptr %arg0, %c(\d+)_index", helper.source)
+            assert capture
+            offset = int(capture[1]) * 2
+        assert address(args[int(base[1])]) + offset == address(packed)
+        assert (7 * stride + 15) * 32 + 32 <= allocation.type.memref.size_
+    else:
+        (push,) = [line for line in source.splitlines() if "pto.tpush_to_aic(" in line]
+        assert ("compact=2" in push) == (pitch == "row_plus_one")
+    if reader in ("branch", "reverse-branch", "carry"):
+        # Allocation can put the incoming yield and the result at different
+        # addresses. The copy traverses complete panel payloads and skips the
+        # gap in each padded row, including the last row.
+        panel_moves = [line for line in source.splitlines() if "pto.tmov ins(%nz_source_panels" in line]
+        assert panel_moves
+        for copy in panel_moves:
+            assert copy.count(f"rows=8, cols={stride * 16}, v_row=8, v_col=256") == 2
+            assert copy.count("blayout=row_major, slayout=none_box") == 2
+            view_args = re.findall(r"\((%nz_\w+_panels\w*) :", copy)
+            assert len(view_args) == 2
+            for view_arg in view_args:
+                (addr,) = re.findall(rf"{view_arg} = pto\.alloc_tile addr = (%\w+_i64)", source)
+                assert re.search(
+                    rf"pto\.alloc_tile addr = {addr} [^\n]+blayout=col_major, slayout=row_major", source
+                )
+        assert not any(
+            line.count("loc=vec") == 2 and line.count("blayout=col_major, slayout=row_major") == 2
+            for line in source.splitlines()
+            if "pto.tmov " in line
+        )
+    if side_reader:
+        assert any(
+            re.search(r"ins\(%scaled[^ :]+_flat :", line) and "slayout=none_box" in line
+            for line in source.splitlines()
+            if "pto.tstore " in line
+        )
+    if find_ptoas_binary() is not None:
+        compile_vf_bundle(bundle, tmp_path)
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("strategy", [OptimizationStrategy.Default, OptimizationStrategy.AutoLayout])
+@pytest.mark.parametrize("pitch", ["null", "row_plus_one"])
+@pytest.mark.parametrize(
+    ("consumer", "instruction", "slots"),
+    [
+        ("add(scaled, x)", "tadd", (0,)),
+        ("add(x, scaled)", "tadd", (1,)),
+        ("add(scaled, scaled)", "tadd", (0, 1)),
+        ("relu(scaled)", "trelu", (0,)),
+        ("log(scaled)", "tlog", (0,)),
+        ("log(alias)", "tlog", (0,)),
+    ],
+    ids=["first", "second", "repeated", "relu", "log", "aliased-log"],
+)
+def test_authored_fallback_forwards_flat_arguments(
+    ascend_backend: BackendType,
+    tmp_path: Path,
+    strategy: OptimizationStrategy,
+    pitch: str,
+    consumer: str,
+    instruction: str,
+    slots: tuple[int, ...],
+) -> None:
+    stride = 17 if pitch == "row_plus_one" else 16
+    alias = "        alias = scaled\n" if "alias" in consumer else ""
+    kernel = _binary_matmul_kernel(16, dtype="FP16", side_reader=True).replace(
+        "        side = pl.tile.store(scaled, [0, 0], mirror)",
+        f"""{alias}        updated = pl.tile.{consumer}
+        side = pl.tile.store(updated, [0, 0], mirror)
+        observed = pl.tile.create([16, 128], pl.FP16, target_memory=pl.Mem.Vec)
+        with pl.reg_scope():
+            for i in pl.hardware_loop(16):
+                val = pl.reg.load(scaled, i * 16, lanes=128, block_stride={stride})
+                written = pl.reg.store(observed, i * 128, val)""",
+    )
+    kernel = kernel.replace("pl.tile.matmul(scaled, right)", "pl.tile.matmul(observed, right)")
+    program = pl.parse_program(
+        _BINARY_MATMUL_HEADER + _with_authored_nz_result(kernel, pitch=pitch, dtype="FP16")
+    )
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=False):
+        lowered = PassManager.get_strategy(strategy).run_passes(program)
+        bundle, _ = emit(lowered)
+    source = bundle.caller_source
+    (reader,) = [line for line in source.splitlines() if f"pto.{instruction} " in line]
+    inputs, output = reader.split(" outs(")
+    tiles = re.findall(r"%[\w.]+", inputs.split(" :", 1)[0])
+    assert len(tiles) == (2 if instruction == "tadd" else 1)
+    assert tuple(i for i, name in enumerate(tiles) if name.endswith("_flat")) == slots
+    assert "slayout=none_box" in output
+    assert any(
+        output.split(" :", 1)[0] in store and "slayout=none_box" in store
+        for store in source.splitlines()
+        if "pto.tstore " in store
+    )
+    assert not any(
+        "slayout=row_major" in src
+        and "slayout=none_box" in dst
+        and src.count("loc=vec") == dst.count("loc=vec") == 1
+        for line in source.splitlines()
+        if "pto.tmov " in line
+        for src, dst in [line.split(" outs(")]
+    )
+    if find_ptoas_binary() is not None:
+        compile_vf_bundle(bundle, tmp_path)
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("staged", [False, True], ids=["store", "multistage-add"])
+def test_authored_fallback_does_not_forward_flat_value_after_alias_write(
+    ascend_backend: BackendType, staged: bool
+) -> None:
+    kernel = _binary_matmul_kernel(16, dtype="FP16", side_reader=True).replace(
+        "        side = pl.tile.store(scaled, [0, 0], mirror)",
+        """        alias = scaled
+        with pl.reg_scope():
+            for i in pl.hardware_loop(16):
+                val = pl.reg.load(x, i * 128, lanes=128)
+                written = pl.reg.store(alias, i * 16, val, block_stride=17)
+        side = pl.tile.store(scaled, [0, 0], mirror)""",
+    )
+    kernel = _with_authored_nz_result(kernel, dtype="FP16")
+    if staged:
+        marker = "        scaled:"
+        begin, end = kernel.index(marker), kernel.index("        result =")
+        body = kernel[begin:end].replace(
+            "        side = pl.tile.store(scaled, [0, 0], mirror)",
+            """        updated = pl.tile.add(x, scaled)
+        stored_side = pl.tile.store(updated, [0, 0], sink)
+        side = pl.yield_(stored_side)""",
+        )
+        loop = "        for step, (sink,) in pl.pipeline(0, 2, 1, stage=2, init_values=(mirror,)):\n"
+        kernel = (
+            kernel[:begin]
+            + loop
+            + "".join("    " + line for line in body.splitlines(keepends=True))
+            + kernel[end:]
+        )
+        kernel = kernel.replace("pl.tile.matmul(scaled, right)", "pl.tile.matmul(x, right)")
+    program = pl.parse_program(_BINARY_MATMUL_HEADER + kernel)
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=False):
+        manager = PassManager.get_strategy(OptimizationStrategy.Default)
+        boundary = manager.pass_names.index("LowerConfiguredPointwise") + 1
+        op = "add" if staged else "store"
+        with pytest.raises(ValueError, match=rf"tile\.{op} requires the current flat value"):
+            pipeline(manager.passes[:boundary]).run(program)
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("strategy", [OptimizationStrategy.Default, OptimizationStrategy.AutoLayout])
+@pytest.mark.parametrize("pitch", ["null", "row_plus_one"])
+@pytest.mark.parametrize(
+    ("operation", "rows", "width", "reverse", "native"),
+    [
+        ("mul", 16, 48, False, "tmul"),
+        ("sub", 1, 128, True, "tsub"),
+        ("mul", 1, 128, True, "tcolexpandmul"),
+        ("row_expand_sub", 16, 128, False, "trowexpandsub"),
+    ],
+    ids=["short", "ordered-column-sub", "reversed-column-mul", "row-expand-sub"],
+)
+def test_authored_mixed_readers_keep_flat_arithmetic(
+    ascend_backend: BackendType,
+    tmp_path: Path,
+    strategy: OptimizationStrategy,
+    pitch: str,
+    operation: str,
+    rows: int,
+    width: int,
+    reverse: bool,
+    native: str,
+) -> None:
+    kernel = _binary_matmul_kernel(
+        rows, dtype="FP16", width=width, operation=operation, reverse=reverse, side_reader=True
+    ).replace(
+        "        result = pl.tile.matmul(scaled, right)",
+        "        z = (scaled, x)\n        result = pl.tile.matmul(z[0], right)",
+    )
+    program = pl.parse_program(
+        _BINARY_MATMUL_HEADER + _with_authored_nz_result(kernel, pitch=pitch, dtype="FP16", width=width)
+    )
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=False):
+        bundle, _ = emit(PassManager.get_strategy(strategy).run_passes(program))
+    source = bundle.caller_source
+    (arithmetic,) = [line for line in source.splitlines() if f"pto.{native} " in line]
+    operands, destination = arithmetic.split(" outs(")
+    assert "slayout=none_box" in destination
+    if operation == "sub":
+        assert re.search(r"ins\(%scaled[^,]+_expanded, %x[^ ]+ :", operands)
+    if operation == "row_expand_sub":
+        assert "blayout=col_major, slayout=none_box" in operands
+    (store,) = [line for line in source.splitlines() if "pto.tstore " in line and "loc=vec" in line]
+    assert store.split(" ins(")[1].split(" :", 1)[0] == destination.split(" :", 1)[0]
+    (push,) = [line for line in source.splitlines() if "pto.tpush_to_aic(" in line]
+    assert ("compact=2" in push) == (pitch == "row_plus_one")
+    if width == 48:
+        (helper,) = bundle.helpers
+        assert "pto.vmi.vgather " in helper.source and "pto.vmi.vload " not in helper.source
+        assert f"arith.constant {17 if pitch == 'row_plus_one' else 16} : i16" in helper.source
+    else:
+        assert not bundle.helpers
+    if find_ptoas_binary() is not None:
+        compile_vf_bundle(bundle, tmp_path)
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("strategy", [OptimizationStrategy.Default, OptimizationStrategy.AutoLayout])
+@pytest.mark.parametrize("pitch", ["null", "row_plus_one"])
+def test_authored_short_vec_move_retains_nz_pitch(
+    ascend_backend: BackendType, strategy: OptimizationStrategy, pitch: str
+) -> None:
+    move = (
+        "scaled = pl.tile.move(x, target_memory=pl.Mem.Vec, "
+        "blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major)"
+    )
+    kernel = _binary_matmul_kernel(16, dtype="FP16", width=48).replace("scaled = pl.tile.mul(x, y)", move)
+    program = pl.parse_program(
+        _BINARY_MATMUL_HEADER + _with_authored_nz_result(kernel, pitch=pitch, dtype="FP16", width=48)
+    )
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=False):
+        manager = PassManager.get_strategy(strategy)
+        boundary = manager.pass_names.index("LowerConfiguredPointwise")
+        selected = pipeline(manager.passes[:boundary]).run(program)
+        snapshot = ir.python_print(selected, explicit_layout=True)
+        assert ("compact=pl.CompactMode.row_plus_one" in snapshot) == (pitch == "row_plus_one")
+        bundle, _ = emit(selected, pipeline(manager.passes[boundary:]))
+    (helper,) = bundle.helpers
+    assert "pto.vmi.vgather " in helper.source and "pto.vmi.vload " not in helper.source
+    assert f"arith.constant {17 if pitch == 'row_plus_one' else 16} : i16" in helper.source
+    (push,) = [line for line in bundle.caller_source.splitlines() if "pto.tpush_to_aic(" in line]
+    assert ("compact=2" in push) == (pitch == "row_plus_one")
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+def test_authored_mul_requires_exact_transfer(ascend_backend: BackendType) -> None:
+    class ChangeTransfer(ir.IRMutator):
+        def visit_call(self, call: ir.Call) -> ir.Expr:
+            if (
+                call.op.name == ir.get_op("tile.move").name
+                and isinstance(call.args[0].type, ir.TileType)
+                and call.args[0].type.memory_space == ir.MemorySpace.Vec
+                and isinstance(call.type, ir.TileType)
+                and call.type.memory_space in (ir.MemorySpace.Mat, ir.MemorySpace.Left)
+            ):
+                return ir.Call(
+                    call.op, call.args, {**call.kwargs, "lane_stride": 16}, call.attrs, call.type, call.span
+                )
+            return super().visit_call(call)
+
+    program = pl.parse_program(
+        _BINARY_MATMUL_HEADER
+        + _with_authored_nz_result(_binary_matmul_kernel(16, name="modified"))
+        + _with_authored_nz_result(
+            _binary_matmul_kernel(16, name="configured_pointwise_vf")
+            .replace("x = pl.tile.load", "configured_pointwise_destination = pl.tile.load")
+            .replace("pl.tile.mul(x, y)", "pl.tile.mul(configured_pointwise_destination, y)")
+        )
+    )
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=False):
+        manager = PassManager.get_strategy()
+        boundary = manager.pass_names.index("LowerConfiguredPointwise")
+        typed = pipeline(manager.passes[:boundary]).run(program)
+        functions = [
+            ChangeTransfer().visit_function(function) if function.name == "modified" else function
+            for function in typed.functions.values()
+        ]
+        lowered = manager.passes[boundary](ir.Program(functions, typed.name, typed.span))
+    visitor = _MultiplyAssignments()
+    visitor.visit_program(lowered)
+    (assignment,) = visitor.assignments
+    assert isinstance(assignment.var.type, ir.TileType) and assignment.var.type.tile_view is None
+    (helper,) = [
+        function for function in lowered.functions.values() if function.func_type == ir.FunctionType.VF
+    ]
+    assert helper.name != "configured_pointwise_vf"
+    eligible = ir.Program(
+        [function for function in lowered.functions.values() if function.name != "modified"],
+        lowered.name,
+        lowered.span,
+    )
+    printed = ir.python_print(eligible)
+    assert f"self.{helper.name}(" in printed
+    ir.assert_structural_equal(eligible, pl.parse_program(printed), enable_auto_mapping=True)
+
+
+@pytest.mark.parametrize(
+    ("ascend_backend", "planner"),
+    [
+        (BackendType.Ascend910, passes.MemoryPlanner.PYPTO),
+        (BackendType.Ascend950, passes.MemoryPlanner.PTOAS),
+    ],
+    indirect=["ascend_backend"],
+)
+@pytest.mark.parametrize("strategy", [OptimizationStrategy.Default, OptimizationStrategy.AutoLayout])
+def test_authored_mul_uses_ordinary_arithmetic_when_addressed_writer_is_unavailable(
+    ascend_backend: BackendType, planner: passes.MemoryPlanner, strategy: OptimizationStrategy
+) -> None:
+    dtype = "FP16" if ascend_backend == BackendType.Ascend910 else "BF16"
+    program = pl.parse_program(
+        _BINARY_MATMUL_HEADER + _with_authored_nz_result(_binary_matmul_kernel(16, dtype=dtype), dtype=dtype)
+    )
+    with passes.PassContext([], memory_planner=planner):
+        manager = PassManager.get_strategy(strategy)
+        boundary = manager.pass_names.index("LowerConfiguredPointwise")
+        lowered = pipeline(manager.passes[: boundary + 1]).run(program)
+    visitor = _MultiplyAssignments()
+    visitor.visit_program(lowered)
+    (assignment,) = visitor.assignments
+    assert isinstance(assignment.var.type, ir.TileType) and assignment.var.type.tile_view is None
+    assert not any(function.func_type == ir.FunctionType.VF for function in lowered.functions.values())
+
+
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
 @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
 def test_binary_writers_in_independent_compilation_units(
@@ -224,6 +924,66 @@ def test_binary_writers_in_independent_compilation_units(
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize(
+    ("neighbor", "declaration", "nested"),
+    [
+        ("", "", False),
+        ("last", 'pl.MemRef("hold", slots=2)[0], ', False),
+        ("first", 'pl.MemRef("hold", slots=2)[1], ', False),
+        ("last", "", False),
+        ("last", 'pl.MemRef("hold"), ', False),
+        ("last", 'pl.MemRef("hold", slots=2)[1], ', True),
+    ],
+    ids=["solo", "slot-after", "slot-before", "unbound", "single-slot", "nested-alias"],
+)
+def test_deferred_declaration_pins_only_its_kernel(
+    ascend_backend: BackendType, tmp_path: Path, neighbor: str, declaration: str, nested: bool
+) -> None:
+    independent = _binary_matmul_kernel(16, dtype="FP16", name="middle")
+    kernel = independent
+    if neighbor:
+        side = _binary_matmul_kernel(16, dtype="FP16", name=neighbor, side_reader=True)
+        hold = (
+            f"hold: pl.Tile[[16, 128], pl.FP16, {declaration}pl.Mem.Vec] = "
+            "pl.tile.load(a, [0, 0], [16, 128], target_memory=pl.Mem.Vec)"
+        )
+        side_store = f"{hold}\n        side = pl.tile.store(hold, [0, 0], mirror)"
+        if nested:
+            side_store = f"""side = mirror
+        for i in pl.range(2):
+            {hold}
+            alias = hold
+            side = pl.tile.store(alias, [0, 0], mirror)"""
+        side = side.replace("side = pl.tile.store(scaled, [0, 0], mirror)", side_store)
+        kernel = side + independent if neighbor == "first" else independent + side
+    program = pl.parse_program(_BINARY_MATMUL_HEADER + kernel)
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=False):
+        for strategy in (OptimizationStrategy.Default, OptimizationStrategy.AutoLayout):
+            output = tmp_path / strategy.name
+            ir.compile(
+                program,
+                output_dir=str(output),
+                strategy=strategy,
+                backend_type=ascend_backend,
+                dump_passes=False,
+                skip_ptoas=True,
+            )
+            for caller in ("middle", neighbor) if neighbor else ("middle",):
+                (path,) = (output / "kernels").rglob(f"{caller}.pto")
+                source = path.read_text()
+                optimized = strategy == OptimizationStrategy.AutoLayout and (
+                    caller == "middle" or not declaration
+                )
+                assert ("pto.vmi.vmul " in source) == optimized
+                assert ("pto.tmul " in source) != optimized
+                (push,) = [line for line in source.splitlines() if "pto.tpush_to_aic(" in line]
+                assert ("compact=2" in push) == optimized
+                if caller == neighbor and declaration and strategy == OptimizationStrategy.AutoLayout:
+                    ordinary = tmp_path / OptimizationStrategy.Default.name / path.relative_to(output)
+                    assert source == ordinary.read_text()
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
 @pytest.mark.parametrize("peer", ["receiver", "missing"])
 def test_binary_writers_require_independent_peer_units(
     ascend_backend: BackendType, tmp_path: Path, peer: str
@@ -242,8 +1002,15 @@ def test_binary_writers_require_independent_peer_units(
     source = tmp_path / "input.msgpack"
     ir.serialize_to_file(snapshot, str(source))
     rows = coverage(probe_path(), source, "Ascend950", mode="tile")
+    fixed = [row for row in rows["site"] if row["op"] == "tile.load"]
+    assert fixed and all(row["offered"] == row["priced"] == "0" for row in fixed)
+    reasons = {(row["site"], row["fixed_reason"]) for row in rows["diagnostic"] if row["issue"] == "fixed"}
+    assert all((row["id"], "access") in reasons for row in fixed)
+
     multiply = ir.get_op("tile.mul").name
-    assert {row["function"]: row["addressed_vf"] for row in rows["site"] if row["op"] == multiply} == {
+    products = [row for row in rows["site"] if row["op"] == multiply]
+    assert products and all(row["uses_pypto_planner"] == "1" for row in products)
+    assert {row["function"]: row["independent_device_entry"] for row in products} == {
         "sender": "0",
         "receiver": "0" if peer == "receiver" else "1",
         "independent": "1",
@@ -305,9 +1072,9 @@ def _force_plain(rows: dict[str, list[list[str]]], *, direct: bool) -> list[str]
     producer, readers = _producer_and_readers(rows)
     # The direct VF creates the packed value itself. The shared route uses the
     # same reader requirements, while the producer retains its declared layout.
-    vf_choices = {row[1] for row in rows["action"] if row[0] == producer and row[6] == "1"}
+    configured_choices = {row[1] for row in rows["action"] if row[0] == producer and row[6] == "1"}
     for site, choice, _, _, layout, _, footprint, *_ in rows["choice"]:
-        if site != producer or choice not in vf_choices:
+        if site != producer or choice not in configured_choices:
             continue
         if int(footprint) != _PLAIN_BYTES:
             continue
@@ -336,7 +1103,8 @@ def test_short_cast_has_one_bounded_copy(ascend_backend: BackendType, tmp_path: 
         ordinary = [row[1] for row in rows["choice"] if row[0] == cast and row[2] == "1"]
         copies = [row for row in rows["copy"] if row[3] == cast]
         assert len(copies) == 2
-        for _, _, layout, _, _, footprint in copies:
+        for _, _, layout, _, _, footprint, writer in copies:
+            assert writer == "1"
             stride = int(footprint) // (16 * 4)
             overrides = [
                 f"{site}={choice}"
@@ -357,6 +1125,17 @@ def test_short_cast_has_one_bounded_copy(ascend_backend: BackendType, tmp_path: 
             (copy,) = ledger["selected_copy"]
             assert copy[2] == "2"
             bundle, actual_vec = emit(selected, suffix)
+            assert len(bundle.helpers) == selected_writer_count(ledger)
+            for explicit_layout in (False, True):
+                authored = pl.parse_program(ir.python_print(selected, explicit_layout=explicit_layout))
+                ir.assert_structural_equal(selected, authored, enable_auto_mapping=True)
+                authored_bundle, authored_vec = emit(authored, suffix)
+                assert authored_vec == actual_vec
+                assert authored_bundle.caller_source == bundle.caller_source
+                assert [helper.source for helper in authored_bundle.helpers] == [
+                    helper.source for helper in bundle.helpers
+                ]
+
             pto = bundle.caller_source
             (helper,) = bundle.helpers
             (vec,) = [row for row in ledger["capacity"] if row[2] == "Vec"]
@@ -383,10 +1162,20 @@ def test_short_cast_has_one_bounded_copy(ascend_backend: BackendType, tmp_path: 
                 compile_vf_bundle(bundle, tmp_path)
 
 
-def _cast_matmul(source_dtype: str, width: int, mode: str, saturation: str | None) -> ir.Program:
+def _cast_matmul(
+    source_dtype: str,
+    width: int,
+    mode: str,
+    saturation: str | None,
+    *,
+    pitch: str | None = None,
+    native_layout: str | None = None,
+) -> ir.Program:
     dst_dtype = "FP32" if source_dtype == "FP16" else "FP16"
     native_attrs = "" if saturation is None else f", saturation_mode='{saturation}'"
-    return pl.parse_program(f"""
+    if native_layout is not None:
+        native_attrs += f", layout=pl.{native_layout}"
+    kernel = f"""
 @pl.program
 class CastToCube:
     @pl.function(type=pl.FunctionType.InCore)
@@ -395,10 +1184,13 @@ class CastToCube:
                c: pl.Out[pl.Tensor[[16, 64], pl.FP32]]) -> pl.Tensor[[16, 64], pl.FP32]:
         x = pl.tile.load(a, [0, 0], [16, {width}], target_memory=pl.Mem.Vec)
         rhs = pl.tile.load(b, [0, 0], [{width}, 64], target_memory=pl.Mem.Mat)
-        y = pl.tile.cast(x, target_type=pl.{dst_dtype}, mode="{mode}"{native_attrs})
-        acc = pl.tile.matmul(y, rhs)
+        scaled = pl.tile.cast(x, target_type=pl.{dst_dtype}, mode="{mode}"{native_attrs})
+        acc = pl.tile.matmul(scaled, rhs)
         return pl.tile.store(acc, [0, 0], c)
-""")
+"""
+    if pitch is not None:
+        kernel = _with_authored_nz_result(kernel, pitch=pitch, width=width, dtype=dst_dtype)
+    return pl.parse_program(kernel)
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
@@ -437,13 +1229,17 @@ def test_cast_direct_writer(
         ordinary_bundle, _ = emit(ordinary, suffix)
         assert not ordinary_bundle.helpers and "pto.tcvt " in ordinary_bundle.caller_source
         cast, (reader,) = _producer_and_readers(rows, "tile.cast", reader_count=1)
-        vf_choices = {row[1] for row in rows["action"] if row[0] == cast and row[6] == "1"}
+        configured_choices = {row[1] for row in rows["action"] if row[0] == cast and row[6] == "1"}
         if not direct:
-            assert not vf_choices
+            assert not configured_choices
+            authored = _cast_matmul(source_dtype, width, mode, saturation, pitch="row_plus_one")
+            for strategy in (OptimizationStrategy.Default, OptimizationStrategy.AutoLayout):
+                bundle, _ = emit(PassManager.get_strategy(strategy).run_passes(authored))
+                assert not bundle.helpers and "pto.tcvt " in bundle.caller_source
             return
         pitches = set()
-        for site, choice, _, _, layout, _, footprint, *_ in rows["choice"]:
-            if site != cast or choice not in vf_choices:
+        for site, choice, _, _, layout, modeled_cycles, footprint, *_ in rows["choice"]:
+            if site != cast or choice not in configured_choices:
                 continue
             pitch = int(footprint) // (width * dst_bytes)
             pitches.add(pitch)
@@ -462,7 +1258,15 @@ def test_cast_direct_writer(
                 f"{reader}={reader_choice}",
             )
             assert not ledger["selected_copy"]
+            for explicit_layout in (False, True):
+                printed = ir.python_print(selected, explicit_layout=explicit_layout)
+                ir.assert_structural_equal(selected, pl.parse_program(printed), enable_auto_mapping=True)
             bundle, actual_vec = emit(selected, suffix)
+            assert len(bundle.helpers) == selected_writer_count(ledger)
+            authored = _cast_matmul(
+                source_dtype, width, mode, saturation, pitch="row_plus_one" if pitch == 17 else "null"
+            )
+            _assert_authored_lowering_matches(authored, bundle, actual_vec)
             (vec,) = [row for row in ledger["capacity"] if row[2] == "Vec"]
             assert vec[-1] == "ok" and actual_vec == int(vec[4])
             assert "pto.tcvt " not in bundle.caller_source
@@ -472,6 +1276,25 @@ def test_cast_direct_writer(
             assert body.count("pto.vmi.vcvt ") == body.count("pto.vmi.vstore ") == paths
             assert ("pto.vmi.vload " in body) == (width >= 64)
             assert ("pto.vmi.vgather " in body) == (width % 64 != 0)
+            full_chunks, tail_columns = divmod(width, 64)
+            has_tail = bool(tail_columns)
+            chunks = full_chunks + has_tail
+            row_chunks = 16 * chunks
+            # Each executed row/chunk has a loop step, read, conversion and
+            # store. Narrowing packs each result, widening rearranges gathers.
+            predicates = paths + 1 + has_tail if widening else 2 * paths
+            rearrangements = 16 * has_tail if widening else row_chunks
+            extra_panel_addresses = 16 * (width * dst_bytes // 32 - chunks) if pitch == 16 else 0
+            expected_cycles = (
+                1
+                + full_chunks
+                + 4 * row_chunks
+                + predicates
+                + has_tail
+                + rearrangements
+                + extra_panel_addresses
+            )
+            assert float(modeled_cycles) == expected_cycles
             if width % 64:
                 assert f"!pto.vmi.vreg<{width % 64}xui{16 if widening else 32}>" in body
             if not widening:
@@ -489,6 +1312,22 @@ def test_cast_direct_writer(
                 else:
                     assert lowered.count("pto.vpack ") == paths
         assert pitches == {16, 17}
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+def test_authored_cast_retains_explicit_native_layout(ascend_backend: BackendType) -> None:
+    with pytest.raises(ParserTypeError, match="RowPlusOne tile.cast requires layout=pl.NZ"):
+        _cast_matmul("FP16", 128, "rint", None, pitch="row_plus_one", native_layout="ND")
+    program = _cast_matmul("FP16", 128, "rint", None, pitch="null", native_layout="ND")
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=False):
+        for strategy in (OptimizationStrategy.Default, OptimizationStrategy.AutoLayout):
+            bundle, _ = emit(PassManager.get_strategy(strategy).run_passes(program))
+            assert not bundle.helpers
+            assert "pto.tcvt " in bundle.caller_source
+            assert any(
+                "pto.tmov " in line and line.count("loc=vec") == 2
+                for line in bundle.caller_source.splitlines()
+            )
 
 
 @pytest.mark.parametrize(
@@ -553,11 +1392,14 @@ def test_vector_writers_public_compile(
     [
         ("mul", 16, 128, False, False),
         ("add", 16, 128, False, False),
+        ("add", 16, 144, False, False),
         ("sub", 16, 256, False, False),
         ("sub", 16, 256, True, False),
         ("mul", 16, 256, False, True),
         ("sub", 1, 128, True, False),
+        ("sub", 1, 144, True, False),
         ("col_expand_sub", 1, 128, False, False),
+        ("col_expand_sub", 1, 144, False, False),
     ],
 )
 def test_bf16_binary_writer_choices(
@@ -573,12 +1415,10 @@ def test_bf16_binary_writer_choices(
     target = "Ascend950"
     probe = probe_path()
     source = tmp_path / "input.msgpack"
-    program = pl.parse_program(
-        _BINARY_MATMUL_HEADER
-        + _binary_matmul_kernel(
-            second_rows, width=width, operation=operation, reverse=reverse, repeated=repeated
-        )
+    kernel = _binary_matmul_kernel(
+        second_rows, width=width, operation=operation, reverse=reverse, repeated=repeated
     )
+    program = pl.parse_program(_BINARY_MATMUL_HEADER + kernel)
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=True):
         manager = PassManager.get_strategy()
         boundary = manager.pass_names.index("InferTileMemorySpace") + 1
@@ -598,11 +1438,15 @@ def test_bf16_binary_writer_choices(
             )
             == 1
         )
-        vf_choices = {row[1] for row in rows["action"] if row[0] == producer and row[6] == "1"}
-        assert len(vf_choices) == 2
+        writer_choices = {
+            row[1]
+            for row in rows["action"]
+            if row[0] == producer and row[4] == "configured" and row[6] == "1"
+        }
+        assert len(writer_choices) == 2
         pitches = set()
         for site, choice, _, _, layout, _, footprint, *_ in rows["choice"]:
-            if site != producer or choice not in vf_choices:
+            if site != producer or choice not in writer_choices:
                 continue
             stride = int(footprint) // (width * 2)
             pitches.add(stride)
@@ -623,7 +1467,23 @@ def test_bf16_binary_writer_choices(
             )
             assert not ledger["selected_copy"]
             assert all(row[-1] == "ok" for row in ledger["capacity"])
+            if second_rows == 16:
+                assert not any(
+                    function.func_type == ir.FunctionType.VF for function in selected.functions.values()
+                )
+                if operation == "mul" and repeated:
+                    pitch = ir.CompactMode.row_plus_one if stride == 17 else ir.CompactMode.null
+                    _multiply_result(selected, configured=True, pitch=pitch)
             bundle, actual_vec = emit(selected, suffix)
+            assert len(bundle.helpers) == selected_writer_count(ledger)
+            authored = pl.parse_program(
+                _BINARY_MATMUL_HEADER
+                + _with_authored_nz_result(
+                    kernel, width=width, pitch="row_plus_one" if stride == 17 else "null"
+                )
+            )
+            _assert_authored_lowering_matches(authored, bundle, actual_vec)
+
             (peak_vec,) = [int(row[4]) for row in ledger["capacity"] if row[2] == "Vec"]
             assert actual_vec == peak_vec
             pto = bundle.caller_source
@@ -640,7 +1500,10 @@ def test_bf16_binary_writer_choices(
             }
             scalar = operation.removeprefix("col_expand_")
             assert f"pto.vmi.v{scalar} %lhs_value, %rhs_value" in body
-            assert body.count("pto.vmi.vstore ") == 1 and f"arith.constant {stride} : i16" in body
+            has_tail = width % 128 != 0
+            assert body.count("pto.vmi.vstore ") == 1 + int(has_tail)
+            assert body.count("pto.vmi.vgather ") == 2 * int(has_tail)
+            assert f"arith.constant {stride} : i16" in body
             assert f"scf.for %chunk = %c0_index to %c{width // 128}_index " in body
             if repeated:
                 (lhs, rhs) = re.findall(r"pto\.vmi\.vload (%[\w.]+)\[", body)
@@ -681,10 +1544,10 @@ def test_row_coefficient_writer_choices(
         assert not ordinary_bundle.helpers
         assert f"pto.trowexpand{operation} " in ordinary_bundle.caller_source
         producer, (reader,) = _producer_and_readers(rows, f"tile.{op}", reader_count=1)
-        vf_choices = {row[1] for row in rows["action"] if row[0] == producer and row[6] == "1"}
+        configured_choices = {row[1] for row in rows["action"] if row[0] == producer and row[6] == "1"}
         pitches = set()
         for site, choice, _, _, layout, _, footprint, *_ in rows["choice"]:
-            if site != producer or choice not in vf_choices:
+            if site != producer or choice not in configured_choices:
                 continue
             pitch = int(footprint) // (width * byte_width)
             pitches.add(pitch)
@@ -757,15 +1620,31 @@ class RowMultiply:
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
 @pytest.mark.parametrize(
-    ("operation", "width"),
-    [("abs", 32), ("abs", 256), ("neg", 128), ("neg", 144), ("exp", 128), ("exp", 144)],
+    ("operation", "dtype", "width"),
+    [
+        ("abs", "FP16", 32),
+        ("abs", "FP16", 256),
+        ("neg", "FP16", 128),
+        ("neg", "FP16", 144),
+        ("exp", "FP16", 128),
+        ("exp", "FP16", 144),
+        ("sqrt", "FP16", 128),
+        ("sqrt", "FP16", 144),
+        ("sqrt", "FP32", 64),
+        ("sqrt", "FP32", 32),
+        ("relu", "FP16", 128),
+        ("relu", "FP16", 48),
+        ("relu", "FP32", 64),
+        ("relu", "FP32", 80),
+    ],
 )
 def test_unary_writer_choices(
-    ascend_backend: BackendType, tmp_path: Path, operation: str, width: int
+    ascend_backend: BackendType, tmp_path: Path, operation: str, dtype: str, width: int
 ) -> None:
-    program = pl.parse_program(
-        _BINARY_MATMUL_HEADER + _binary_matmul_kernel(16, dtype="FP16", width=width, operation=operation)
-    )
+    element_bytes = 2 if dtype == "FP16" else 4
+    lanes = 256 // element_bytes
+    kernel = _binary_matmul_kernel(16, dtype=dtype, width=width, operation=operation)
+    program = pl.parse_program(_BINARY_MATMUL_HEADER + kernel)
     source = tmp_path / "input.msgpack"
     probe = probe_path()
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=False):
@@ -778,12 +1657,12 @@ def test_unary_writer_choices(
         assert not ordinary_bundle.helpers
         assert f"pto.t{operation} " in ordinary_bundle.caller_source
         producer, (reader,) = _producer_and_readers(rows, f"tile.{operation}", reader_count=1)
-        vf_choices = {row[1] for row in rows["action"] if row[0] == producer and row[6] == "1"}
+        configured_choices = {row[1] for row in rows["action"] if row[0] == producer and row[6] == "1"}
         pitches = set()
         for site, choice, _, _, layout, _, footprint, *_ in rows["choice"]:
-            if site != producer or choice not in vf_choices:
+            if site != producer or choice not in configured_choices:
                 continue
-            pitch = int(footprint) // (width * 2)
+            pitch = int(footprint) // (width * element_bytes)
             pitches.add(pitch)
             (reader_choice,) = [
                 choice
@@ -800,14 +1679,23 @@ def test_unary_writer_choices(
                 f"{reader}={reader_choice}",
             )
             assert not ledger["selected_copy"]
-            bundle, _ = emit(selected, suffix)
+            bundle, actual_vec = emit(selected, suffix)
+            assert len(bundle.helpers) == selected_writer_count(ledger)
+            authored = pl.parse_program(
+                _BINARY_MATMUL_HEADER
+                + _with_authored_nz_result(
+                    kernel, dtype=dtype, width=width, pitch="row_plus_one" if pitch == 17 else "null"
+                )
+            )
+            _assert_authored_lowering_matches(authored, bundle, actual_vec)
+
             (helper,) = bundle.helpers
             body = helper.source
             opcode = "vmuls" if operation == "neg" else f"v{operation}"
-            paths = int(width >= 128) + int(width % 128 != 0)
+            paths = int(width >= lanes) + int(width % lanes != 0)
             assert body.count(f"pto.vmi.{opcode} ") == body.count("pto.vmi.vstore ") == paths
-            assert ("pto.vmi.vload " in body) == (width >= 128)
-            assert ("pto.vmi.vgather " in body) == (width % 128 != 0)
+            assert ("pto.vmi.vload " in body) == (width >= lanes)
+            assert ("pto.vmi.vgather " in body) == (width % lanes != 0)
             assert f"arith.constant {pitch} : i16" in body
             if operation == "neg":
                 assert re.search(r"arith\.constant -1\.0+e\+00 : f16", body)
@@ -815,6 +1703,82 @@ def test_unary_writer_choices(
             if find_ptoas_binary() is not None:
                 compile_vf_bundle(bundle, tmp_path)
         assert pitches == {16, 17}
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("operation", ["sqrt", "relu"])
+@pytest.mark.parametrize("strategy", [OptimizationStrategy.Default, OptimizationStrategy.AutoLayout])
+def test_unary_writer_respects_flat_reader_in_independent_kernel(
+    ascend_backend: BackendType, tmp_path: Path, operation: str, strategy: OptimizationStrategy
+) -> None:
+    direct = _binary_matmul_kernel(16, dtype="FP16", operation=operation, name="direct")
+    if strategy == OptimizationStrategy.Default:
+        direct = _with_authored_nz_result(direct, dtype="FP16")
+    flat = _binary_matmul_kernel(16, dtype="FP16", operation=operation, side_reader=True, name="flat")
+    source = _BINARY_MATMUL_HEADER + direct + _with_authored_nz_result(flat, dtype="FP16")
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=False):
+        ir.compile(
+            pl.parse_program(source),
+            output_dir=str(tmp_path),
+            strategy=strategy,
+            backend_type=ascend_backend,
+            dump_passes=False,
+            skip_ptoas=True,
+        )
+    direct_pto = (tmp_path / "kernels/direct.pto").read_text()
+    flat_pto = (tmp_path / "kernels/flat.pto").read_text()
+    assert f"pto.t{operation} " not in direct_pto and "compact=2" in direct_pto
+    assert f"pto.t{operation} " in flat_pto
+    assert f"pto.vmi.v{operation} " in direct_pto
+    assert f"pto.vmi.v{operation} " not in flat_pto
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("runtime", [False, True], ids=["literal", "runtime"])
+def test_authored_scalar_subtraction_matches_selection(
+    ascend_backend: BackendType, runtime: bool, tmp_path: Path
+) -> None:
+    width = 96 if runtime else 64
+    kernel = _binary_matmul_kernel(16, dtype="FP32", width=width, operation="abs")
+    if runtime:
+        kernel = kernel.replace("        self,", "        self,\n        scale: pl.Scalar[pl.FP32],")
+    operand = "scale" if runtime else "0.5"
+    kernel = kernel.replace("pl.tile.abs(x)", f"pl.tile.subs(x, {operand})")
+    plain = pl.parse_program(_BINARY_MATMUL_HEADER + kernel)
+    authored = pl.parse_program(
+        _BINARY_MATMUL_HEADER + _with_authored_nz_result(kernel, width=width, dtype="FP32")
+    )
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=False):
+        auto = PassManager.get_strategy(OptimizationStrategy.AutoLayout)
+        boundary = auto.pass_names.index("AutoLayout")
+        source = tmp_path / "scalar.msgpack"
+        ir.serialize_to_file(pipeline(auto.passes[:boundary]).run(plain), str(source))
+        probe = probe_path()
+        _, rows = materialize(probe, source, tmp_path / "declared.msgpack", "Ascend950", "declared")
+        producer, (reader,) = _producer_and_readers(rows, "tile.subs", reader_count=1)
+        [(choice, layout)] = [
+            (row[1], row[4])
+            for row in rows["choice"]
+            if row[0] == producer and row[2] == "0" and int(row[6]) == 17 * width * 4
+        ]
+        [reader_choice] = [row[1] for row in rows["demand"] if row[0] == reader and row[3] == layout]
+        selected, ledger = materialize(
+            probe,
+            source,
+            tmp_path / "selected.msgpack",
+            "Ascend950",
+            "forced",
+            f"{producer}={choice}",
+            f"{reader}={reader_choice}",
+        )
+        assert not any(function.func_type == ir.FunctionType.VF for function in selected.functions.values())
+        bundle, actual_vec = emit(selected, pipeline(auto.passes[boundary + 1 :]))
+        assert len(bundle.helpers) == selected_writer_count(ledger) == 1
+        (helper,) = bundle.helpers
+        assert "arith.negf " in helper.source and "pto.vmi.vadds " in helper.source
+        _assert_authored_lowering_matches(authored, bundle, actual_vec)
+    if find_ptoas_binary() is not None:
+        compile_vf_bundle(bundle, tmp_path)
 
 
 @pytest.mark.parametrize(

@@ -2,6 +2,8 @@
 
 为后端有 layout 约束的 elementwise tile op 修复 layout：把 `[N, 1]` 的 col-major 向量 reshape 成 `[1, N]` 的 row-major 视图，并通过 `tile.move(..., blayout=row_major)` 修复一般非 row-major tile。该 Pass 在 tile-PTO 阶段运行，位于 `InferTileMemorySpace` 之后、`ExpandMixedKernel` 之前；返回前 pass 内部已自动归一化语句结构，因此 `NormalizedStmtStructure` 在该 pass 前后均保持成立。
 
+较早运行的 `LowerConfiguredPointwise` 为通过检查的 A5 逐元素结果和有界复制生成带地址的辅助函数。本 Pass 修复其余原生 tile 调用的布局。
+
 ## 概述
 
 经过 `FlattenTileNdTo2D` 和 `InferTileMemorySpace` 之后，所有 tile op 都已是 2-D 形式且带有明确的 layout。多个 PTO elementwise op（在 `src/backend/ascend/pto_ops_elementwise.cpp` 中注册）要求其 tile 操作数与结果均为 `row_major`。本 Pass 在使用点局部修复这些约束违反：
@@ -39,11 +41,11 @@ AutoLayout 跟踪绝对值、取负、指数以及 Tile 与标量加减乘法的
 并且写入全部有效结果。共享复制还要求插入位置与读取方位于同一执行区间、支配每个
 读取方并保留存储版本。准确的分配字节数、工作区和周期估计是独立事实。
 
-后端为直接写入目标的方案提供闭合的寄存器函数。插入的复制可以使用带类型的单输入调用
-或闭合的单输入写入函数。AutoLayout 在比较成本前检查这些绑定。保留原调用的方案继续
-使用原有的结果存储和借用的接收缓冲区。保留调用的带类型模板可以附加后端提示，并沿用
-原调用和源操作数。最终绑定根据所选方案再次检查操作数和存储。被捕获的借用结果
-保留原有的 SSA 底层存储和固定读取方。
+后端为已配置的算子描述精确的结果类型。插入的复制使用带类型的单输入调用。
+比较成本之前，匹配器检查实际的寄存器操作。常规降级为符合条件的调用生成向量辅助函数。
+保留原调用的方案继续使用原有的结果存储及已有的借用接收缓冲区。保留调用的带类型模板
+可以附加后端提示，并沿用原调用和源操作数。最终绑定根据所选方案再次检查操作数和存储。
+被捕获的借用结果保留原有的 SSA 底层存储和固定读取方。
 
 常规方案可以计入原始 lowering 已执行的私有适配。每个中间值保持存活到下一次读取。
 

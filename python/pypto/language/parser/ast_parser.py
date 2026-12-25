@@ -1120,9 +1120,13 @@ class ASTParser:
                     hint="Use pl.CompactMode.row_plus_one in the annotation or omit it from the cast",
                 )
             return call.kwargs
-        if call.kwargs.get("layout") != ir.TensorLayout.NZ:
-            raise ParserTypeError("RowPlusOne tile.cast requires layout=pl.NZ", span=call.span)
-        return {**call.kwargs, "compact": ir.CompactMode.row_plus_one.value}
+        if call.kwargs.get("layout") == ir.TensorLayout.NZ:
+            return {**call.kwargs, "compact": ir.CompactMode.row_plus_one.value}
+        if "layout" not in call.kwargs and "compact" not in call.kwargs:
+            # The annotation configures the result of the original cast.
+            # The native layout kwarg has a separate packed-FP4 contract.
+            return call.kwargs
+        raise ParserTypeError("RowPlusOne tile.cast requires layout=pl.NZ", span=call.span)
 
     def _assign_or_let(
         self,

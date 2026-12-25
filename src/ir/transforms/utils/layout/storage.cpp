@@ -31,9 +31,9 @@
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type_inference.h"
-#include "src/ir/transforms/auto_layout/analysis.h"
+#include "src/ir/transforms/utils/layout/analysis.h"
 
-namespace pypto::ir::auto_layout {
+namespace pypto::ir::layout_analysis {
 namespace {
 
 template <class T>
@@ -755,4 +755,4 @@ namespace detail {
 void AnalyzeStorage(LayoutAnalysis& analysis) { StorageAnalysis(analysis).Run(); }
 
 }  // namespace detail
-}  // namespace pypto::ir::auto_layout
+}  // namespace pypto::ir::layout_analysis

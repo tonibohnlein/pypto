@@ -178,6 +178,12 @@ class Resolver {
       if (found == copies_.end()) return false;
       const size_t copy = found->second;
       const auto& binding = instance_.Copies()[copy];
+      const auto producer = producer_[demand.value];
+      if (binding.source_storage &&
+          !(*binding.source_storage ==
+            (producer ? SelectedRecipe(*producer).recipe.output : fixed_storage_[demand.value]))) {
+        return false;
+      }
       if (graph_.CheckPlacement(demand.value, binding.placement.after, use) != PlacementFailure::None)
         return false;
       if (!copy_for_binding_[copy]) {
@@ -303,6 +309,7 @@ class Resolver {
     // Buffer identities are scoped to one execution domain even if two
     // functions happen to reuse the same Var object in the snapshot.
     std::vector<std::unordered_map<const Var*, BufferId>> roots(graph_.regions.size());
+    plan_.tensor_extent_contributors.resize(graph_.tensors.size());
     for (ValueId value = 0; value < graph_.tensors.size(); ++value) {
       const auto& tensor = graph_.tensors[value];
       const auto event = site_events_[tensor.defined_at];
@@ -379,6 +386,7 @@ class Resolver {
 
       auto& backing = plan_.tensor_backings[value];
       if (!existing) {
+        plan_.tensor_extent_contributors[value] = true;
         backing = Allocate(*event, *event, space, result.bytes, op ? OutputOwner(*op) : std::nullopt,
                            mandatory, result.borrowed);
         // An ordinary owned result may get one allocation per overlapping
@@ -398,6 +406,7 @@ class Resolver {
         // An inherited view occupies its parent's allocation. An explicit
         // window contributes its byte footprint to the common base instead.
         if (!alias || tensor.descriptor->memref_.value_or(nullptr)) {
+          plan_.tensor_extent_contributors[value] = true;
           storage.bytes = storage.bytes && result.bytes
                               ? std::optional{std::max(*storage.bytes, *result.bytes)}
                               : std::nullopt;
@@ -472,6 +481,16 @@ class Resolver {
       if (!root || events.empty()) {
         plan_.error = SolveError::InvalidLifetime;
         continue;
+      }
+      if (binding.source_storage) {
+        const auto& expected = *binding.source_storage;
+        const auto& live = plan_.storage[*root];
+        if (live.space != instance_.Layouts(value)[source]->space || live.borrowed != expected.borrowed ||
+            (expected.borrowed && !live.HasExternalBacking(graph_.tensors[value].definition.get())) ||
+            (!expected.alias_argument && expected.bytes && (!live.bytes || *live.bytes < *expected.bytes))) {
+          plan_.error = SolveError::InvalidLifetime;
+          continue;
+        }
       }
       selected.backing = Allocate(events.front(), events.back(), instance_.Layouts(value)[target]->space,
                                   recipe.output.bytes, binding.conversion);
@@ -663,8 +682,7 @@ SelectedPlan LayoutInstance::Resolve(const Assignment& selected) const {
   return Resolver(*this, fixed_storage_, fixed_memory_).Run(selected);
 }
 
-std::optional<Exclusion> LayoutInstance::UniqueChangedStorageOwner(const SelectedPlan& plan,
-                                                                   std::optional<RegionId> region,
+std::optional<Exclusion> LayoutInstance::UniqueChangedStorageOwner(const SelectedPlan& plan, RegionId region,
                                                                    MemorySpace space) const {
   if (!Baseline() || plan.error != SolveError::None) return std::nullopt;
   const auto ordinary = Resolve(*Baseline());
@@ -676,7 +694,7 @@ std::optional<Exclusion> LayoutInstance::UniqueChangedStorageOwner(const Selecte
   }
   std::optional<Exclusion> changed;
   for (const auto& storage : plan.storage) {
-    if ((region && storage.region != *region) || storage.space != space || storage.borrowed) continue;
+    if (storage.region != region || storage.space != space || storage.borrowed) continue;
     for (const auto& owner : storage.owners) {
       if (const auto* op = std::get_if<OpId>(&owner)) {
         if (plan.choices[*op] == ordinary.choices[*op]) continue;

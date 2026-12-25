@@ -53,7 +53,6 @@
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
-#include "src/backend/ascend/layout_pointwise.h"
 #include "src/backend/ascend/ordinary_column_broadcast.h"
 #include "src/backend/ascend/pto_ops_internal.h"
 
@@ -239,7 +238,7 @@ enum class PointwiseInstruction {
   kMulScalar,
   kAddScalar,
   kSubScalar,
-  kExp,
+  kFloatUnary,
   kColumnExpand,
   kRowExpand
 };
@@ -269,7 +268,7 @@ static bool SupportsPointwiseDtype(PointwiseInstruction instruction, AscendPtoTa
   const bool a2_arithmetic = common || dtype == DataType::INT16 || dtype == DataType::INT32;
   const bool a5_arithmetic =
       a2_arithmetic || dtype == DataType::BF16 || dtype == DataType::UINT16 || dtype == DataType::UINT32;
-  if (instruction == PointwiseInstruction::kExp) return common;
+  if (instruction == PointwiseInstruction::kFloatUnary) return common;
   if (IsScalarAddOrSub(instruction)) {
     // TADDS/TSUBS have separate A2/A3 type checks and A5 scalar
     // traversals. In particular, MLIR accepts A2/A3 unsigned additions
@@ -1289,6 +1288,12 @@ static std::string MakePreluCodegenPTO(AscendPtoTarget pto_target, const CallPtr
   return "";
 }
 
+constexpr const char* kRegAdd = "reg.add";
+constexpr const char* kRegSub = "reg.sub";
+constexpr const char* kRegMul = "reg.mul";
+constexpr const char* kRegAddScalar = "reg.adds";
+constexpr const char* kRegMulScalar = "reg.muls";
+
 struct SimpleOpEntry {
   const char* op_name;
   const char* pto_op_name;  ///< nullptr uses the shared native specification.
@@ -1298,14 +1303,15 @@ struct SimpleOpEntry {
   // A failed native proof for these existing ops leaves ordinary lowering
   // available. A typed checker here does not enumerate other legalizations.
   bool proof_only = false;
+  const char* register_arithmetic = nullptr;
 };
 
 // clang-format off
 static const SimpleOpEntry kSimpleOps[] = {
     // Tile x Tile arithmetic operations
-    {"tile.add",             nullptr,                  2, std::nullopt, PointwiseInstruction::kAddSub},
-    {"tile.sub",             nullptr,                  2, std::nullopt, PointwiseInstruction::kAddSub},
-    {"tile.mul",             nullptr,                  2, std::nullopt, PointwiseInstruction::kMul},
+    {"tile.add",             nullptr,                  2, std::nullopt, PointwiseInstruction::kAddSub, false, kRegAdd},
+    {"tile.sub",             nullptr,                  2, std::nullopt, PointwiseInstruction::kAddSub, false, kRegSub},
+    {"tile.mul",             nullptr,                  2, std::nullopt, PointwiseInstruction::kMul, false, kRegMul},
     // Tile x Tile partial-combine operations
     {"tile.part_add",        "pto.tpartadd",         2},
     {"tile.part_mul",        "pto.tpartmul",         2},
@@ -1321,20 +1327,20 @@ static const SimpleOpEntry kSimpleOps[] = {
     {"tile.maximum",         nullptr,                  2},
     {"tile.minimum",         nullptr,                  2},
     // Unary operations
-    {"tile.abs",             nullptr,                  1, std::nullopt, PointwiseInstruction::kAbs},
-    {"tile.exp",             nullptr,                  1, std::nullopt, PointwiseInstruction::kExp, true},
-    {"tile.sqrt",            nullptr,                  1},
+    {"tile.abs",             nullptr,                  1, std::nullopt, PointwiseInstruction::kAbs, false, "reg.abs"},
+    {"tile.exp",             nullptr,                  1, std::nullopt, PointwiseInstruction::kFloatUnary, true, "reg.exp"},
+    {"tile.sqrt",            nullptr,                  1, std::nullopt, PointwiseInstruction::kFloatUnary, true, "reg.sqrt"},
     // tile.rsqrt is registered with a custom codegen handler below (supports 1 or 2 args).
-    {"tile.neg",             nullptr,                  1, std::nullopt, PointwiseInstruction::kNeg},
+    {"tile.neg",             nullptr,                  1, std::nullopt, PointwiseInstruction::kNeg, false, kRegMulScalar},
     {"tile.not",             "pto.tnot",             1},
-    {"tile.relu",            nullptr,                  1},
+    {"tile.relu",            nullptr,                  1, std::nullopt, PointwiseInstruction::kFloatUnary, true, "reg.relu"},
     // Ternary operations (tile x tile + carry/select)
     {"tile.addc",            "pto.taddc",            3},
     {"tile.subc",            "pto.tsubc",            3},
     // Tile x Scalar operations
-    {"tile.adds",            nullptr,                  2, std::nullopt, PointwiseInstruction::kAddScalar, true},
-    {"tile.subs",            nullptr,                  2, std::nullopt, PointwiseInstruction::kSubScalar, true},
-    {"tile.muls",            nullptr,                  2, std::nullopt, PointwiseInstruction::kMulScalar},
+    {"tile.adds",            nullptr,                  2, std::nullopt, PointwiseInstruction::kAddScalar, true, kRegAddScalar},
+    {"tile.subs",            nullptr,                  2, std::nullopt, PointwiseInstruction::kSubScalar, true, kRegAddScalar},
+    {"tile.muls",            nullptr,                  2, std::nullopt, PointwiseInstruction::kMulScalar, false, kRegMulScalar},
     {"tile.divs",            nullptr,                  2},
     {"tile.ands",            "pto.tands",            2},
     {"tile.ors",             "pto.tors",             2},
@@ -1361,16 +1367,16 @@ static const SimpleOpEntry kSimpleOps[] = {
     {"tile.row_argmin",      "pto.trowargmin",       2},
     {"tile.col_argmax",      "pto.tcolargmax",       2},
     {"tile.col_argmin",      "pto.tcolargmin",       2},
-    {"tile.col_expand_mul",  nullptr,                2, std::nullopt, PointwiseInstruction::kColumnMul},
-    {"tile.col_expand_add",  nullptr,                2, std::nullopt, PointwiseInstruction::kColumnAddSub},
+    {"tile.col_expand_mul",  nullptr,                2, std::nullopt, PointwiseInstruction::kColumnMul, false, kRegMul},
+    {"tile.col_expand_add",  nullptr,                2, std::nullopt, PointwiseInstruction::kColumnAddSub, false, kRegAdd},
     {"tile.col_expand_div",  nullptr,                2},
-    {"tile.col_expand_sub",  nullptr,                2, std::nullopt, PointwiseInstruction::kColumnAddSub},
+    {"tile.col_expand_sub",  nullptr,                2, std::nullopt, PointwiseInstruction::kColumnAddSub, false, kRegSub},
     {"tile.col_expand_max",  nullptr,                2},
     {"tile.col_expand_min",  nullptr,                2},
     {"tile.col_expand_expdif", "pto.tcolexpandexpdif", 2},
     {"tile.row_expand_div", nullptr,                2},
-    {"tile.row_expand_mul", nullptr,                2},
-    {"tile.row_expand_sub", nullptr,                2},
+    {"tile.row_expand_mul", nullptr,                2, std::nullopt, PointwiseInstruction::kNone, false, kRegMul},
+    {"tile.row_expand_sub", nullptr,                2, std::nullopt, PointwiseInstruction::kNone, false, kRegSub},
     {"tile.row_expand_max", nullptr,                2},
     {"tile.row_expand_min", nullptr,                2},
     {"tile.row_expand_expdif", "pto.trowexpandexpdif", 2},
@@ -1406,6 +1412,17 @@ static const SimpleOpEntry* FindSimpleOp(std::string_view name) {
   }();
   const auto it = index.find(name);
   return it == index.end() ? nullptr : it->second;
+}
+
+std::optional<PointwiseRegisterBinding> FindPointwiseRegisterBinding(const ir::OpPtr& op) {
+  if (!op) return std::nullopt;
+  if (ir::IsOp(op, "tile.row_expand_add")) {
+    // The optional workspace overload has a separate native emitter.
+    return PointwiseRegisterBinding{2, kRegAdd};
+  }
+  const auto* entry = FindSimpleOp(op->name_);
+  if (!entry || !entry->register_arithmetic) return std::nullopt;
+  return PointwiseRegisterBinding{entry->arity, entry->register_arithmetic};
 }
 
 static bool HasDensePointwiseDomain(const ir::TileTypePtr& type, const layout::TensorFacts& facts,
@@ -1471,11 +1488,11 @@ std::optional<SimplePointwiseBinding> DescribeSimplePointwiseBinding(AscendPtoTa
   const bool binary = entry->checked == PointwiseInstruction::kAddSub ||
                       entry->checked == PointwiseInstruction::kMul ||
                       IsColumnBinaryInstruction(entry->checked);
-  // TEXP uses the native TUnaryOp traversal. TADDS and TSUBS use the
+  // The floating unary ops use TUnaryOp. TADDS and TSUBS use the
   // same BinaryInstr traversal as TMULS, with one Tile and a scalar.
-  const bool single = entry->checked == PointwiseInstruction::kAbs ||
-                      entry->checked == PointwiseInstruction::kNeg ||
-                      entry->checked == PointwiseInstruction::kExp || IsScalarInstruction(entry->checked);
+  const bool single =
+      entry->checked == PointwiseInstruction::kAbs || entry->checked == PointwiseInstruction::kNeg ||
+      entry->checked == PointwiseInstruction::kFloatUnary || IsScalarInstruction(entry->checked);
   if (!binary && !single) return std::nullopt;
   bool defines_result = HasDensePointwiseDomain(result, *facts.output, target);
   for (size_t slot = 0; slot < access.inputs.size(); ++slot) {

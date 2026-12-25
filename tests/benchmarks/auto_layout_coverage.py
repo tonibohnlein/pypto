@@ -38,7 +38,8 @@ _COLUMNS = {
     "function": "region name planner lowering",
     "site": (
         "id region function function_type op boundary enclosing_site executions split_axis split_aiv "
-        "addressed_vf buffer_may_select declared_access access access_failure target_registered "
+        "independent_device_entry uses_pypto_planner buffer_may_select declared_access access access_failure "
+        "target_registered "
         "has_typed_checker call_support call_support_reason ordinary_binding ordinary_bytes ordinary_alias "
         "scratch_unknown offered priced choices readable_result"
     ),
@@ -63,8 +64,8 @@ _COLUMNS = {
         "site id declared probe_selected output_layout modeled_cycles output_bytes alias_argument "
         "borrowed temporary_count"
     ),
-    "action": "site choice step work lowering argument explicit_vf modeled_cycles",
-    "copy": "tensor source target after executions output_bytes",
+    "action": "site choice step work lowering argument requires_writer modeled_cycles",
+    "copy": "tensor source target after executions output_bytes requires_writer",
 }
 
 
@@ -127,6 +128,16 @@ def _site_counts(records: dict[str, list[dict[str, str]]]) -> Counter[str]:
         else:
             counts["fixed_other"] += 1
     return counts
+
+
+def _configuration_counts(records: dict[str, list[dict[str, str]]]) -> dict[str, int]:
+    selected = {(row["site"], row["id"]) for row in records.get("choice", ()) if row["probe_selected"] == "1"}
+    configured = [row for row in records.get("action", ()) if row["requires_writer"] == "1"]
+    return {
+        "configured_operations": len(configured),
+        "selected_configured_operations": sum((row["site"], row["choice"]) in selected for row in configured),
+        "bounded_copy_candidates": sum(row["requires_writer"] == "1" for row in records.get("copy", ())),
+    }
 
 
 def _read_cases(manifest: Path) -> list[dict[str, str]]:
@@ -192,7 +203,14 @@ def collect(manifest: Path, cpp_dir: Path) -> dict[str, Any]:
         except subprocess.CalledProcessError as error:
             raise RuntimeError(f"Coverage probe failed for {case_id}\n{error.stderr}") from error
         bucket.append((program, len(programs)))
-        programs.append({"cases": [case_info], "comparison": comparison, "records": records})
+        programs.append(
+            {
+                "cases": [case_info],
+                "comparison": comparison,
+                "configuration_counts": _configuration_counts(records),
+                "records": records,
+            }
+        )
         counts[target].update(_site_counts(records))
     return {
         "public_tile_access": access,

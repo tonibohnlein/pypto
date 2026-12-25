@@ -2,6 +2,8 @@
 
 Repairs backend-required tile layouts for elementwise ops. `[N, 1]` col-major vectors are reshaped into `[1, N]` row-major views, while general non-row-major tiles are coerced through `tile.move(..., blayout=row_major)`. Runs in the tile-PTO stage between `InferTileMemorySpace` and `ExpandMixedKernel`; the pass re-normalizes statement structure internally before returning, so `NormalizedStmtStructure` is preserved across the pass.
 
+The earlier `LowerConfiguredPointwise` pass emits addressed helpers for checked A5 pointwise results and bounded copies. This pass handles the remaining native tile calls.
+
 ## Overview
 
 After `FlattenTileNdTo2D` and `InferTileMemorySpace`, every tile op is in 2-D form with a known layout. Several PTO elementwise ops (registered in `src/backend/ascend/pto_ops_elementwise.cpp`) require their tile operands and result to be `row_major`. This pass repairs those local violations at the consumer:
@@ -54,10 +56,11 @@ placement in the same execution interval that dominates each reader and
 preserves the storage version. Exact allocation bytes, scratch and estimated
 cycles are independent facts.
 
-The backend supplies a closed register function for a destination writer.
-An inserted copy can use a typed one-input call or a closed one-input writer.
-AutoLayout checks these bindings before comparing costs. A retained call uses
-its original result storage and any existing borrowed receipt. A typed
+The backend describes an exact result type for a configured operator. An
+inserted copy uses a typed one-input call. The matcher checks the actual
+register operations before comparing costs. The ordinary lowering pass
+constructs a vector helper for an eligible call. A retained call uses its
+original result storage and any existing borrowed receipt. A typed
 retained-call template can carry a backend hint with the same call and source.
 Final binding checks the selected operands and storage against the plan. A
 captured borrowed result keeps its original SSA backing and fixed readers.

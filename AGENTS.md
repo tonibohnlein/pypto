@@ -9,6 +9,9 @@ Before making code changes, reviewing code, committing changes, or working
 across layers:
 
 - Read `.claude/CLAUDE.md`
+- Before designing, implementing or reviewing AutoLayout changes, read the
+  [AutoLayout design principles](docs/en/dev/passes/22-auto_layout.md#design-principles)
+  and follow the AutoLayout guidance in `.claude/CLAUDE.md`.
 - Read all relevant files in `.claude/rules/`
 - Follow `.claude/skills/*/SKILL.md` when the task matches a repository-local workflow
 - Follow the installed `pypto-developer` or `pypto-user` plugin skill when the

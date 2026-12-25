@@ -13,6 +13,16 @@ All rules for this project are located in the `.claude/rules/` directory. Please
 
 Refer to the individual rule files in `.claude/rules/` for specific guidance on project conventions, coding standards, and best practices.
 
+## AutoLayout
+
+Before designing, implementing or reviewing AutoLayout changes, read the
+[design principles and review questions](../docs/en/dev/passes/22-auto_layout.md#design-principles).
+Include that reading requirement and the repository-relative guide path in
+every delegated AutoLayout task. Implementers should explain how the change
+follows the relevant principles. Reviewers should check those principles
+independently and flag any deviations, including arithmetic lowering that
+has moved into layout selection.
+
 ## Machine-Local Resource Limits
 
 Before compiling or running tests, source

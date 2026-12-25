@@ -68,6 +68,8 @@
 #include "pypto/ir/verifier/verifier.h"
 #include "pypto/sync/resource_catalog.h"
 #include "src/backend/ascend/layout_pricing.h"
+#include "src/backend/ascend/ordinary_pointwise.h"
+#include "src/backend/ascend/pto_ops_internal.h"
 #include "src/backend/ascend/vec_nz_geometry.h"
 
 namespace {
@@ -656,6 +658,50 @@ void TestA5LayoutPricing() {
   }
 }
 
+void TestConfiguredHelperEligibility() {
+  class BackendWithBothExtensions final : public b::Backend {
+   public:
+    BackendWithBothExtensions() {
+      RegisterExtension(&b::GetAscend950RegSpec());
+      RegisterExtension(&b::GetAscend910BufferIrSpec());
+    }
+    std::string GetTypeName() const override { return "test-eligibility"; }
+    std::string GetArchFamily() const override { return "test-family"; }
+  };
+
+  const BackendWithBothExtensions target;
+  auto implementation = b::Backend950::Instance().RequireExtension<b::LayoutImplementation>();
+  assert(implementation.SupportsConfiguredLowering());
+  assert(!implementation.CheckConfiguredResults(nullptr, {}));
+  implementation.CheckConfiguredResults = {};
+  assert(!implementation.SupportsConfiguredLowering());
+  b::layout::ExecutionContext context{ir::FunctionType::InCore, std::nullopt, false, true, true, true};
+  assert(b::CanEmitConfiguredPointwise(b::Backend950::Instance(), context));
+  assert(!b::CanEmitConfiguredPointwise(b::Backend910::Instance(), context));
+  assert(!b::CanEmitConfiguredPointwise(target, context));
+  context.buffer_may_select = false;
+  assert(b::CanEmitConfiguredPointwise(target, context));
+  context.buffer_selected = true;
+  assert(!b::CanEmitConfiguredPointwise(target, context));
+  context.buffer_selected = false;
+  context.split_axis = 0;
+  assert(!b::CanEmitConfiguredPointwise(target, context));
+  context.split_axis.reset();
+  context.has_split_aiv = true;
+  assert(!b::CanEmitConfiguredPointwise(target, context));
+  context.has_split_aiv = false;
+  context.independent_device_entry = false;
+  assert(!b::CanEmitConfiguredPointwise(target, context));
+  context.independent_device_entry = true;
+  context.uses_pypto_planner = false;
+  assert(!b::CanEmitConfiguredPointwise(target, context));
+  context.uses_pypto_planner = true;
+  context.function_type = ir::FunctionType::AIC;
+  assert(!b::CanEmitConfiguredPointwise(target, context));
+  context.function_type = ir::FunctionType::AIV;
+  assert(b::CanEmitConfiguredPointwise(target, context));
+}
+
 void TestA5EqualShapeWriterTypeSupport() {
   const auto& backend = b::Backend950::Instance();
   const auto& layout = backend.RequireExtension<b::LayoutImplementation>();
@@ -675,15 +721,74 @@ void TestA5EqualShapeWriterTypeSupport() {
                                           tensor,
                                           {{tensor, nullptr, b::layout::OperandInitialization::Defined},
                                            {tensor, nullptr, b::layout::OperandInitialization::Defined}},
-                                          {ir::FunctionType::InCore, std::nullopt, false, true}};
+                                          {ir::FunctionType::InCore, std::nullopt, false, true, true}};
     const auto offers = layout.DescribeOperation(call, NzOperand(type), facts).offers;
-    const auto writers = std::count_if(offers.begin(), offers.end(), [](const auto& offer) {
-      return offer.recipe.actions.back().vf != nullptr;
+    const auto configured = std::count_if(offers.begin(), offers.end(), [](const auto& offer) {
+      const auto& action = offer.recipe.actions.back();
+      return action.lowering == b::layout::Lowering::Configured && action.configured_result;
     });
-    assert(writers == (dtype == DataType::BF16 ? 2 : 0));
+    assert(configured == (dtype == DataType::BF16 ? 2 : 0));
     if (dtype == DataType::INT8) {
       assert(backend.CheckOpSupport(call).status == b::OpSupportStatus::Unsupported);
+      continue;
     }
+    const auto result = b::MakeVecNzTile(type, ir::CompactMode::row_plus_one);
+    const auto configured_call = Call("tile.mul", call->args_, {}, result);
+    assert(layout.CanLowerConfiguredOperation(configured_call, facts.context));
+    for (const auto& use_context :
+         {b::layout::ExecutionContext{ir::FunctionType::AIV, 0, false, true, true},
+          b::layout::ExecutionContext{ir::FunctionType::InCore, {}, true, true, true},
+          b::layout::ExecutionContext{ir::FunctionType::InCore, {}, false, true, false}}) {
+      auto blocked = facts;
+      blocked.context = use_context;
+      auto description = layout.DescribeOperation(call, NzOperand(type), blocked);
+      assert(description.offers.empty() && !layout.CanLowerConfiguredOperation(configured_call, use_context));
+    }
+
+    auto partial_view = ir::tile_view_semantics::GetEffectiveTileView(*type);
+    partial_view.valid_shape[1] = ir::MakeIndexConst(columns - 16, ir::Span::unknown());
+    const auto partial = NzModel(16, columns, dtype, ir::MemorySpace::Vec, partial_view);
+    assert(!layout.CanLowerConfiguredOperation(
+        Call("tile.mul", {NzOperand(partial), call->args_[1]}, {}, result), facts.context));
+
+    const auto misaligned = NzModel(16, columns + 1, dtype, ir::MemorySpace::Vec);
+    auto misaligned_view = ir::tile_view_semantics::GetEffectiveTileView(*result);
+    misaligned_view.compact = ir::CompactMode::null;
+    misaligned_view.valid_shape = misaligned->shape_;
+    const auto misaligned_result = NzModel(16, columns + 1, dtype, ir::MemorySpace::Vec, misaligned_view);
+    assert(!layout.CanLowerConfiguredOperation(
+        Call("tile.mul", {NzOperand(misaligned), NzOperand(misaligned)}, {}, misaligned_result),
+        facts.context));
+  }
+}
+
+void TestMatrixArithmeticWithoutColumnFusion() {
+  constexpr auto name = "test.matrix_only_arithmetic";
+  auto& registry = ir::OpRegistry::GetInstance();
+  registry.Register(name)
+      .set_op_category("Test")
+      .set_description("Synthetic matrix arithmetic with no column fusion")
+      .add_argument("lhs", "Tile")
+      .add_argument("rhs", "Tile")
+      .f_deduce_type([](const auto& args, const auto&) { return args[0]->GetType(); })
+      .set_logical_access(ir::PointwiseAccess{ir::ObjectKind::Max, ir::PointwiseIndexing::Broadcast});
+
+  TestBackend target;
+  target.RegisterOp(name).f_codegen([](const auto&, auto&) { return std::string{}; });
+  const auto matrix = NzModel(16, 128, DataType::FP16, ir::MemorySpace::Vec);
+  const auto row = NzModel(1, 128, DataType::FP16, ir::MemorySpace::Vec);
+  // This test binding exercises the arithmetic interface without adding an
+  // instruction or a fused column form to the production target tables.
+  const b::PointwiseRegisterBinding binding{2, "reg.maximum"};
+  const auto equal = Call(name, {NzOperand(matrix), NzOperand(matrix)}, {}, matrix);
+  const auto arithmetic = b::AnalyzePointwise(target, equal, matrix, &binding);
+  assert(arithmetic && arithmetic->ordinary_legal && !arithmetic->broadcast_row &&
+         std::string_view(arithmetic->writer.arithmetic) == binding.instruction);
+  assert(!b::AnalyzePointwise(target, equal, matrix));
+  for (const auto& inputs : {std::vector<ir::ExprPtr>{NzOperand(matrix), NzOperand(row)},
+                             std::vector<ir::ExprPtr>{NzOperand(row), NzOperand(matrix)}}) {
+    const auto broadcast = Call(name, inputs, {}, matrix);
+    assert(!b::AnalyzePointwise(target, broadcast, matrix, &binding));
   }
 }
 
@@ -1053,7 +1158,9 @@ int main(int argc, char** argv) {
     TestVecNzGeometry();
     TestVecNzCapabilityGuards();
     TestA5LayoutPricing();
+    TestConfiguredHelperEligibility();
     TestA5EqualShapeWriterTypeSupport();
+    TestMatrixArithmeticWithoutColumnFusion();
     using pypto::backend::Backend910;
     using pypto::backend::Backend950;
     using pypto::backend::GetAscend910TargetSpec;

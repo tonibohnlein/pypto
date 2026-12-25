@@ -68,9 +68,9 @@
 #include "pypto/ir/transforms/utils/var_collectors.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
-#include "src/ir/transforms/auto_layout/analysis.h"
 #include "src/ir/transforms/expand_mixed_kernel/group_abi.h"
 #include "src/ir/transforms/expand_mixed_kernel/resident_mat.h"
+#include "src/ir/transforms/utils/layout/analysis.h"
 
 namespace pypto {
 namespace ir {
@@ -2125,11 +2125,11 @@ ValidatedFlatTransfers ValidateDirectFlatTransfers(const FunctionPtr& function,
   // intervening passes can change which initialized bytes a move reads.
   auto current = MutableCopy(function);
   current->body_ = MakeBody(statements, function->span_);
-  const auto analysis = auto_layout::AnalyzeLayoutFunction(current);
+  const auto analysis = layout_analysis::AnalyzeLayoutFunction(current);
   const auto& target = *PassContext::CurrentBackend();
   const auto& cross_core = target.RequireExtension<backend::AscendCrossCoreSpec>();
   ValidatedFlatTransfers validated;
-  for (auto_layout::SiteId id = 0; id < analysis.sites.size(); ++id) {
+  for (layout_analysis::SiteId id = 0; id < analysis.sites.size(); ++id) {
     const auto& site = analysis.sites[id];
     const auto found = boundaries.find(site.statement.get());
     if (found == boundaries.end() || !RequestsDirectFlatTransfer(found->first)) continue;
@@ -2148,10 +2148,11 @@ ValidatedFlatTransfers ValidateDirectFlatTransfers(const FunctionPtr& function,
     if (!backend::CanA5TransferFlatPanel(target, push, receipt)) continue;
     for (size_t occurrence = 0; occurrence < site.uses.size(); ++occurrence) {
       const auto& use = site.uses[occurrence];
-      if (use.kind == auto_layout::UseKind::Argument && use.slot == 0 && use.operand == move.source_tile &&
-          (auto_layout::HasCurrentFullPadding(analysis, {id, occurrence}) ||
+      if (use.kind == layout_analysis::UseKind::Argument && use.slot == 0 &&
+          use.operand == move.source_tile &&
+          (layout_analysis::HasCurrentFullPadding(analysis, {id, occurrence}) ||
            backend::CanReadA5DirectFlatLoad(
-               target, auto_layout::CurrentIndependentFullLoad(analysis, {id, occurrence})))) {
+               target, layout_analysis::CurrentIndependentFullLoad(analysis, {id, occurrence})))) {
         validated.emplace(found->first, receipt);
         break;
       }

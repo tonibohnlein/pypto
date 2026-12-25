@@ -17,9 +17,24 @@ After this pass every `TileType` in every InCore-variant function -- `InCore`, `
 
 **When to use**: Run after `FlattenTileNdTo2D` — with `LegalizeTileCast`, `AutoTileMatmulL0` and `CanonicalizeTileSlice` in between — and before `InsertMxScaleAddr` / `ResolveBackendOpLayouts` / `ExpandMixedKernel`. It is the canonical point at which tile memory becomes a contract that downstream passes (especially `InsertMxScaleAddr`'s scale binding, `ExpandMixedKernel`'s mixed-kernel detection and `InitMemRef`'s buffer allocation) read.
 
+## LowerConfiguredPointwise
+
+After memory inference and optional AutoLayout, Ascend lowers checked A5
+pointwise configurations with an NZ result and bounded flat-to-NZ moves.
+The private program pass verifies the inputs, all readers and helper
+eligibility before inserting the fresh destination and addressed vector
+helper.
+
+When an authored pointwise result has a physical NZ reader and the direct
+writer is unavailable, the pass emits ordinary flat arithmetic followed by
+a copy to the original result type. Layout propagation through aliases and
+control-flow results requires agreement at each affected position. The copy
+uses a bounded register implementation if native TMOV would read beyond the
+tile, subject to the helper's execution requirements.
+
 ## LowerOrderedColumnBroadcasts
 
-Ascend runs this pass after `InferTileMemorySpace`. If a column broadcast
+Ascend runs this pass after `LowerConfiguredPointwise`. If a column broadcast
 cannot use a [matrix-first fused instruction](21-canonicalize_tile_slice.md#normalizecolumnbroadcasts)
 without changing operand order, the pass expands the row into a fresh Vec tile
 and runs the original binary operation on full dense, same-dtype tiles.

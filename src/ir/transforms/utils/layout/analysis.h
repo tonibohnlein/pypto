@@ -9,8 +9,8 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
-#ifndef PYPTO_SRC_IR_TRANSFORMS_AUTO_LAYOUT_ANALYSIS_H_
-#define PYPTO_SRC_IR_TRANSFORMS_AUTO_LAYOUT_ANALYSIS_H_
+#ifndef PYPTO_SRC_IR_TRANSFORMS_UTILS_LAYOUT_ANALYSIS_H_
+#define PYPTO_SRC_IR_TRANSFORMS_UTILS_LAYOUT_ANALYSIS_H_
 
 #include <array>
 #include <cstddef>
@@ -25,7 +25,7 @@
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/type.h"
 
-namespace pypto::ir::auto_layout {
+namespace pypto::ir::layout_analysis {
 
 using SiteId = size_t;
 using TensorId = size_t;
@@ -196,6 +196,6 @@ struct LayoutAnalysis {
 /// A pure allocation used only as this site's resolved temporary.
 [[nodiscard]] std::optional<TensorId> FindPrivateTemporary(const LayoutAnalysis& analysis, SiteId site);
 
-}  // namespace pypto::ir::auto_layout
+}  // namespace pypto::ir::layout_analysis
 
-#endif  // PYPTO_SRC_IR_TRANSFORMS_AUTO_LAYOUT_ANALYSIS_H_
+#endif  // PYPTO_SRC_IR_TRANSFORMS_UTILS_LAYOUT_ANALYSIS_H_

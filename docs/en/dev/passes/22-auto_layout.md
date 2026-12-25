@@ -1,7 +1,7 @@
 # AutoLayout
 
 `AutoLayout` runs after [InferTileMemorySpace](22-infer_tile_memory_space.md)
-and before [LowerOrderedColumnBroadcasts](22-infer_tile_memory_space.md#lowerorderedcolumnbroadcasts).
+and before [LowerConfiguredPointwise](22-infer_tile_memory_space.md#lowerconfiguredpointwise).
 Select it with `ir.OptimizationStrategy.AutoLayout` in `ir.compile` or
 `PassManager.get_strategy`. The `Default` strategy omits this pass.
 
@@ -19,24 +19,52 @@ and a broadcast load once per row and chunk. The coefficient form applies
 to explicit `row_expand_mul`, `row_expand_sub`, and two-operand
 `row_expand_add` with a scalar carrier. Packed carriers and calls with
 explicit workspace retain ordinary execution. The register instruction
-receives operands in their original order. A partial chunk gathers valid
-lanes and writes only the occupied panels.
+receives operands in their original order. The ordinary elementwise binding
+provides the register arithmetic. A row projection also needs a supported
+ordinary broadcast binding. A partial chunk gathers valid lanes and writes
+only the occupied panels.
+
+AutoLayout binds the exact plain or padded NZ result on the original logical
+call. Ordinary Ascend lowering checks the current operands, backing and each
+reader, then emits the addressed vector helper. The same path lowers a
+supported authored configuration under either strategy. If direct writing is
+unavailable, ordinary lowering computes the result in its inferred flat
+layout. It can propagate the flat descriptor through aliases and through a
+branch result or loop carry when all values at that position agree. Raw
+register accesses, unproved tuple fields, and other physical readers retain
+their original descriptor. In those cases the producer restores the exact
+NZ layout once, using a bounded register copy for short rows when required.
+An ND store or a backend operand that requires flat addressing may read
+the producer's temporary at its original argument position. The producer
+and reader must be in the same execution region, with proof of the same
+data and descriptor version. If version analysis skips a region, forwarding
+requires an independent immutability proof. An inferred result whose
+operands still need layout repair stays with the ordinary layout resolver.
+An authored Vec-to-Vec move retains its NZ pitch when its other addressing
+fields match the inferred destination. If a branch or loop needs a copy between distinct
+A5 NZ allocations with the same descriptor, Ascend copies the valid payload
+of each panel using views at the original physical addresses. The views
+retain the pitch and leave inter-panel padding untouched.
 
 The same writer supports audited forms of `abs`, `neg`, `adds`, `muls`,
-`subs`, and default FP16/FP32 `exp`. The `neg` writer multiplies by a
+`subs`, and default FP16/FP32 `exp`, `sqrt`, and `relu`. The `neg` writer multiplies by a
 typed −1, matching native TNEG. Supported floating-point `subs` negates
 the scalar and then adds it. Scalar operands retain their exact types.
 The writer embeds literals and passes supported runtime scalars through
 the VF signature. An implicit narrowing or an unsupported capture stays
-on the ordinary path. Default `exp` binds its masked `vexp` to the
-original call and rechecks the call's type and attributes on substitution.
+on the ordinary path. The default floating-point unary forms use masked `vexp`,
+`vsqrt`, and `vrelu` with zeroing. The ordinary backend checks the call's types
+and attributes before substitution. Precision variants require their own
+arithmetic contract.
 
 With the PyPTO Tile planner, independent InCore kernels in a single program
 can each use an addressed vector function. Each generated helper belongs to
 its caller's compilation unit. The pass conservatively excludes members of
 pre-existing groups and both endpoints of explicit peer imports from this
 optimization. Mixed lowering can still split an eligible kernel into an AIC/AIV
-pair. The Buffer IR and planner requirements remain in force.
+pair. The shared analysis records the device-call, peer, planner and split
+facts for the current IR. Ascend checks those facts and prospective Buffer
+selection with the same predicate for configured-writer estimates and ordinary lowering.
 
 The capacity check uses the target's budgets for the affected memory spaces.
 Nested serial bodies contribute events to their function's allocation domain.
@@ -46,17 +74,20 @@ conditions, carried values, and yields in place. Existing FIFO allocation and
 protocol decisions remain with mixed-kernel lowering. The cross-core analysis
 provides the fixed reservation and the exact Cube-to-Vec receipts that use it.
 Capacity accounts for the reservation once in its allocation domain and memory space.
-In a multistage loop, owned allocations may be replicated when the pipeline
-is lowered. The pass keeps the ordinary program if it cannot bound that
-storage in a memory space affected by a layout choice.
-
-In a program with independent kernels, a fixed operation with unknown scratch
-or a missing FIFO reservation bound can prevent changes in its own allocation
-domain. AutoLayout pins the original choices and excludes inserted copies in
-that domain before checking the remaining domains. It preserves these restrictions
-on retry. If the compiler cannot prove independence, the full capacity check
-still applies. A large ordinary allocation alone does not cause pinning since
-a different choice may reduce the required memory.
+In a multistage loop, lowering can replicate owned allocations. An unknown bound
+on that storage in an affected space, on scratch, or on a FIFO reservation can
+prevent changes in its allocation domain. An author-declared allocation whose
+size will be resolved by `InitMemRef` can also keep its domain on the ordinary
+path when the backing, space, and slot declarations agree and the members have
+statically bounded sizes. The largest member contributes a lower bound once per
+backing. With proved independence, AutoLayout
+pins the domain's original choices, excludes inserted copies there, and checks
+capacity in the remaining domains. It preserves those restrictions on retry.
+The check accounts for nested bodies, device calls, groups, peer imports, and
+shared backing. A malformed lifetime or an already over-budget ordinary lower
+bound prevents unchecked pinning. An affected allocation with ambiguous ownership
+or an uncovered borrowed receipt retains its capacity check. The normal allocator
+still checks the program.
 
 An unchanged A5 Vec-to-Left/Right move can have a known private Vec
 pack even when its payload lacks initialization proof. For an unsplit
@@ -81,8 +112,8 @@ predicting hardware latency.
 A shared flat-to-NZ conversion uses the native A5 TMOV when every load stays
 within the initialized tile. The native tail predicates its store while
 loading a full register. For a short row with an addressed vector function
-available, the shared conversion uses the bounded register writer and gathers
-only active lanes in the final chunk. One allocation for the selected pitch
+available, the typed move uses the bounded register writer and gathers only
+active lanes in the final chunk. One allocation for the selected pitch
 serves all eligible readers through their last use.
 
 On A5, a full rank-two Vec transpose can use `tile.transpose_view` when the
@@ -93,11 +124,14 @@ allocation. The pass compares it to the ordinary TTRANS gather or scatter
 cost. Authored scratch, split execution, and incompatible readers can keep
 the original physical transpose.
 
-For a conversion after a typed view, all producers of the same layout must
-agree on the view's exact tile type. The backend must offer a conversion
-from that type. Materialization checks the emitted operand again. An
-independent test backend exercises this contract with a DN-to-ND copy.
-The A5 backend does not offer that copy.
+A conversion can read a changed producer when its eligible implementations
+for that layout agree on the exact descriptor, backing contract and readable
+coverage. The conversion query sees the authored declaration and the actual
+source. A typed view keeps its backing live, and a copy receives a separate
+allocation. A borrowed receipt keeps its original backing and requires
+explicit readable coverage. An independent test backend exercises reverse
+copies from owned NZ results and from typed views. A5 offers proved flat-to-NZ
+copies.
 
 On A5, an unsplit flat Vec push can skip repacking when its single 32-byte-wide
 panel has the same byte order as the Mat receipt. The Vec payload comes from
@@ -132,29 +166,74 @@ An unchanged rank-one A5 load can provide the footprint of its dense Vec
 destination. A full flat reshape of such a vector or a fresh cast result can
 feed a native column broadcast through the same allocation.
 
+AutoLayout, ordinary Ascend lowering and mixed-kernel expansion use the same
+internal analysis of uses, versions and storage for their respective IR
+snapshots. The optimizer alone constructs, prices and selects alternatives.
+
+Fixed operations provide ordinary output, valid-result, scratch and receipt
+evidence. The instance pins their inputs to the authored layouts and retains
+their reads and workspace. A2/A3 GM transfers, proved fixed A5 NZ crossings
+and native transposes with no legal view require no priced recipe. A sole
+offer is still needed if it carries a variable port or a receipt guarantee
+absent from ordinary evidence. Private repacks that vary between choices
+remain priced. A fixed producer can feed a changed reader when it guarantees
+the valid result and the new reader proves its own access bounds.
+
 A rewrite requires legal operand bindings, known affected storage, a feasible
 assignment, and a verified replacement IR. The instance builder checks each
-replacement binding before weighting its cycle estimate. A site needs one
+replacement binding before weighting its cycle estimate. A configured writer
+or bounded copy requires both a local binding check and a batch check of the
+rebound results and their readers. Ordinary lowering uses the same structural
+reader checks. A reader grants access by original call argument position.
+Every Tile occurrence needs a unique direct use with a current initialized
+version, including when the same Tile appears in several arguments. A5's
+checked Vec-to-Cube transfer grants its source argument access. Ordinary
+lowering publishes configured storage only after proving its input
+versions and write destination. A producer-side restore accounts for its flat
+temporary and any ordered broadcast expansion. If a later reader uses the
+flat temporary and its lifetime is unavailable to the capacity check, scratch
+remains unproved. A site needs one
 unambiguous ordinary recipe with a known price to participate in selection.
 The pass retains ordinary execution for a site with missing or ambiguous
 ordinary evidence. Tile and Buffer IR selection still follows the active
 planner and backend support.
 
+A5 pricing counts per-invocation arithmetic, memory instructions, predicates,
+loop work, and FIFO bursts with provisional coefficients. Full chunks load a
+register and partial configured chunks gather the valid elements. A plain NZ
+store also carries a panel address proxy for repeated addresses within that
+same store. The native FP32-to-FP16/BF16 narrowing path can set and restore
+saturation control bits. The model uses the generic invocation term and gives
+those control operations no separate charge. The instance applies
+`setup_once + executions × recurring_cycles` at the legal placement. A shared
+conversion is charged once per execution of that placement, and each FIFO
+transfer is charged separately. Relative execution counts require zero setup.
+
+An attributable reader rejection can restore all implicated independent
+allocation domains to their ordinary choices in a single step. AutoLayout
+resolves copies and lifetimes again, retains the capacity checks in those
+domains, and validates the rebuilt candidate. The restored choices and
+conversion restrictions carry into any physical retry. An unattributable
+failure or a second reader rejection returns the ordinary program.
+
 In the Ascend pipeline with the PyPTO memory planner, each changed candidate
 also runs through the production lowering and physical address allocator before
 `AutoLayout` publishes it. This checks the actual footprint after lowering,
-including reuse slots, alignment, and FIFO reservations. If the allocator
-reports a capacity overflow, the pass looks for a single changed storage
-owner in that memory space. A matching function name restricts the search to
-its allocation domain. If mixed lowering renamed the function and its name
-no longer matches, the owner must be unique across all domains. The solver
-may retry once using the remaining evaluation budget, excluding that operation
-choice or shared conversion. The allocator checks the new candidate again.
-An ambiguous owner, an exhausted budget,
-or a retry that cannot produce a verified, physically feasible change leaves
-the ordinary IR in place. Other lowering errors propagate. The preflight emits no pass
-callbacks, dumps, reports, or diagnostics. Calling `passes.auto_layout()` as a
-standalone pass runs only layout selection and materialization.
+including reuse slots, alignment, and FIFO reservations. A capacity failure names
+the lowered function and memory space. The pass uses the original symbol or the
+actual calls in its generated Group to identify a unique, independent allocation
+domain. If there is a single changed storage owner there, the solver may retry
+once using its remaining budget, excluding that choice or shared conversion.
+
+If the retry is unavailable or fails again in a proved independent domain,
+AutoLayout restores the ordinary choices of the implicated domains in the first
+verified assignment. It resolves copies and lifetimes again, checks the whole
+proposal, and runs a final physical preflight. Missing lineage, coupled storage,
+or failure on that final preflight returns the original program. A failure in
+ordinary allocation still reports the allocator's error. Other lowering errors
+propagate. Preflight emits no pass callbacks, dumps, reports, or diagnostics.
+Calling `passes.auto_layout()` as a standalone pass runs only layout selection
+and materialization.
 
 ## Design principles
 
@@ -184,11 +263,26 @@ standalone pass runs only layout selection and materialization.
 5. **Group operators by how they access tensors.** Add, subtract and multiply share pointwise indexing.
    Input projections distinguish a matrix from a broadcast row. Preserve operand order, arithmetic,
    rounding, saturation and MX scale semantics independently of the layout choice.
+   Share traversal, tail handling and destination stores across the family. For example, `abs` and
+   `neg` can use the same NZ writer while the backend supplies an absolute value instruction for
+   one and multiplication by a typed −1 for the other.
 
-6. **Give each fact one owner.** The IR registry describes semantics and effects. The backend describes
-   executable implementations, conversions and their prices. Analysis establishes where they are legal.
-   Lowering owns the constraints on which functions can execute together and which helpers they can
-   call. The materializer emits the selected implementation. Reuse existing interfaces first.
+6. **Give each fact one owner. Separate layout selection from arithmetic lowering.**
+   The IR registry owns operator semantics and effects. The backend describes executable operator
+   configurations, layout conversions and their costs. Analysis checks legality at each use.
+   AutoLayout selects a configuration, binds the input and output layouts in IR and materializes
+   the required layout changes. It can insert, share or remove repacks and realize a transpose
+   as a view when that preserves the logical index mapping.
+
+   Ordinary backend lowering owns arithmetic instruction selection, register code generation and
+   the rules for which functions can execute together and which helpers they can call.
+   For example, AutoLayout can select `add(ND, ND) → NZ`. The backend emits the addition and NZ
+   store. The same lowering should be available for an equivalent authored configuration with
+   AutoLayout disabled.
+
+   Reuse existing backend interfaces. Keep arithmetic dispatch and operator lists out of AutoLayout.
+   Once the backend supports an equivalent, priced implementation that fits an existing family's
+   access and storage requirements, it should become a candidate without edits to the pass or solver.
 
 7. **Generalize from hardware capabilities.** Use dtype, dimensions, alignment and pitch as parameters.
    Every restriction should trace to a semantic requirement, instruction limit, lowering limitation or
@@ -245,4 +339,8 @@ should leave the producer description and solver unchanged.
 ### Review questions
 
 - Which existing variation or invariant justifies this abstraction?
+- For the same operator and layouts, can ordinary lowering emit the same arithmetic with AutoLayout
+  disabled? Which IR changes are needed solely to realize the layout decision?
+- If supporting another arithmetic instruction requires changing layout code, which access, storage
+  or lowering requirement changed?
 - What must a fixed operator describe or construct? Keep this path as small as its contract permits.

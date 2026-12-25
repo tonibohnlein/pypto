@@ -29,16 +29,25 @@ struct LayoutMemoryConstraints {
   std::vector<MemoryLimit> limits;
   std::vector<bool> pinned_sites;
   std::optional<Problem> restricted;
+  // Nested analysis regions map to their original allocation root.
+  std::vector<RegionId> roots;
+  std::vector<bool> independent_roots;
 
   [[nodiscard]] const Problem& Numeric(const LayoutInstance& instance) const {
     return restricted ? *restricted : instance.Numeric();
   }
 
   [[nodiscard]] bool RespectsPinnedDomains(const LayoutInstance& instance, const SelectedPlan& plan) const;
+  /// Preserve ordinary work in these roots while retaining their memory limits.
+  void RestrictToOrdinaryRoots(const LayoutInstance& instance, const std::vector<bool>& pinned_roots);
 };
 
 [[nodiscard]] LayoutMemoryConstraints BuildLayoutMemoryConstraints(const LayoutInstance& instance,
                                                                    const backend::Backend& backend);
+
+/// Validate a resolved assignment without consuming any search evaluations.
+[[nodiscard]] bool CheckLayoutAssignment(const LayoutInstance& instance, const SelectedPlan& plan,
+                                         const LayoutMemoryConstraints& constraints);
 
 [[nodiscard]] LayoutSolverResult SolveLayout(const LayoutInstance& instance, const backend::Backend& backend);
 
@@ -52,7 +61,8 @@ struct LayoutMemoryConstraints {
 /// replacement. Ordinary assignments return the original program.
 [[nodiscard]] std::optional<ProgramPtr> MaterializeLayout(const LayoutInstance& instance,
                                                           const SelectedPlan& plan,
-                                                          const backend::Backend& backend);
+                                                          const backend::Backend& backend,
+                                                          std::vector<SiteId>* reader_rejections = nullptr);
 
 }  // namespace pypto::ir::auto_layout
 

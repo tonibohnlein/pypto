@@ -21,11 +21,14 @@
 #include "pypto/ir/core.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
+#include "pypto/ir/layout_access.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/stmt.h"
+#include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
+#include "pypto/ir/type_inference.h"
 
 namespace pypto::ir::transform_utils {
 
@@ -136,6 +139,68 @@ ControlFlowBodyPtr Substitute(const ControlFlowBodyPtr& body,
   return mutator.VisitControlFlowBody(body);
 }
 
+CallPtr CarryPhysicalResultLayout(const CallPtr& original, const CallPtr& rebuilt) {
+  const auto* entry = LookupOpEntry(original->op_);
+  if (!entry || !entry->GetLogicalAccess() || original->args_.size() != rebuilt->args_.size()) {
+    return rebuilt;
+  }
+  const auto& access = *entry->GetLogicalAccess();
+  const bool pointwise = std::holds_alternative<PointwiseAccess>(access);
+  const bool transfer = std::holds_alternative<TransferAccess>(access) && rebuilt->args_.size() == 1;
+  if (!pointwise && !transfer) return rebuilt;
+  const auto compatible_space = [](const TileType& lhs, const TileType& rhs) {
+    return !lhs.memory_space_ || !rhs.memory_space_ || lhs.memory_space_ == rhs.memory_space_;
+  };
+  for (size_t i = 0; i < original->args_.size(); ++i) {
+    const auto& before = original->args_[i];
+    const auto& after = rebuilt->args_[i];
+    if (before == after) continue;
+    const auto lhs = As<TileType>(before->GetType());
+    const auto rhs = As<TileType>(after->GetType());
+    if (!lhs && !rhs) continue;
+    if (!lhs || !rhs || lhs->dtype_ != rhs->dtype_ || !compatible_space(*lhs, *rhs) ||
+        !ValidExtentsEqual(lhs->shape_, rhs->shape_) ||
+        tile_view_semantics::GetEffectiveTileView(*lhs) != tile_view_semantics::GetEffectiveTileView(*rhs)) {
+      return rebuilt;
+    }
+  }
+  const auto before = As<TileType>(original->GetType());
+  const auto after = As<TileType>(rebuilt->GetType());
+  if (!before || !after || !before->tile_view_ || before->dtype_ != after->dtype_ ||
+      !compatible_space(*before, *after) || !ValidExtentsEqual(before->shape_, after->shape_)) {
+    return rebuilt;
+  }
+  auto inferred = tile_view_semantics::GetEffectiveTileView(*after);
+  const auto authored = tile_view_semantics::GetEffectiveTileView(*before);
+  if (authored.blayout != TileLayout::col_major || authored.slayout != TileLayout::row_major ||
+      !ValidExtentsEqual(authored.valid_shape, inferred.valid_shape) || authored == inferred ||
+      authored.stride != inferred.stride || authored.start_offset != inferred.start_offset ||
+      authored.pad != inferred.pad || before->memref_ || after->memref_) {
+    return rebuilt;
+  }
+  if (transfer) {
+    const auto source = As<TileType>(rebuilt->args_.front()->GetType());
+    // The typed destination specifies a pitch on the ordinary Vec-to-Vec
+    // move. Its other addressing fields must be deduced from the call.
+    auto expected = inferred;
+    expected.compact = authored.compact;
+    if (!source || (source->memory_space_ && source->memory_space_ != MemorySpace::Vec) ||
+        before->memory_space_ != MemorySpace::Vec || expected != authored) {
+      return rebuilt;
+    }
+  }
+  // Carry the physical addressing fields, using inferred shape, validity
+  // and placement. Result allocations and changed logical maps are separate.
+  inferred.blayout = authored.blayout;
+  inferred.slayout = authored.slayout;
+  inferred.fractal = authored.fractal;
+  inferred.compact = authored.compact;
+  auto type = std::make_shared<TileType>(after->shape_, after->dtype_, after->memref_, inferred,
+                                         after->memory_space_ ? after->memory_space_ : before->memory_space_);
+  return std::make_shared<Call>(rebuilt->op_, rebuilt->args_, rebuilt->kwargs_, rebuilt->attrs_, type,
+                                rebuilt->span_);
+}
+
 CallPtr RebuildRegisteredCall(const CallPtr& original, const std::vector<ExprPtr>& rewritten_args,
                               const std::function<ExprPtr(const ExprPtr&)>& remap_expr) {
   INTERNAL_CHECK(original) << "Internal error: rebuilding an operator requires an original Call";
@@ -155,7 +220,7 @@ CallPtr RebuildRegisteredCall(const CallPtr& original, const std::vector<ExprPtr
   auto kwargs = remap_fields(original->kwargs_);
   auto attrs = remap_fields(original->attrs_);
   auto deduced = registry.Create(original->op_->name_, rewritten_args, kwargs, original->span_);
-  return PreserveCallAttrs(attrs, deduced);
+  return CarryPhysicalResultLayout(original, PreserveCallAttrs(attrs, deduced));
 }
 
 // ---------------------------------------------------------------------------

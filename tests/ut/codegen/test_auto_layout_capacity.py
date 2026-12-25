@@ -23,7 +23,7 @@ from pypto.ir.instruments import make_roundtrip_instrument
 from pypto.ir.pass_manager import PassManager
 
 
-def _broadcast_matmul(held_rows: int, operation: str, repetitions: int = 1) -> ir.Program:
+def _broadcast_matmul(held_rows: int, operation: str, repetitions: int = 1, name: str = "mm") -> ir.Program:
     unary = operation == "exp"
     dtype = "FP16" if unary else "BF16"
     row = "" if unary else "        y = pl.tile.load(s,[0,0],[1,256],target_memory=pl.Mem.Vec)\n"
@@ -39,7 +39,7 @@ def _broadcast_matmul(held_rows: int, operation: str, repetitions: int = 1) -> i
     return pl.parse_program(f"""@pl.program
 class Packing:
     @pl.function(type=pl.FunctionType.InCore)
-    def mm(self, a: pl.Tensor[[16,256],pl.{dtype}],{scale}
+    def {name}(self, a: pl.Tensor[[16,256],pl.{dtype}],{scale}
            b: pl.Tensor[[256,64],pl.{dtype}], d: pl.Tensor[[{held_rows + 66},128],pl.BF16],
            e: pl.Out[pl.Tensor[[{held_rows + 66},128],pl.BF16]], o: pl.Out[pl.Tensor[[16,64],pl.FP32]]
     ) -> tuple[pl.Tensor[[{held_rows + 66},128],pl.BF16],pl.Tensor[[16,64],pl.FP32]]:
@@ -56,13 +56,13 @@ class Packing:
 @pl.program
 class PinnedTranspose:
     @pl.function(type=pl.FunctionType.InCore)
-    def transpose_with_sqrt(
+    def transpose_with_log(
         self, src: pl.Tensor[[32, 64], pl.FP32], out: pl.Out[pl.Tensor[[32, 64], pl.FP32]]
     ) -> pl.Tensor[[32, 64], pl.FP32]:
         tile = pl.tile.load(src, [0, 0], [32, 64], target_memory=pl.Mem.Vec)
         first = pl.tile.transpose(tile, axis1=0, axis2=1)
         second = pl.tile.transpose(first, axis1=0, axis2=1)
-        root = pl.tile.sqrt(second)
+        root = pl.tile.log(second)
         return pl.tile.store(root, [0, 0], out)
 
 
@@ -173,12 +173,115 @@ def test_auto_layout_physical_capacity(
     assert "[warning] [MemoryReuse]" not in capfd.readouterr().err
 
 
+def _staged_matmul(name: str, stages: int, *, declared_slots: int = 0) -> ir.Program:
+    declaration = (
+        f': pl.Tile[[16,128],pl.BF16,pl.MemRef("hold",slots={declared_slots})[0],pl.Mem.Vec]'
+        if declared_slots
+        else ""
+    )
+    return pl.parse_program(f"""@pl.program
+class Staged:
+    @pl.function(type=pl.FunctionType.InCore)
+    def {name}(self, a: pl.Tensor[[16,128],pl.BF16], b: pl.Tensor[[128,64],pl.BF16],
+        s: pl.Out[pl.Tensor[[64,128],pl.BF16]], o: pl.Out[pl.Tensor[[16,64],pl.FP32]]
+    ) -> tuple[pl.Tensor[[64,128],pl.BF16],pl.Tensor[[16,64],pl.FP32]]:
+        x = pl.tile.load(a,[0,0],[16,128],target_memory=pl.Mem.Vec)
+        w = pl.tile.load(b,[0,0],[128,64],target_memory=pl.Mem.Mat)
+        v = pl.tile.mul(x,x)
+        o = pl.tile.store(pl.tile.matmul(v,w),[0,0],o)
+        for i in pl.pipeline(4,stage={stages}):
+            y{declaration} = pl.tile.load(a,[0,0],[16,128],target_memory=pl.Mem.Vec)
+            s = pl.tile.store(y,[16*i,0],s)
+        return s,o
+""")
+
+
+@pytest.mark.parametrize(("stages", "staged_name"), [(1, "a"), (2, "a"), (2, "z")])
+def test_unbounded_staging_pins_only_its_kernel(tmp_path: Path, stages: int, staged_name: str) -> None:
+    staged = _staged_matmul(staged_name, stages)
+    different = _staged_matmul("independent", 1)
+    program = ir.Program(
+        [*staged.functions.values(), *different.functions.values()], staged.name, staged.span
+    )
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=True):
+        for strategy in (ir.OptimizationStrategy.Default, ir.OptimizationStrategy.AutoLayout):
+            output = tmp_path / strategy.name
+            ir.compile(
+                program,
+                output_dir=str(output),
+                strategy=strategy,
+                backend_type=BackendType.Ascend950,
+                dump_passes=False,
+                skip_ptoas=True,
+            )
+            for name in ("independent", staged_name):
+                ordinary = strategy == ir.OptimizationStrategy.Default or (stages > 1 and name == staged_name)
+                source = _pto_source(output, name)
+                assert len(_vec_repacks(source)) == int(ordinary)
+                assert ("compact=2" in source) == (not ordinary)
+
+
+@pytest.mark.parametrize("strategy", [ir.OptimizationStrategy.Default, ir.OptimizationStrategy.AutoLayout])
+def test_deferred_slot_reservation_remains_subject_to_physical_capacity(
+    tmp_path: Path, strategy: ir.OptimizationStrategy
+) -> None:
+    # One slot fits the analytical lower bound. The real allocation for all
+    # slots overflows Vec, even with a separate optimizable kernel present.
+    pressure = _staged_matmul("pressure", 1, declared_slots=64)
+    sibling = _staged_matmul("independent", 1)
+    program = ir.Program(
+        [*pressure.functions.values(), *sibling.functions.values()], pressure.name, pressure.span
+    )
+    with pytest.raises(ValueError, match=r"(?i)vec buffer usage .* exceeds platform limit"):
+        ir.compile(
+            program,
+            output_dir=str(tmp_path),
+            strategy=strategy,
+            backend_type=BackendType.Ascend950,
+            dump_passes=False,
+            skip_ptoas=True,
+        )
+
+
+@pytest.mark.parametrize(
+    ("held_rows", "repetitions", "layout"),
+    [(891, 1, "direct"), (892, 1, "copy"), (893, 1, "copy"), (894, 1, "ordinary"), (892, 2, "ordinary")],
+)
+@pytest.mark.parametrize("pressure_name", ["a", "z"])
+def test_physical_retry_preserves_independent_layouts(
+    tmp_path: Path, held_rows: int, repetitions: int, layout: str, pressure_name: str
+) -> None:
+    pressure = _broadcast_matmul(held_rows, "mul", repetitions, pressure_name)
+    neighbor = _staged_matmul("independent", 1)
+    program = ir.Program(
+        [*pressure.functions.values(), *neighbor.functions.values()], pressure.name, pressure.span
+    )
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO):
+        ir.compile(
+            program,
+            output_dir=str(tmp_path),
+            strategy=ir.OptimizationStrategy.AutoLayout,
+            backend_type=BackendType.Ascend950,
+            dump_passes=False,
+            skip_ptoas=True,
+        )
+    independent_source = _pto_source(tmp_path, "independent")
+    assert "compact=2" in independent_source
+    assert not _vec_repacks(independent_source)
+    pressure_source = _pto_source(tmp_path, pressure_name)
+    repacks = _vec_repacks(pressure_source)
+    assert len(repacks) == (0 if layout == "direct" else repetitions)
+    assert ("compact=2" in pressure_source) == (layout != "ordinary")
+    if layout == "copy":
+        assert "compact=2" in repacks[0]
+
+
 @pytest.mark.parametrize(
     ("held_rows", "layout"), [(891, "direct"), (892, "copy"), (893, "copy"), (894, "ordinary")]
 )
 def test_physical_retry_with_pinned_independent_kernel(tmp_path: Path, held_rows: int, layout: str) -> None:
     # Mixed expansion renames the kernel that owns the overflowing allocation.
-    # At 892 rows retrying that owner still fits while the sqrt kernel stays pinned.
+    # At 892 rows retrying that owner still fits while the log kernel stays pinned.
     program = _with_pinned_transpose(_broadcast_matmul(held_rows, "mul"))
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO):
         ir.compile(
@@ -195,7 +298,7 @@ def test_physical_retry_with_pinned_independent_kernel(tmp_path: Path, held_rows
     assert ("compact=2" in source) == (layout != "ordinary")
     if layout == "copy":
         assert "compact=2" in repacks[0]
-    assert _pto_source(tmp_path, "transpose_with_sqrt").count("pto.ttrans ") == 2
+    assert _pto_source(tmp_path, "transpose_with_log").count("pto.ttrans ") == 2
 
 
 @pytest.mark.parametrize(
@@ -230,7 +333,9 @@ def test_multiple_storage_owners_keep_ordinary_layout(
     (snapshot,) = before_layout
     with passes.PassContext([make_roundtrip_instrument()]):
         selected = passes.auto_layout()(snapshot)
-    assert sum(function.func_type == ir.FunctionType.VF for function in selected.functions.values()) == 2
+    assert not any(function.func_type == ir.FunctionType.VF for function in selected.functions.values())
+    typed = ir.python_print(selected, explicit_layout=True)
+    assert typed.count("compact=pl.CompactMode.row_plus_one") == 2
     assert len(_vec_repacks(_pto_source(tmp_path, "mm"))) == repacks
 
 
@@ -273,12 +378,19 @@ def test_fixed_unproved_transfer_keeps_its_private_pack(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("strategy", [ir.OptimizationStrategy.Default, ir.OptimizationStrategy.AutoLayout])
+@pytest.mark.parametrize("paired", [False, True])
 def test_ordinary_physical_overflow_remains_a_value_error(
-    tmp_path: Path, strategy: ir.OptimizationStrategy
+    tmp_path: Path, strategy: ir.OptimizationStrategy, paired: bool
 ) -> None:
+    program = _broadcast_matmul(895, "mul")
+    if paired:
+        sibling = _staged_matmul("independent", 1)
+        program = ir.Program(
+            [*program.functions.values(), *sibling.functions.values()], program.name, program.span
+        )
     with pytest.raises(ValueError, match=r"(?i)vec buffer usage .* exceeds platform limit"):
         ir.compile(
-            _broadcast_matmul(895, "mul"),
+            program,
             output_dir=str(tmp_path),
             strategy=strategy,
             backend_type=BackendType.Ascend950,

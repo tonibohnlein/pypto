@@ -43,6 +43,7 @@
 #include "pypto/ir/type_inference.h"
 #include "src/backend/ascend/layout_pointwise.h"
 #include "src/backend/ascend/ordinary_column_broadcast.h"
+#include "src/backend/ascend/ordinary_pointwise.h"
 #include "src/backend/ascend/pto_ops_internal.h"
 #include "src/backend/ascend/vec_nz_geometry.h"
 
@@ -558,24 +559,11 @@ bool OrdinaryLocalOp(const Backend& backend, const Backend::BackendOpInfo& info,
   return false;
 }
 
-ir::CallPtr MakeVecNzMove(const ir::ExprPtr& source, const ir::TileTypePtr& destination,
-                          const ir::Span& span) {
-  const auto layout = view::GetEffectiveTileView(*destination);
-  return std::make_shared<ir::Call>(
-      ir::OpRegistry::GetInstance().GetOp("tile.move"), std::vector{source},
-      std::vector<std::pair<std::string, std::any>>{
-          {"target_memory", MemorySpace::Vec}, {"blayout", layout.blayout}, {"slayout", layout.slayout}},
-      destination, span);
-}
-
 layout::Work RepackWork(const VecNzPack& pack, std::optional<size_t> argument,
                         const A5LayoutPricing& pricing) {
   const auto& geometry = pack.geometry;
-  return {layout::WorkKind::Repack,
-          argument,
-          argument ? std::optional{geometry.representation} : std::nullopt,
-          std::nullopt,
-          layout::Lowering::Explicit,
+  return {layout::WorkKind::Repack, argument,
+          argument ? std::optional{geometry.representation} : std::nullopt, layout::Lowering::Explicit,
           PriceA5VecNzPack(pack, pricing.vector)};
 }
 
@@ -587,11 +575,7 @@ std::optional<VecNzTransfer> DescribePush(const Backend& backend, const ir::Expr
 }
 
 layout::Work TransferWork(const VecNzTransfer& transfer, const A5LayoutPricing& pricing) {
-  return {layout::WorkKind::Transfer,
-          std::nullopt,
-          std::nullopt,
-          std::nullopt,
-          layout::Lowering::KeepOriginal,
+  return {layout::WorkKind::Transfer, std::nullopt, std::nullopt, layout::Lowering::KeepOriginal,
           PriceA5VecNzTransfer(transfer, pricing.fifo)};
 }
 
@@ -621,7 +605,7 @@ OperationDescription DescribeCrossing(const Backend& backend, const AscendCrossC
   const bool fixed_geometry = !full_padding && call->GetKwarg<int>("split", 0) == 0 &&
                               call->GetKwarg<int>("lane_stride", 0) == 0 &&
                               !call->HasAttr(kAttrDirectFlatTransfer);
-  if (unproved && (!cube_move || !flat || !fixed_geometry)) return {};
+  if (!facts.configured_reader_query && unproved && (!cube_move || !flat || !fixed_geometry)) return {};
   if (to.space != MemorySpace::Mat && (!cube_move || !cross_core.requires_vto_c_fractal_adapt)) return {};
   const auto requested_view = view::GetEffectiveTileView(*target);
   const auto transfer_view = BuildAscendCrossCoreTransferView(cross_core, to.space, requested_view);
@@ -653,14 +637,9 @@ OperationDescription DescribeCrossing(const Backend& backend, const AscendCrossC
     return {};
   }
 
-  layout::Recipe ordinary{{}, result, std::vector<layout::Temporary>{}};
   if (!cross_core.requires_vto_c_fractal_adapt) {
-    if (!flat) return {};
-    // Ascend910 ordinary GM transport has no competing implementation.
-    ordinary.actions.push_back({layout::WorkKind::Transfer, std::nullopt, std::nullopt, std::nullopt,
-                                layout::Lowering::KeepOriginal, layout::Estimate{0, 0}});
-    return {{result, layout::kNoExtraWorkspace},
-            {{{{from, true, std::nullopt}}, to, std::move(ordinary), true, {}}}};
+    // Ordinary GM transport already fixes the input layout and result ownership.
+    return flat ? OperationDescription{{result, layout::kNoExtraWorkspace}, {}} : OperationDescription{};
   }
 
   const auto work = [&](const VecNzTransfer& candidate) {
@@ -681,6 +660,14 @@ OperationDescription DescribeCrossing(const Backend& backend, const AscendCrossC
   }
   const auto transfer = DescribePush(backend, push_source, mat, call->span_, full_padding);
   if (!transfer || (!flat && !(from == transfer->source.representation))) return {};
+  // This is the only A5 transport input that consumes the actual NZ layout.
+  // Version and initialization checks belong to the ordered reader occurrence.
+  const auto exact_inputs = fixed_geometry && !flat ? std::vector<bool>{true} : std::vector<bool>{};
+  if (facts.configured_reader_query) {
+    layout::OrdinaryEvidence reader;
+    reader.direct_configured_inputs = exact_inputs;
+    return {std::move(reader), {}};
+  }
   auto memory = !flat && !cube_move ? layout::kNoExtraWorkspace : layout::FixedSiteMemory{};
   if (fixed_geometry) {
     // The ordinary pack is local to the crossing. Its Vec allocation does
@@ -689,16 +676,8 @@ OperationDescription DescribeCrossing(const Backend& backend, const AscendCrossC
                             : layout::FixedWorkspace{};
     if (cube_move) memory.borrowed_receipt = MemorySpace::Mat;
   }
-  // Geometry accounts for the original transfer without granting permission
-  // to model its read or replace its implementation.
-  if (unproved) return {{result, memory}, {}};
-  if (pack) {
-    // The authored boundary retains its ordinary pack, including its
-    // existing native tail. New conversions need separate read coverage.
-    ordinary.actions.push_back(RepackWork(*pack, 0, pricing));
-    ordinary.temporaries->push_back({MemorySpace::Vec, pack->geometry.storage_bytes, 0, 1, 0});
-  }
-  ordinary.actions.push_back(work(*transfer));
+  const layout::OrdinaryEvidence evidence{result, memory, false, std::nullopt, exact_inputs};
+  if (unproved || facts.ordinary_only) return {evidence, {}};
   const auto original_receipt = [&](const VecNzTransfer& candidate) -> ir::VarPtr {
     if (!assigned || cube_move || cross_core.requires_gm_pipe_buffer ||
         call->GetKwarg<int>("split", 0) != 0 || call->GetKwarg<int>("lane_stride", 0) != 0 ||
@@ -712,46 +691,60 @@ OperationDescription DescribeCrossing(const Backend& backend, const AscendCrossC
     return bytes && *bytes > 0 && static_cast<uint64_t>(*bytes) == candidate.source.logical_bytes ? assigned
                                                                                                   : nullptr;
   };
-  ordinary.preserved_external_result = original_receipt(*transfer);
-  OperationDescription description{{result, memory},
-                                   {{{{from, true, std::nullopt}}, to, std::move(ordinary), true, {}}}};
-  if (!flat || !defined_input) return description;
-
-  if (!call->HasAttr(kAttrDirectFlatTransfer) &&
-      (full_padding || (facts.inputs[0].independent_full_load &&
-                        CanReadA5DirectFlatLoad(backend, facts.inputs[0].definition)))) {
-    const auto push = ir::OpRegistry::GetInstance().Create("tile.tpush_to_aic", {call->args_[0]},
-                                                           {{"split", 0}}, call->span_);
-    if (CanA5TransferFlatPanel(backend, push, mat)) {
-      // One flat panel and the NZ receipt have the same bytes, one burst
-      // and no gaps. The alternate pays for the same transfer, without the
-      // retained ordinary recipe's private Vec repack.
-      auto direct = work(*transfer);
-      auto marked = ir::MutableCopy(call);
-      marked->attrs_.emplace_back(kAttrDirectFlatTransfer, true);
-      direct.call_template = std::move(marked);
-      description.offers.push_back({{{from, true, std::nullopt}},
-                                    to,
-                                    {{std::move(direct)}, result, std::vector<layout::Temporary>{}, true},
-                                    false,
-                                    {}});
+  OperationDescription description{evidence, {}};
+  if (flat && defined_input) {
+    if (!call->HasAttr(kAttrDirectFlatTransfer) &&
+        (full_padding || (facts.inputs[0].independent_full_load &&
+                          CanReadA5DirectFlatLoad(backend, facts.inputs[0].definition)))) {
+      const auto push = ir::OpRegistry::GetInstance().Create("tile.tpush_to_aic", {call->args_[0]},
+                                                             {{"split", 0}}, call->span_);
+      if (CanA5TransferFlatPanel(backend, push, mat)) {
+        // One flat panel and the NZ receipt have the same bytes, one burst
+        // and no gaps. The alternate pays for the same transfer, without the
+        // retained ordinary recipe's private Vec repack.
+        auto direct = work(*transfer);
+        auto marked = ir::MutableCopy(call);
+        marked->attrs_.emplace_back(kAttrDirectFlatTransfer, true);
+        direct.call_template = std::move(marked);
+        description.offers.push_back({{{from, true, std::nullopt}},
+                                      to,
+                                      {{std::move(direct)}, result, std::vector<layout::Temporary>{}, true},
+                                      false,
+                                      {}});
+      }
+    }
+    if (!full_padding) {
+      const auto add_nz_input = [&](const VecNzTransfer& candidate) {
+        const auto& input_layout = candidate.source.representation;
+        layout::Recipe recipe{{work(candidate)}, result, std::vector<layout::Temporary>{}, true};
+        recipe.preserved_external_result = original_receipt(candidate);
+        // Identity from NZ remains valid even if a flat pack lacks proof.
+        description.offers.push_back(
+            {{{input_layout, false, std::vector{from, input_layout}}}, to, std::move(recipe), false, {}});
+      };
+      add_nz_input(*transfer);
+      if (const auto padded = MakeVecNzTile(mat, ir::CompactMode::row_plus_one)) {
+        const auto source = std::make_shared<ir::Var>("padded", padded, call->span_);
+        if (const auto candidate = DescribePush(backend, source, mat, call->span_)) add_nz_input(*candidate);
+      }
     }
   }
-  if (full_padding) return description;
+  // A fixed crossing still exposes its native input, private workspace and
+  // borrowed receipt through ordinary evidence. Keep recipes for geometries
+  // whose fixed workspace or receipt could not be proved.
+  if (description.offers.empty() && fixed_geometry) return description;
 
-  const auto add_nz_input = [&](const VecNzTransfer& candidate) {
-    const auto& input_layout = candidate.source.representation;
-    layout::Recipe recipe{{work(candidate)}, result, std::vector<layout::Temporary>{}, true};
-    recipe.preserved_external_result = original_receipt(candidate);
-    // Identity from NZ remains valid even if a flat pack lacks proof.
-    description.offers.push_back(
-        {{{input_layout, false, std::vector{from, input_layout}}}, to, std::move(recipe), false, {}});
-  };
-  add_nz_input(*transfer);
-  if (const auto padded = MakeVecNzTile(mat, ir::CompactMode::row_plus_one)) {
-    const auto source = std::make_shared<ir::Var>("padded", padded, call->span_);
-    if (const auto candidate = DescribePush(backend, source, mat, call->span_)) add_nz_input(*candidate);
+  layout::Recipe ordinary{{}, result, std::vector<layout::Temporary>{}};
+  if (pack) {
+    // Original TMOV packing may retain its native tail. A new read needs
+    // separate coverage.
+    ordinary.actions.push_back(RepackWork(*pack, 0, pricing));
+    ordinary.temporaries->push_back({MemorySpace::Vec, pack->geometry.storage_bytes, 0, 1, 0});
   }
+  ordinary.actions.push_back(work(*transfer));
+  ordinary.preserved_external_result = original_receipt(*transfer);
+  description.offers.insert(description.offers.begin(),
+                            {{{from, true, std::nullopt}}, to, std::move(ordinary), true, {}});
   return description;
 }
 
@@ -783,13 +776,14 @@ std::optional<layout::Recipe> DescribeAscendConversion(const Backend& backend,
   }
   // The existing TMOV can keep its full-width tail load at an authored
   // transfer. An inserted copy must consume only its source's valid bytes.
-  if (!placement.context.addressed_vf ||
-      (placement.context.buffer_may_select && SupportsAscendBufferIRSelection(&backend))) {
-    return std::nullopt;
-  }
-  auto action =
-      DescribeA5RegisterNzCopy(backend, source, target, pack->geometry, move->span_, pricing.vector);
-  return action ? std::optional{recipe(std::move(*action))} : std::nullopt;
+  const auto match = MatchConfiguredPointwise(backend, move, placement.context);
+  if (!match) return std::nullopt;
+  auto price = PriceA5Vector(
+      CountA5DirectPointwise(match->geometry, match->traversal, match->projections, false), pricing.vector);
+  if (!price) return std::nullopt;
+  layout::Work action{layout::WorkKind::Repack, {}, {}, layout::Lowering::Configured, price};
+  action.call_template = move;
+  return recipe(std::move(action));
 }
 
 OperationDescription DescribeA5Transpose(const Backend& backend, const ir::CallPtr& call,
@@ -826,21 +820,9 @@ OperationDescription DescribeA5Transpose(const Backend& backend, const ir::CallP
   }
   const auto output_bytes = ir::utils::StaticPhysicalAllocationBytes(result, MemorySpace::Vec, backend);
   if (!output_bytes) return {};
-  const bool read_bounded = rows >= cols || cols % (256 / std::max<uint64_t>(bytes, 2)) == 0;
-  layout::Work native{layout::WorkKind::Repack,
-                      {},
-                      {},
-                      {},
-                      layout::Lowering::KeepOriginal,
-                      PriceA5Transpose(rows, cols, bytes, pricing.vector)};
-  OperationDescription description{
-      {{output_bytes}, layout::kNoExtraWorkspace, true},
-      {{{{input.declared, true, {}}},
-        output.declared,
-        {{native}, {output_bytes}, std::vector<layout::Temporary>{}, read_bounded},
-        true,
-        {0}}}};
-  if (!swap.view_allowed || facts.inputs[0].initialization != layout::OperandInitialization::Defined) {
+  OperationDescription description{{{output_bytes}, layout::kNoExtraWorkspace, true}, {}};
+  if (facts.ordinary_only || !swap.view_allowed ||
+      facts.inputs[0].initialization != layout::OperandInitialization::Defined) {
     return description;
   }
 
@@ -860,8 +842,7 @@ OperationDescription DescribeA5Transpose(const Backend& backend, const ir::CallP
     auto to = output.declared;
     const auto view_type = As<ir::TileType>(view_call->GetType());
     to.block = view::GetEffectiveTileView(*view_type).blayout;
-    layout::Work alias{layout::WorkKind::View, {}, {}, {}, layout::Lowering::Explicit,
-                       layout::Estimate{0, 0}};
+    layout::Work alias{layout::WorkKind::View, {}, {}, layout::Lowering::Explicit, layout::Estimate{0, 0}};
     alias.call_template = view_call;
     description.offers.push_back(
         {{{from, true, {}}},
@@ -870,6 +851,20 @@ OperationDescription DescribeA5Transpose(const Backend& backend, const ir::CallP
          false,
          {}});
   }
+  if (description.offers.empty()) return description;
+
+  const bool read_bounded = rows >= cols || cols % (256 / std::max<uint64_t>(bytes, 2)) == 0;
+  layout::Work native{layout::WorkKind::Repack,
+                      {},
+                      {},
+                      layout::Lowering::KeepOriginal,
+                      PriceA5Transpose(rows, cols, bytes, pricing.vector)};
+  description.offers.insert(description.offers.begin(),
+                            {{{input.declared, true, {}}},
+                             output.declared,
+                             {{native}, {output_bytes}, std::vector<layout::Temporary>{}, read_bounded},
+                             true,
+                             {0}});
   return description;
 }
 
@@ -893,10 +888,11 @@ OperationDescription DescribeAscendOperation(const Backend& backend, const Ascen
   if (result && tile && tile->shape_.size() == 1 && IsOp(call, "tile.load")) {
     return {DescribeOrdinaryRankOneLoad(backend, call, tile), {}};
   }
+  const bool configured_writer = !facts.ordinary_only && CanEmitConfiguredPointwise(backend, facts.context);
   if (IsOp(call, "tile.cast")) {
     if (!result) return {};
     const auto ordinary = DescribeOrdinaryCast(backend, call, tile, facts);
-    if (facts.context.addressed_vf && ordinary.defines_valid_result && ordinary.memory.workspace &&
+    if (configured_writer && ordinary.defines_valid_result && ordinary.memory.workspace &&
         ordinary.memory.workspace->bytes == 0) {
       if (auto pointwise = DescribeA5Pointwise(backend, call, tile, facts, pricing, true)) return *pointwise;
     }
@@ -926,7 +922,7 @@ OperationDescription DescribeAscendOperation(const Backend& backend, const Ascen
     const auto binding = DescribeSimplePointwiseBinding(target->target, call, tile, *access, facts);
     if (!binding) return {};
     defines_valid_result = ordinary && binding->defines_valid_result && !prospective_buffer;
-    if (ordinary && facts.context.addressed_vf) {
+    if (configured_writer && ordinary) {
       if (auto pointwise = DescribeA5Pointwise(backend, call, tile, facts, pricing, defines_valid_result)) {
         return *pointwise;
       }
@@ -1006,6 +1002,13 @@ OperationDescription DescribeAscendOperation(const Backend& backend, const Ascen
 
 }  // namespace
 
+layout::OrdinaryEvidence DescribeAscendOrdinaryOperation(const Backend& backend, const ir::CallPtr& call,
+                                                         const ir::VarPtr& result,
+                                                         const layout::OperationFacts& facts) {
+  const auto& cross_core = backend.RequireExtension<AscendCrossCoreSpec>();
+  return DescribeAscendOperation(backend, cross_core, call, result, facts, {}).ordinary;
+}
+
 bool CanReadA5DirectFlatLoad(const Backend& backend, const ir::CallPtr& load) {
   const auto* target = backend.GetExtension<AscendTargetSpec>();
   if (!target || target->target != AscendPtoTarget::kA5 || !IsOp(load, "tile.load") ||
@@ -1030,7 +1033,14 @@ LayoutImplementation MakeAscendLayoutImplementation(const Backend& backend, A5La
           },
           [&backend, pricing](const auto& tensor, const auto& from, const auto& to, const auto& placement) {
             return DescribeAscendConversion(backend, tensor, from, to, placement, pricing);
-          }};
+          },
+          [&backend](const auto& call, const auto& context) {
+            return MatchConfiguredPointwise(backend, call, context).has_value();
+          },
+          [&backend](const auto& program, const auto& results) {
+            return CheckConfiguredPointwiseResults(backend, program, results);
+          },
+          [&backend](const auto& analysis) { return AnalyzeConfiguredPointwiseOrdinary(backend, analysis); }};
 }
 
 }  // namespace pypto::backend

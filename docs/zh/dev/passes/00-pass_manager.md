@@ -136,6 +136,7 @@ struct PassProperties {
 | CanonicalizeTileSlice | SSAForm, SplitIncoreOrch, IncoreTileOps, TileOps2D, NormalizedStmtStructure | SSAForm, SplitIncoreOrch, IncoreTileOps, TileOps2D, NormalizedStmtStructure | — |
 | InferTileMemorySpace | SSAForm, IncoreTileOps, SplitIncoreOrch, NormalizedStmtStructure | SSAForm, TileMemoryInferred, NormalizedStmtStructure, AivSplitValid, AccToGmStoreValid | AivSplitValid |
 | AutoLayout | SSAForm, IncoreTileOps, SplitIncoreOrch, NormalizedStmtStructure, TileMemoryInferred | SSAForm, NormalizedStmtStructure, TileMemoryInferred | — |
+| LowerConfiguredPointwise | SSAForm, IncoreTileOps, SplitIncoreOrch, NormalizedStmtStructure, TileMemoryInferred | SSAForm, NormalizedStmtStructure, TileMemoryInferred | — |
 | InsertMxScaleAddr | SSAForm, IncoreTileOps, SplitIncoreOrch, NormalizedStmtStructure, TileMemoryInferred | SSAForm, IncoreTileOps, SplitIncoreOrch, NormalizedStmtStructure, TileMemoryInferred | — |
 | ResolveBackendOpLayouts | SSAForm, IncoreTileOps, SplitIncoreOrch, TileOps2D | SSAForm, IncoreTileOps, SplitIncoreOrch, TileOps2D, NormalizedStmtStructure | — |
 | LowerAutoVectorSplit | SSAForm, IncoreTileOps, SplitIncoreOrch, TileOps2D, TileMemoryInferred, NormalizedStmtStructure, AivSplitValid | SSAForm, IncoreTileOps, SplitIncoreOrch, TileOps2D, TileMemoryInferred, NormalizedStmtStructure, AivSplitLoweredValid | AivSplitValid |
@@ -497,7 +498,7 @@ with passes.PassContext([passes.VerificationInstrument(passes.VerificationMode.A
 TMR 的 Graph 函数体随后交给 `InlineFunctions`，HBG 的 Graph 保留给作用域提取和
 边界合法化。SIMT 和寄存器作用域的提取均在 `InlineFunctions` 前运行。
 
-`AutoLayout` 策略在 `InferTileMemorySpace` 与 `LowerOrderedColumnBroadcasts`
+`AutoLayout` 策略在 `InferTileMemorySpace` 与 `LowerConfiguredPointwise`
 之间插入 [AutoLayout](22-auto_layout.md)。
 
 `Default` 的 PTO tile 阶段顺序为：
@@ -509,7 +510,7 @@ TMR 的 Graph 函数体随后交给 `InlineFunctions`，HBG 的 Graph 保留给�
 5. [`LegalizeTileCast`](19-legalize_tile_cast.md)（把目标 ISA 无法用单条 `pto.tcvt` 表达的 `tile.cast` 展开为原生 cast 链）
 6. [`AutoTileMatmulL0`](20-auto_tile_matmul_l0.md)
 7. [`NormalizeColumnBroadcasts`](21-canonicalize_tile_slice.md#normalizecolumnbroadcasts)（在处理切片前选择融合的列广播算术），然后运行 [`CanonicalizeTileSlice`](21-canonicalize_tile_slice.md)
-8. `InferTileMemorySpace`，然后运行 [`LowerOrderedColumnBroadcasts`](22-infer_tile_memory_space.md#lowerorderedcolumnbroadcasts)（先展开输入行，再按原顺序执行二元运算）
+8. `InferTileMemorySpace`，然后运行 `LowerConfiguredPointwise` 及 [`LowerOrderedColumnBroadcasts`](22-infer_tile_memory_space.md#lowerorderedcolumnbroadcasts)（先展开输入行，再按原顺序执行二元运算）
 9. [`InsertMxScaleAddr`](23-insert_mx_scale_addr.md)（Ascend950 MX 路径；在内存空间解析后插入内部 scale 地址绑定）
 10. [`ResolveBackendOpLayouts`](24-resolve_backend_op_layouts.md)（pass 内部已自动归一化语句结构）
 11. [`LowerAutoVectorSplit`](25-lower_auto_vector_split.md)（在 ExpandMixedKernel 之前准备显式 `split_aiv` 边界；保留用户编写的 body，并拒绝混合函数级 AUTO 拆半）

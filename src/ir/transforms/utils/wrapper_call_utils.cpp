@@ -32,6 +32,8 @@
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/visitor.h"
+#include "pypto/ir/transforms/utils/cross_core_pipe.h"
+#include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/spmd_launch_utils.h"
 
 namespace pypto {
@@ -199,47 +201,75 @@ std::vector<WrapperCallInfo> CollectInnerCalls(const FunctionPtr& wrapper, const
   return result;
 }
 
-std::unordered_set<std::string> FindNonIndependentVfEntries(const ProgramPtr& program) {
+DeviceCallInventory InspectDeviceCalls(const FunctionPtr& function) {
+  class Collector final : public IRVisitor {
+   public:
+    DeviceCallInventory result;
+
+   private:
+    void VisitVarLike_(const VarPtr&) override {}
+
+    void VisitExpr_(const CallPtr& call) override {
+      result.has_peer_setup |= cross_core_pipe::IsNativePeerSetup(call) || op_predicates::IsTPush(call) ||
+                               op_predicates::IsTPop(call) || op_predicates::IsTFree(call);
+      if (IsOp(call, "system.import_peer_buffer")) {
+        // Keep a missing or malformed endpoint visible to both policies.
+        std::string peer;
+        for (const auto& [key, value] : call->kwargs_) {
+          if (key == "peer_func") {
+            if (const auto* name = std::any_cast<std::string>(&value)) peer = *name;
+            break;
+          }
+        }
+        result.imports.insert(std::move(peer));
+      }
+      Collect(call->op_, call->args_);
+    }
+
+    void VisitExpr_(const SubmitPtr& submit) override {
+      Collect(submit->op_, submit->args_);
+      for (const auto& dep : submit->deps_) VisitExpr(dep);
+    }
+
+    void Collect(const OpPtr& op, const std::vector<ExprPtr>& args) {
+      if (const auto global = As<GlobalVar>(op)) result.callees.insert(global->name_);
+      for (const auto& arg : args) VisitExpr(arg);
+    }
+  };
+  Collector collector;
+  if (function && function->body_) collector.VisitStmt(function->body_);
+  return std::move(collector.result);
+}
+
+std::unordered_set<std::string> FindNonIndependentDeviceEntries(const ProgramPtr& program,
+                                                                bool for_allocation) {
   std::unordered_set<std::string> excluded;
   for (const auto& [global, function] : program->functions_) {
     if (global->name_ != function->name_) {
       excluded.insert(global->name_);
       excluded.insert(function->name_);
     }
-    const bool group = function->func_type_ == FunctionType::Group;
-    if (!group && !IsDeviceFunctionType(function->func_type_)) continue;
-    if (!function->body_) continue;
+    const bool wrapper = function->func_type_ == FunctionType::Group ||
+                         (for_allocation && function->func_type_ == FunctionType::Spmd);
+    if (!wrapper && !IsDeviceFunctionType(function->func_type_)) continue;
+    const auto unit = InspectDeviceCalls(function);
 
-    // Codegen bundles existing Group members and peer-import endpoints. Host
-    // dispatches and reachable VF/SIMT helpers do not add a kernel entry.
-    const auto exclude_callee = [&](const OpPtr& op) {
-      const auto callee_name = As<GlobalVar>(op);
-      if (!callee_name) return;
-      if (group) {
-        excluded.insert(callee_name->name_);
-        return;
-      }
-      const auto callee = program->GetFunction(callee_name->name_);
-      if (!callee || IsInCoreType(callee->func_type_) || IsWrapperType(callee->func_type_)) {
-        excluded.insert(function->name_);
-        excluded.insert(callee_name->name_);
-      }
-    };
-    CallSubmitCollector calls;
-    calls.VisitStmt(function->body_);
-    for (const auto& call : calls.calls) {
-      if (IsOp(call, "system.import_peer_buffer")) {
-        // Even an empty or malformed peer reference makes the importer
-        // ineligible. Exclude every named endpoint, including one-way imports.
-        excluded.insert(function->name_);
-        for (const auto& [key, value] : call->kwargs_) {
-          if (key != "peer_func") continue;
-          if (const auto* peer = std::any_cast<std::string>(&value)) excluded.insert(*peer);
-        }
-      }
-      exclude_callee(call->op_);
+    // Explicit Groups and peer imports can change the set of entry kernels
+    // packaged with this function. A host launch or reachable VF/SIMT
+    // helper has no such effect.
+    if (!unit.imports.empty() || (for_allocation && unit.has_peer_setup)) {
+      excluded.insert(function->name_);
     }
-    for (const auto& submit : calls.submits) exclude_callee(submit->op_);
+    for (const auto& peer : unit.imports) {
+      if (!peer.empty()) excluded.insert(peer);
+    }
+    for (const auto& name : unit.callees) {
+      const auto callee = program->GetFunction(name);
+      if (wrapper || !callee || IsInCoreType(callee->func_type_) || IsWrapperType(callee->func_type_)) {
+        excluded.insert(name);
+        if (!wrapper) excluded.insert(function->name_);
+      }
+    }
   }
   return excluded;
 }

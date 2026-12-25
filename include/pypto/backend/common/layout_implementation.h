@@ -25,7 +25,12 @@
 #include "pypto/ir/function.h"
 #include "pypto/ir/layout_access.h"
 #include "pypto/ir/memory_space.h"
+#include "pypto/ir/program.h"
 #include "pypto/ir/type.h"
+
+namespace pypto::ir::layout_analysis {
+struct LayoutAnalysis;
+}
 
 namespace pypto::backend::layout {
 
@@ -72,7 +77,7 @@ struct Estimate {
   double recurring_cycles;
 };
 
-enum class Lowering { Explicit, KeepOriginal };
+enum class Lowering { Explicit, KeepOriginal, Configured };
 
 // Reserved metadata on a checked retained-call template. The target owns
 // the meaning. Keep the existing spelling for serialized pass snapshots.
@@ -83,15 +88,11 @@ struct Work {
   // The next adapter for the slot, or the main action, consumes its result.
   std::optional<size_t> argument;
   std::optional<Representation> execution_layout;
-  std::optional<ir::ObjectKind> scalar_op;
   // Explicit actions supply a checked binding or are modeled inside the retained
   // ordinary lowering. KeepOriginal executes the existing call with selected inputs.
   Lowering lowering = Lowering::Explicit;
   // Unweighted cycle estimate. An absent estimate makes the recipe unusable.
   std::optional<Estimate> estimate = std::nullopt;
-  // An explicit writer writes its final InOut formal.
-  // The binder allocates that destination, then aliases the result to it.
-  ir::FunctionPtr vf = nullptr;
   // A checked conversion or retained operation can supply a call template
   // with one source operand. Binding preserves the frozen result and attrs.
   // A retained operation may add a backend marker to its original call.
@@ -99,9 +100,8 @@ struct Work {
   // A transfer can land in a borrowed FIFO receipt before delivering its
   // owned final result. Its actual reservation belongs to the transport.
   std::optional<ir::MemorySpace> borrowed_receipt = std::nullopt;
-  // An explicit writer without a scalar_op binds to the immutable invocation
-  // for which the backend checked native arithmetic equivalence.
-  ir::CallPtr original_call = nullptr;
+  // Exact owned result of a checked ordinary backend configuration.
+  ir::TileTypePtr configured_result = nullptr;
 };
 
 struct Temporary {
@@ -155,8 +155,9 @@ struct ExecutionContext {
   ir::FunctionType function_type;
   std::optional<int> split_axis;
   bool has_split_aiv = false;
-  bool addressed_vf = false;
-  bool buffer_may_select = false;  ///< The function policy permits prospective selection.
+  bool independent_device_entry = false;  ///< The program inventory proves an uncoupled device entry.
+  bool uses_pypto_planner = false;        ///< An active pipeline uses PyPTO for this function.
+  bool buffer_may_select = false;         ///< The function policy permits prospective selection.
   bool buffer_selected = false;
   bool aligns_cast_vectors = false;  ///< Allocation can pad Vec pitches using other casts in the function.
 };
@@ -182,11 +183,18 @@ struct OperationFacts {
   ExecutionContext context;
   bool load_initialized = false;
   bool retained_load_initialized = false;  ///< Only the original GM read at its existing site is proved.
+  bool ordinary_only = false;
+  // A structural reader query cannot rely on speculative publication of
+  // configured operands. Only the per-argument read contract is consumed.
+  bool configured_reader_query = false;
 };
 
 struct PlacementFacts {
+  // Source describes the actual produced layout. The separate TensorFacts
+  // argument to DescribeConversion still describes the authored result.
   ir::VarPtr source;
   ExecutionContext context;
+  std::optional<ResultStorage> source_storage = std::nullopt;
 };
 
 struct FixedWorkspace {
@@ -212,6 +220,16 @@ struct OrdinaryEvidence {
   // The unchanged native binding only reads this original argument and
   // writes a distinct result. This is not permission to insert a read.
   std::optional<size_t> fixed_read_only_input = std::nullopt;
+  // Indexed by the call's original argument positions. An empty vector
+  // makes no claims. Data initialization and use identity are separate.
+  std::vector<bool> direct_configured_inputs;
+};
+
+struct ConfiguredOrdinaryEvidence {
+  OrdinaryEvidence ordinary;
+  // These bytes and workspace require the authored configured writer to
+  // remain executable in the final program.
+  bool configured_writer = false;
 };
 
 struct OperationDescription {
@@ -233,6 +251,20 @@ struct LayoutImplementation {
   std::function<std::optional<layout::Recipe>(const layout::TensorFacts&, const layout::Representation&,
                                               const layout::Representation&, const layout::PlacementFacts&)>
       DescribeConversion;
+  std::function<bool(const ir::CallPtr&, const layout::ExecutionContext&)> CanLowerConfiguredOperation = {};
+  // One verdict per submitted result, in order. False identifies a reader
+  // rejection. An invalid or unattributable invocation returns no verdicts.
+  std::function<std::optional<std::vector<bool>>(const ir::ProgramPtr&, const std::vector<ir::VarPtr>&)>
+      CheckConfiguredResults = {};
+  // Optional overrides for authored configurations and their fallback, in
+  // analysis site order. An empty vector means no sites need overrides.
+  std::function<std::vector<std::optional<layout::ConfiguredOrdinaryEvidence>>(
+      const ir::layout_analysis::LayoutAnalysis&)>
+      AnalyzeConfiguredOrdinary = {};
+
+  [[nodiscard]] bool SupportsConfiguredLowering() const {
+    return CanLowerConfiguredOperation && CheckConfiguredResults;
+  }
 };
 
 }  // namespace pypto::backend

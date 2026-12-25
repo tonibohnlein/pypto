@@ -52,6 +52,10 @@ struct VecNzGeometry {
 [[nodiscard]] ir::TileTypePtr MakeVecNzTile(const ir::TileTypePtr& model, ir::CompactMode compact,
                                             bool allow_pad = false);
 
+/// Construct a move with the destination's exact addressing, including its pitch.
+[[nodiscard]] ir::CallPtr MakeVecNzMove(const ir::ExprPtr& source, const ir::TileTypePtr& destination,
+                                        const ir::Span& span);
+
 struct VecNzPack {
   VecNzGeometry geometry;
   // TMOV reads one full register even on a short final chunk. That path needs

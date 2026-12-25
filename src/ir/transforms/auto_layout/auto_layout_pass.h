@@ -20,8 +20,14 @@
 
 namespace pypto::ir::pass {
 
+// The allocator reports a lowered function. Keep its input for exact attribution.
+struct LayoutPreflightFailure {
+  AllocationCapacityFailure allocation;
+  ProgramPtr lowered;
+};
+
 // Return an engaged result only for physical capacity overflow. Other failures propagate.
-using LayoutPreflight = std::function<std::optional<AllocationCapacityFailure>(const ProgramPtr&)>;
+using LayoutPreflight = std::function<std::optional<LayoutPreflightFailure>(const ProgramPtr&)>;
 
 Pass AutoLayoutWithPreflight(const backend::Backend* pipeline_backend, LayoutPreflight preflight);
 

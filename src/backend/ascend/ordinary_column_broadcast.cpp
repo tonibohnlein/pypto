@@ -55,9 +55,9 @@ using ir::TileTypePtr;
 using ir::Var;
 
 constexpr ColumnInstruction kColumnInstructions[] = {
-    {ObjectKind::Add, "tile.col_expand_add", "reg.add", true},
-    {ObjectKind::Mul, "tile.col_expand_mul", "reg.mul", true},
-    {ObjectKind::Sub, "tile.col_expand_sub", "reg.sub", false},
+    {ObjectKind::Add, "tile.col_expand_add", true},
+    {ObjectKind::Mul, "tile.col_expand_mul", true},
+    {ObjectKind::Sub, "tile.col_expand_sub", false},
 };
 
 bool IsFullDenseVec(const TileTypePtr& type) {
@@ -136,6 +136,17 @@ Pass ColumnBroadcastPass(bool ordered, const char* name) {
 }
 
 }  // namespace
+
+bool IsDenseRowCoefficient(const TileTypePtr& tile) {
+  if (!tile || tile->memory_space_ != ir::MemorySpace::Vec || tile->memref_ || tile->shape_.size() != 2 ||
+      !ir::IsConstValue(tile->shape_[1], 1)) {
+    return false;
+  }
+  const auto view = ir::tile_view_semantics::GetEffectiveTileView(*tile);
+  return view.blayout == ir::TileLayout::col_major && view.slayout == ir::TileLayout::none_box &&
+         view.compact == ir::CompactMode::null && view.pad == ir::PadValue::null && view.stride.empty() &&
+         !view.start_offset;
+}
 
 const ColumnInstruction* FindColumnInstruction(ir::ObjectKind scalar_op) {
   for (const auto& instruction : kColumnInstructions) {

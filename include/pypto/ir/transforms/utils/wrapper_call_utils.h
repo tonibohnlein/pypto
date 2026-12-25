@@ -85,9 +85,20 @@ GroupCalleeInfo FindGroupCallees(const FunctionPtr& group_func, const ProgramPtr
 std::vector<WrapperCallInfo> CollectInnerCalls(const FunctionPtr& wrapper, const ProgramPtr& program,
                                                bool bind_guards = false);
 
-/// Entries that cannot be treated as single-kernel units for addressed VF selection.
-/// This covers preexisting Groups, peer imports, and ambiguous device call edges.
-std::unordered_set<std::string> FindNonIndependentVfEntries(const ProgramPtr& program);
+/// Device references used to determine compilation-unit and Buffer eligibility.
+struct DeviceCallInventory {
+  std::unordered_set<std::string> callees;
+  std::unordered_set<std::string> imports;
+  bool has_peer_setup = false;
+};
+
+DeviceCallInventory InspectDeviceCalls(const FunctionPtr& function);
+
+/// Entries that cannot be treated as single-kernel units. Covers explicit Groups,
+/// peer imports and ambiguous device calls. Allocation isolation also excludes
+/// Spmd wrappers and native peer protocols, which can share reservations.
+std::unordered_set<std::string> FindNonIndependentDeviceEntries(const ProgramPtr& program,
+                                                                bool for_allocation = false);
 
 /**
  * @brief Recover the true param directions of every Group / Spmd wrapper in

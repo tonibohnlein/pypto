@@ -17,9 +17,19 @@
 
 **使用时机**：在 `FlattenTileNdTo2D` 之后运行（中间还隔着 `LegalizeTileCast`、`AutoTileMatmulL0` 与 `CanonicalizeTileSlice`），先于 `InsertMxScaleAddr` / `ResolveBackendOpLayouts` / `ExpandMixedKernel`。它是 tile memory 成为下游契约的标准时点——尤其是 `InsertMxScaleAddr` 的 scale 绑定、`ExpandMixedKernel` 的混合 kernel 检测和 `InitMemRef` 的缓冲区分配都直接读取该结果。
 
+## LowerConfiguredPointwise
+
+内存推导和可选的 AutoLayout 之后，Ascend 降级已通过检查且使用 NZ 结果的 A5 逐元素配置，
+以及需要限制读取范围的平坦布局到 NZ 搬运。该内部程序级 Pass 先验证输入、所有读取者以及
+辅助函数的执行条件，再插入新的目标分配和带地址的向量辅助函数。
+
+若用户声明的逐元素结果具有依赖 NZ 寻址的读取者，而直接写入不可用，此 Pass 先执行常规平坦运算，
+再搬运到原结果类型。布局沿别名和控制流结果传播时，要求受影响位置的值保持一致。如果原生 TMOV
+会读出 tile 边界，并且满足辅助函数的执行条件，则使用有界寄存器搬运。
+
 ## LowerOrderedColumnBroadcasts
 
-Ascend 在 `InferTileMemorySpace` 之后运行本 Pass。如果
+Ascend 在 `LowerConfiguredPointwise` 之后运行本 Pass。如果
 [矩阵作为第一个操作数的融合指令](21-canonicalize_tile_slice.md#normalizecolumnbroadcasts)
 无法保持列广播的操作数顺序，本 Pass 会先把行展开到新的 Vec tile，再按原顺序对完全有效的
 同类型稠密 tile 执行二元运算。在行减矩阵的操作中，左操作数仍是展开后的行。

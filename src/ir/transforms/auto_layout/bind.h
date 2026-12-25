@@ -21,7 +21,7 @@
 
 namespace pypto::ir::auto_layout {
 
-enum class OperationBinding { RetainedCall, Alias, TypedView, DestinationWriter };
+enum class OperationBinding { RetainedCall, Alias, TypedView, ConfiguredCall };
 
 [[nodiscard]] bool HasLayout(const TypePtr& type, const backend::layout::Representation& layout);
 
@@ -31,10 +31,14 @@ enum class OperationBinding { RetainedCall, Alias, TypedView, DestinationWriter 
                                                                     const VarPtr& result,
                                                                     const SiteAccess& access);
 
+/// Keep the original invocation and change only its checked physical result.
+[[nodiscard]] CallPtr BindConfiguredCall(const CallPtr& call, const VarPtr& original_result,
+                                         const TileTypePtr& configured_result, const SiteAccess& access);
+
 [[nodiscard]] bool RetainsResultStorage(const backend::layout::Recipe& ordinary,
                                         const backend::layout::Recipe& candidate);
 
-/// Check the copy's typed call or destination writer against its actual source.
+/// Check the copy's typed call against its actual source.
 [[nodiscard]] TileTypePtr CheckCopyBinding(const backend::layout::Recipe& recipe, const ExprPtr& source,
                                            const backend::layout::Representation& from,
                                            const backend::layout::Representation& to);
@@ -45,29 +49,6 @@ enum class OperationBinding { RetainedCall, Alias, TypedView, DestinationWriter 
 /// Infer and validate an address-preserving view of the selected source.
 [[nodiscard]] CallPtr BindTypedView(const CallPtr& prototype, const ExprPtr& source, const VarPtr& result,
                                     const SiteAccess& access);
-
-struct BoundDestinationWriter {
-  FunctionPtr helper;
-  VarPtr result;
-  std::vector<StmtPtr> statements;
-};
-
-/// Check the closed VF against the invocation at admission or against the
-/// rebound call and its immutable invocation at materialization.
-[[nodiscard]] bool ValidateDirectPointwise(const backend::layout::Work& action, const CallPtr& call,
-                                           const VarPtr& original_result,
-                                           const CallPtr& invocation = nullptr);
-
-/// Create the fresh destination and the aliasing VF result. The caller owns
-/// fresh symbol reservation and remapping uses of original_result to result.
-[[nodiscard]] std::optional<BoundDestinationWriter> BindDirectPointwise(
-    const backend::layout::Work& action, const CallPtr& call, const VarPtr& original_result,
-    const std::string& helper_name, const std::string& destination_name, const CallPtr& invocation = nullptr);
-
-/// Bind a copy whose writer and actual operands passed CheckCopyBinding.
-[[nodiscard]] BoundDestinationWriter BindCopyWriter(const FunctionPtr& writer, const ExprPtr& source,
-                                                    const VarPtr& result, const std::string& helper_name,
-                                                    const std::string& destination_name);
 
 }  // namespace pypto::ir::auto_layout
 

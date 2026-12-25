@@ -926,8 +926,9 @@ class TileMemorySpaceMutator : public IRMutator {
                                     op->GetType(), op->span_);
     }
     auto deduced = registry.Create(op->op_->name_, new_args, op->kwargs_, op->span_);
-    return std::make_shared<Call>(deduced->op_, deduced->args_, deduced->kwargs_, std::move(new_attrs),
-                                  deduced->GetType(), deduced->span_);
+    auto rebuilt = std::make_shared<Call>(deduced->op_, deduced->args_, deduced->kwargs_,
+                                          std::move(new_attrs), deduced->GetType(), deduced->span_);
+    return transform_utils::CarryPhysicalResultLayout(op, rebuilt);
   }
 
   StmtPtr VisitStmt_(const AssignStmtPtr& op) override {

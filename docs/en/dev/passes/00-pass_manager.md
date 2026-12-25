@@ -138,6 +138,7 @@ struct PassProperties {
 | CanonicalizeTileSlice | SSAForm, SplitIncoreOrch, IncoreTileOps, TileOps2D, NormalizedStmtStructure | SSAForm, SplitIncoreOrch, IncoreTileOps, TileOps2D, NormalizedStmtStructure | — |
 | InferTileMemorySpace | SSAForm, IncoreTileOps, SplitIncoreOrch, NormalizedStmtStructure | SSAForm, TileMemoryInferred, NormalizedStmtStructure, AivSplitValid, AccToGmStoreValid | AivSplitValid |
 | AutoLayout | SSAForm, IncoreTileOps, SplitIncoreOrch, NormalizedStmtStructure, TileMemoryInferred | SSAForm, NormalizedStmtStructure, TileMemoryInferred | — |
+| LowerConfiguredPointwise | SSAForm, IncoreTileOps, SplitIncoreOrch, NormalizedStmtStructure, TileMemoryInferred | SSAForm, NormalizedStmtStructure, TileMemoryInferred | — |
 | InsertMxScaleAddr | SSAForm, IncoreTileOps, SplitIncoreOrch, NormalizedStmtStructure, TileMemoryInferred | SSAForm, IncoreTileOps, SplitIncoreOrch, NormalizedStmtStructure, TileMemoryInferred | — |
 | ResolveBackendOpLayouts | SSAForm, IncoreTileOps, SplitIncoreOrch, TileOps2D | SSAForm, IncoreTileOps, SplitIncoreOrch, TileOps2D, NormalizedStmtStructure | — |
 | LowerAutoVectorSplit | SSAForm, IncoreTileOps, SplitIncoreOrch, TileOps2D, TileMemoryInferred, NormalizedStmtStructure, AivSplitValid | SSAForm, IncoreTileOps, SplitIncoreOrch, TileOps2D, TileMemoryInferred, NormalizedStmtStructure, AivSplitLoweredValid | AivSplitValid |
@@ -505,7 +506,7 @@ legalization on HBG. The scope outliners for SIMT and registers run before
 `InlineFunctions`.
 
 The `AutoLayout` strategy inserts [AutoLayout](22-auto_layout.md) between
-`InferTileMemorySpace` and `LowerOrderedColumnBroadcasts`.
+`InferTileMemorySpace` and `LowerConfiguredPointwise`.
 
 The PTO-oriented tile stage of `Default` is:
 
@@ -516,7 +517,7 @@ The PTO-oriented tile stage of `Default` is:
 5. [`LegalizeTileCast`](19-legalize_tile_cast.md) (expands `tile.cast` pairs the target ISA cannot emit as one `pto.tcvt`)
 6. [`AutoTileMatmulL0`](20-auto_tile_matmul_l0.md)
 7. [`NormalizeColumnBroadcasts`](21-canonicalize_tile_slice.md#normalizecolumnbroadcasts) (selects fused column arithmetic before slice handling), then [`CanonicalizeTileSlice`](21-canonicalize_tile_slice.md)
-8. `InferTileMemorySpace`, then [`LowerOrderedColumnBroadcasts`](22-infer_tile_memory_space.md#lowerorderedcolumnbroadcasts) (expands a row before the original ordered binary operation)
+8. `InferTileMemorySpace`, then `LowerConfiguredPointwise` and [`LowerOrderedColumnBroadcasts`](22-infer_tile_memory_space.md#lowerorderedcolumnbroadcasts) (expands a row before the original ordered binary operation)
 9. [`InsertMxScaleAddr`](23-insert_mx_scale_addr.md) (Ascend950 MX path; inserts internal scale-address bindings after memory spaces are resolved)
 10. [`ResolveBackendOpLayouts`](24-resolve_backend_op_layouts.md) (self-normalizes statement structure internally)
 11. [`LowerAutoVectorSplit`](25-lower_auto_vector_split.md) (prepares explicit `split_aiv` boundaries before ExpandMixedKernel; preserves authored bodies and rejects mixed function-level AUTO splitting)

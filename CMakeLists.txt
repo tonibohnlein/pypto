@@ -248,13 +248,14 @@ set(PYPTO_SOURCES
     src/ir/transforms/ctrl_flow_transform_pass.cpp
     src/ir/transforms/flatten_call_expr_pass.cpp
     src/ir/transforms/infer_tile_memory_space_pass.cpp
-    src/ir/transforms/auto_layout/analysis.cpp
+    src/ir/transforms/utils/layout/analysis.cpp
     src/ir/transforms/auto_layout/auto_layout_pass.cpp
     src/ir/transforms/auto_layout/bind.cpp
     src/ir/transforms/auto_layout/instance.cpp
+    src/ir/transforms/utils/layout/operation_evidence.cpp
     src/ir/transforms/auto_layout/materialize.cpp
     src/ir/transforms/auto_layout/resolve.cpp
-    src/ir/transforms/auto_layout/storage.cpp
+    src/ir/transforms/utils/layout/storage.cpp
     src/ir/transforms/insert_mx_scale_addr_pass.cpp
     src/ir/transforms/loop_invariant_mat_residency.cpp
     src/ir/transforms/inline_functions_pass.cpp
@@ -458,6 +459,7 @@ set(PYPTO_SOURCES
     # Backend
     src/backend/ascend/ascend_lowering_passes.cpp
     src/backend/ascend/ordinary_column_broadcast.cpp
+    src/backend/ascend/ordinary_pointwise.cpp
     src/backend/ascend/910/backend_910.cpp
     src/backend/ascend/910/backend_910_ops.cpp
     src/backend/ascend/950/backend_950.cpp

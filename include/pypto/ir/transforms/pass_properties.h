@@ -374,6 +374,10 @@ inline const PassProperties kAutoLayoutProperties{
                  IRProperty::NormalizedStmtStructure, IRProperty::TileMemoryInferred},
     .produced = {IRProperty::SSAForm, IRProperty::NormalizedStmtStructure, IRProperty::TileMemoryInferred}};
 
+// -- Ordinary backend lowering of typed pointwise configurations -------------
+inline const PassProperties kLowerConfiguredPointwiseProperties{.required = kAutoLayoutProperties.required,
+                                                                .produced = kAutoLayoutProperties.produced};
+
 // -- Insert MX scale-address binding pass ------------------------------------
 //
 // Runs after InferTileMemorySpace and the optional AutoLayout pass.

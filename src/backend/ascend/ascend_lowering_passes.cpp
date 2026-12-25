@@ -12,6 +12,7 @@
 #include "pypto/backend/ascend/ascend_lowering_passes.h"
 
 #include <optional>
+#include <utility>
 
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/lowering_options.h"
@@ -19,6 +20,7 @@
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/passes.h"
 #include "src/backend/ascend/ordinary_column_broadcast.h"
+#include "src/backend/ascend/ordinary_pointwise.h"
 #include "src/ir/transforms/allocation_capacity_error.h"
 #include "src/ir/transforms/auto_layout/auto_layout_pass.h"
 #include "src/ir/transforms/scoped_silent_pass_context.h"
@@ -27,9 +29,10 @@ namespace pypto::backend {
 
 namespace {
 
-// Keep the speculative and normal paths identical through physical allocation.
-ir::PassPipeline BuildAllocationPipeline(const BackendLoweringOptions& options) {
+// Both paths use this prefix and the same terminal allocator.
+ir::PassPipeline BuildAllocationPrefix(const Backend& backend, const BackendLoweringOptions& options) {
   ir::PassPipeline pipeline;
+  pipeline.AddPass(LowerConfiguredPointwise(backend));
   pipeline.AddPass(LowerOrderedColumnBroadcasts());
   pipeline.AddPass(ir::pass::InsertMxScaleAddr());
   pipeline.AddPass(ir::pass::ResolveBackendOpLayouts());
@@ -73,19 +76,18 @@ ir::PassPipeline BuildAllocationPipeline(const BackendLoweringOptions& options) 
   // hazard so a separate legalisation pass is no longer needed.
   if (options.memory_planner == ir::MemoryPlanner::PyPTO) pipeline.AddPass(ir::pass::MemoryReuse());
   if (options.enable_buffer_ir) pipeline.AddPass(ir::pass::VerifyTileStorage());
-  if (options.memory_planner != ir::MemoryPlanner::PtoAS) {
-    pipeline.AddPass(ir::pass::AllocateMemoryAddr());
-  }
   return pipeline;
 }
 
-std::optional<ir::AllocationCapacityFailure> PreflightAllocation(const ir::PassPipeline& allocation_pipeline,
-                                                                 const ir::ProgramPtr& candidate) {
+std::optional<ir::pass::LayoutPreflightFailure> PreflightAllocation(const ir::PassPipeline& prefix,
+                                                                    const ir::Pass& allocate,
+                                                                    const ir::ProgramPtr& candidate) {
   const ir::ScopedSilentPassContext context(ir::PassContext::Current());
+  auto lowered = prefix.Run(candidate);
   try {
-    (void)allocation_pipeline.Run(candidate);
+    (void)allocate(lowered);
   } catch (const ir::AllocationCapacityError& error) {
-    return error.GetFailure();
+    return ir::pass::LayoutPreflightFailure{error.GetFailure(), std::move(lowered)};
   }
   return std::nullopt;
 }
@@ -115,18 +117,22 @@ void PopulateAscendLoweringPasses(const Backend& backend, ir::PassPipeline& pipe
   pipeline.AddPass(NormalizeColumnBroadcasts());
   pipeline.AddPass(ir::pass::CanonicalizeTileSlice());
   pipeline.AddPass(ir::pass::InferTileMemorySpace());
-  const auto allocation_pipeline = BuildAllocationPipeline(options);
+  const auto allocation_prefix = BuildAllocationPrefix(backend, options);
+  const auto allocate = options.memory_planner != ir::MemoryPlanner::PtoAS
+                            ? std::optional{ir::pass::AllocateMemoryAddr()}
+                            : std::nullopt;
   if (options.enable_auto_layout) {
     if (options.memory_planner == ir::MemoryPlanner::PyPTO) {
-      pipeline.AddPass(
-          ir::pass::AutoLayoutWithPreflight(&backend, [allocation_pipeline](const ir::ProgramPtr& candidate) {
-            return PreflightAllocation(allocation_pipeline, candidate);
+      pipeline.AddPass(ir::pass::AutoLayoutWithPreflight(
+          &backend, [allocation_prefix, allocate = *allocate](const ir::ProgramPtr& candidate) {
+            return PreflightAllocation(allocation_prefix, allocate, candidate);
           }));
     } else {
       pipeline.AddPass(ir::pass::AutoLayout(&backend));
     }
   }
-  for (const auto& pass : allocation_pipeline.GetPasses()) pipeline.AddPass(pass);
+  for (const auto& pass : allocation_prefix.GetPasses()) pipeline.AddPass(pass);
+  if (allocate) pipeline.AddPass(*allocate);
   if (options.memory_planner != ir::MemoryPlanner::PtoAS && options.enable_buffer_ir) {
     pipeline.AddPass(ir::pass::VerifyTileStorage(true));
   }

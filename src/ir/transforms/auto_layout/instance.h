@@ -21,9 +21,9 @@
 #include "pypto/backend/common/layout_implementation.h"
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/type.h"
-#include "src/ir/transforms/auto_layout/analysis.h"
 #include "src/ir/transforms/auto_layout/capacity.h"
 #include "src/ir/transforms/auto_layout/problem.h"
+#include "src/ir/transforms/utils/layout/analysis.h"
 
 namespace pypto::backend {
 class Backend;
@@ -41,6 +41,20 @@ using backend::layout::TensorFacts;
 using backend::layout::Work;
 using backend::layout::WorkKind;
 
+using layout_analysis::AnalyzeLayout;
+using layout_analysis::Boundary;
+using layout_analysis::LayoutAnalysis;
+using layout_analysis::LayoutRegion;
+using layout_analysis::LayoutSite;
+using layout_analysis::LayoutTensor;
+using layout_analysis::PlacementFailure;
+using layout_analysis::RegionId;
+using layout_analysis::RegionRole;
+using layout_analysis::SiteId;
+using layout_analysis::TensorId;
+using layout_analysis::UseId;
+using layout_analysis::UseKind;
+
 struct Placement {
   SiteId after;
   std::optional<uint64_t> executions;  ///< Absolute execution count, when proved.
@@ -56,6 +70,7 @@ struct SiteBinding {
   std::vector<UseId> ports;
   std::vector<PricedRecipe> choices;
   const Var* captured_external_backing = nullptr;
+  std::optional<backend::layout::ExecutionContext> execution = std::nullopt;
 };
 
 inline bool RetainsExternalResult(const Recipe& ordinary, const Recipe& candidate, const Var* result) {
@@ -72,6 +87,8 @@ struct CopyBinding {
   Conversion conversion;
   Placement placement;
   PricedRecipe recipe;
+  std::optional<ResultStorage> source_storage = std::nullopt;
+  std::optional<backend::layout::ExecutionContext> execution = std::nullopt;
 };
 
 struct BoundaryBinding {
@@ -149,6 +166,9 @@ struct SelectedPlan {
   std::vector<PlanCopy> copies;
   std::vector<LiveStorage> storage;
   std::vector<std::optional<BufferId>> tensor_backings;
+  // Only these tensors contribute an allocation extent. Inherited aliases
+  // and carry/branch ports can refer to a backing without defining its size.
+  std::vector<bool> tensor_extent_contributors;
   std::vector<size_t> region_events;
   std::vector<RegionId> unknown_scratch;
 
@@ -215,13 +235,14 @@ class LayoutInstance {
   [[nodiscard]] const std::vector<BoundaryBinding>& Boundaries() const { return boundaries_; }
   [[nodiscard]] const std::vector<BuildDiagnostic>& Diagnostics() const { return diagnostics_; }
   [[nodiscard]] const std::vector<SiteBuildEvidence>& SiteEvidence() const { return site_evidence_; }
+  [[nodiscard]] const std::vector<SiteId>& AuthoredConfiguredSites() const {
+    return authored_configured_sites_;
+  }
   [[nodiscard]] bool HasExecutableBindings() const { return !cost_model_only_; }
   [[nodiscard]] SelectedPlan Resolve(const Assignment& selected) const;
 
-  // An overflow retry needs one changed owner in the reported space. With no
-  // matching function name, include every allocation domain in that check.
-  [[nodiscard]] std::optional<Exclusion> UniqueChangedStorageOwner(const SelectedPlan& plan,
-                                                                   std::optional<RegionId> region,
+  // An overflow retry needs one changed owner in the proved domain and space.
+  [[nodiscard]] std::optional<Exclusion> UniqueChangedStorageOwner(const SelectedPlan& plan, RegionId region,
                                                                    MemorySpace space) const;
 
  private:
@@ -237,6 +258,7 @@ class LayoutInstance {
   std::vector<ResultStorage> fixed_storage_;
   std::vector<backend::layout::FixedSiteMemory> fixed_memory_;
   std::vector<SiteBuildEvidence> site_evidence_;
+  std::vector<SiteId> authored_configured_sites_;
   bool cost_model_only_ = false;
 };
 

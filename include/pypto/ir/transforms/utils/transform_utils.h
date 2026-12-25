@@ -66,14 +66,18 @@ StmtPtr Substitute(const StmtPtr& body, const std::unordered_map<const Var*, Exp
 ControlFlowBodyPtr Substitute(const ControlFlowBodyPtr& body,
                               const std::unordered_map<const Var*, ExprPtr>& var_map);
 
+/// Preserve a compatible physical result layout on a pointwise call or the
+/// panel pitch on an element-preserving Vec move during type re-inference.
+CallPtr CarryPhysicalResultLayout(const CallPtr& original, const CallPtr& rebuilt);
+
 /// Rebuild a registered, type-deducible operator from the caller's final args.
 ///
 /// The caller owns SSA/geometry rewriting and supplies @p remap_expr for live
 /// expressions in kwargs/attrs. A Substitute-based callback must treat generated
 /// replacements as terminal references, rather than walking an IterArg's seed
-/// back into its own replacement chain. Re-deduce from the new args/kwargs, then
-/// preserve updated attrs and the original span. Never inherit the old result
-/// type/MemRef: aliases, windows and copy placement remain caller/op policy.
+/// back into its own replacement chain. Re-deduce from the new args/kwargs and
+/// preserve updated attrs, compatible physical layout and the original span.
+/// Aliases, windows and allocation metadata remain caller/op policy.
 CallPtr RebuildRegisteredCall(const CallPtr& original, const std::vector<ExprPtr>& rewritten_args,
                               const std::function<ExprPtr(const ExprPtr&)>& remap_expr);
 

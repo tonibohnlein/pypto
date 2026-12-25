@@ -50,6 +50,7 @@ TENSOR_OPTIMIZATION_PASSES = [
     "NormalizeColumnBroadcasts",
     "CanonicalizeTileSlice",
     "InferTileMemorySpace",
+    "LowerConfiguredPointwise",
     "LowerOrderedColumnBroadcasts",
     "InsertMxScaleAddr",
     "ResolveBackendOpLayouts",
@@ -121,7 +122,7 @@ class TestPassManagerBasics:
         pos = default.pass_names.index("InferTileMemorySpace") + 1
         assert "AutoLayout" not in default.pass_names
         assert enabled.pass_names == [*default.pass_names[:pos], "AutoLayout", *default.pass_names[pos:]]
-        assert enabled.pass_names[pos + 1] == "LowerOrderedColumnBroadcasts"
+        assert enabled.pass_names[pos + 1] == "LowerConfiguredPointwise"
         assert passes.auto_layout().get_name() == "AutoLayout"
 
     def test_pass_manager_rejects_unknown_strategy(self):
@@ -546,7 +547,17 @@ def test_two_vec_to_mat_transfers(
     [aic] = [fn.body for fn in lowered.functions.values() if fn.func_type == ir.FunctionType.AIC]
     [aiv_fn] = [fn for fn in lowered.functions.values() if fn.func_type == ir.FunctionType.AIV]
     aiv = aiv_fn.body
-    pto = codegen.PTOCodegen().generate(ir.Program([aiv_fn], aiv_fn.name, lowered.span))
+    helpers = [
+        function for function in lowered.functions.values() if function.func_type == ir.FunctionType.VF
+    ]
+    bundle = codegen.PTOCodegen().generate_bundle(ir.Program([aiv_fn, *helpers], aiv_fn.name, lowered.span))
+    pto = bundle.caller_source
+    assert len(helpers) == int(shared_repack)
+    if helpers:
+        (copy_writer,) = bundle.helpers
+        assert "pto.vmi.vgather " in copy_writer.source and "pto.vmi.vload " not in copy_writer.source
+        assert "pto.vmi.vstore " in copy_writer.source
+
     assert f"pto.tcolexpand{op} " in pto
     assert f"pto.t{op} " not in pto
     assert isinstance(aic, ir.SeqStmts)
@@ -577,6 +588,16 @@ def test_two_vec_to_mat_transfers(
         assert arithmetic.args[0].same_as(matrix)
         assert arithmetic.args[1].same_as(row)
         repacks = _assignments(branch, "tile.move")
+        if helpers:
+            (helper,) = helpers
+            repacks += [
+                (stmt.var, stmt.value)
+                for stmt in branch.stmts
+                if isinstance(stmt, ir.AssignStmt)
+                and isinstance(stmt.value, ir.Call)
+                and stmt.value.op.name == helper.name
+            ]
+
         pushes = _pushes(branch)
         assert len(repacks) == repack_count
         assert len(pushes) == 2

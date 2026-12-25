@@ -11,12 +11,16 @@
 
 #include "src/backend/ascend/vec_nz_geometry.h"
 
+#include <any>
 #include <array>
 #include <cstdint>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <string>
+#include <utility>
 #include <variant>
+#include <vector>
 
 #include "pypto/backend/ascend/ascend_cross_core_plan.h"
 #include "pypto/backend/common/backend.h"
@@ -152,6 +156,16 @@ TileTypePtr MakeVecNzTile(const TileTypePtr& model, CompactMode compact, bool al
   const auto tile =
       std::make_shared<TileType>(model->shape_, model->dtype_, std::nullopt, layout, MemorySpace::Vec);
   return GetVecNzGeometry(tile, allow_pad) ? tile : nullptr;
+}
+
+ir::CallPtr MakeVecNzMove(const ir::ExprPtr& source, const ir::TileTypePtr& destination,
+                          const ir::Span& span) {
+  const auto layout = view::GetEffectiveTileView(*destination);
+  return std::make_shared<ir::Call>(
+      ir::OpRegistry::GetInstance().GetOp("tile.move"), std::vector{source},
+      std::vector<std::pair<std::string, std::any>>{
+          {"target_memory", MemorySpace::Vec}, {"blayout", layout.blayout}, {"slayout", layout.slayout}},
+      destination, span);
 }
 
 std::optional<VecNzPack> DescribeA5VecNzPack(const Backend& backend, const ir::CallPtr& move,

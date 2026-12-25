@@ -1,0 +1,1286 @@
+/*
+ * Copyright (c) PyPTO Contributors.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ * -----------------------------------------------------------------------------------------------------------
+ */
+
+#include "src/backend/ascend/ordinary_pointwise.h"
+
+#include <algorithm>
+#include <any>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <map>
+#include <memory>
+#include <optional>
+#include <set>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <variant>
+#include <vector>
+
+#include "pypto/backend/ascend/ascend_buffer_ir_spec.h"
+#include "pypto/backend/ascend/ascend_reg_spec.h"
+#include "pypto/backend/common/backend.h"
+#include "pypto/core/error.h"
+#include "pypto/ir/cast_saturation.h"
+#include "pypto/ir/kind_traits.h"
+#include "pypto/ir/op_registry.h"
+#include "pypto/ir/scalar_expr.h"
+#include "pypto/ir/stmt.h"
+#include "pypto/ir/tile_view_semantics.h"
+#include "pypto/ir/transforms/base/mutator.h"
+#include "pypto/ir/transforms/base/visitor.h"
+#include "pypto/ir/transforms/pass_properties.h"
+#include "pypto/ir/transforms/structural_comparison.h"
+#include "pypto/ir/transforms/utils/auto_name_utils.h"
+#include "pypto/ir/transforms/utils/l0c_footprint.h"
+#include "pypto/ir/transforms/utils/mutable_copy.h"
+#include "pypto/ir/transforms/utils/transform_utils.h"
+#include "pypto/ir/type_inference.h"
+#include "pypto/ir/verifier/property_verifier_registry.h"
+#include "src/backend/ascend/ascend_layout_implementation.h"
+#include "src/backend/ascend/ordinary_column_broadcast.h"
+#include "src/backend/ascend/pto_ops_internal.h"
+#include "src/ir/transforms/utils/layout/operation_evidence.h"
+
+namespace pypto::backend {
+namespace {
+
+using ir::As;
+using ir::CallPtr;
+using ir::ExprPtr;
+using ir::FunctionPtr;
+using ir::Span;
+using ir::StmtPtr;
+using ir::TileType;
+using ir::TileTypePtr;
+using ir::TypePtr;
+using ir::VarPtr;
+using Kwargs = std::vector<std::pair<std::string, std::any>>;
+
+constexpr ir::Projection kMatrix{ir::Index::Row, ir::Index::Column};
+constexpr ir::Projection kBroadcastRow{ir::Index::Zero, ir::Index::Column};
+
+std::optional<Kwargs> CastRegisterAttributes(const CallPtr& call, DataType source, DataType destination) {
+  const auto mode = call->GetKwarg<int>("mode", -1);
+  if (mode < 0 || static_cast<size_t>(mode) >= pto_ops_detail::round_modes.size()) return std::nullopt;
+  const auto& round = pto_ops_detail::round_modes[mode];
+  Kwargs attrs{{"dtype", destination}};
+  if (source == DataType::FP16 && destination == DataType::FP32) {
+    // Native cast16to32<void, EXPAND> ignores round and saturation settings.
+    return attrs;
+  }
+  if (source != DataType::FP32 || destination != DataType::FP16 ||
+      ir::GetEmittedSaturationMode(call) != static_cast<int>(ir::SaturationMode::kOff)) {
+    return std::nullopt;
+  }
+  // Native CTRL saturation and VMI SAT differ for overflow, infinities and
+  // NaNs. Only the non-saturating instruction has matching behavior.
+  const char* normalized = nullptr;
+  if (round == "NONE" || round == "RINT" || round == "CAST_RINT") normalized = "R";
+  if (round == "ROUND") normalized = "A";
+  if (round == "TRUNC") normalized = "Z";
+  if (!normalized) return std::nullopt;
+  attrs.emplace_back("rounding", std::string(normalized));
+  attrs.emplace_back("saturate", false);
+  return attrs;
+}
+
+class DirectWriter {
+ public:
+  DirectWriter(const Backend& backend, const char* arithmetic, ExprPtr scalar, bool negate_operand,
+               const VecNzGeometry& geometry, const A5PointwiseTraversal& traversal,
+               const std::vector<std::optional<ir::Projection>>& projections,
+               const std::vector<TypePtr>& inputs, const TileTypePtr& destination, const Span& span,
+               const Kwargs& arithmetic_attrs)
+      : backend_(backend),
+        arithmetic_(arithmetic),
+        scalar_(std::move(scalar)),
+        negate_operand_(negate_operand),
+        geometry_(geometry),
+        traversal_(traversal),
+        projections_(projections),
+        arithmetic_attrs_(arithmetic_attrs),
+        span_(span),
+        dtype_(destination->dtype_),
+        source_dtype_(As<TileType>(inputs.front())->dtype_),
+        lanes_(static_cast<int>(traversal_.chunk_columns)) {
+    // Reuse canonical types so implicit input views stay absent and the NZ pitch stays explicit.
+    constexpr std::array names{"lhs", "rhs"};
+    formals_.reserve(inputs.size() + 1);
+    for (size_t slot = 0; slot < inputs.size(); ++slot) {
+      formals_.push_back(
+          std::make_shared<ir::Var>(projections_[slot] ? names[slot] : "scalar", inputs[slot], span));
+    }
+    formals_.push_back(std::make_shared<ir::Var>("destination", destination, span));
+  }
+
+  bool Check() {
+    emit_ = false;
+    (void)Chunks();
+    return supported_;
+  }
+
+  FunctionPtr Build(const std::string& name) {
+    auto scope = Chunks();
+    if (!supported_) return nullptr;
+    const auto scope_stmt = std::make_shared<ir::RegScopeStmt>(
+        "", std::make_shared<ir::SeqStmts>(std::move(scope), span_), span_);
+    const auto ret = std::make_shared<ir::ReturnStmt>(std::vector<ExprPtr>{formals_.back()}, span_);
+    const auto body = std::make_shared<ir::SeqStmts>(std::vector<StmtPtr>{scope_stmt, ret}, span_);
+    std::vector directions(formals_.size(), ir::ParamDirection::In);
+    directions.back() = ir::ParamDirection::InOut;
+    return std::make_shared<ir::Function>(name, std::move(formals_), std::move(directions),
+                                          std::vector{ret->value_[0]->GetType()}, body, span_,
+                                          ir::FunctionType::VF);
+  }
+
+ private:
+  // The capability query type-checks the same register operations with
+  // detached operands. Only the ordinary emitter constructs statements.
+  std::vector<StmtPtr> Chunks() {
+    std::vector<StmtPtr> scope;
+    if (negate_operand_) {
+      // TSUBS uses vadds with the typed negated scalar.
+      const auto negated = ir::MakeNeg(formals_[1], span_);
+      negated_operand_ = std::make_shared<ir::Var>("negated_scalar", negated->GetType(), span_);
+      if (emit_) scope.push_back(std::make_shared<ir::AssignStmt>(negated_operand_, negated, span_));
+    }
+    if (traversal_.full_chunks != 0) {
+      const auto mask = Bind(scope, "full_mask", "reg.full_mask", {}, {{"lanes", lanes_}});
+      const auto chunk = Index("chunk");
+      std::vector<StmtPtr> chunks;
+      const auto column = ir::MakeMul(chunk, Constant(lanes_), span_);
+      EmitChunk(chunks, column, mask, nullptr);
+      if (emit_) scope.push_back(Loop(chunk, traversal_.full_chunks, std::move(chunks)));
+    }
+    if (traversal_.tail_columns != 0) {
+      const auto tail = static_cast<int>(traversal_.tail_columns);
+      const auto index_dtype = source_dtype_.GetByte() == 4 ? DataType::UINT32 : DataType::UINT16;
+      const auto zero = std::make_shared<ir::ConstInt>(0, index_dtype, span_);
+      const auto mask = Bind(scope, "tail_mask", "reg.active_mask", {Constant(tail)}, {{"lanes", tail}});
+      const auto indices =
+          Bind(scope, "tail_indices", "reg.index_gen", {zero}, {{"lanes", tail}, {"dtype", index_dtype}});
+      EmitChunk(scope, Constant(traversal_.full_chunks * lanes_), mask, indices);
+    }
+    return scope;
+  }
+
+  ExprPtr Constant(int64_t value) const { return ir::MakeIndexConst(value, span_); }
+
+  VarPtr Index(const char* name) const {
+    return std::make_shared<ir::Var>(name, std::make_shared<ir::ScalarType>(DataType::INDEX), span_);
+  }
+
+  StmtPtr Loop(const VarPtr& index, uint64_t trip_count, std::vector<StmtPtr> statements) const {
+    const auto body =
+        std::make_shared<ir::ControlFlowBody>(std::move(statements), std::vector<ExprPtr>{}, span_);
+    return std::make_shared<ir::ForStmt>(index, Constant(0), Constant(static_cast<int64_t>(trip_count)),
+                                         Constant(1), std::vector<ir::IterArgPtr>{}, body,
+                                         std::vector<VarPtr>{}, span_, ir::ForKind::Sequential, Kwargs{},
+                                         std::vector<std::string>{}, ir::HardwareLoopPolicy::Require);
+  }
+
+  VarPtr Bind(std::vector<StmtPtr>& statements, const char* name, const char* operation,
+              const std::vector<ExprPtr>& args, const Kwargs& kwargs = {}) {
+    const auto call = ir::OpRegistry::GetInstance().Create(operation, args, kwargs, span_);
+    supported_ &= backend_.CheckOpSupport(call).status == OpSupportStatus::Supported &&
+                  backend_.CheckTypeSupport(call->GetType(), true).status == OpSupportStatus::Supported;
+    auto var = std::make_shared<ir::Var>(name, call->GetType(), span_);
+    if (emit_) statements.push_back(std::make_shared<ir::AssignStmt>(var, call, span_));
+    return var;
+  }
+
+  VarPtr Load(std::vector<StmtPtr>& statements, const char* name, const VarPtr& source, const ExprPtr& offset,
+              const VarPtr& mask, const VarPtr& indices) {
+    if (indices) return Bind(statements, name, "reg.gather", {source, indices, mask, offset});
+    return Bind(statements, name, "reg.load", {source, offset}, {{"lanes", lanes_}});
+  }
+
+  void EmitChunk(std::vector<StmtPtr>& chunk, const ExprPtr& column, const VarPtr& mask,
+                 const VarPtr& indices) {
+    const auto row = Index("row");
+    std::vector<StmtPtr> body;
+    const auto input_offset =
+        ir::MakeAdd(ir::MakeMul(row, Constant(geometry_.columns), span_), column, span_);
+    std::vector<ExprPtr> ordered(projections_.size());
+    constexpr std::array names{"lhs_value", "rhs_value"};
+    for (size_t slot = 0; slot < ordered.size(); ++slot) {
+      // The projection determines the load's address and where it runs.
+      // Keep the loaded operands in call order, including row minus matrix.
+      if (!projections_[slot]) {
+        ordered[slot] = negated_operand_ ? negated_operand_ : formals_[slot];
+      } else if (projections_[slot] == ir::kRowCoefficient) {
+        const auto lanes = indices ? static_cast<int>(traversal_.tail_columns) : lanes_;
+        const auto scalar = Bind(body, "coefficient", "reg.load", {formals_[slot], row}, {{"lanes", 1}});
+        ordered[slot] =
+            Bind(body, names[slot], "reg.broadcast", {scalar}, {{"lanes", lanes}, {"dtype", dtype_}});
+      } else if (projections_[slot] == kBroadcastRow) {
+        ordered[slot] = Load(chunk, names[slot], formals_[slot], column, mask, indices);
+      } else {
+        ordered[slot] = Load(body, names[slot], formals_[slot], input_offset, mask, indices);
+      }
+    }
+    auto computed = ordered.front();
+    if (arithmetic_) {
+      if (scalar_) ordered.push_back(scalar_);
+      // Widen the bounded FP16 result without a convert mask. A widening
+      // mask would select a VMI source layout incompatible with tail gathers.
+      if (source_dtype_.GetByte() >= dtype_.GetByte()) ordered.push_back(mask);
+      computed = Bind(body, "computed", arithmetic_, ordered, arithmetic_attrs_);
+    }
+    const auto output_offset = ir::MakeAdd(ir::MakeMul(row, Constant(geometry_.panel_columns), span_),
+                                           ir::MakeMul(column, Constant(geometry_.panel_rows), span_), span_);
+    // The register emitter requires a named SSA version for a store. The
+    // write is observable through the captured destination itself.
+    Bind(body, "written", "reg.store", {formals_.back(), output_offset, computed, mask},
+         {{"block_stride", static_cast<int>(geometry_.panel_rows)}});
+    if (emit_) chunk.push_back(Loop(row, traversal_.rows, std::move(body)));
+  }
+
+  const Backend& backend_;
+  const char* arithmetic_;  ///< Null for an element-preserving copy.
+  const ExprPtr scalar_;
+  const bool negate_operand_;
+  const VecNzGeometry& geometry_;
+  const A5PointwiseTraversal& traversal_;
+  const std::vector<std::optional<ir::Projection>>& projections_;
+  const Kwargs& arithmetic_attrs_;
+  Span span_;
+  DataType dtype_;
+  DataType source_dtype_;
+  int lanes_;
+  std::vector<VarPtr> formals_;
+  VarPtr negated_operand_;
+  bool supported_ = true;
+  bool emit_ = true;
+};
+
+}  // namespace
+
+bool FullDenseVec(const TileTypePtr& tile) {
+  if (!tile || tile->memory_space_ != ir::MemorySpace::Vec || tile->memref_ || tile->shape_.size() != 2) {
+    return false;
+  }
+  const auto view = ir::tile_view_semantics::GetEffectiveTileView(*tile);
+  return view.blayout == ir::TileLayout::row_major && view.slayout == ir::TileLayout::none_box &&
+         view.compact == ir::CompactMode::null && view.pad == ir::PadValue::null && view.stride.empty() &&
+         (!view.start_offset || ir::IsConstValue(view.start_offset, 0)) &&
+         ir::ValidExtentsEqual(view.valid_shape, tile->shape_);
+}
+
+namespace {
+
+DirectWriter MakeWriter(const Backend& backend, const CallPtr& call, const MatchedPointwiseWriter& match) {
+  std::vector<TypePtr> inputs;
+  inputs.reserve(call->args_.size());
+  for (const auto& arg : call->args_) inputs.push_back(arg->GetType());
+  return DirectWriter(backend, match.arithmetic, match.scalar, match.negate_operand, match.geometry,
+                      match.traversal, match.projections, inputs, As<TileType>(call->GetType()), call->span_,
+                      match.arithmetic_attributes);
+}
+
+bool CheckWriter(const Backend& backend, const CallPtr& call, const MatchedPointwiseWriter& match) {
+  constexpr auto max_trip_count = std::numeric_limits<int16_t>::max();
+  const auto& traversal = match.traversal;
+  const auto& destination = As<TileType>(call->GetType());
+  if (!match.geometry.FitsRegisterStoreFields() || traversal.rows > max_trip_count ||
+      traversal.full_chunks > max_trip_count ||
+      (traversal.tail_columns && destination->dtype_.GetByte() < 2) ||
+      backend.CheckTypeSupport(destination, true).status != OpSupportStatus::Supported ||
+      std::any_of(call->args_.begin(), call->args_.end(), [&](const auto& arg) {
+        return backend.CheckTypeSupport(arg->GetType(), true).status != OpSupportStatus::Supported;
+      })) {
+    return false;
+  }
+  try {
+    return MakeWriter(backend, call, match).Check();
+  } catch (const ValueError&) {
+    return false;
+  } catch (const TypeError&) {
+    return false;
+  }
+}
+
+CallPtr WithResult(const CallPtr& call, const TypePtr& result) {
+  return std::make_shared<ir::Call>(call->op_, call->args_, call->kwargs_, call->attrs_, result, call->span_);
+}
+
+}  // namespace
+
+std::optional<PointwiseModel> AnalyzePointwise(const Backend& backend, const CallPtr& call,
+                                               const TileTypePtr& result,
+                                               const PointwiseRegisterBinding* binding) {
+  const auto* entry = LookupOpEntry(call->op_);
+  const auto* indexing = entry && entry->GetLogicalAccess()
+                             ? std::get_if<ir::PointwiseAccess>(&*entry->GetLogicalAccess())
+                             : nullptr;
+  if (!indexing || !FullDenseVec(result)) return std::nullopt;
+  auto access = ResolvePointwiseAccess(*indexing, *call, result);
+  if (!access) return std::nullopt;
+  const auto ordinary_arithmetic = binding ? std::nullopt : FindPointwiseRegisterBinding(call->op_);
+  const auto* register_binding = binding ? binding : ordinary_arithmetic ? &*ordinary_arithmetic : nullptr;
+  const bool exact_cast = !access->scalar_op && ir::IsOp(call, "tile.cast");
+  if (!exact_cast && (!register_binding || !register_binding->instruction)) return std::nullopt;
+  const auto arity = exact_cast ? size_t{1} : register_binding->arity;
+  if (arity == 0 || arity > 2 || call->args_.size() != arity || access->inputs.size() != arity) {
+    return std::nullopt;
+  }
+  // A scalar slot has no projection and must contain a scalar, not a
+  // workspace Tile. The resolved access comes from the registered schema.
+  const auto scalar_type =
+      call->args_.size() == 2 && call->args_[1] && access->inputs.size() == 2 && !access->inputs[1]
+          ? As<ir::ScalarType>(call->args_[1]->GetType())
+          : nullptr;
+  const bool subs = scalar_type && access->scalar_op == ir::ObjectKind::Sub;
+  const auto dtype = result->dtype_;
+  const char* arithmetic = exact_cast ? "reg.convert" : register_binding->instruction;
+  ExprPtr scalar;
+  Kwargs arithmetic_attrs;
+  auto source_dtype = dtype;
+  // The native 64-bit kernels decompose arithmetic. A5's register ABS
+  // and MULS must also support the exact dtype used by TABS and TNEG.
+  if (dtype.GetByte() > 4) return std::nullopt;
+  if (exact_cast) {
+    if (call->args_.size() != 1 || !call->attrs_.empty() || call->HasKwarg("layout") ||
+        call->HasKwarg("compact")) {
+      return std::nullopt;
+    }
+    const auto source = As<TileType>(call->args_.front()->GetType());
+    if (!source) return std::nullopt;
+    source_dtype = source->dtype_;
+    const auto attrs = CastRegisterAttributes(call, source_dtype, dtype);
+    if (!attrs) return std::nullopt;
+    arithmetic_attrs = *attrs;
+  } else if (access->scalar_op == ir::ObjectKind::Neg) {
+    // TNEG is TMULS(-1), including for floating-point types.
+    if (dtype.IsFloat()) {
+      scalar = std::make_shared<ir::ConstFloat>(-1.0, dtype, call->span_);
+    } else if (dtype.IsSignedInt()) {
+      scalar = std::make_shared<ir::ConstInt>(-1, dtype, call->span_);
+    } else {
+      return std::nullopt;
+    }
+  }
+  const bool binary_tiles = arity == 2 && !scalar_type;
+  bool runtime_scalar = false;
+  bool broadcast = false;
+  bool coefficient = false;
+  for (size_t slot = 0; slot < arity; ++slot) {
+    const auto& argument = call->args_[slot];
+    const auto& projection = access->inputs[slot];
+    if (scalar_type && slot == 1) {
+      runtime_scalar = ir::AsVarLike(argument) != nullptr;
+      // Literals remain inside the VF after binding. Addressed VF's scalar
+      // capture ABI accepts f32 and integer element values, but no f16/bf16.
+      if (scalar_type->dtype_ != dtype ||
+          (!runtime_scalar && !As<ir::ConstInt>(argument) && !As<ir::ConstFloat>(argument)) ||
+          (runtime_scalar && dtype != DataType::FP32 && !dtype.IsInt()) ||
+          (subs && dtype != DataType::FP16 && dtype != DataType::FP32)) {
+        return std::nullopt;
+      }
+      continue;
+    }
+    const auto tile = As<TileType>(argument->GetType());
+    const bool row = binary_tiles && projection == kBroadcastRow;
+    const bool column = binary_tiles && projection == ir::kRowCoefficient;
+    if ((!row && !column && projection != kMatrix) ||
+        !(column ? IsDenseRowCoefficient(tile) : FullDenseVec(tile)) || tile->dtype_ != source_dtype) {
+      return std::nullopt;
+    }
+    broadcast |= row;
+    coefficient |= column;
+  }
+  const auto plain_type = MakeVecNzTile(result, ir::CompactMode::null);
+  const auto plain = GetVecNzGeometry(plain_type);
+  if (!plain) return std::nullopt;
+  const auto lanes = kA5VectorRegisterBytes / std::max(source_dtype.GetByte(), dtype.GetByte());
+  const auto traversal = MakeA5PointwiseTraversal(*plain, lanes);
+  const bool widening = source_dtype.GetByte() < dtype.GetByte();
+  // Matrix arithmetic and native row coefficients need no column fusion.
+  // A row projection additionally needs a proved ordinary broadcast binding.
+  const auto* fusion = broadcast && access->scalar_op ? FindColumnInstruction(*access->scalar_op) : nullptr;
+  if (broadcast && !fusion) return std::nullopt;
+  const bool implicit = fusion && !ir::IsOp(call, fusion->fused_op);
+  const auto ordinary_binding = implicit ? DescribeOrdinaryColumnBroadcast(*call, result) : std::nullopt;
+  if (implicit && !ordinary_binding) return std::nullopt;
+  const bool ordered = ordinary_binding && !ordinary_binding->fused_op;
+  auto native = WithResult(call, result);
+  if (ordinary_binding && ordinary_binding->fused_op) {
+    const auto row = ordinary_binding->row_operand;
+    native = std::make_shared<ir::Call>(ir::OpRegistry::GetInstance().GetOp(ordinary_binding->fused_op),
+                                        std::vector{call->args_[1 - row], call->args_[row]}, call->kwargs_,
+                                        call->attrs_, result, call->span_);
+  }
+  const bool ordinary_legal = backend.CheckOpSupport(native).status == OpSupportStatus::Supported;
+  MatchedPointwiseWriter writer{*plain,     traversal,         std::move(access->inputs),
+                                arithmetic, std::move(scalar), std::move(arithmetic_attrs),
+                                subs,       runtime_scalar,    exact_cast,
+                                widening};
+  return PointwiseModel{std::move(writer), coefficient, broadcast, ordered, ordinary_legal};
+}
+
+bool MayHaveConfiguredPointwise(const CallPtr& call) {
+  const auto tile = As<TileType>(call->GetType());
+  const auto* entry = LookupOpEntry(call->op_);
+  if (!tile || tile->memory_space_ != ir::MemorySpace::Vec || !entry || !entry->GetLogicalAccess())
+    return false;
+  const auto& access = *entry->GetLogicalAccess();
+  const bool pointwise = std::holds_alternative<ir::PointwiseAccess>(access);
+  if (!pointwise && !ir::IsOp(call, "tile.move")) return false;
+  // Native FP4 -> FP8 cast requests keep their own layout contract.
+  if (ir::IsOp(call, "tile.cast") && call->HasKwarg("layout")) return false;
+  const auto view = ir::tile_view_semantics::GetEffectiveTileView(*tile);
+  return view.blayout == ir::TileLayout::col_major && view.slayout == ir::TileLayout::row_major;
+}
+
+bool CanEmitConfiguredPointwise(const Backend& backend, const layout::ExecutionContext& execution) {
+  // The final Buffer selector works on whole lowered kernels. Before mixed
+  // expansion and allocation, a prospective choice is unknown whenever the
+  // backend can select it. An earlier explicit Tile decision is conclusive.
+  const bool buffer_possible = execution.buffer_may_select && SupportsAscendBufferIRSelection(&backend);
+  return backend.GetExtension<AscendRegSpec>() && execution.independent_device_entry &&
+         execution.uses_pypto_planner && !execution.split_axis && !execution.has_split_aiv &&
+         !execution.buffer_selected && !buffer_possible &&
+         (execution.function_type == ir::FunctionType::InCore ||
+          execution.function_type == ir::FunctionType::AIV);
+}
+
+std::optional<MatchedPointwiseWriter> MatchConfiguredPointwise(const Backend& backend, const CallPtr& call,
+                                                               const layout::ExecutionContext& execution,
+                                                               const PointwiseModel* analyzed) {
+  if (!CanEmitConfiguredPointwise(backend, execution) || !MayHaveConfiguredPointwise(call)) {
+    return std::nullopt;
+  }
+  const auto result = As<TileType>(call->GetType());
+  const auto geometry = GetVecNzGeometry(result);
+  if (!geometry || result->memref_) return std::nullopt;
+
+  std::optional<MatchedPointwiseWriter> match;
+  if (ir::IsOp(call, "tile.move")) {
+    const auto pack = DescribeA5VecNzPack(backend, call);
+    if (!pack || pack->reads_within_tile || !FullDenseVec(As<TileType>(call->args_.front()->GetType()))) {
+      return std::nullopt;
+    }
+    match = MatchedPointwiseWriter{
+        *geometry, MakeA5PointwiseTraversal(*geometry), {kMatrix}, nullptr, nullptr, {}, false, false, false,
+        false};
+  } else {
+    const auto flat = std::make_shared<TileType>(result->shape_, result->dtype_, std::nullopt, std::nullopt,
+                                                 ir::MemorySpace::Vec);
+    const auto local = analyzed ? std::nullopt : AnalyzePointwise(backend, call, flat);
+    const auto* pointwise = analyzed ? analyzed : local ? &*local : nullptr;
+    if (!pointwise || !pointwise->ordinary_legal) {
+      return std::nullopt;
+    }
+    const auto& source = As<TileType>(call->args_.front()->GetType());
+    if (pointwise->writer.cast && pointwise->writer.traversal.full_chunks != 0 &&
+        geometry->columns % (kA5NzBlockBytes / source->dtype_.GetByte()) != 0) {
+      return std::nullopt;
+    }
+    match = pointwise->writer;
+    match->geometry = *geometry;
+  }
+  return CheckWriter(backend, call, *match) ? match : std::nullopt;
+}
+
+namespace {
+
+class ConfiguredPointwiseDetector : public ir::IRVisitor {
+ public:
+  bool found = false;
+
+ private:
+  void VisitStmt_(const ir::AssignStmtPtr& assign) override {
+    const auto call = As<ir::Call>(assign->value_);
+    found |= call && MayHaveConfiguredPointwise(call);
+  }
+};
+
+using Matches = std::unordered_map<const ir::AssignStmt*, MatchedPointwiseWriter>;
+namespace la = ir::layout_analysis;
+
+bool SameTileDomain(const TileTypePtr& reference, const TileTypePtr& other) {
+  return reference && other && reference->dtype_ == other->dtype_ &&
+         (!reference->memory_space_ || !other->memory_space_ ||
+          reference->memory_space_ == other->memory_space_) &&
+         ir::ValidExtentsEqual(reference->shape_, other->shape_) &&
+         ir::ValidExtentsEqual(ir::GetValidShape(reference), ir::GetValidShape(other));
+}
+
+bool SameTileAddressing(const TileTypePtr& lhs, const TileTypePtr& rhs) {
+  return SameTileDomain(lhs, rhs) && ir::tile_view_semantics::GetEffectiveTileView(*lhs) ==
+                                         ir::tile_view_semantics::GetEffectiveTileView(*rhs);
+}
+
+TileTypePtr WithTileAddressing(const TileTypePtr& original, const TileTypePtr& model) {
+  auto view = ir::tile_view_semantics::GetEffectiveTileView(*model);
+  view.valid_shape = ir::GetValidShape(original);
+  return std::make_shared<TileType>(original->shape_, original->dtype_, original->memref_, view,
+                                    original->memory_space_);
+}
+
+// Only replace layout inherited from the old inference or alias. A separately
+// declared view or allocation retains its own contract.
+TileTypePtr ChangedInheritedTile(const TypePtr& declared, const TypePtr& before, const TypePtr& after) {
+  if (before == after) return nullptr;
+  const auto type = As<TileType>(declared);
+  const auto old_model = As<TileType>(before);
+  const auto new_model = As<TileType>(after);
+  if (!SameTileDomain(type, old_model) || !SameTileDomain(type, new_model) || type->memref_ ||
+      old_model->memref_ != new_model->memref_) {
+    return nullptr;
+  }
+  const auto mode = ir::tile_view_semantics::GetEffectiveTileView(*type);
+  const auto old_view = ir::tile_view_semantics::GetEffectiveTileView(*WithTileAddressing(type, old_model));
+  if (mode != old_view) return nullptr;
+  auto updated = WithTileAddressing(type, new_model);
+  return ir::tile_view_semantics::GetEffectiveTileView(*updated) != mode ? updated : nullptr;
+}
+
+TileTypePtr FlatAlternative(const la::LayoutTensor& tensor) {
+  const auto& type = tensor.descriptor;
+  const auto view = ir::tile_view_semantics::GetEffectiveTileView(*type);
+  if (!tensor.field.empty() || tensor.storage.window || type->memref_ ||
+      type->memory_space_ != ir::MemorySpace::Vec || type->shape_.size() != 2 ||
+      view.blayout != ir::TileLayout::col_major || view.slayout != ir::TileLayout::row_major ||
+      !view.stride.empty() || view.start_offset || view.pad != ir::PadValue::null) {
+    return nullptr;
+  }
+  return WithTileAddressing(type, std::make_shared<TileType>(type->shape_, type->dtype_, std::nullopt,
+                                                             std::nullopt, ir::MemorySpace::Vec));
+}
+
+CallPtr InferCall(const CallPtr& call, const std::vector<ExprPtr>& args) {
+  return ir::OpRegistry::GetInstance().Create(call->op_->name_, args, call->kwargs_, call->span_);
+}
+
+bool IsFlatStore(const CallPtr& call, size_t slot, const TileTypePtr& flat) {
+  if (slot != 0 || !ir::IsOp(call, "tile.store")) return false;
+  const auto count = call->args_.size();
+  if (count != 3 && (count != 4 || !As<ir::TupleType>(call->args_[3]->GetType()))) return false;
+  const auto target = As<ir::TensorType>(call->args_[2]->GetType());
+  return target && target->shape_.size() == 2 && target->dtype_ == flat->dtype_ &&
+         (!target->tensor_view_ || target->tensor_view_->layout == ir::TensorLayout::ND);
+}
+
+bool RequiresFlatArgument(const Backend& backend, const CallPtr& call, size_t slot, const TileTypePtr& flat) {
+  if (IsFlatStore(call, slot, flat)) return true;
+  const auto* spec = backend.GetTileLayoutSpec(call->op_->name_);
+  return spec && slot < spec->input_layouts.size() && spec->input_layouts[slot] == ir::TileLayout::row_major;
+}
+
+bool AcceptsFlatArgument(const Backend& backend, const CallPtr& call, size_t slot, const TileTypePtr& flat) {
+  if (IsFlatStore(call, slot, flat)) return true;
+  if (slot == 0 && ir::IsOp(call, "tile.set_validshape")) return true;
+  if (slot == 0 && ir::IsOp(call, "tile.move")) {
+    const auto result = As<TileType>(call->GetType());
+    const bool inherits_vec_layout = result && result->memory_space_ == ir::MemorySpace::Vec &&
+                                     !call->HasKwarg("blayout") && !call->HasKwarg("slayout");
+    // The normal mixed lowering already adapts a flat Vec payload for Cube.
+    return inherits_vec_layout || (result && (result->memory_space_ == ir::MemorySpace::Left ||
+                                              result->memory_space_ == ir::MemorySpace::Right ||
+                                              result->memory_space_ == ir::MemorySpace::Mat));
+  }
+  return RequiresFlatArgument(backend, call, slot, flat);
+}
+
+struct FallbackPlan {
+  std::unordered_map<const ir::Var*, TileTypePtr> flat_types;
+  std::unordered_map<const ir::Var*, TileTypePtr> restore;
+  std::unordered_map<const ir::Var*, MatchedPointwiseWriter> bounded_restores;
+  std::unordered_set<const ir::Var*> blocked_restores;
+  // Null means the original flat temporary cannot provide this version.
+  std::unordered_map<const ir::Stmt*, std::map<size_t, const ir::Var*>> flat_arguments;
+};
+
+bool ReadOnlyUse(const la::LayoutSite& site, const la::LayoutUse& use) {
+  if (const auto assign = As<ir::AssignStmt>(site.statement);
+      assign && !site.invocation && use.kind == la::UseKind::Value && assign->value_ == use.operand &&
+      ir::AsVarLike(use.operand)) {
+    return true;  // The alias's own users are checked through the same root.
+  }
+  const auto call = As<ir::Call>(site.invocation);
+  const auto* entry = call ? LookupOpEntry(call->op_) : nullptr;
+  if (!entry || entry->GetIRStage() != ir::OpIRStage::Functional || site.opaque_execution ||
+      use.kind != la::UseKind::Argument || use.workspace || use.slot >= call->args_.size() ||
+      use.operand != call->args_[use.slot] || entry->GetOutputReusesInputArg() == use.slot) {
+    return false;
+  }
+  return (entry->HasDeclaredArgEffect(use.slot) ||
+          entry->GetExecutionMemoryAccessEvidence() == ir::ExecutionMemoryAccessEvidence::Functional) &&
+         entry->GetArgEffect(use.slot, call->kwargs_) == ir::ArgEffect::Read;
+}
+
+std::unordered_set<const ir::Var*> ReadOnlyVfParameters(const la::LayoutAnalysis& graph) {
+  std::unordered_set<const ir::Var*> read_only;
+  std::vector<const ir::Var*> origins(graph.tensors.size(), nullptr);
+  for (la::TensorId id = 0; id < graph.tensors.size(); ++id) {
+    const auto& tensor = graph.tensors[id];
+    const auto& site = graph.sites[tensor.defined_at];
+    const auto& function = graph.regions[site.region].function;
+    if (function->func_type_ != ir::FunctionType::VF) continue;
+    if (site.boundary == la::Boundary::Entry && tensor.field.empty() &&
+        function->param_directions_[tensor.result_slot] == ir::ParamDirection::In) {
+      origins[id] = tensor.definition.get();
+      read_only.insert(origins[id]);
+    } else if (tensor.storage.alias_of) {
+      origins[id] = origins[*tensor.storage.alias_of];
+    }
+    if (!origins[id]) continue;
+    for (const auto& reader : tensor.users) {
+      const auto& consumer = graph.sites[reader.site];
+      if (!ReadOnlyUse(consumer, consumer.uses[reader.occurrence])) read_only.erase(origins[id]);
+    }
+  }
+  return read_only;
+}
+
+void PlanFlatArguments(const Backend& backend, const la::LayoutAnalysis& graph, FallbackPlan& plan) {
+  std::unordered_map<const ir::Var*, la::TensorId> restored_roots;
+  for (la::TensorId id = 0; id < graph.tensors.size(); ++id) {
+    const auto& tensor = graph.tensors[id];
+    if (plan.restore.count(tensor.definition.get())) restored_roots.emplace(tensor.storage.root.get(), id);
+  }
+  if (restored_roots.empty()) return;
+
+  // A fresh root that never escapes or receives a descriptor or data write
+  // can cross an opaque scheduling barrier (such as a raw register scope).
+  // Count effects through its aliases, including inside nested regions.
+  const auto vf_inputs = ReadOnlyVfParameters(graph);
+  std::unordered_map<const ir::Var*, la::SiteId> first_possible_change;
+  for (const auto& tensor : graph.tensors) {
+    const auto* root = tensor.storage.root.get();
+    if (!restored_roots.count(root)) continue;
+    for (const auto& reader : tensor.users) {
+      const auto& site = graph.sites[reader.site];
+      const auto& use = site.uses[reader.occurrence];
+      if (ReadOnlyUse(site, use)) continue;
+      const auto call = As<ir::Call>(site.invocation);
+      if (call && As<ir::GlobalVar>(call->op_) && use.kind == la::UseKind::Argument &&
+          use.slot < call->args_.size() && use.operand == call->args_[use.slot]) {
+        const auto callee = graph.program->GetFunction(call->op_->name_);
+        if (callee && use.slot < callee->params_.size() && vf_inputs.count(callee->params_[use.slot].get()))
+          continue;
+      }
+      auto [change, inserted] = first_possible_change.emplace(root, reader.site);
+      if (!inserted) change->second = std::min(change->second, reader.site);
+    }
+  }
+  for (la::TensorId id = 0; id < graph.tensors.size(); ++id) {
+    const auto& tensor = graph.tensors[id];
+    const auto root = restored_roots.find(tensor.storage.root.get());
+    if (root == restored_roots.end()) continue;
+    const auto& value = graph.tensors[root->second];
+    const auto& definition = graph.sites[value.defined_at];
+    const auto& flat_type = plan.restore.at(value.definition.get());
+    for (const auto& reader : tensor.users) {
+      const auto& site = graph.sites[reader.site];
+      const auto& use = site.uses[reader.occurrence];
+      const auto call = As<ir::Call>(site.invocation);
+      const auto assign = As<ir::AssignStmt>(site.statement);
+      const auto eval = As<ir::EvalStmt>(site.statement);
+      if (!call || (assign ? assign->value_ != call : !eval || eval->expr_ != call) ||
+          !ReadOnlyUse(site, use) || !RequiresFlatArgument(backend, call, use.slot, flat_type)) {
+        continue;
+      }
+      const bool same_region = site.region == definition.region && value.defined_at < reader.site;
+      const bool same_descriptor = ir::structural_equal(tensor.descriptor, value.descriptor);
+      // The arithmetic itself defines the valid payload. Forwarding its
+      // result needs a version check, regardless of the pricing interval or
+      // of later users that might cause the original root to escape.
+      const auto& region = graph.regions[site.region];
+      const bool observed_versions = !region.enclosing_site || region.allows_local_choices;
+      const bool current = observed_versions && id == root->second && use.observed.data &&
+                           value.storage.versions.Covers(use.observed);
+      const auto change = first_possible_change.find(root->first);
+      // In an unmodeled loop a later write can precede a read in another
+      // iteration. Use an independent immutability proof there.
+      const bool unchanged =
+          change == first_possible_change.end() || (observed_versions && reader.site < change->second);
+      const bool direct_value = !tensor.storage.window && use.operand == tensor.definition;
+      const auto* source = same_region && same_descriptor && direct_value && (current || unchanged)
+                               ? value.definition.get()
+                               : nullptr;
+      auto [argument, inserted] = plan.flat_arguments[site.statement.get()].emplace(use.slot, source);
+      if (!inserted && argument->second != source) argument->second = nullptr;
+      if (!argument->second) plan.blocked_restores.insert(value.definition.get());
+    }
+  }
+}
+
+// Plan the descriptor changes before rewriting. An inherited descriptor or
+// structured port group can change only as a unit. An unavailable definition
+// or an opaque use pins its connected descriptors in one monotone traversal.
+FallbackPlan PlanFallbacks(const Backend& backend, const la::LayoutAnalysis& graph, const Matches& matches) {
+  const auto count = graph.tensors.size();
+  std::vector<TileTypePtr> flat(count);
+  std::vector<bool> defined(count);
+  std::vector<bool> fixed(count);
+  std::vector<TileTypePtr> arithmetic(count);
+  std::vector<std::vector<la::TensorId>> coupled(count);
+  std::unordered_map<const ir::Var*, la::TensorId> values;
+  for (la::TensorId id = 0; id < count; ++id) {
+    const auto& tensor = graph.tensors[id];
+    flat[id] = FlatAlternative(tensor);
+    if (tensor.field.empty()) values.emplace(tensor.definition.get(), id);
+  }
+  const auto couple = [&](auto a, auto b) {
+    coupled[a].push_back(b);
+    coupled[b].push_back(a);
+  };
+  const auto port = [&](const VarPtr& var) -> std::optional<la::TensorId> {
+    const auto found = values.find(var.get());
+    return found == values.end() ? std::nullopt : std::optional{found->second};
+  };
+  for (const auto& site : graph.sites) {
+    const auto& region = graph.regions[site.region];
+    const auto assign = As<ir::AssignStmt>(site.statement);
+    const auto call = As<ir::Call>(site.invocation);
+    // Yield sites may reuse the body's statement pointer. Only its actual
+    // definition site has an SSA result or an invocation.
+    const auto output = assign && site.results.size() == 1 && graph.tensors[site.results[0]].field.empty()
+                            ? std::optional{site.results[0]}
+                            : std::nullopt;
+    if (site.boundary == la::Boundary::LoopEntry) {
+      const auto loop = As<ir::LoopStmt>(graph.sites[*region.enclosing_site].statement);
+      for (const auto id : site.results) {
+        if (!flat[id]) continue;
+        if (const auto result = port(loop->return_vars_[graph.tensors[id].result_slot])) {
+          couple(id, *result);
+          defined[id] = true;
+          defined[*result] = true;
+        }
+      }
+    }
+
+    std::vector<la::TensorId> arguments;
+    bool recoverable_arguments = true;
+    auto args = call ? call->args_ : std::vector<ExprPtr>{};
+    for (const auto& use : site.uses) {
+      if (use.kind == la::UseKind::Yield || use.kind == la::UseKind::Value) {
+        const auto loop = As<ir::LoopStmt>(site.statement);
+        const auto owner = use.kind == la::UseKind::Yield && region.enclosing_site
+                               ? As<ir::ControlFlowStmt>(graph.sites[*region.enclosing_site].statement)
+                               : nullptr;
+        const auto control = use.kind == la::UseKind::Yield ? owner : loop;
+        if (control && use.slot < control->return_vars_.size()) {
+          if (const auto result = port(control->return_vars_[use.slot])) {
+            defined[*result] = true;
+            if (use.tensor && ir::AsVarLike(use.operand) &&
+                SameTileAddressing(graph.tensors[*result].descriptor,
+                                   graph.tensors[*use.tensor].descriptor)) {
+              couple(*result, *use.tensor);
+              continue;
+            }
+            fixed[*result] = true;
+          }
+        } else if (output && use.tensor && assign->value_ == use.operand && ir::AsVarLike(use.operand) &&
+                   SameTileAddressing(graph.tensors[*output].descriptor,
+                                      graph.tensors[*use.tensor].descriptor)) {
+          couple(*output, *use.tensor);
+          defined[*output] = true;
+          continue;
+        }
+      }
+      if (!use.tensor || !flat[*use.tensor]) continue;
+      if (call && !site.opaque_execution && !use.workspace && use.kind == la::UseKind::Argument &&
+          use.slot < args.size() && use.operand == call->args_[use.slot] && ir::AsVarLike(use.operand) &&
+          AcceptsFlatArgument(backend, call, use.slot, flat[*use.tensor])) {
+        if (!IsFlatStore(call, use.slot, flat[*use.tensor])) {
+          arguments.push_back(*use.tensor);
+          const auto root = port(graph.tensors[*use.tensor].storage.root);
+          recoverable_arguments &=
+              root && arithmetic[*root] && RequiresFlatArgument(backend, call, use.slot, flat[*use.tensor]);
+          args[use.slot] = std::make_shared<ir::Var>("input", flat[*use.tensor], use.operand->span_);
+        }
+      } else {
+        fixed[*use.tensor] = true;
+      }
+    }
+    if (!call || (!output && arguments.empty())) continue;
+    const auto* entry = LookupOpEntry(call->op_);
+    if (!entry || entry->GetIRStage() != ir::OpIRStage::Functional || entry->RequiresExplicitType()) {
+      for (const auto id : arguments) fixed[id] = true;
+      continue;
+    }
+    const bool candidate = output && graph.tensors[*output].storage.fresh &&
+                           MayHaveConfiguredPointwise(call) && !ir::IsOp(call, "tile.move") &&
+                           !matches.count(assign.get());
+    if (!candidate && arguments.empty()) continue;
+    bool accepted = false;
+    try {
+      const auto before = InferCall(call, call->args_);
+      const auto after = InferCall(call, args);
+      const auto result = As<TileType>(call->GetType());
+      const auto deduced = As<TileType>(after->GetType());
+      const auto inherited = ChangedInheritedTile(result, before->GetType(), deduced);
+      if (candidate && flat[*output] && SameTileDomain(result, deduced) &&
+          ir::tile_view_semantics::GetEffectiveTileView(*flat[*output]) ==
+              ir::tile_view_semantics::GetEffectiveTileView(*deduced)) {
+        defined[*output] = true;
+        if (inherited && !recoverable_arguments) {
+          // Keep native layout inference coupled to its operands. A pinned
+          // input without a computed flat value still needs ordinary repair.
+          couple(*output, arguments.front());
+        } else {
+          // A separately constrained output can require a restore. A
+          // flat-only read of a recovered operand can follow its flat
+          // version even when the original operand stays NZ.
+          arithmetic[*output] = flat[*output];
+        }
+        accepted = true;
+      } else if (inherited && output && flat[*output] && ir::structural_equal(inherited, flat[*output])) {
+        defined[*output] = true;
+        const auto* layouts = backend.GetTileLayoutSpec(call->op_->name_);
+        if (recoverable_arguments && !arguments.empty() && graph.tensors[*output].storage.fresh && layouts &&
+            layouts->output_layout == ir::TileLayout::row_major) {
+          arithmetic[*output] = flat[*output];
+        } else if (!arguments.empty()) {
+          couple(*output, arguments.front());
+        }
+        accepted = true;
+      } else if (!inherited && SameTileDomain(result, deduced) &&
+                 ir::structural_equal(before->GetType(), deduced)) {
+        accepted = true;
+      }
+    } catch (const TypeError&) {
+      // The original ordered operands remain legal when this trial is rejected.
+    } catch (const ValueError&) {
+    }
+    if (!accepted) {
+      for (const auto id : arguments) fixed[id] = true;
+    } else {
+      for (size_t i = 1; i < arguments.size(); ++i) couple(arguments.front(), arguments[i]);
+    }
+  }
+  std::vector<la::TensorId> pending;
+  for (la::TensorId id = 0; id < count; ++id) {
+    fixed[id] = fixed[id] || !defined[id] || !flat[id];
+    if (fixed[id]) pending.push_back(id);
+  }
+  for (size_t next = 0; next < pending.size(); ++next) {
+    for (const auto id : coupled[pending[next]]) {
+      if (fixed[id]) continue;
+      fixed[id] = true;
+      pending.push_back(id);
+    }
+  }
+  FallbackPlan plan;
+  const la::LayoutOperationEvidence evidence(graph);
+  for (la::TensorId id = 0; id < count; ++id) {
+    const auto& value = graph.tensors[id];
+    if (!fixed[id]) {
+      plan.flat_types.emplace(value.definition.get(), flat[id]);
+    } else if (arithmetic[id]) {
+      plan.restore.emplace(value.definition.get(), arithmetic[id]);
+      const auto move =
+          MakeVecNzMove(std::make_shared<ir::Var>("flat", arithmetic[id], value.definition->span_),
+                        value.descriptor, value.definition->span_);
+      const auto& execution = evidence.Context(graph.sites[value.defined_at].region);
+      if (auto match = MatchConfiguredPointwise(backend, move, execution)) {
+        plan.bounded_restores.emplace(value.definition.get(), std::move(*match));
+      }
+    }
+  }
+  PlanFlatArguments(backend, graph, plan);
+  return plan;
+}
+
+class ConfiguredPointwiseLowering final : public ir::IRMutator {
+ public:
+  ConfiguredPointwiseLowering(const Backend& backend, const ir::Program& program, const Matches& matches,
+                              const FallbackPlan& fallback)
+      : backend_(backend), matches_(matches), fallback_(fallback) {
+    for (const auto& [symbol, function] : program.functions_) globals_.insert(symbol->name_);
+  }
+
+  ir::ProgramPtr Run(const ir::ProgramPtr& program) {
+    const auto lowered = VisitProgram(program);
+    if (changed_functions_.empty()) return lowered;
+    changed_functions_.insert(changed_functions_.end(), helpers_.begin(), helpers_.end());
+    ir::PropertyVerifierRegistry::GetInstance().VerifyOrThrow(
+        {ir::IRProperty::AssignTypeSymmetry, ir::IRProperty::TileTypeCoherence},
+        std::make_shared<ir::Program>(changed_functions_, program->name_, program->span_));
+
+    if (helpers_.empty()) return lowered;
+    auto result = ir::MutableCopy(lowered);
+    for (const auto& helper : helpers_) {
+      result->functions_.emplace(std::make_shared<ir::GlobalVar>(helper->name_), helper);
+    }
+    return result;
+  }
+
+ private:
+  FunctionPtr VisitFunction(const FunctionPtr& function) override {
+    if (!ir::IsInCoreType(function->func_type_) || !function->body_) return function;
+    locals_.clear();
+    suffixes_.clear();
+    for (const auto& param : function->params_) locals_.insert(param->name_hint_);
+    for (const auto& var : ir::transform_utils::CollectDefVars(function->body_))
+      locals_.insert(var->name_hint_);
+    const auto lowered = IRMutator::VisitFunction(function);
+    if (lowered != function) changed_functions_.push_back(lowered);
+    return lowered;
+  }
+
+  ExprPtr ForwardFlatArguments(const ir::Stmt& statement, const ExprPtr& value) {
+    const auto forwarding = fallback_.flat_arguments.find(&statement);
+    if (forwarding == fallback_.flat_arguments.end()) return value;
+    auto result = ir::MutableCopy(As<ir::Call>(value));
+    for (const auto& [slot, source] : forwarding->second) {
+      CHECK_SPAN(source, value->span_)
+          << result->op_->name_ << " requires the current flat value of its authored Vec NZ source"
+          << " at argument " << slot;
+      result->args_[slot] = flat_results_.at(source);
+    }
+    return result;
+  }
+
+  StmtPtr VisitStmt_(const ir::EvalStmtPtr& statement) override {
+    const auto remapped = As<ir::EvalStmt>(IRMutator::VisitStmt_(statement));
+    const auto forwarded = ForwardFlatArguments(*statement, remapped->expr_);
+    if (forwarded == remapped->expr_) return remapped;
+    auto updated = ir::MutableCopy(remapped);
+    updated->expr_ = forwarded;
+    return updated;
+  }
+
+  ExprPtr VisitVarDefinition(const VarPtr& var) override {
+    const auto mapped = IRMutator::VisitVarDefinition(var);
+    const auto type = fallback_.flat_types.find(var.get());
+    if (type == fallback_.flat_types.end()) return mapped;
+    if (const auto carry = As<ir::IterArg>(mapped)) {
+      return std::make_shared<ir::IterArg>(carry->name_hint_, type->second, carry->initValue_, carry->span_);
+    }
+    const auto updated = std::make_shared<ir::Var>(var->name_hint_, type->second, var->span_);
+    var_remap_[var.get()] = updated;
+    return updated;
+  }
+
+  StmtPtr VisitStmt_(const ir::AssignStmtPtr& assign) override {
+    auto remapped = As<ir::AssignStmt>(IRMutator::VisitStmt_(assign));
+    const auto forwarded = ForwardFlatArguments(*assign, remapped->value_);
+    if (forwarded != remapped->value_) {
+      auto updated = ir::MutableCopy(remapped);
+      updated->value_ = forwarded;
+      remapped = std::move(updated);
+    }
+    const auto call = As<ir::Call>(remapped->value_);
+    if (!call) return remapped;
+    if (remapped->var_->GetType() != assign->var_->GetType()) {
+      auto updated = ir::MutableCopy(remapped);
+      updated->value_ = WithResult(call, remapped->var_->GetType());
+      return updated;
+    }
+    if (const auto restore = fallback_.restore.find(assign->var_.get()); restore != fallback_.restore.end()) {
+      const auto name =
+          ir::auto_name::ReserveUniqueName(assign->var_->name_hint_ + "_flat", locals_, &suffixes_);
+      const auto flat = std::make_shared<ir::Var>(name, restore->second, call->span_);
+      flat_results_.emplace(assign->var_.get(), flat);
+      const auto arithmetic =
+          std::make_shared<ir::AssignStmt>(flat, WithResult(call, restore->second), assign->span_);
+      const auto move = MakeVecNzMove(flat, As<TileType>(call->GetType()), call->span_);
+      const auto pack = DescribeA5VecNzPack(backend_, move);
+      CHECK_SPAN(pack, call->span_) << call->op_->name_ << " cannot restore its authored Vec NZ layout";
+      StmtPtr write = std::make_shared<ir::AssignStmt>(assign->var_, move, assign->span_);
+      if (!pack->reads_within_tile) {
+        const auto match = fallback_.bounded_restores.find(assign->var_.get());
+        CHECK_SPAN(match != fallback_.bounded_restores.end(), call->span_)
+            << call->op_->name_ << " cannot restore its authored Vec NZ layout with a bounded read";
+        write = EmitWriter(As<ir::AssignStmt>(write), move, match->second);
+      }
+      return std::make_shared<ir::SeqStmts>(std::vector<StmtPtr>{arithmetic, write}, assign->span_);
+    }
+    const auto found = matches_.find(assign.get());
+    return found == matches_.end() ? remapped : EmitWriter(remapped, call, found->second);
+  }
+
+  StmtPtr EmitWriter(const ir::AssignStmtPtr& assign, const CallPtr& call,
+                     const MatchedPointwiseWriter& match) {
+    const auto helper_name =
+        ir::auto_name::ReserveUniqueName("configured_pointwise_vf", globals_, &global_suffixes_);
+    auto writer = MakeWriter(backend_, call, match).Build(helper_name);
+    INTERNAL_CHECK_SPAN(writer, call->span_) << "Configured pointwise match failed register emission";
+    const auto destination_name =
+        ir::auto_name::ReserveUniqueName("configured_pointwise_destination", locals_, &suffixes_);
+    const auto type = As<TileType>(call->GetType());
+    const auto destination = std::make_shared<ir::Var>(destination_name, type, call->span_);
+    const auto create = std::make_shared<ir::Call>(
+        ir::OpRegistry::GetInstance().GetOp("tile.create"),
+        std::vector<ExprPtr>{std::make_shared<ir::MakeTuple>(type->shape_, call->span_)},
+        Kwargs{{"target_memory", ir::MemorySpace::Vec}, {"dtype", type->dtype_}}, type, call->span_);
+    auto args = call->args_;
+    args.push_back(destination);
+    auto replacement = ir::MutableCopy(assign);
+    replacement->value_ =
+        std::make_shared<ir::Call>(std::make_shared<ir::GlobalVar>(helper_name), std::move(args), Kwargs{},
+                                   call->attrs_, type, call->span_);
+    helpers_.push_back(std::move(writer));
+    return std::make_shared<ir::SeqStmts>(
+        std::vector<StmtPtr>{std::make_shared<ir::AssignStmt>(destination, create, call->span_), replacement},
+        assign->span_);
+  }
+
+  const Backend& backend_;
+  const Matches& matches_;
+  const FallbackPlan& fallback_;
+  std::unordered_map<const ir::Var*, VarPtr> flat_results_;
+  std::set<std::string> globals_;
+  std::set<std::string> locals_;
+  ir::auto_name::NameSuffixCursors global_suffixes_;
+  ir::auto_name::NameSuffixCursors suffixes_;
+  std::vector<FunctionPtr> helpers_;
+  std::vector<FunctionPtr> changed_functions_;
+};
+
+struct ConfiguredEligibility {
+  Matches matches;
+  std::unordered_set<const ir::Var*> reader_rejections;
+};
+
+ConfiguredEligibility AnalyzeConfiguredPointwise(const Backend& backend, const la::LayoutAnalysis& graph) {
+  la::LayoutOperationEvidence evidence(graph);
+  std::vector<std::vector<bool>> direct_uses(graph.sites.size());
+  std::vector<bool> check_reader(graph.sites.size());
+  for (const auto& tensor : graph.tensors) {
+    const auto writer = As<ir::Call>(graph.sites[tensor.defined_at].invocation);
+    if (!writer || !MayHaveConfiguredPointwise(writer)) continue;
+    for (const auto& reader : tensor.users) check_reader[reader.site] = true;
+  }
+  // Inspect reader structure without relying on any configured producer's
+  // publication. Use the actual argument type and transfer geometry here.
+  const auto* implementation = backend.GetExtension<LayoutImplementation>();
+  if (implementation) {
+    for (la::SiteId id = 0; id < graph.sites.size(); ++id) {
+      if (check_reader[id]) direct_uses[id] = evidence.InspectConfiguredReader(id, *implementation);
+    }
+  }
+
+  ConfiguredEligibility eligibility;
+  for (la::SiteId id = 0; id < graph.sites.size(); ++id) {
+    evidence.Begin(id);
+    const auto& site = graph.sites[id];
+    const auto call = As<ir::Call>(site.invocation);
+    const auto assign = As<ir::AssignStmt>(site.statement);
+    if (!call || !assign || site.opaque_execution || !LookupOpEntry(call->op_)) continue;
+    std::optional<la::TensorId> output;
+    auto facts = evidence.ForCall(id, call, output);
+    if (!output) continue;
+    facts.ordinary_only = true;
+    const bool inputs_defined = la::LayoutOperationEvidence::InputsDefined(facts);
+    auto match =
+        facts.output && facts.output->fresh && ir::structural_equal(assign->var_->GetType(), call->GetType())
+            ? MatchConfiguredPointwise(backend, call, facts.context)
+            : std::nullopt;
+    if (match) {
+      const layout::OrdinaryEvidence configured{
+          {match->geometry.storage_bytes}, layout::kNoExtraWorkspace, true};
+      if (evidence.CanPublish(id, *output, facts, configured, inputs_defined)) {
+        // A bounded pack implements an exact authored move. Its readers keep
+        // the descriptor and allocation contract they had before lowering.
+        if (ir::IsOp(call, "tile.move") || la::ConfiguredResultReadersAccept(graph, *output, direct_uses)) {
+          evidence.Publish(id, *output, facts, configured, inputs_defined);
+          eligibility.matches.emplace(assign.get(), std::move(*match));
+          continue;
+        }
+        eligibility.reader_rejections.insert(assign->var_.get());
+      }
+    }
+    const auto ordinary = DescribeAscendOrdinaryOperation(backend, call, assign->var_, facts);
+    evidence.Publish(id, *output, facts, ordinary, inputs_defined);
+    if (ir::IsOp(call, "tile.set_validshape")) evidence.PublishPadding(*output);
+  }
+  return eligibility;
+}
+
+void DescribeFlatTile(layout::TensorFacts& facts, const TileTypePtr& flat) {
+  const auto view = ir::tile_view_semantics::GetEffectiveTileView(*flat);
+  facts.declared = {*flat->memory_space_, view.blayout, view.slayout, view.fractal, 0, view.pad,
+                    view.compact};
+}
+
+layout::OrdinaryEvidence DescribeRestoredPointwise(const Backend& backend, const CallPtr& call,
+                                                   const TileTypePtr& physical, const TileTypePtr& flat,
+                                                   layout::OperationFacts facts, bool forwarded,
+                                                   bool bounded) {
+  const auto move =
+      MakeVecNzMove(std::make_shared<ir::Var>("flat", flat, call->span_), physical, call->span_);
+  const auto pack = DescribeA5VecNzPack(backend, move);
+  if (!pack || (!pack->reads_within_tile && !bounded)) return {};
+  layout::OrdinaryEvidence ordinary{{pack->geometry.storage_bytes}, {}};
+  // The arithmetic destination is scratch only when all of its uses end
+  // here. A forwarded argument prolongs the actual allocation.
+  if (forwarded) return ordinary;
+  auto scratch = ir::utils::StaticPhysicalAllocationBytes(flat, ir::MemorySpace::Vec, backend);
+  if (!scratch || !facts.output) return ordinary;
+  DescribeFlatTile(*facts.output, flat);
+  const auto column = DescribeOrdinaryColumnBroadcast(*call, flat);
+  std::optional<uint64_t> native_workspace;
+  if (column && !column->fused_op) {
+    const auto row = As<TileType>(call->args_[column->row_operand]->GetType());
+    const auto matrix = As<TileType>(call->args_[1 - column->row_operand]->GetType());
+    const auto expanded = DescribeOrderedColumnExpansion(matrix, row, flat);
+    if (expanded)
+      native_workspace = ir::utils::StaticPhysicalAllocationBytes(expanded, ir::MemorySpace::Vec, backend);
+  } else {
+    const auto flat_result = std::make_shared<ir::Var>("flat", flat, call->span_);
+    const auto native = DescribeAscendOrdinaryOperation(backend, WithResult(call, flat), flat_result, facts);
+    const auto workspace = native.memory.workspace;
+    if (workspace && (!workspace->bytes || workspace->space == ir::MemorySpace::Vec)) {
+      native_workspace = workspace->bytes;
+    }
+  }
+  if (native_workspace && *native_workspace <= std::numeric_limits<uint64_t>::max() - *scratch) {
+    ordinary.memory.workspace = layout::FixedWorkspace{ir::MemorySpace::Vec, *scratch + *native_workspace};
+  }
+  return ordinary;
+}
+
+}  // namespace
+
+std::optional<std::vector<bool>> CheckConfiguredPointwiseResults(const Backend& backend,
+                                                                 const ir::ProgramPtr& program,
+                                                                 const std::vector<VarPtr>& results) {
+  if (!program) return std::nullopt;
+  if (results.empty()) return std::vector<bool>{};
+  const auto eligibility = AnalyzeConfiguredPointwise(backend, la::AnalyzeLayout(program));
+  std::unordered_set<const ir::Var*> lowered;
+  for (const auto& [assign, match] : eligibility.matches) lowered.insert(assign->var_.get());
+  std::vector<bool> verdicts;
+  verdicts.reserve(results.size());
+  for (const auto& result : results) {
+    if (lowered.count(result.get())) {
+      verdicts.push_back(true);
+    } else if (eligibility.reader_rejections.count(result.get())) {
+      verdicts.push_back(false);
+    } else {
+      return std::nullopt;
+    }
+  }
+  return verdicts;
+}
+
+std::vector<std::optional<layout::ConfiguredOrdinaryEvidence>> AnalyzeConfiguredPointwiseOrdinary(
+    const Backend& backend, const la::LayoutAnalysis& graph) {
+  const bool has_configurations = std::any_of(graph.sites.begin(), graph.sites.end(), [](const auto& site) {
+    const auto call = As<ir::Call>(site.invocation);
+    return call && MayHaveConfiguredPointwise(call);
+  });
+  if (!has_configurations) return {};
+
+  const auto eligibility = AnalyzeConfiguredPointwise(backend, graph);
+  const auto fallback = PlanFallbacks(backend, graph, eligibility.matches);
+  std::unordered_set<const ir::Var*> forwarded;
+  for (const auto& [stmt, arguments] : fallback.flat_arguments) {
+    for (const auto& [slot, source] : arguments) {
+      if (source) forwarded.insert(source);
+    }
+  }
+  la::LayoutOperationEvidence types(graph);
+  std::vector<std::optional<layout::ConfiguredOrdinaryEvidence>> ordinary(graph.sites.size());
+  for (la::SiteId id = 0; id < graph.sites.size(); ++id) {
+    const auto& site = graph.sites[id];
+    const auto call = As<ir::Call>(site.invocation);
+    if (!call || site.opaque_execution || !LookupOpEntry(call->op_)) continue;
+    const auto assign = As<ir::AssignStmt>(site.statement);
+    const auto result = assign ? assign->var_ : nullptr;
+    if (const auto matched = eligibility.matches.find(assign.get()); matched != eligibility.matches.end()) {
+      ordinary[id] = layout::ConfiguredOrdinaryEvidence{
+          {{matched->second.geometry.storage_bytes}, layout::kNoExtraWorkspace, true}, true};
+      continue;
+    }
+    const auto restore = fallback.restore.find(result.get());
+    const auto flat_output = fallback.flat_types.find(result.get());
+    const auto flat_arguments = fallback.flat_arguments.find(site.statement.get());
+    const bool retyped_input = std::any_of(call->args_.begin(), call->args_.end(), [&](const auto& arg) {
+      return fallback.flat_types.count(ir::AsVarLike(arg).get()) != 0;
+    });
+    if (restore == fallback.restore.end() && flat_output == fallback.flat_types.end() &&
+        flat_arguments == fallback.flat_arguments.end() && !retyped_input) {
+      if (MayHaveConfiguredPointwise(call) && !ir::IsOp(call, "tile.move")) {
+        ordinary[id] = layout::ConfiguredOrdinaryEvidence{};
+      }
+      continue;
+    }
+    auto rebound = ir::MutableCopy(call);
+    auto assigned = result;
+    std::optional<la::TensorId> output;
+    auto facts = types.ForCall(id, call, output);
+    facts.ordinary_only = true;
+    if (flat_arguments != fallback.flat_arguments.end()) {
+      bool current = true;
+      for (const auto& [slot, source] : flat_arguments->second) {
+        if (!source) {
+          current = false;
+          break;
+        }
+        const auto& type = fallback.restore.at(source);
+        rebound->args_[slot] = std::make_shared<ir::Var>(source->name_hint_, type, source->span_);
+        if (facts.inputs[slot].tensor) DescribeFlatTile(*facts.inputs[slot].tensor, type);
+      }
+      if (!current) {
+        ordinary[id] = layout::ConfiguredOrdinaryEvidence{};
+        continue;
+      }
+    }
+    for (size_t i = 0; i < call->args_.size(); ++i) {
+      const auto input = ir::AsVarLike(call->args_[i]);
+      const auto selected = fallback.flat_types.find(input.get());
+      if (selected == fallback.flat_types.end()) continue;
+      rebound->args_[i] = std::make_shared<ir::Var>(input->name_hint_, selected->second, input->span_);
+      if (facts.inputs[i].tensor) DescribeFlatTile(*facts.inputs[i].tensor, selected->second);
+    }
+    if (restore != fallback.restore.end()) {
+      ordinary[id] = layout::ConfiguredOrdinaryEvidence{
+          fallback.blocked_restores.count(result.get())
+              ? layout::OrdinaryEvidence{}
+              : DescribeRestoredPointwise(backend, rebound, As<TileType>(result->GetType()), restore->second,
+                                          facts, forwarded.count(result.get()),
+                                          fallback.bounded_restores.count(result.get()))};
+      continue;
+    }
+    CallPtr actual = rebound;
+    if (flat_output != fallback.flat_types.end()) {
+      assigned = std::make_shared<ir::Var>(result->name_hint_, flat_output->second, result->span_);
+      actual = WithResult(rebound, flat_output->second);
+      if (facts.output) DescribeFlatTile(*facts.output, flat_output->second);
+    }
+    auto description = DescribeAscendOrdinaryOperation(backend, actual, assigned, facts);
+    // The instance still models the authored descriptor at this fixed site.
+    description.defines_valid_result = false;
+    ordinary[id] = layout::ConfiguredOrdinaryEvidence{description};
+  }
+  return ordinary;
+}
+
+ir::Pass LowerConfiguredPointwise(const Backend& backend) {
+  return ir::pass::CreateProgramPass(
+      [&backend](const ir::ProgramPtr& program) -> ir::ProgramPtr {
+        ConfiguredPointwiseDetector detector;
+        for (const auto& [symbol, function] : program->functions_) {
+          if (ir::IsInCoreType(function->func_type_) && function->body_) detector.VisitStmt(function->body_);
+          if (detector.found) break;
+        }
+        if (!detector.found) return program;
+
+        const auto graph = la::AnalyzeLayout(program);
+        const auto eligibility = AnalyzeConfiguredPointwise(backend, graph);
+        const auto& matches = eligibility.matches;
+        return ConfiguredPointwiseLowering(backend, *program, matches, PlanFallbacks(backend, graph, matches))
+            .Run(program);
+      },
+      "LowerConfiguredPointwise", ir::pass::kLowerConfiguredPointwiseProperties);
+}
+
+}  // namespace pypto::backend

@@ -17,6 +17,10 @@
 
 namespace pypto::backend {
 
+layout::OrdinaryEvidence DescribeAscendOrdinaryOperation(const Backend& backend, const ir::CallPtr& call,
+                                                         const ir::VarPtr& result,
+                                                         const layout::OperationFacts& facts);
+
 class Backend;
 
 [[nodiscard]] LayoutImplementation MakeAscendLayoutImplementation(const Backend& backend,

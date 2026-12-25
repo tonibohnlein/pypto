@@ -61,6 +61,15 @@ namespace backend {
 // signature and registers one op category to the backend (skipping exclude_ops).
 void RegisterElementwiseOps(Backend& backend, AscendPtoTarget target,
                             const std::unordered_set<std::string>& exclude_ops);
+struct PointwiseRegisterBinding {
+  size_t arity;
+  const char* instruction;
+};
+
+/// The default register arithmetic for an ordinary elementwise operator.
+/// Geometry, typed attributes and broadcast lowering need separate proofs.
+[[nodiscard]] std::optional<PointwiseRegisterBinding> FindPointwiseRegisterBinding(const ir::OpPtr& op);
+
 /// The checked native instruction's ordinary binding and valid-domain proof.
 struct SimplePointwiseBinding {
   bool defines_valid_result;

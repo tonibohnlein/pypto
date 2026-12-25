@@ -21,10 +21,12 @@
 
 namespace pypto::backend {
 
+/// A linear DN coefficient tile with no extra pitch or origin.
+bool IsDenseRowCoefficient(const ir::TileTypePtr& tile);
+
 struct ColumnInstruction {
   ir::ObjectKind scalar_op;
   const char* fused_op;
-  const char* register_op;
   bool can_swap;
 };
 

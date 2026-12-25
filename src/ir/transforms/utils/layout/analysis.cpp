@@ -9,7 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
-#include "src/ir/transforms/auto_layout/analysis.h"
+#include "src/ir/transforms/utils/layout/analysis.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -39,7 +39,7 @@
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
 
-namespace pypto::ir::auto_layout {
+namespace pypto::ir::layout_analysis {
 namespace detail {
 void AnalyzeStorage(LayoutAnalysis& analysis);
 }
@@ -633,4 +633,4 @@ LayoutAnalysis AnalyzeLayout(ProgramPtr program) { return Analyzer{}.Analyze(std
 
 LayoutAnalysis AnalyzeLayoutFunction(const FunctionPtr& function) { return Analyzer{}.Analyze(function); }
 
-}  // namespace pypto::ir::auto_layout
+}  // namespace pypto::ir::layout_analysis

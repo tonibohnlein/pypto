@@ -69,5 +69,44 @@ def test_capacity_records_keep_limit_scope_and_blocking_site() -> None:
     ]
 
 
+def test_configuration_counts_record_choices_separately_from_emission() -> None:
+    rows = _parse_records(
+        "choice,0,0,1,0,0,9,8192,,0,0\n"
+        "choice,0,1,0,1,2,3,8704,,0,0\n"
+        "action,0,0,0,pointwise,keep_original,,0,9\n"
+        "action,0,1,0,pointwise,configured,,1,3\n"
+        "copy,0,0,1,0,1,8192,0\n"
+        "copy,0,0,2,0,1,8704,1\n"
+    )
+    assert _collector["_configuration_counts"](rows) == {
+        "configured_operations": 1,
+        "selected_configured_operations": 1,
+        "bounded_copy_candidates": 1,
+    }
+
+
+def test_invariant_site_preserves_evidence_without_a_priced_offer() -> None:
+    def site(site_id: int, offered: int, priced: int, choices: int) -> str:
+        return (
+            f"site,{site_id},0,entry,InCore,tile.move,,,1,,0,1,1,0,1,transfer,,1,"
+            f"1,supported,,borrowed,,,0,{offered},{priced},{choices},0\n"
+        )
+
+    rows = _parse_records(
+        site(1, 0, 0, 0)
+        + site(2, 2, 2, 2)
+        + site(3, 1, 1, 1)
+        + site(4, 1, 0, 0)
+        + "diagnostic,4,price,,,,,,,\n"
+    )
+    assert rows["site"][0]["ordinary_binding"] == "borrowed"
+    assert rows["site"][0]["scratch_unknown"] == "0"
+    counts = _collector["_site_counts"](rows)
+    assert counts["fixed_no_offers"] == 1
+    assert counts["selectable"] == 1
+    assert counts["single_ordinary_offer"] == 1
+    assert counts["fixed_missing_price"] == 1
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

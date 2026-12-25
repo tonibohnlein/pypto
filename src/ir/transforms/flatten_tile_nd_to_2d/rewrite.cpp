@@ -1203,8 +1203,9 @@ std::vector<StmtPtr> TransformBody(const std::vector<StmtPtr>& stmts, FlattenCon
         // type can carry view information absent from the operands.
         if (op_name.substr(0, 5) == "tile." && new_call->args_ != call->args_) {
           auto deduced = op_registry.Create(op_name, new_call->args_, new_call->kwargs_, span);
-          new_call = std::make_shared<Call>(deduced->op_, deduced->args_, deduced->kwargs_, new_call->attrs_,
-                                            deduced->GetType(), deduced->span_);
+          auto rebuilt = std::make_shared<Call>(deduced->op_, deduced->args_, deduced->kwargs_,
+                                                new_call->attrs_, deduced->GetType(), deduced->span_);
+          new_call = transform_utils::CarryPhysicalResultLayout(call, rebuilt);
         }
 
         // Allocation annotations can live only on the defining Var. Carry them

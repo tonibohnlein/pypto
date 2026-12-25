@@ -199,7 +199,8 @@ void ReportSites(const al::LayoutInstance& instance, const b::Backend& target) {
            Number(region.enclosing_site), Number(region.executions),
            Number(context ? context->split_axis : region.split_axis),
            context ? std::to_string(context->has_split_aiv) : "",
-           context ? std::to_string(context->addressed_vf) : "",
+           context ? std::to_string(context->independent_device_entry) : "",
+           context ? std::to_string(context->uses_pypto_planner) : "",
            context ? std::to_string(context->buffer_may_select) : "",
            entry && entry->GetLogicalAccess().has_value(), Access(site), failure, info != nullptr,
            info && info->check_support_func.has_value(),
@@ -397,14 +398,18 @@ void ReportChoices(const al::LayoutInstance& instance, const al::Assignment* sel
         const auto& action = recipe.actions[step];
         Record("action", site.site, j, step,
                Name(action.kind, {"pointwise", "transfer", "repack", "copy", "view"}),
-               action.call_template ? "typed_call" : Name(action.lowering, {"explicit", "keep_original"}),
-               Number(action.argument), action.vf != nullptr, site.choices[j].weighted_cycles[step]);
+               action.call_template && action.lowering != b::layout::Lowering::Configured
+                   ? "typed_call"
+                   : Name(action.lowering, {"explicit", "keep_original", "configured"}),
+               Number(action.argument), action.lowering == b::layout::Lowering::Configured,
+               site.choices[j].weighted_cycles[step]);
       }
     }
   }
   for (const auto& copy : instance.Copies()) {
     Record("copy", copy.conversion.value, copy.conversion.source, copy.conversion.target,
-           copy.placement.after, Number(copy.placement.executions), Number(copy.recipe.recipe.output.bytes));
+           copy.placement.after, Number(copy.placement.executions), Number(copy.recipe.recipe.output.bytes),
+           copy.recipe.recipe.actions.front().lowering == b::layout::Lowering::Configured);
   }
 }
 

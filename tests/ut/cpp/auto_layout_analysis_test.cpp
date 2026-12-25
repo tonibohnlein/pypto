@@ -42,12 +42,12 @@
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
-#include "src/ir/transforms/auto_layout/analysis.h"
+#include "src/ir/transforms/utils/layout/analysis.h"
 
 namespace {
 
 namespace ir = pypto::ir;
-namespace al = ir::auto_layout;
+namespace la = ir::layout_analysis;
 using pypto::DataType;
 
 const ir::Span kSpan = ir::Span::unknown();
@@ -88,20 +88,20 @@ ir::ProgramPtr Program(std::vector<ir::FunctionPtr> functions) {
   return std::make_shared<ir::Program>(functions, "layout", kSpan);
 }
 
-al::TensorId TensorFor(const al::LayoutAnalysis& graph, const ir::VarPtr& var,
+la::TensorId TensorFor(const la::LayoutAnalysis& graph, const ir::VarPtr& var,
                        std::vector<size_t> field = {}) {
   const auto it = std::find_if(
       graph.tensors.begin(), graph.tensors.end(),
-      [&](const al::LayoutTensor& tensor) { return tensor.definition == var && tensor.field == field; });
+      [&](const la::LayoutTensor& tensor) { return tensor.definition == var && tensor.field == field; });
   assert(it != graph.tensors.end());
-  return static_cast<al::TensorId>(it - graph.tensors.begin());
+  return static_cast<la::TensorId>(it - graph.tensors.begin());
 }
 
-al::SiteId SiteFor(const al::LayoutAnalysis& graph, const ir::StmtPtr& stmt) {
+la::SiteId SiteFor(const la::LayoutAnalysis& graph, const ir::StmtPtr& stmt) {
   const auto it = std::find_if(graph.sites.begin(), graph.sites.end(),
-                               [&](const al::LayoutSite& site) { return site.statement == stmt; });
+                               [&](const la::LayoutSite& site) { return site.statement == stmt; });
   assert(it != graph.sites.end());
-  return static_cast<al::SiteId>(it - graph.sites.begin());
+  return static_cast<la::SiteId>(it - graph.sites.begin());
 }
 
 struct StraightLine {
@@ -123,9 +123,9 @@ StraightLine MakeStraightLine(const std::string& prefix, bool reverse_independen
   return {Program({Function("compute", {a, b}, {tile, tile}, std::move(stmts))}), vars};
 }
 
-using Edge = std::tuple<size_t, al::UseKind, size_t, size_t, bool>;
+using Edge = std::tuple<size_t, la::UseKind, size_t, size_t, bool>;
 
-std::vector<Edge> EdgesByDefinition(const al::LayoutAnalysis& graph, const StraightLine& fixture) {
+std::vector<Edge> EdgesByDefinition(const la::LayoutAnalysis& graph, const StraightLine& fixture) {
   const auto remap = [&](const ir::VarPtr& var) {
     const auto it = std::find(fixture.values.begin(), fixture.values.end(), var);
     assert(it != fixture.values.end());
@@ -139,7 +139,7 @@ std::vector<Edge> EdgesByDefinition(const al::LayoutAnalysis& graph, const Strai
       const auto& use = site.uses[i];
       assert(use.tensor.has_value());
       const auto& tensor = graph.tensors[*use.tensor];
-      assert(std::count_if(tensor.users.begin(), tensor.users.end(), [&](const al::UseId& id) {
+      assert(std::count_if(tensor.users.begin(), tensor.users.end(), [&](const la::UseId& id) {
                return &graph.sites[id.site] == &site && id.occurrence == i;
              }) == 1);
       edges.emplace_back(result, use.kind, use.slot, remap(tensor.definition), use.fixed);
@@ -153,16 +153,16 @@ void TestOrderedUses() {
   const auto original = MakeStraightLine("x", false);
   const auto snapshot = MakeStraightLine("x", false);
   const auto reordered = MakeStraightLine("different", true);
-  const auto before = al::AnalyzeLayout(original.program);
-  const auto after = al::AnalyzeLayout(reordered.program);
+  const auto before = la::AnalyzeLayout(original.program);
+  const auto after = la::AnalyzeLayout(reordered.program);
   assert(before.program == original.program);
   ir::assert_structural_equal(snapshot.program, original.program);
 
   const std::vector<Edge> expected{
-      {2, al::UseKind::Argument, 0, 0, false}, {2, al::UseKind::Argument, 1, 0, false},
-      {3, al::UseKind::Argument, 0, 1, false}, {3, al::UseKind::Argument, 1, 0, false},
-      {4, al::UseKind::Argument, 0, 2, false}, {4, al::UseKind::Argument, 1, 3, false},
-      {5, al::UseKind::Value, 0, 4, true},     {5, al::UseKind::Value, 1, 2, true}};
+      {2, la::UseKind::Argument, 0, 0, false}, {2, la::UseKind::Argument, 1, 0, false},
+      {3, la::UseKind::Argument, 0, 1, false}, {3, la::UseKind::Argument, 1, 0, false},
+      {4, la::UseKind::Argument, 0, 2, false}, {4, la::UseKind::Argument, 1, 3, false},
+      {5, la::UseKind::Value, 0, 4, true},     {5, la::UseKind::Value, 1, 2, true}};
   assert(EdgesByDefinition(before, original) == expected);
   assert(EdgesByDefinition(after, reordered) == expected);
   assert(TensorFor(before, original.values[2]) < TensorFor(before, original.values[3]));
@@ -211,13 +211,13 @@ void TestCallAndTupleBoundaries() {
   const auto caller = Function("caller", {parameter}, {vec},
                                {call_first, call_second, first_projection, second_projection, unknown, nested,
                                 discarded, safe, Return({safe_result})});
-  const auto graph = al::AnalyzeLayout(Program({caller, callee_body}));
+  const auto graph = la::AnalyzeLayout(Program({caller, callee_body}));
   assert(graph.regions.size() == 2 && graph.tensors.size() == 13);
   const auto first_site = SiteFor(graph, call_first);
   const auto second_site = SiteFor(graph, call_second);
   assert(first_site != second_site && first_site < second_site);
-  assert(graph.sites[first_site].boundary == al::Boundary::Call);
-  assert(graph.sites[second_site].boundary == al::Boundary::Call);
+  assert(graph.sites[first_site].boundary == la::Boundary::Call);
+  assert(graph.sites[second_site].boundary == la::Boundary::Call);
   assert(!graph.sites[first_site].access && !graph.sites[second_site].access);
   assert(graph.sites[first_site].invocation == graph.sites[second_site].invocation);
   assert(graph.regions[graph.sites[first_site].region].function == caller);
@@ -228,8 +228,8 @@ void TestCallAndTupleBoundaries() {
   const auto second_field_id = TensorFor(graph, second, {1, 1});
   const auto& p0 = graph.sites[SiteFor(graph, first_projection)];
   const auto& p1 = graph.sites[SiteFor(graph, second_projection)];
-  assert(p0.boundary == al::Boundary::Tuple && p0.uses.size() == 1 && p0.uses[0].tensor == first_field_id);
-  assert(p1.boundary == al::Boundary::Tuple && p1.uses.size() == 1 && p1.uses[0].tensor == second_field_id);
+  assert(p0.boundary == la::Boundary::Tuple && p0.uses.size() == 1 && p0.uses[0].tensor == first_field_id);
+  assert(p1.boundary == la::Boundary::Tuple && p1.uses.size() == 1 && p1.uses[0].tensor == second_field_id);
   assert(first_field_id != second_field_id && graph.tensors[first_field_id].descriptor == mat);
   assert(graph.tensors[second_field_id].descriptor == vec);
 
@@ -298,14 +298,14 @@ void TestControlFlowAndSubmitBoundaries() {
   const auto out = Variable("out", tile);
   const auto safe = Assign(out, Builtin("tile.mul", tile, {while_out, input}));
   const auto worker_input = Variable("parameter", tile);
-  const auto graph = al::AnalyzeLayout(Program({
+  const auto graph = la::AnalyzeLayout(Program({
       Function("worker", {worker_input}, {tile}, {Return({worker_input})}),
       Function("graph", {input}, {tile}, {branch, loop, while_loop, manual, split, safe, Return({out})}),
   }));
   const auto branch_site = SiteFor(graph, branch);
   const auto branch_inner = SiteFor(graph, branch_assign);
   assert(graph.IsFixed(branch_site) && !graph.IsFixed(branch_inner));
-  assert(graph.sites[branch_site].boundary == al::Boundary::ControlFlow);
+  assert(graph.sites[branch_site].boundary == la::Boundary::ControlFlow);
   assert(graph.regions[graph.sites[branch_inner].region].enclosing_site == branch_site);
   assert(graph.sites[branch_inner].parent_statement == branch_body->stmts_);
   assert(graph.sites[branch_inner].uses[0].fixed &&
@@ -313,35 +313,35 @@ void TestControlFlowAndSubmitBoundaries() {
   assert(TensorFor(graph, input) != TensorFor(graph, inner));
   assert(TensorFor(graph, inner) != TensorFor(graph, join));
   const auto& loop_site = graph.sites[SiteFor(graph, loop)];
-  assert(loop_site.boundary == al::Boundary::ControlFlow &&
+  assert(loop_site.boundary == la::Boundary::ControlFlow &&
          loop_site.uses[3].tensor == TensorFor(graph, join));
   const auto& carried_value = graph.tensors[TensorFor(graph, carry)];
   assert(carried_value.users.size() == 1);
   assert(graph.regions[graph.sites[carried_value.defined_at].region].executions == 0);
   const auto input_tensor = TensorFor(graph, input);
   assert(graph.CheckPlacement(input_tensor, graph.tensors[input_tensor].defined_at, {branch_inner, 0}) ==
-         al::PlacementFailure::Boundary);
-  assert(graph.sites[carried_value.users[0].site].uses[0].kind == al::UseKind::Yield);
-  assert(graph.sites[carried_value.defined_at].boundary == al::Boundary::LoopEntry);
+         la::PlacementFailure::Boundary);
+  assert(graph.sites[carried_value.users[0].site].uses[0].kind == la::UseKind::Yield);
+  assert(graph.sites[carried_value.defined_at].boundary == la::Boundary::LoopEntry);
   assert(carried_value.carry_init == TensorFor(graph, join));
   const auto& result = graph.tensors[TensorFor(graph, loop_out)];
   const auto& carried_region = graph.regions[graph.sites[carried_value.defined_at].region];
   assert(result.descriptor == tile && result.carry_init == TensorFor(graph, join));
   assert(result.defined_at == carried_region.exit_site && result.defined_at > carried_value.users[0].site);
-  assert(graph.sites[result.defined_at].boundary == al::Boundary::ControlExit);
+  assert(graph.sites[result.defined_at].boundary == la::Boundary::ControlExit);
   assert(graph.sites[result.defined_at].region == loop_site.region);
   const auto& while_carried = graph.tensors[TensorFor(graph, while_carry)];
   assert(while_carried.users.size() == 2);
   const auto& while_condition =
       graph.sites[while_carried.users[0].site].uses[while_carried.users[0].occurrence];
-  assert(while_condition.kind == al::UseKind::Metadata && while_condition.fixed);
+  assert(while_condition.kind == la::UseKind::Metadata && while_condition.fixed);
 
   const auto second_id = SiteFor(graph, second);
   const auto& submit = graph.sites[second_id];
-  assert(submit.boundary == al::Boundary::Submit && graph.IsFixed(second_id));
+  assert(submit.boundary == la::Boundary::Submit && graph.IsFixed(second_id));
   assert(graph.regions[submit.region].enclosing_site == SiteFor(graph, manual));
-  assert(submit.uses.size() == 2 && submit.uses[0].kind == al::UseKind::Argument && submit.uses[0].fixed);
-  assert(submit.uses[1].kind == al::UseKind::Dependency && submit.uses[1].slot == 0 && submit.uses[1].fixed &&
+  assert(submit.uses.size() == 2 && submit.uses[0].kind == la::UseKind::Argument && submit.uses[0].fixed);
+  assert(submit.uses[1].kind == la::UseKind::Dependency && submit.uses[1].slot == 0 && submit.uses[1].fixed &&
          submit.uses[1].operand == dep);
   assert(graph.tensors[TensorFor(graph, next, {0})].descriptor == tile);
   const auto split_id = SiteFor(graph, split_assign);
@@ -422,7 +422,7 @@ void TestPointwiseAccesses() {
       const auto call = DeduceCall(item.name, {item.lhs, item.rhs});
       statements.push_back(Assign(Variable("output", call->GetType()), call));
     }
-    const auto graph = al::AnalyzeLayout(Program(
+    const auto graph = la::AnalyzeLayout(Program(
         {Function("broadcasts",
                   {a, s, subbyte, unknown_width, unknown_rows, unknown_valid, bad_width, bad_rows, bad_valid},
                   {}, statements)}));
@@ -506,12 +506,18 @@ void TestAccessOnlyPointwise() {
   assert(ir::ValidExtentsEqual(ir::GetValidShape(result),
                                ir::GetValidShape(ir::As<ir::TileType>(matrix->GetType()))));
 
-  const auto exponential = DeduceCall("tile.exp", {matrix});
-  const auto unary_result = ir::As<ir::TileType>(exponential->GetType());
-  const auto identity =
-      ir::ResolvePointwiseAccess({std::nullopt, ir::PointwiseIndexing::Identity}, *exponential, unary_result);
-  assert(identity && !identity->scalar_op && ir::ReadsDataArgument(*identity, 0) &&
-         !ir::ReadsDataArgument(*identity, 1));
+  for (const auto* operation : {"tile.exp", "tile.sqrt", "tile.relu"}) {
+    const auto unary = DeduceCall(operation, {matrix});
+    const auto unary_result = ir::As<ir::TileType>(unary->GetType());
+    const auto& entry = ir::OpRegistry::GetInstance().GetEntry(operation);
+    ir::AccessFailure failure;
+    const auto resolved = ir::ResolveSiteAccess(entry, *unary, unary_result, failure);
+    assert(resolved);
+    const auto& identity = std::get<ir::PointwiseSiteAccess>(*resolved);
+    const ir::Projection matrix_projection{ir::Index::Row, ir::Index::Column};
+    assert(!identity.scalar_op && identity.inputs.at(0) == matrix_projection &&
+           ir::ReadsDataArgument(identity, 0) && !ir::ReadsDataArgument(identity, 1));
+  }
 }
 
 void TestTransferAccesses() {
@@ -542,7 +548,7 @@ void TestTransferAccesses() {
   const auto wrong_assignment = Assign(Variable("wrong_assignment", vec->GetType()), move);
   const auto returned = Return({first, second});
   const auto graph =
-      al::AnalyzeLayout(Program({Function("transfers", {vec, acc}, {move->GetType(), move->GetType()},
+      la::AnalyzeLayout(Program({Function("transfers", {vec, acc}, {move->GetType(), move->GetType()},
                                           {move_first, move_second, pinned, back, arithmetic, missing,
                                            wrong_call, wrong_assignment, returned})}));
 
@@ -589,7 +595,7 @@ ir::VarPtr Multiply(const ir::VarPtr& input, std::vector<ir::StmtPtr>& body,
   return result;
 }
 
-al::PlacementFailure Placement(const al::LayoutAnalysis& graph, const ir::VarPtr& source,
+la::PlacementFailure Placement(const la::LayoutAnalysis& graph, const ir::VarPtr& source,
                                const ir::StmtPtr& reader) {
   const auto id = TensorFor(graph, source);
   return graph.CheckPlacement(id, graph.tensors[id].defined_at, {SiteFor(graph, reader), 0});
@@ -605,7 +611,7 @@ void TestStorageWindows() {
     DynamicSlot,
     UnknownSize
   };
-  using Failure = al::PlacementFailure;
+  using Failure = la::PlacementFailure;
   const auto tile = Tile();
   const auto param = Variable("input", tile);
   const auto base = Variable("declared", ir::GetPtrType());
@@ -648,7 +654,7 @@ void TestStorageWindows() {
     }
     const auto second = Transfer(source);
     body.push_back(second);
-    const auto graph = al::AnalyzeLayout(Program({Function("windows", {param, slot}, {}, body)}));
+    const auto graph = la::AnalyzeLayout(Program({Function("windows", {param, slot}, {}, body)}));
     const auto source_id = TensorFor(graph, source);
     const auto& storage = graph.tensors[source_id].storage;
     const auto& input_storage = graph.tensors[TensorFor(graph, param)].storage;
@@ -665,7 +671,7 @@ void TestStorageWindows() {
 }
 
 void TestInitializedRegionsAndVersions() {
-  using Failure = al::PlacementFailure;
+  using Failure = la::PlacementFailure;
   const auto a = Variable("input", TileGeometry({Extent(4), Extent(8)}, {Extent(2), Extent(8)}));
   std::vector<ir::StmtPtr> body;
   const auto source = Multiply(a, body);
@@ -721,7 +727,7 @@ void TestInitializedRegionsAndVersions() {
   const auto refreshed_read = Transfer(refreshed);
   body.push_back(refreshed_read);
 
-  const auto graph = al::AnalyzeLayout(Program({Function("versions", {a}, {}, body)}));
+  const auto graph = la::AnalyzeLayout(Program({Function("versions", {a}, {}, body)}));
   const auto& source_facts = graph.tensors[TensorFor(graph, source)].storage;
   const auto& view = graph.tensors[TensorFor(graph, window)].storage;
   const auto& updated = graph.tensors[TensorFor(graph, expanded)].storage;
@@ -750,7 +756,7 @@ void TestInitializedRegionsAndVersions() {
 }
 
 void TestWritesAndConflictingPins() {
-  using Failure = al::PlacementFailure;
+  using Failure = la::PlacementFailure;
   const auto tile = Tile();
   const auto a = Variable("a", tile);
   const auto base = Variable("slot_base", ir::GetPtrType());
@@ -783,7 +789,7 @@ void TestWritesAndConflictingPins() {
   const auto after_refine = Transfer(fresh);
   body.push_back(after_refine);
 
-  const auto graph = al::AnalyzeLayout(Program({Function("writeback", {a}, {}, body)}));
+  const auto graph = la::AnalyzeLayout(Program({Function("writeback", {a}, {}, body)}));
   assert(Placement(graph, conflicting, conflicting_read) == Failure::UnknownStorage);
   assert(graph.tensors[TensorFor(graph, conflicting)].storage.initialized.empty());
   assert(Placement(graph, x, old_read) == Failure::Data);
@@ -791,7 +797,7 @@ void TestWritesAndConflictingPins() {
 }
 
 void TestOpaqueEffectsAreLocal() {
-  using Failure = al::PlacementFailure;
+  using Failure = la::PlacementFailure;
   const auto tile = Tile();
   const auto a = Variable("a", tile);
   const auto callee = std::make_shared<ir::GlobalVar>("tile.slice");
@@ -832,7 +838,7 @@ void TestOpaqueEffectsAreLocal() {
     const auto after_exposure = Transfer(z);
     body.push_back(after_exposure);
 
-    const auto graph = al::AnalyzeLayout(Program({Function("caller", {a}, {}, body), worker, declaration}));
+    const auto graph = la::AnalyzeLayout(Program({Function("caller", {a}, {}, body), worker, declaration}));
     assert(Placement(graph, x, first) == Failure::None);
     assert(Placement(graph, x, affected) == Failure::Opaque);
     assert(Placement(graph, y, unrelated) == Failure::None);
@@ -858,8 +864,8 @@ void TestUnboundInOutWrite() {
   const auto function =
       std::make_shared<ir::Function>("external", std::vector{input}, std::vector{ir::ParamDirection::InOut},
                                      std::vector<ir::TypePtr>{}, Seq(body), kSpan);
-  const auto graph = al::AnalyzeLayout(Program({function}));
-  assert(Placement(graph, stale, read) == al::PlacementFailure::Uninitialized);
+  const auto graph = la::AnalyzeLayout(Program({function}));
+  assert(Placement(graph, stale, read) == la::PlacementFailure::Uninitialized);
 }
 
 // Reviewed dispositions for public Tile names lacking an access contract.
@@ -902,9 +908,9 @@ void AuditPublicTileAccess(bool report) {
   review("pending pointwise operand and output proof",
          {"tile.and",  "tile.ands",  "tile.div",     "tile.divs",     "tile.fmod",    "tile.fmods",
           "tile.log",  "tile.lrelu", "tile.maximum", "tile.maximums", "tile.minimum", "tile.minimums",
-          "tile.not",  "tile.or",    "tile.ors",     "tile.prelu",    "tile.recip",   "tile.relu",
-          "tile.rem",  "tile.rems",  "tile.rsqrt",   "tile.shl",      "tile.shls",    "tile.shr",
-          "tile.shrs", "tile.sqrt",  "tile.xor",     "tile.xors"});
+          "tile.not",  "tile.or",    "tile.ors",     "tile.prelu",    "tile.recip",   "tile.rem",
+          "tile.rems", "tile.rsqrt", "tile.shl",     "tile.shls",     "tile.shr",     "tile.shrs",
+          "tile.xor",  "tile.xors"});
   review("pending predicate, operand or workspace proof",
          {"tile.addc", "tile.addsc", "tile.cmp", "tile.cmps", "tile.sel", "tile.sels", "tile.subc",
           "tile.subsc"});

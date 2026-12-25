@@ -14,6 +14,7 @@
  * @brief PTO codegen registration for data-movement / tile-view / shuffle ops.
  */
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -56,6 +57,7 @@
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
 #include "src/backend/ascend/pto_ops_internal.h"
+#include "src/backend/ascend/vec_nz_geometry.h"
 
 namespace pypto {
 namespace backend {
@@ -1606,6 +1608,65 @@ static OpSupportResult CheckExtractSupport(const Backend& backend, const ir::Cal
   return {OpSupportStatus::Supported, ""};
 }
 
+// Same-layout Vec NZ copies can occur after allocation when branch or loop
+// storage cannot coalesce. A5's generic Vec TMOV traverses flat rows with
+// RowStride, which is 1 for NZ. Give it a flat view of the physical panels:
+// each row begins at the panel pitch and its valid columns cover the payload.
+// The full-register loads then stay within the initialized panel, including
+// for RowPlusOne, whose gap is outside the valid columns.
+static bool EmitA5VecNzCopy(const ir::CallPtr& op, const ir::TileTypePtr& destination,
+                            codegen::PTOCodegen& codegen) {
+  const auto source = As<ir::TileType>(op->args_[0]->GetType());
+  if (!source || !destination || source->memory_space_ != ir::MemorySpace::Vec ||
+      destination->memory_space_ != ir::MemorySpace::Vec) {
+    return false;
+  }
+  const auto source_view = ir::tile_view_semantics::GetEffectiveTileView(*source);
+  const auto dest_view = ir::tile_view_semantics::GetEffectiveTileView(*destination);
+  if (source_view.blayout != ir::TileLayout::col_major || source_view.slayout != ir::TileLayout::row_major ||
+      dest_view.blayout != ir::TileLayout::col_major || dest_view.slayout != ir::TileLayout::row_major) {
+    return false;
+  }
+  const auto geometry = GetVecNzGeometry(source);
+  const auto target = GetVecNzGeometry(destination);
+  CHECK_SPAN(geometry && target && source->dtype_ == destination->dtype_ && geometry->rows == target->rows &&
+                 geometry->columns == target->columns && geometry->panel_rows == target->panel_rows,
+             op->span_)
+      << "A5 Vec NZ copy requires matching full canonical NZ descriptors";
+  CHECK_SPAN(codegen.EmitTileAddr() && source->memref_ && destination->memref_ &&
+                 !codegen.IsParameterBackedTile(source) && !codegen.IsParameterBackedTile(destination),
+             op->span_)
+      << "A5 Vec NZ copy requires proved local addresses";
+  const auto src_offset = As<ir::ConstInt>((*source->memref_)->byte_offset_);
+  const auto dst_offset = As<ir::ConstInt>((*destination->memref_)->byte_offset_);
+  const bool disjoint_storage =
+      src_offset && dst_offset && src_offset->value_ >= 0 && dst_offset->value_ >= 0 &&
+      static_cast<uint64_t>(std::max(src_offset->value_, dst_offset->value_) -
+                            std::min(src_offset->value_, dst_offset->value_)) >= geometry->storage_bytes;
+  CHECK_SPAN(disjoint_storage, op->span_) << "A5 Vec NZ copy requires disjoint physical panel storage";
+  const auto payload_bytes = geometry->rows * kA5NzBlockBytes;
+  constexpr auto max_field = std::numeric_limits<uint16_t>::max();
+  CHECK_SPAN(payload_bytes % kA5VectorRegisterBytes == 0 && geometry->panels <= max_field &&
+                 payload_bytes / kA5VectorRegisterBytes <= max_field,
+             op->span_)
+      << "A5 Vec NZ copy requires a panel payload made of complete vector registers";
+  const auto bytes = source->dtype_.GetByte();
+  const auto flat = codegen::FormatTileBufTypeString(
+      "vec", codegen.GetTypeString(source->dtype_), geometry->panels, geometry->panel_step_bytes / bytes,
+      ir::TileLayout::row_major, ir::TileLayout::none_box, source_view.fractal, ir::PadValue::null,
+      ir::CompactMode::null, geometry->panels, payload_bytes / bytes);
+  const auto alias = [&](int64_t address, const char* name) {
+    const auto tile = codegen.NewNamedTemp(name);
+    codegen.Emit(tile + " = pto.alloc_tile addr = " + codegen.GetOrEmitConstant(address, DataType::INT64) +
+                 " : " + flat);
+    return tile;
+  };
+  const auto src_panels = alias(src_offset->value_, "nz_source_panels");
+  const auto dst_panels = alias(dst_offset->value_, "nz_destination_panels");
+  codegen.Emit("pto.tmov ins(" + src_panels + " : " + flat + ") outs(" + dst_panels + " : " + flat + ")");
+  return true;
+}
+
 void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
                          const std::unordered_set<std::string>& exclude_ops) {
   // Register ops with custom codegen logic
@@ -2095,7 +2156,7 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
           }
           return {OpSupportStatus::Supported, ""};
         })
-        .f_codegen([](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
+        .f_codegen([pto_target](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
           auto& codegen = AsPto(codegen_base);
           const auto scale = ir::GetFixpipeScaleOperand(op);
           const auto scalar = ir::GetFixpipeScalarOperand(op);
@@ -2170,6 +2231,9 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
             if (!src_ssa.empty() && src_ssa == codegen.GetCurrentResultTarget()) {
               return std::string("");  // no-op: one handle, the op already wrote in place
             }
+            if (pto_target == AscendPtoTarget::kA5 && EmitA5VecNzCopy(op, dst, codegen)) {
+              return std::string("");
+            }
             codegen.Emit("pto.tmov " + GenerateInsOutsClause(op, codegen));
             return std::string("");
           }
@@ -2199,6 +2263,7 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
             }
           }
 
+          if (pto_target == AscendPtoTarget::kA5 && EmitA5VecNzCopy(op, dst, codegen)) return std::string("");
           codegen.Emit("pto.tmov " + GenerateInsOutsClause(op, codegen));
           return std::string("");
         });

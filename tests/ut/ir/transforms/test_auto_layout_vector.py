@@ -76,18 +76,18 @@ class Transposes:
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
-@pytest.mark.parametrize("unknown_first", [False, True])
-@pytest.mark.parametrize("sqrt_after", [False, True])
+@pytest.mark.parametrize("g_first", [False, True])
+@pytest.mark.parametrize("operation", [None, "log", "sqrt"], ids=["none", "log", "sqrt"])
 def test_transpose_views_independent_memory_domains(
-    ascend_backend: BackendType, tmp_path: Path, unknown_first: bool, sqrt_after: bool
+    ascend_backend: BackendType, tmp_path: Path, g_first: bool, operation: str | None
 ) -> None:
-    """Unknown sqrt scratch pins its whole kernel while an independent kernel can use views."""
+    """Pin only the kernel whose arithmetic has unknown scratch."""
     # Functions are analyzed in name order, so swap the prefixes to exercise both orders.
-    f, g = ("z_f", "a_g") if unknown_first else ("a_f", "z_g")
+    f, g = ("z_f", "a_g") if g_first else ("a_f", "z_g")
 
-    def kernel(name: str, sqrt: bool) -> str:
-        finish = "        result = pl.tile.sqrt(second)\n" if sqrt else ""
-        result = "result" if sqrt else "second"
+    def kernel(name: str, finish_op: str | None = None) -> str:
+        finish = f"        result = pl.tile.{finish_op}(second)\n" if finish_op else ""
+        result = "result" if finish_op else "second"
         return f"""
     @pl.function(type=pl.FunctionType.InCore)
     def {name}(self, a: pl.Tensor[[32, 64], pl.FP32], out: pl.Out[pl.Tensor[[32, 64], pl.FP32]]
@@ -99,34 +99,36 @@ def test_transpose_views_independent_memory_domains(
 """
 
     header = "@pl.program\nclass Transposes:\n"
-    program = pl.parse_program(header + kernel(f, False) + kernel(g, sqrt_after))
+    program = pl.parse_program(header + kernel(f) + kernel(g, operation))
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=True):
         manager = PassManager.get_strategy(OptimizationStrategy.AutoLayout)
         boundary = manager.pass_names.index("AutoLayout")
         prefix = pipeline(manager.passes[:boundary])
         snapshot = prefix.run(program)
         selected = manager.passes[boundary](snapshot)
-        if sqrt_after:
+        if operation == "log":
             ordinary_g, selected_g = snapshot[g], selected[g]
             assert ordinary_g is not None and selected_g is not None
             ir.assert_structural_equal(ordinary_g, selected_g)
-            alone = prefix.run(pl.parse_program(header + kernel(g, True)))
+            alone = prefix.run(pl.parse_program(header + kernel(g, operation)))
             ir.assert_structural_equal(alone, manager.passes[boundary](alone))
-        if sqrt_after and unknown_first:
-            clean = prefix.run(pl.parse_program(header + kernel(f, False) + kernel(g, False)))
+        if operation == "log" and g_first:
+            clean = prefix.run(pl.parse_program(header + kernel(f) + kernel(g)))
         bundle, _ = emit(selected, pipeline(manager.passes[boundary + 1 :]))
-    assert bundle.caller_source.count("pto.ttrans ") == (2 if sqrt_after else 0)
-    if sqrt_after and unknown_first:
+    assert bundle.caller_source.count("pto.ttrans ") == (2 if operation == "log" else 0)
+    if operation is not None:
+        assert bundle.caller_source.count(f"pto.t{operation} ") == 1
+    if operation == "log" and g_first:
         source = tmp_path / "input.msgpack"
         ir.serialize_to_file(snapshot, str(source))
         probe = probe_path()
         rows = coverage(probe, source, "Ascend950")
-        (sqrt,) = [row for row in rows["site"] if row["op"] == ir.get_op("tile.sqrt").name]
-        assert rows["pinned_domain"] == [{"region": sqrt["region"], "function": g}]
+        (log,) = [row for row in rows["site"] if row["op"] == ir.get_op("tile.log").name]
+        assert rows["pinned_domain"] == [{"region": log["region"], "function": g}]
         assert {row["scope"] for row in rows["limit"]} == {"effective", "pinned", "inventory"}
         assert rows["capacity_solve"][0]["feasible"] == "1"
         assert any(
-            row["plan"] == "probe_selected" and row["evidence"] == "scratch" and row["site"] == sqrt["id"]
+            row["plan"] == "probe_selected" and row["evidence"] == "scratch" and row["site"] == log["id"]
             for row in rows["memory_blocker"]
         )
         output = tmp_path / "forced.msgpack"
@@ -135,7 +137,7 @@ def test_transpose_views_independent_memory_domains(
         (original_output,) = [
             row["output_layout"] for row in rows["choice"] if row["site"] == second and row["declared"] == "1"
         ]
-        # Force both views while supplying sqrt with its original layout.
+        # Force both views while supplying log with its original layout.
         forced = [
             f"{row['site']}={row['id']}"
             for row in rows["choice"]
@@ -145,7 +147,7 @@ def test_transpose_views_independent_memory_domains(
         assert len(forced) == 2
         with pytest.raises(AssertionError, match="Assignment violates numeric layout constraints"):
             materialize(probe, source, output, "Ascend950", "forced", *forced, mode="buffer")
-        # g comes first, so removing sqrt after its transposes preserves their site IDs.
+        # g comes first, so removing log after its transposes preserves their site IDs.
         ir.serialize_to_file(clean, str(source))
         forced_program, _ = materialize(probe, source, output, "Ascend950", "forced", *forced, mode="buffer")
         assert str(forced_program).count("pl.tile.transpose_view(") == 2

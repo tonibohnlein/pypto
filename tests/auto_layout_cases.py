@@ -62,6 +62,14 @@ def materialize(
     return program, rows
 
 
+def selected_writer_count(ledger: dict[str, list[list[str]]]) -> int:
+    """Count configured actions and bounded copies in a materialized assignment."""
+    choices = {(row[0], row[1]) for row in ledger["choice"] if row[3] == "1"}
+    operations = sum(row[6] == "1" and (row[0], row[1]) in choices for row in ledger["action"])
+    copies = sum(ledger["copy"][int(row[0])][6] == "1" for row in ledger["selected_copy"])
+    return operations + copies
+
+
 class _VecFootprint(ir.IRVisitor):
     def __init__(self) -> None:
         super().__init__()

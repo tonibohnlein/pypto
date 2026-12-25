@@ -53,6 +53,7 @@ PyPTO IR 变换的参考文档，按阅读顺序组织。实际执行顺序请�
 | 21 | [NormalizeColumnBroadcasts](21-canonicalize_tile_slice.md#normalizecolumnbroadcasts)、[CanonicalizeTileSlice](21-canonicalize_tile_slice.md) | 选择融合的列广播算术，再规范化 tile 切片 |
 | 22 | [InferTileMemorySpace](22-infer_tile_memory_space.md) | 合法化片上内存空间 |
 | 22 | [AutoLayout](22-auto_layout.md)（可选） | 在容量约束内选择后端已验证的 Tile 布局 |
+| 22 | [LowerConfiguredPointwise](22-infer_tile_memory_space.md#lowerconfiguredpointwise) | 降级通过检查的 A5 NZ 算术和有界重排 |
 | 22 | [LowerOrderedColumnBroadcasts](22-infer_tile_memory_space.md#lowerorderedcolumnbroadcasts) | 为保留操作数顺序的列广播算术展开行 |
 | 23 | [InsertMxScaleAddr](23-insert_mx_scale_addr.md) | 在 memory space 解析完成后，于 MX matmul 消费者前插入 `tile.tget_scale_addr` |
 | 24 | [ResolveBackendOpLayouts](24-resolve_backend_op_layouts.md) | 修正逐元素算子所需的后端 tile layout |

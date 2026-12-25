@@ -62,6 +62,7 @@
 #include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
 #include "pypto/ir/transforms/utils/slot_index_qualification.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
+#include "pypto/ir/transforms/utils/wrapper_call_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
 
@@ -1082,45 +1083,13 @@ FunctionPtr SelectBufferFunction(const FunctionPtr& function, bool device_helper
   return selected;
 }
 
-// A GM-shaped function called from device code is still a helper, not a
-// separately dispatched kernel. Keep both caller and callee out of this rollout.
-class DeviceHelperCollector : public IRVisitor {
- public:
-  std::unordered_set<std::string> callees;
-
-  std::unordered_set<std::string> imports;
-  bool peer = false;
-
- protected:
-  void VisitVarLike_(const VarPtr&) override {}
-  void VisitExpr_(const CallPtr& call) override {
-    peer |= cross_core_pipe::IsNativePeerSetup(call) || op_predicates::IsTPush(call) ||
-            op_predicates::IsTPop(call) || op_predicates::IsTFree(call);
-    if (IsOp(call, "system.import_peer_buffer")) {
-      imports.insert(call->GetKwarg<std::string>("peer_func", ""));
-    }
-    Collect(call);
-  }
-  void VisitExpr_(const SubmitPtr& submit) override {
-    Collect(submit);
-    for (const auto& dep : submit->deps_) VisitExpr(dep);
-  }
-
- private:
-  template <typename CallLike>
-  void Collect(const CallLike& call) {
-    if (auto global = As<GlobalVar>(call->op_)) callees.insert(global->name_);
-    for (const auto& arg : call->args_) VisitExpr(arg);
-  }
-};
-
 ProgramPtr SelectBufferFunctions(const ProgramPtr& program) {
-  std::map<std::string, DeviceHelperCollector> inventories;
+  std::map<std::string, DeviceCallInventory> inventories;
   std::unordered_set<std::string> helpers;
   for (const auto& [global, function] : program->functions_) {
     if (IsInCoreType(function->func_type_) || function->func_type_ == FunctionType::Group) {
       auto& inventory = inventories[function->name_];
-      inventory.VisitStmt(function->body_);
+      inventory = InspectDeviceCalls(function);
       if (IsInCoreType(function->func_type_)) {
         helpers.insert(inventory.callees.begin(), inventory.callees.end());
       }
@@ -1141,12 +1110,12 @@ ProgramPtr SelectBufferFunctions(const ProgramPtr& program) {
       continue;
     }
     const auto& unit = found->second;
-    if (unit.peer) {
+    if (unit.has_peer_setup) {
       if (!selected[name]->GetAttr<bool>(kAttrBufferIrSelected, false)) {
         refused.insert(name);
       }
       for (const auto& peer : unit.imports) {
-        if (!inventories.count(peer) || !inventories.at(peer).peer) {
+        if (!inventories.count(peer) || !inventories.at(peer).has_peer_setup) {
           refused.insert(name);
         } else {
           link(name, peer);
@@ -1156,7 +1125,7 @@ ProgramPtr SelectBufferFunctions(const ProgramPtr& program) {
     if (function->func_type_ == FunctionType::Group &&
         std::any_of(unit.callees.begin(), unit.callees.end(), [&](const auto& member) {
           const auto it = inventories.find(member);
-          return it != inventories.end() && it->second.peer;
+          return it != inventories.end() && it->second.has_peer_setup;
         })) {
       for (const auto& member : unit.callees) {
         link(name, member);
