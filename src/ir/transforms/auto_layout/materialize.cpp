@@ -93,9 +93,17 @@ class Materializer final : public IRMutator {
     if (!configured_results_.empty()) {
       const auto* target = backend_.GetExtension<backend::LayoutImplementation>();
       if (!target || !target->SupportsConfiguredLowering()) return std::nullopt;
+      // The calls now have their selected SSA inputs. Attribute a local
+      // lowering failure to its site only after verifying the candidate IR.
+      bool rejected = false;
+      for (const auto& check : local_checks_) {
+        if (target->CanLowerConfiguredOperation(check.call, check.context)) continue;
+        if (reader_rejections) reader_rejections->push_back(check.site);
+        rejected = true;
+      }
+      if (rejected) return std::nullopt;
       const auto verdicts = target->CheckConfiguredResults(program, configured_results_);
       if (!verdicts || verdicts->size() != configured_results_.size()) return std::nullopt;
-      bool rejected = false;
       for (size_t i = 0; i < verdicts->size(); ++i) {
         if ((*verdicts)[i]) continue;
         rejected = true;
@@ -107,6 +115,12 @@ class Materializer final : public IRMutator {
   }
 
  private:
+  struct LocalCheck {
+    CallPtr call;
+    backend::layout::ExecutionContext context;
+    SiteId site;
+  };
+
   void SubmitConfiguredResult(const VarPtr& result, SiteId site) {
     configured_results_.push_back(result);
     configured_sites_.push_back(site);
@@ -363,22 +377,22 @@ class Materializer final : public IRMutator {
       if (copy != copy_uses_[use.site].end()) {
         const auto& conversion = instance_.Copies()[plan_.copies[copy->second].binding].conversion;
         const auto& copied = copy_vars_[copy->second];
-        if (!copied || demand.native || conversion.target != demand.layout) return false;
+        if (!copied || demand.native || conversion.value != demand.value ||
+            conversion.target != demand.layout) {
+          return false;
+        }
         call->args_[occurrence.slot] = copied;
       }
       const auto& representation = *instance_.Layouts(demand.value)[demand.layout];
       if (!HasLayout(call->args_[occurrence.slot]->GetType(), representation)) return false;
     }
-    const auto lowering = CheckOperationBinding(recipe, call, statement->var_, *site.access);
+    const auto lowering = CheckOperationBinding(recipe, original, statement->var_, *site.access, call);
     if (!lowering) return false;
-    if (*lowering == OperationBinding::ConfiguredCall) {
+    if (lowering->kind == OperationBinding::ConfiguredCall) {
       const auto& action = recipe.actions.front();
-      const auto typed = BindConfiguredCall(call, statement->var_, action.configured_result, *site.access);
-      const auto* target = backend_.GetExtension<backend::LayoutImplementation>();
-      if (!typed || !target || !target->SupportsConfiguredLowering() || !binding.execution ||
-          !target->CanLowerConfiguredOperation(typed, *binding.execution) ||
-          !OwnsAllocation(*backing, output, recipe, action.configured_result) || !writes_[*backing] ||
-          writes_[*backing]->anchor != binding.site || !writes_[*backing]->owner ||
+      const auto& typed = lowering->configured_call;
+      if (!binding.execution || !OwnsAllocation(*backing, output, recipe, action.configured_result) ||
+          !writes_[*backing] || writes_[*backing]->anchor != binding.site || !writes_[*backing]->owner ||
           !std::holds_alternative<OpId>(*writes_[*backing]->owner) ||
           std::get<OpId>(*writes_[*backing]->owner) != op) {
         return false;
@@ -388,11 +402,12 @@ class Materializer final : public IRMutator {
           std::make_shared<Var>(statement->var_->name_hint_, typed->GetType(), statement->var_->span_);
       replacement->value_ = typed;
       SubmitConfiguredResult(replacement->var_, binding.site);
+      local_checks_.push_back({typed, *binding.execution, binding.site});
       var_remap_[statement->var_.get()] = replacement->var_;
       statements.push_back(std::move(replacement));
       return true;
     }
-    if (*lowering == OperationBinding::Alias || *lowering == OperationBinding::TypedView) {
+    if (lowering->kind == OperationBinding::Alias || lowering->kind == OperationBinding::TypedView) {
       const auto slot = *recipe.output.alias_argument;
       if (binding.ports.size() != 1 || plan_.tensor_backings[choice.inputs.front().value] != backing ||
           plan_.storage[*backing].borrowed) {
@@ -400,7 +415,7 @@ class Materializer final : public IRMutator {
       }
       auto replacement = MutableCopy(statement);
       replacement->value_ = call->args_[slot];
-      if (*lowering == OperationBinding::TypedView) {
+      if (lowering->kind == OperationBinding::TypedView) {
         const auto view = BindTypedView(recipe.actions.front().call_template, call->args_[slot],
                                         statement->var_, *site.access);
         if (!view || !HasLayout(view->GetType(), output)) return false;
@@ -444,6 +459,7 @@ class Materializer final : public IRMutator {
   std::vector<const PlanEvent*> writes_;
   std::vector<VarPtr> configured_results_;
   std::vector<SiteId> configured_sites_;
+  std::vector<LocalCheck> local_checks_;
   std::unordered_set<std::string> local_names_;
   size_t next_local_ = 0;
   bool valid_ = true;

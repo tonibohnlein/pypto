@@ -69,6 +69,22 @@ std::optional<size_t> AccessTemporary(const SiteAccess& access) {
   return swap ? swap->temporary : std::nullopt;
 }
 
+bool SameLogicalAccess(const SiteAccess& original, const SiteAccess& rebound) {
+  if (original.index() != rebound.index()) return false;
+  if (const auto* pointwise = std::get_if<PointwiseSiteAccess>(&original)) {
+    const auto& replacement = std::get<PointwiseSiteAccess>(rebound);
+    return pointwise->scalar_op == replacement.scalar_op && pointwise->inputs == replacement.inputs &&
+           pointwise->workspace == replacement.workspace;
+  }
+  if (const auto* swap = std::get_if<AxisSwapSiteAccess>(&original)) {
+    const auto& replacement = std::get<AxisSwapSiteAccess>(rebound);
+    return swap->axes == replacement.axes && swap->temporary == replacement.temporary &&
+           swap->view_allowed == replacement.view_allowed;
+  }
+  // Resolved transfers have one source at slot zero with identity indexing.
+  return std::holds_alternative<TransferSiteAccess>(original);
+}
+
 bool ProvesTypedView(const SiteAccess& access, const TileTypePtr& source, const TileTypePtr& result) {
   const auto* swap = std::get_if<AxisSwapSiteAccess>(&access);
   if (!swap || !swap->view_allowed) return false;
@@ -144,10 +160,11 @@ std::optional<SiteAccess> ResolveSiteAccess(const OpRegistryEntry& entry, const 
     return std::nullopt;
   }
   if (std::holds_alternative<AxisSwapAccess>(*semantics)) {
-    if ((call.args_.size() != 3 && call.args_.size() != 4) || !call.kwargs_.empty() ||
-        !ResolveAxisSwap(call.args_[1], call.args_[2], 2)) {
+    if ((call.args_.size() != 3 && call.args_.size() != 4) || !call.kwargs_.empty()) {
       return std::nullopt;
     }
+    const auto axes = ResolveAxisSwap(call.args_[1], call.args_[2], 2);
+    if (!axes) return std::nullopt;
     const auto source = call.args_[0] ? As<TileType>(call.args_[0]->GetType()) : nullptr;
     const auto declared = As<TileType>(call.GetType());
     if (!SwappedDomain(source, result) || !SwappedDomain(source, declared) ||
@@ -160,7 +177,7 @@ std::optional<SiteAccess> ResolveSiteAccess(const OpRegistryEntry& entry, const 
     const bool generated = call.attrs_.size() == 1 && op_predicates::HasCompilerTransposeTemporary(call);
     if (!call.attrs_.empty() && !generated) return std::nullopt;
     failure = AccessFailure::None;
-    return AxisSwapSiteAccess{temporary, !temporary || generated};
+    return AxisSwapSiteAccess{temporary, !temporary || generated, *axes};
   }
   const auto* transfer = std::get_if<TransferAccess>(&*semantics);
   if (!transfer || call.args_.size() != 1 || !call.args_[0] || !transfer->preserves_elements ||
@@ -218,7 +235,10 @@ std::optional<PointwiseSiteAccess> ResolvePointwiseAccess(const PointwiseAccess&
     const bool scalar =
         std::find(access.scalar_args.begin(), access.scalar_args.end(), slot) != access.scalar_args.end();
     const bool workspace = entry->IsWorkspaceArg(slot);
-    if (workspace && !scalar && As<TileType>(type)) continue;
+    if (workspace && !scalar && As<TileType>(type)) {
+      resolved.workspace.push_back(slot);
+      continue;
+    }
     if (workspace || ArgEffectWrites(entry->GetArgEffect(slot, call.kwargs_))) return std::nullopt;
     if (scalar) {
       if (!As<ScalarType>(type)) return std::nullopt;

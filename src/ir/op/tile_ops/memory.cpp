@@ -2075,21 +2075,23 @@ REGISTER_OP("tile.mgather")
 REGISTER_OP("tile.move")
     .set_op_category("TileOp")
     .functional_execution_memory_access()
-    .set_logical_access(TransferAccess{[](const Call& call) {
-      if (call.args_.size() != 1) return false;
-      const auto source = As<TileType>(call.args_[0]->GetType());
-      const auto target = As<TileType>(call.GetType());
-      if (!source || !target || !source->memory_space_ || !target->memory_space_ ||
-          !call.HasKwarg("target_memory") ||
-          call.GetKwarg<MemorySpace>("target_memory") != target->memory_space_) {
-        return false;
-      }
-      // A plain handoff changes storage, while FIXPIPE controls and casts
-      // change the value. Layout kwargs describe the destination only.
-      return std::all_of(call.kwargs_.begin(), call.kwargs_.end(), [](const auto& kwarg) {
-        return kwarg.first == "target_memory" || kwarg.first == "blayout" || kwarg.first == "slayout";
-      });
-    }})
+    .set_logical_access(TransferAccess{
+        [](const Call& call) {
+          if (call.args_.size() != 1) return false;
+          const auto source = As<TileType>(call.args_[0]->GetType());
+          const auto target = As<TileType>(call.GetType());
+          if (!source || !target || !source->memory_space_ || !target->memory_space_ ||
+              !call.HasKwarg("target_memory") ||
+              call.GetKwarg<MemorySpace>("target_memory") != target->memory_space_) {
+            return false;
+          }
+          // A plain handoff changes storage, while FIXPIPE controls and casts
+          // change the value. Layout kwargs describe the destination only.
+          return std::all_of(call.kwargs_.begin(), call.kwargs_.end(), [](const auto& kwarg) {
+            return kwarg.first == "target_memory" || kwarg.first == "blayout" || kwarg.first == "slayout";
+          });
+        },
+        {"blayout", "slayout"}})
     .set_description(
         "Move a tile between memory levels, optionally applying a FIXPIPE scale on Acc-to-Mat writeback")
     .add_argument("tile", "Input tile (TileType)")

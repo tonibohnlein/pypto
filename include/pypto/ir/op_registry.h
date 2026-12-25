@@ -75,6 +75,9 @@ struct TransferAccess {
   // Transfer operators can also have arithmetic variants. The guard
   // identifies call forms that only transport the same logical elements.
   bool (*preserves_elements)(const Call&);
+  // Only these kwargs may change when rebinding the same transfer. For
+  // example, destination boxing is physical, while a quantization mode is not.
+  std::vector<std::string> layout_fields = {};
 };
 
 struct AxisSwapAccess {};  ///< Source followed by the two axis indices and optional temporary.

@@ -4085,7 +4085,7 @@ void TestAscendDirectWriter() {
           assert(!ordinary.ordinary.memory.workspace && ordinary.offers.empty());
         }
       }
-      const auto typed = al::BindConfiguredCall(original, result, action.configured_result, *facts.access);
+      const auto typed = al::BindConfiguredCall(original, result, action, *facts.access, original->args_);
       assert(typed && typed->op_ == original->op_ && typed->args_ == original->args_);
       assert(provider.CanLowerConfiguredOperation(typed, facts.context));
       auto invalid = ir::MutableCopy(typed);
@@ -4103,7 +4103,9 @@ void TestAscendDirectWriter() {
       }
       auto wrong_type = ir::MutableCopy(action.configured_result);
       wrong_type->dtype_ = DataType::INDEX;
-      assert(!al::BindConfiguredCall(original, result, wrong_type, *facts.access));
+      auto wrong_configuration = action;
+      wrong_configuration.configured_result = wrong_type;
+      assert(!al::BindConfiguredCall(original, result, wrong_configuration, *facts.access, original->args_));
 
       auto forced = *instance.Baseline();
       const auto product = FindValue(instance.Analysis(), result);
@@ -4730,6 +4732,145 @@ class ConfiguredGateBackend final : public backend::Backend {
   std::string GetTypeName() const override { return "configured-gate-target"; }
   std::string GetArchFamily() const override { return "ascend"; }
 };
+
+void TestOwnedMoveConfiguration() {
+  const auto& registry = ir::OpRegistry::GetInstance();
+  const auto vec = ir::MemorySpace::Vec;
+  const auto col = ir::TileLayout::col_major;
+  const auto flat = ir::TileLayout::none_box;
+  std::vector<ir::FunctionPtr> functions;
+  std::vector<ir::VarPtr> receipts;
+  for (const auto* name : {"alpha", "beta"}) {
+    const auto fixture = MakeLoadedFixture(LoadCase::Ordinary, 128);
+    auto fn = ir::MutableCopy(fixture.program->GetFunction("loaded_fanout"));
+    auto body = ir::As<ir::SeqStmts>(fn->body_)->stmts_;
+    body.resize(1);
+    const auto mul = registry.Create("tile.mul", {fixture.matrix, fixture.matrix}, kSpan);
+    const auto product = Var("product", mul->GetType());
+    body.push_back(std::make_shared<ir::AssignStmt>(product, mul, kSpan));
+    auto move = ir::MutableCopy(registry.Create("tile.move", {product}, {{"target_memory", vec}}, kSpan));
+    move->attrs_.emplace_back("test_move_tag", std::string(name));
+    const auto receipt = Var("receipt", move->GetType());
+    body.push_back(std::make_shared<ir::AssignStmt>(receipt, move, kSpan));
+    body.push_back(std::make_shared<ir::ReturnStmt>(std::vector<ir::ExprPtr>{}, kSpan));
+    fn->name_ = name;
+    fn->return_types_.clear();
+    fn->body_ = std::make_shared<ir::SeqStmts>(std::move(body), kSpan);
+    functions.push_back(fn);
+    receipts.push_back(receipt);
+  }
+  const auto program = std::make_shared<ir::Program>(functions, "owned_moves", kSpan);
+  enum class Control { Both, Stale, BorrowedBaseline, LocalReject, BatchReject };
+  for (const auto control : {Control::Both, Control::Stale, Control::BorrowedBaseline, Control::LocalReject,
+                             Control::BatchReject}) {
+    auto graph = al::AnalyzeLayout(program);
+    const auto alpha = graph.tensors[FindValue(graph, receipts[0])].defined_at;
+    if (control == Control::Stale) {
+      auto& source = graph.sites[alpha].uses.front();
+      assert(source.kind == al::UseKind::Argument && source.slot == 0);
+      source.observed.data = alpha;
+    }
+    size_t batch_checks = 0;
+    size_t alpha_move_checks = 0;
+    const auto can_lower = [&](const ir::CallPtr& call, const bl::ExecutionContext&) {
+      if (ir::IsOp(call, "tile.mul")) {
+        const auto view =
+            ir::tile_view_semantics::GetEffectiveTileView(*ir::As<ir::TileType>(call->GetType()));
+        return view.slayout == ir::TileLayout::row_major && call->args_[0] == call->args_[1];
+      }
+      if (!ir::IsOp(call, "tile.move") || call->GetKwarg<ir::TileLayout>("blayout") != col ||
+          call->GetKwarg<ir::TileLayout>("slayout") != flat ||
+          call->GetKwarg<ir::MemorySpace>("target_memory") != vec) {
+        return false;
+      }
+      const auto typed = registry.Create("tile.move", call->args_, call->kwargs_, kSpan);
+      const auto input = ir::As<ir::TileType>(call->args_[0]->GetType());
+      const auto tag = call->GetAttr<std::string>("test_move_tag");
+      return (tag == "alpha" || tag == "beta") && ir::structural_equal(typed->GetType(), call->GetType()) &&
+             ir::tile_view_semantics::GetEffectiveTileView(*input).slayout == ir::TileLayout::row_major;
+    };
+    const backend::LayoutImplementation provider{
+        [&](const auto& call, const auto& result, const bl::OperationFacts& facts) {
+          if (!facts.output) return bl::OperationDescription{};
+          const auto output = facts.output->declared;
+          const auto bytes = AllocationBytes(*facts.output, output);
+          bl::OperationDescription description{{{bytes}, bl::kNoExtraWorkspace, true}, {}};
+          if (facts.ordinary_only || !facts.access) return description;
+          const bool move = ir::IsOp(call, "tile.move");
+          const auto work = move ? bl::WorkKind::Transfer : bl::WorkKind::Pointwise;
+          const std::vector<bl::InputPort> ports(facts.inputs.size(), {output, true, {}});
+          auto ordinary = MakeRecipe({work, {}, {}, bl::Lowering::KeepOriginal, bl::Estimate{0, 10}}, bytes);
+          if (control == Control::BorrowedBaseline && result == receipts[0]) {
+            ordinary.output = {std::nullopt, true};
+            description.ordinary.output = ordinary.output;
+          }
+          description.offers.push_back({ports, output, ordinary, true, {}});
+          auto packed = Nz(*facts.output, false);
+          bl::Work configured{work, {}, {}, bl::Lowering::Configured, bl::Estimate{0, 1}};
+          configured.configured_result =
+              backend::MakeVecNzTile(ir::As<ir::TileType>(result->GetType()), ir::CompactMode::null);
+          auto destination = packed;
+          if (move) {
+            destination.scatter = flat;
+            configured.layout_kwargs = {{"blayout", col}, {"slayout", flat}};
+            configured.configured_result = ir::As<ir::TileType>(
+                registry
+                    .Create("tile.move", call->args_,
+                            {{"target_memory", vec}, {"blayout", col}, {"slayout", flat}}, kSpan)
+                    ->GetType());
+          }
+          const auto inputs = move ? std::vector<bl::InputPort>{{packed, true, {}}} : ports;
+          description.offers.push_back({inputs, destination, MakeRecipe(configured, bytes), false, {}});
+          return description;
+        },
+        [](const auto&, const auto&, const auto&, const auto&) -> std::optional<bl::Recipe> { return {}; },
+        [&](const ir::CallPtr& call, const bl::ExecutionContext& context) {
+          if (!can_lower(call, context)) return false;
+          // The packed port needs one admission check with a synthetic
+          // operand. Reject the actual SSA binding on the second check.
+          return control != Control::LocalReject || !ir::IsOp(call, "tile.move") ||
+                 call->GetAttr<std::string>("test_move_tag") != "alpha" || ++alpha_move_checks == 1;
+        },
+        [&](const auto& rewritten, const auto& results) -> std::optional<std::vector<bool>> {
+          ++batch_checks;
+          const auto snapshot = al::AnalyzeLayout(rewritten);
+          std::vector<bool> verdicts;
+          for (const auto& result : results) {
+            const auto& site = snapshot.sites[snapshot.tensors[FindValue(snapshot, result)].defined_at];
+            const auto call = ir::As<ir::Call>(site.invocation);
+            assert(can_lower(call, {ir::FunctionType::InCore}));
+            const auto name = snapshot.regions[site.region].function->name_;
+            if (ir::IsOp(call, "tile.move")) {
+              const auto& use = site.uses.front();
+              const auto& input = snapshot.tensors[*use.tensor];
+              assert(input.definition == call->args_[0] && input.storage.versions.Covers(use.observed));
+            } else {
+              assert(site.uses.size() == 2 && site.uses[0].slot == 0 && site.uses[1].slot == 1 &&
+                     site.uses[0].tensor == site.uses[1].tensor);
+            }
+            verdicts.push_back(control != Control::BatchReject || name != "alpha" ||
+                               !ir::IsOp(call, "tile.move"));
+          }
+          return verdicts;
+        }};
+    const ConfiguredGateBackend backend(provider);
+    const auto instance = al::BuildLayoutInstance(std::move(graph), backend);
+    assert(instance.Baseline());
+    if (control == Control::Stale || control == Control::BorrowedBaseline) {
+      const auto site = std::find_if(instance.Sites().begin(), instance.Sites().end(),
+                                     [&](const auto& binding) { return binding.site == alpha; });
+      assert(site == instance.Sites().end() || site->choices.size() == 1);
+      assert(control != Control::BorrowedBaseline || site != instance.Sites().end());
+      continue;
+    }
+    alpha_move_checks = 0;
+    const auto rewritten = ir::pass::AutoLayoutWithPreflight(&backend, {})(program);
+    const bool rejected = control == Control::BatchReject || control == Control::LocalReject;
+    assert((rewritten->GetFunction("alpha") == functions[0]) == rejected);
+    assert(rewritten->GetFunction("beta") != functions[1]);
+    assert(batch_checks == (control == Control::BatchReject ? 2 : 1));
+  }
+}
 
 void TestConfiguredBatchRecovery() {
   const auto& reference = backend::Backend950::Instance();
@@ -6361,6 +6502,7 @@ int main(int argc, char** argv) {
   TestAscendRealProviderOracle();
   TestAscendProviderFanoutAndConfiguredOffers();
   TestIndependentLayoutBackend();
+  TestOwnedMoveConfiguration();
   TestConfiguredBatchRecovery();
   TestMixedOperandEqualCostChoices();
   TestComposedAdapterRecipes();

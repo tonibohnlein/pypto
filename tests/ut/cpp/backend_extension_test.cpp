@@ -71,6 +71,7 @@
 #include "src/backend/ascend/ordinary_pointwise.h"
 #include "src/backend/ascend/pto_ops_internal.h"
 #include "src/backend/ascend/vec_nz_geometry.h"
+#include "src/ir/transforms/auto_layout/bind.h"
 
 namespace {
 
@@ -792,6 +793,107 @@ void TestMatrixArithmeticWithoutColumnFusion() {
   }
 }
 
+void TestCheckedOperationFields() {
+  namespace al = ir::auto_layout;
+  namespace bl = b::layout;
+  const auto span = ir::Span::unknown();
+  const auto vec = ir::MemorySpace::Vec;
+  const auto col = ir::TileLayout::col_major;
+  const auto row = ir::TileLayout::row_major;
+  auto& registry = ir::OpRegistry::GetInstance();
+  const auto resolve = [](const ir::CallPtr& call, const ir::TileTypePtr& type) {
+    ir::AccessFailure failure;
+    const auto access = ir::ResolveSiteAccess(*ir::LookupOpEntry(call->op_), *call, type, failure);
+    assert(access);
+    return *access;
+  };
+  const auto src = NzOperand(NzModel(16, 128, DataType::FP32, vec));
+  const auto cast = registry.Create(
+      "tile.cast", {src}, {{"target_type", DataType::FP16}, {"mode", 5}, {"saturation_mode", 0}}, span);
+  const auto type = ir::As<ir::TileType>(cast->GetType());
+  const auto access = resolve(cast, type);
+  bl::Work configured{bl::WorkKind::Pointwise, {}, {}, bl::Lowering::Configured};
+  configured.configured_result = b::MakeVecNzTile(type, ir::CompactMode::null);
+  const auto rebound = al::BindConfiguredCall(cast, NzOperand(type), configured, access, cast->args_);
+  assert(rebound && rebound->GetKwarg<int>("mode") == 5 && rebound->HasKwarg("saturation_mode") &&
+         rebound->GetKwarg<int>("saturation_mode") == 0);
+  for (const auto* key : {"mode", "saturation_mode"}) {
+    configured.layout_kwargs = {{key, row}};
+    assert(!al::BindConfiguredCall(cast, NzOperand(type), configured, access, cast->args_));
+  }
+  const auto broadcast =
+      registry.Create("tile.sub", {NzOperand(type), NzOperand(NzModel(1, 128, DataType::FP16, vec))}, span);
+  const auto broadcast_type = ir::As<ir::TileType>(broadcast->GetType());
+  configured.layout_kwargs.clear();
+  configured.configured_result = b::MakeVecNzTile(broadcast_type, ir::CompactMode::null);
+  const auto broadcast_access = resolve(broadcast, broadcast_type);
+  assert(al::BindConfiguredCall(broadcast, NzOperand(broadcast_type), configured, broadcast_access,
+                                broadcast->args_));
+  assert(!al::BindConfiguredCall(broadcast, NzOperand(broadcast_type), configured, broadcast_access,
+                                 {broadcast->args_[1], broadcast->args_[0]}));
+  const auto equal = registry.Create("tile.sub", {NzOperand(type), NzOperand(type)}, span);
+  const auto equal_type = ir::As<ir::TileType>(equal->GetType());
+  assert(!al::BindConfiguredCall(equal, NzOperand(equal_type), configured, resolve(equal, equal_type),
+                                 {equal->args_[1], equal->args_[0]}));
+
+  // This registration deliberately makes an otherwise physical field
+  // change the source's effects. Equal shapes and the deduced result alone
+  // would accept the candidate.
+  constexpr auto effectful = "test.move_with_layout_effect";
+  registry.Register(effectful)
+      .set_op_category("Test")
+      .set_description("Synthetic transfer whose destination layout changes a source effect")
+      .add_argument("input", "Tile")
+      .set_attr<ir::MemorySpace>("target_memory")
+      .set_attr<ir::TileLayout>("blayout")
+      .functional_execution_memory_access()
+      .set_logical_access(ir::TransferAccess{[](const ir::Call&) { return true; }, {"blayout"}})
+      .set_arg_effect(0,
+                      [](const Kwargs& kwargs) {
+                        const auto it = std::find_if(kwargs.begin(), kwargs.end(), [](const auto& field) {
+                          return field.first == "blayout";
+                        });
+                        return it == kwargs.end() ? ir::ArgEffect::Read : ir::ArgEffect::Write;
+                      })
+      .f_deduce_type([&registry, span](const auto& args, const auto& kwargs) {
+        return registry.Create("tile.move", args, kwargs, span)->GetType();
+      });
+  configured.kind = bl::WorkKind::Transfer;
+  const Kwargs destination{{"target_memory", vec}, {"blayout", col}};
+  const auto moved = registry.Create("tile.move", {src}, destination, span);
+  configured.configured_result = ir::As<ir::TileType>(moved->GetType());
+  configured.layout_kwargs = {{"blayout", col}};
+  const auto move = registry.Create("tile.move", {src}, {{"target_memory", vec}}, span);
+  const auto move_type = ir::As<ir::TileType>(move->GetType());
+  const auto move_access = resolve(move, move_type);
+  const auto move_result = NzOperand(move_type);
+  bl::Recipe recipe{{configured}, {16 * 128 * 4}, std::vector<bl::Temporary>{}, true};
+  const auto bound = al::CheckOperationBinding(recipe, move, move_result, move_access);
+  assert(bound && bound->configured_call &&
+         bound->configured_call->GetKwarg<ir::TileLayout>("blayout") == col);
+  for (const auto storage :
+       {bl::ResultStorage{std::nullopt, true}, bl::ResultStorage{std::nullopt, false, 0}}) {
+    auto forbidden = recipe;
+    forbidden.output = storage;
+    assert(!al::CheckOperationBinding(forbidden, move, move_result, move_access));
+  }
+  for (const auto& fields : {std::vector<std::pair<std::string, ir::TileLayout>>{{"target_memory", row}},
+                             {{"blayout", col}, {"blayout", col}},
+                             {{"blayout", static_cast<ir::TileLayout>(-1)}},
+                             {{"blayout", row}}}) {
+    auto forbidden = configured;
+    forbidden.layout_kwargs = fields;
+    assert(!al::BindConfiguredCall(move, move_result, forbidden, move_access, move->args_));
+  }
+  const auto pinned = registry.Create("tile.move", {src}, {{"target_memory", vec}, {"blayout", row}}, span);
+  const auto forbidden = registry.Create(effectful, {src}, {{"target_memory", vec}}, span);
+  for (const auto& original : {pinned, forbidden}) {
+    const auto original_type = ir::As<ir::TileType>(original->GetType());
+    assert(!al::BindConfiguredCall(original, NzOperand(original_type), configured,
+                                   resolve(original, original_type), original->args_));
+  }
+}
+
 void ExpectSupport(const b::Backend& backend, const ir::CallPtr& call, bool supported) {
   const auto result = backend.CheckOpSupport(call);
   assert(result.status == (supported ? b::OpSupportStatus::Supported : b::OpSupportStatus::Unsupported));
@@ -1161,6 +1263,7 @@ int main(int argc, char** argv) {
     TestConfiguredHelperEligibility();
     TestA5EqualShapeWriterTypeSupport();
     TestMatrixArithmeticWithoutColumnFusion();
+    TestCheckedOperationFields();
     using pypto::backend::Backend910;
     using pypto::backend::Backend950;
     using pypto::backend::GetAscend910TargetSpec;

@@ -17,7 +17,9 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "pypto/core/dtype.h"
@@ -102,6 +104,10 @@ struct Work {
   std::optional<ir::MemorySpace> borrowed_receipt = std::nullopt;
   // Exact owned result of a checked ordinary backend configuration.
   ir::TileTypePtr configured_result = nullptr;
+  // Destination fields the operator authorizes the binder to supply when
+  // absent. An explicitly authored field remains pinned to its original
+  // value. Other kwargs and attributes come from the original invocation.
+  std::vector<std::pair<std::string, ir::TileLayout>> layout_kwargs = {};
 };
 
 struct Temporary {

@@ -38,12 +38,14 @@ struct PointwiseSiteAccess {
   std::optional<ObjectKind> scalar_op;
   // Original argument slots. Scalars and workspace have no element projection.
   std::vector<std::optional<Projection>> inputs;
+  std::vector<size_t> workspace = {};
 };
 
 struct TransferSiteAccess {};  ///< Preserves logical indices and element values.
 struct AxisSwapSiteAccess {
   std::optional<size_t> temporary;
   bool view_allowed;
+  std::array<size_t, 2> axes;
 };
 using SiteAccess = std::variant<PointwiseSiteAccess, TransferSiteAccess, AxisSwapSiteAccess>;
 
@@ -74,6 +76,9 @@ std::optional<ColumnBroadcastDomain> GetColumnBroadcastDomain(const TileTypePtr&
 
 std::optional<SiteAccess> ResolveSiteAccess(const OpRegistryEntry& entry, const Call& call,
                                             const TileTypePtr& result, AccessFailure& failure);
+
+/// Compare the resolved element mapping and the original workspace positions.
+bool SameLogicalAccess(const SiteAccess& original, const SiteAccess& rebound);
 
 /// Prove the ordered inputs cover the actual result descriptor.
 std::optional<PointwiseSiteAccess> ResolvePointwiseAccess(const PointwiseAccess& access, const Call& call,

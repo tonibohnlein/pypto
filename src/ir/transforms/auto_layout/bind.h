@@ -23,17 +23,25 @@ namespace pypto::ir::auto_layout {
 
 enum class OperationBinding { RetainedCall, Alias, TypedView, ConfiguredCall };
 
+struct BoundOperation {
+  OperationBinding kind;
+  CallPtr configured_call = nullptr;
+};
+
 [[nodiscard]] bool HasLayout(const TypePtr& type, const backend::layout::Representation& layout);
 
 /// The operation must have an executable binding for a change at its site.
-[[nodiscard]] std::optional<OperationBinding> CheckOperationBinding(const backend::layout::Recipe& recipe,
-                                                                    const CallPtr& original,
-                                                                    const VarPtr& result,
-                                                                    const SiteAccess& access);
+[[nodiscard]] std::optional<BoundOperation> CheckOperationBinding(const backend::layout::Recipe& recipe,
+                                                                  const CallPtr& original,
+                                                                  const VarPtr& result,
+                                                                  const SiteAccess& access,
+                                                                  const CallPtr& routed = nullptr);
 
-/// Keep the original invocation and change only its checked physical result.
+/// Bind the configuration using replacements in original argument order.
+/// The caller establishes the SSA origin and version of each replacement.
 [[nodiscard]] CallPtr BindConfiguredCall(const CallPtr& call, const VarPtr& original_result,
-                                         const TileTypePtr& configured_result, const SiteAccess& access);
+                                         const backend::layout::Work& configuration, const SiteAccess& access,
+                                         const std::vector<ExprPtr>& selected_args);
 
 [[nodiscard]] bool RetainsResultStorage(const backend::layout::Recipe& ordinary,
                                         const backend::layout::Recipe& candidate);

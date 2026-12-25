@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <any>
 #include <memory>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 
@@ -32,6 +33,7 @@ namespace {
 
 using backend::layout::Lowering;
 using backend::layout::Representation;
+using backend::layout::Work;
 
 bool SameLogicalTile(const TileTypePtr& expected, const TileTypePtr& actual) {
   return expected && actual && expected->dtype_ == actual->dtype_ &&
@@ -67,6 +69,46 @@ bool ValidateRetainedTemplate(const CallPtr& prototype, const CallPtr& original,
   }
 }
 
+CallPtr RebuildTransfer(const CallPtr& original, const Work& configuration, const std::vector<ExprPtr>& args,
+                        const OpRegistryEntry& entry) {
+  const auto& semantics = entry.GetLogicalAccess();
+  const auto* transfer = semantics ? std::get_if<TransferAccess>(&*semantics) : nullptr;
+  if (!transfer || transfer->layout_fields.empty() ||
+      configuration.layout_kwargs.size() > transfer->layout_fields.size()) {
+    return nullptr;
+  }
+  auto kwargs = original->kwargs_;
+  std::unordered_set<std::string> authored_keys;
+  for (const auto& field : kwargs) {
+    if (!authored_keys.insert(field.first).second) return nullptr;
+  }
+  for (const auto& [key, layout] : configuration.layout_kwargs) {
+    if (std::count_if(configuration.layout_kwargs.begin(), configuration.layout_kwargs.end(),
+                      [&](const auto& field) { return field.first == key; }) != 1 ||
+        std::find(transfer->layout_fields.begin(), transfer->layout_fields.end(), key) ==
+            transfer->layout_fields.end()) {
+      return nullptr;
+    }
+    if (layout != TileLayout::row_major && layout != TileLayout::col_major &&
+        layout != TileLayout::none_box) {
+      return nullptr;
+    }
+    // An explicit layout is pinned. A configuration can supply missing
+    // destination fields while retaining every authored kwarg as written.
+    if (!authored_keys.count(key)) {
+      kwargs.emplace_back(key, layout);
+    } else if (original->GetKwarg<TileLayout>(key) != layout) {
+      return nullptr;
+    }
+  }
+  const auto inferred = OpRegistry::GetInstance().Create(original->op_->name_, args, kwargs, original->span_);
+  if (!structural_equal(inferred->GetType(), configuration.configured_result)) {
+    return nullptr;
+  }
+  return std::make_shared<Call>(original->op_, args, std::move(kwargs), original->attrs_, inferred->GetType(),
+                                original->span_);
+}
+
 }  // namespace
 
 bool HasLayout(const TypePtr& type, const Representation& layout) {
@@ -78,30 +120,69 @@ bool HasLayout(const TypePtr& type, const Representation& layout) {
 }
 
 CallPtr BindConfiguredCall(const CallPtr& call, const VarPtr& original_result,
-                           const TileTypePtr& configured_result, const SiteAccess& access) {
-  if (!call || !original_result ||
-      !SameLogicalTile(As<TileType>(original_result->GetType()), configured_result) ||
-      configured_result->memref_ || !structural_equal(call->GetType(), original_result->GetType())) {
+                           const backend::layout::Work& configuration, const SiteAccess& access,
+                           const std::vector<ExprPtr>& selected_args) {
+  const auto& configured_result = configuration.configured_result;
+  const auto original_type = original_result ? As<TileType>(original_result->GetType()) : nullptr;
+  if (!call || !SameLogicalTile(original_type, configured_result) || original_type->memref_ ||
+      configured_result->memref_ || call->args_.size() != selected_args.size() ||
+      call->HasAttr(backend::layout::kAttrRetainedLayoutHint)) {
     return nullptr;
   }
   const auto* entry = LookupOpEntry(call->op_);
-  const auto* pointwise = std::get_if<PointwiseSiteAccess>(&access);
-  if (!entry || !pointwise || entry->GetIRStage() != OpIRStage::Functional) return nullptr;
-  auto typed = std::make_shared<Call>(call->op_, call->args_, call->kwargs_, call->attrs_, configured_result,
-                                      call->span_);
-  AccessFailure failure;
-  const auto rebound = ResolveSiteAccess(*entry, *typed, configured_result, failure);
-  const auto* projections = rebound ? std::get_if<PointwiseSiteAccess>(&*rebound) : nullptr;
-  if (!projections || projections->scalar_op != pointwise->scalar_op ||
-      projections->inputs != pointwise->inputs) {
+  if (!entry || entry->GetIRStage() != OpIRStage::Functional || entry->GetOutputReusesInputArg() ||
+      !entry->GetTupleResultAliases().empty()) {
     return nullptr;
   }
-  return typed;
+  try {
+    if (!structural_equal(call->GetType(), original_type)) return nullptr;
+    AccessFailure failure;
+    const auto initial = ResolveSiteAccess(*entry, *call, original_type, failure);
+    if (!initial || !SameLogicalAccess(access, *initial)) return nullptr;
+    std::unordered_set<ExprPtr> authored_args;
+    if (selected_args != call->args_) authored_args.insert(call->args_.begin(), call->args_.end());
+    for (size_t slot = 0; slot < selected_args.size(); ++slot) {
+      const auto& original = call->args_[slot];
+      const auto& selected = selected_args[slot];
+      // Selected copies and rewritten definitions have fresh SSA identities.
+      // An authored operand can only appear in its own original positions.
+      if (!original || !selected || (selected != original && authored_args.count(selected)) ||
+          (ReadsDataArgument(access, slot)
+               ? !SameLogicalTile(As<TileType>(original->GetType()), As<TileType>(selected->GetType()))
+               : original != selected)) {
+        return nullptr;
+      }
+    }
+    CallPtr typed;
+    if (std::holds_alternative<TransferSiteAccess>(access)) {
+      typed = RebuildTransfer(call, configuration, selected_args, *entry);
+    } else if (std::holds_alternative<PointwiseSiteAccess>(access) && configuration.layout_kwargs.empty()) {
+      // Pointwise lowering takes its configuration from the result type.
+      typed = std::make_shared<Call>(call->op_, selected_args, call->kwargs_, call->attrs_, configured_result,
+                                     call->span_);
+    }
+    if (!typed) return nullptr;
+    // The same registered op and unchanged semantic fields preserve scalar
+    // semantics. Kwarg-dependent effects still need a verdict for each slot.
+    for (size_t slot = 0; slot < selected_args.size(); ++slot) {
+      const auto effect = entry->GetArgEffect(slot, call->kwargs_);
+      if (effect != ArgEffect::Read || effect != entry->GetArgEffect(slot, typed->kwargs_) ||
+          entry->IsWorkspaceArg(slot)) {
+        return nullptr;
+      }
+    }
+    const auto rebound = ResolveSiteAccess(*entry, *typed, configured_result, failure);
+    return rebound && SameLogicalAccess(*initial, *rebound) ? typed : nullptr;
+  } catch (const ValueError&) {
+    return nullptr;
+  } catch (const TypeError&) {
+    return nullptr;
+  }
 }
 
-std::optional<OperationBinding> CheckOperationBinding(const backend::layout::Recipe& recipe,
-                                                      const CallPtr& original, const VarPtr& result,
-                                                      const SiteAccess& access) {
+std::optional<BoundOperation> CheckOperationBinding(const backend::layout::Recipe& recipe,
+                                                    const CallPtr& original, const VarPtr& result,
+                                                    const SiteAccess& access, const CallPtr& routed) {
   if (!original || !result || recipe.actions.size() != 1 || !recipe.temporaries ||
       !recipe.proves_valid_access) {
     return std::nullopt;
@@ -111,23 +192,37 @@ std::optional<OperationBinding> CheckOperationBinding(const backend::layout::Rec
   const auto alias = recipe.output.alias_argument;
   if (action.lowering == Lowering::Configured) {
     if (action.call_template || action.borrowed_receipt || alias || recipe.output.borrowed ||
-        !recipe.temporaries->empty() ||
-        !BindConfiguredCall(original, result, action.configured_result, access)) {
+        recipe.preserved_external_result || !recipe.output.bytes || !*recipe.output.bytes ||
+        !recipe.temporaries->empty()) {
       return std::nullopt;
     }
-    return OperationBinding::ConfiguredCall;
+    if (routed && !original->attrs_.empty()) {
+      // Reusing the authored metadata requires its SSA references to remain current.
+      const auto metadata = std::make_shared<Call>(original->op_, original->args_, routed->kwargs_,
+                                                   routed->attrs_, original->GetType(), original->span_);
+      try {
+        if (!structural_equal(metadata, original)) return std::nullopt;
+      } catch (const StructuralComparisonUnsupported&) {
+        return std::nullopt;
+      }
+    }
+    const auto configured =
+        BindConfiguredCall(original, result, action, access, routed ? routed->args_ : original->args_);
+    if (!configured) return std::nullopt;
+    return BoundOperation{OperationBinding::ConfiguredCall, configured};
   }
-  if (action.configured_result) return std::nullopt;
+  if (action.configured_result || !action.layout_kwargs.empty()) return std::nullopt;
   if (action.lowering == Lowering::KeepOriginal) {
     if (alias || std::any_of(recipe.temporaries->begin(), recipe.temporaries->end(),
                              [](const auto& temporary) { return temporary.adapted_argument.has_value(); })) {
       return std::nullopt;
     }
     if (action.call_template &&
-        (!recipe.temporaries->empty() || !ValidateRetainedTemplate(action.call_template, original, result))) {
+        (!recipe.temporaries->empty() ||
+         !ValidateRetainedTemplate(action.call_template, routed ? routed : original, result))) {
       return std::nullopt;
     }
-    return OperationBinding::RetainedCall;
+    return BoundOperation{OperationBinding::RetainedCall};
   }
   if (!recipe.temporaries->empty() || recipe.output.borrowed || action.borrowed_receipt) {
     return std::nullopt;
@@ -135,13 +230,13 @@ std::optional<OperationBinding> CheckOperationBinding(const backend::layout::Rec
   if (alias) {
     if (*alias >= original->args_.size()) return std::nullopt;
     if (action.call_template && *alias == 0) {
-      return OperationBinding::TypedView;
+      return BoundOperation{OperationBinding::TypedView};
     }
     if (action.call_template || !std::holds_alternative<TransferSiteAccess>(access) ||
-        !structural_equal(original->args_[*alias]->GetType(), result->GetType())) {
+        !structural_equal((routed ? routed : original)->args_[*alias]->GetType(), result->GetType())) {
       return std::nullopt;
     }
-    return OperationBinding::Alias;
+    return BoundOperation{OperationBinding::Alias};
   }
   return std::nullopt;
 }
@@ -226,7 +321,7 @@ TileTypePtr CheckCopyBinding(const backend::layout::Recipe& recipe, const ExprPt
   const auto& action = recipe.actions.front();
   if ((action.lowering != Lowering::Explicit && action.lowering != Lowering::Configured) || action.argument ||
       action.execution_layout || action.borrowed_receipt || action.configured_result ||
-      !action.call_template || !action.call_template->attrs_.empty()) {
+      !action.layout_kwargs.empty() || !action.call_template || !action.call_template->attrs_.empty()) {
     return {};
   }
   const auto input = As<TileType>(source->GetType());

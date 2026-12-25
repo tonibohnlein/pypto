@@ -101,15 +101,19 @@ bool CompleteRecipe(const Recipe& recipe) {
                      [&](const Temporary& tmp) {
                        return tmp.first_action <= tmp.last_action && tmp.last_action < recipe.actions.size();
                      }) &&
-         std::none_of(recipe.actions.begin(), std::prev(recipe.actions.end()),
-                      [](const Work& action) { return action.borrowed_receipt || action.configured_result; });
+         std::none_of(recipe.actions.begin(), std::prev(recipe.actions.end()), [](const Work& action) {
+           return action.borrowed_receipt || action.configured_result || !action.layout_kwargs.empty();
+         });
 }
 
 bool ValidRecipeStructure(const Offer& offer, const std::vector<std::optional<size_t>>& port_for_slot) {
   if (!CompleteRecipe(offer.recipe)) return false;
   const auto& actions = offer.recipe.actions;
   const auto& main = actions.back();
-  if (main.argument || main.execution_layout) return false;
+  if (main.argument || main.execution_layout ||
+      (main.lowering != Lowering::Configured && !main.layout_kwargs.empty())) {
+    return false;
+  }
   if (main.borrowed_receipt && (main.lowering != Lowering::KeepOriginal || offer.recipe.output.borrowed ||
                                 offer.recipe.output.alias_argument)) {
     return false;
@@ -184,6 +188,7 @@ bool CostModelConversion(const Recipe& recipe, const Representation& from, const
   }
   const auto& action = recipe.actions.front();
   if (action.argument || action.execution_layout || action.configured_result || action.borrowed_receipt ||
+      !action.layout_kwargs.empty() ||
       (action.lowering != Lowering::Explicit && action.lowering != Lowering::Configured)) {
     return false;
   }
@@ -383,6 +388,7 @@ class InstanceBuilder {
     const auto& main = offer.recipe.actions.back();
     const auto original = As<Call>(site.invocation);
     const auto& result = graph.tensors[pending.output].definition;
+    CallPtr configured;
     if (cost_model_only) {
       if (!CostModelRecipe(offer, *site.access, port_for_slot)) return false;
     } else if (offer.declared) {
@@ -391,7 +397,8 @@ class InstanceBuilder {
     } else {
       const auto binding = CheckOperationBinding(offer.recipe, original, result, *site.access);
       if (!binding) return false;
-      if (*binding == OperationBinding::RetainedCall && !offer.recipe.output.borrowed) {
+      configured = binding->configured_call;
+      if (binding->kind == OperationBinding::RetainedCall && !offer.recipe.output.borrowed) {
         const auto tile = As<TileType>(result->GetType());
         if (!HasLayout(tile, offer.output) || tile->memref_ ||
             utils::StaticPhysicalAllocationBytes(tile, offer.output.space) != offer.recipe.output.bytes) {
@@ -421,9 +428,8 @@ class InstanceBuilder {
         const auto& port = offer.inputs[*port_for_slot[use.slot]];
         return port.native && port.layout == facts.inputs[use.slot].tensor->declared;
       });
-      if (authored) {
-        const auto configured = BindConfiguredCall(original, result, main.configured_result, *site.access);
-        if (!configured || !target_.CanLowerConfiguredOperation(configured, facts.context)) return false;
+      if (authored && (!configured || !target_.CanLowerConfiguredOperation(configured, facts.context))) {
+        return false;
       }
     }
     for (size_t slot : offer.disjoint_output_args) {
@@ -675,21 +681,26 @@ class InstanceBuilder {
       }
       legal_offers.push_back(&offer);
     }
-    // A retained call keeps the authored destination and external receipts.
-    // Check these contracts while the ordinary recipe is still intact.
+    // A retained call keeps the authored backing and any external receipt.
+    // An owned configuration cannot replace an ordinary external contract.
     if (!instance_.cost_model_only_ && legal_declared == 1) {
-      legal_offers.erase(
-          std::remove_if(legal_offers.begin(), legal_offers.end(),
-                         [&](const Offer* offer) {
-                           if (offer->declared ||
-                               offer->recipe.actions.back().lowering != Lowering::KeepOriginal ||
-                               RetainsResultStorage(*ordinary_recipe, offer->recipe)) {
-                             return false;
-                           }
-                           Note(id, BuildIssue::Offer);
-                           return true;
-                         }),
-          legal_offers.end());
+      const bool external = ordinary.borrowed || ordinary.alias_argument || fixed.borrowed_receipt ||
+                            ordinary_recipe->output.borrowed || ordinary_recipe->output.alias_argument ||
+                            ordinary_recipe->actions.back().borrowed_receipt;
+      legal_offers.erase(std::remove_if(legal_offers.begin(), legal_offers.end(),
+                                        [&](const Offer* offer) {
+                                          if (offer->declared) return false;
+                                          const auto lowering = offer->recipe.actions.back().lowering;
+                                          const bool replaces_external =
+                                              lowering == Lowering::Configured && external;
+                                          const bool changes_retained =
+                                              lowering == Lowering::KeepOriginal &&
+                                              !RetainsResultStorage(*ordinary_recipe, offer->recipe);
+                                          if (!replaces_external && !changes_retained) return false;
+                                          Note(id, BuildIssue::Offer);
+                                          return true;
+                                        }),
+                         legal_offers.end());
     }
     const bool preserves_borrowed_backing = legal_declared == 1 && ordinary_recipe->output.borrowed &&
                                             ordinary_recipe->proves_valid_access &&
@@ -1120,8 +1131,8 @@ class InstanceBuilder {
     if (!target_.SupportsConfiguredLowering()) return false;
     const auto& graph = instance_.analysis_;
     const auto& site = graph.sites[model.site];
-    const auto call = MutableCopy(As<Call>(site.invocation));
-    const auto& configured_result = action.configured_result;
+    const auto original = As<Call>(site.invocation);
+    const auto call = MutableCopy(original);
     std::vector<std::pair<std::pair<ValueId, uint16_t>, ExprPtr>> rebound;
     bool authored = true;
     for (size_t i = 0; i < model.ports.size(); ++i) {
@@ -1146,9 +1157,10 @@ class InstanceBuilder {
       }
     }
     if (authored && rebound.empty()) return true;
-    const auto typed =
-        BindConfiguredCall(call, graph.tensors[model.output].definition, configured_result, *site.access);
-    return typed && target_.CanLowerConfiguredOperation(typed, evidence_->Context(site.region));
+    const auto binding = CheckOperationBinding(choice.recipe.recipe, original,
+                                               graph.tensors[model.output].definition, *site.access, call);
+    return binding && binding->configured_call &&
+           target_.CanLowerConfiguredOperation(binding->configured_call, evidence_->Context(site.region));
   }
 
   void ValidateConfiguredChoices() {

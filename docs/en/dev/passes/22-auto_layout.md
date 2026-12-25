@@ -181,7 +181,18 @@ the valid result and the new reader proves its own access bounds.
 
 A rewrite requires legal operand bindings, known affected storage, a feasible
 assignment, and a verified replacement IR. The instance builder checks each
-replacement binding before weighting its cycle estimate. A configured writer
+replacement binding before weighting its cycle estimate. The same checker
+binds pointwise writers and layout-bearing moves to the original operator,
+ordered data occurrences and scalar arguments. It compares the resolved
+projections, workspace and effects. Pointwise writers supply the physical
+result type. For an owned move, the checker can add missing destination
+layout fields authorized by the operator registry. It preserves explicit
+layout pins and other call fields, and verifies that ordinary type deduction
+produces the proposed descriptor. This configuration requires a fresh owned
+result and proved zero scratch. Alternatives that change borrowed backing or
+aliasing require their own storage proof.
+
+A configured writer
 or bounded copy requires both a local binding check and a batch check of the
 rebound results and their readers. Ordinary lowering uses the same structural
 reader checks. A reader grants access by original call argument position.
