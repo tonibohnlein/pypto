@@ -98,7 +98,7 @@ PreparedProblems BuildProblems(const FunctionPtr& func, const AllocationPlan& al
     auto problem = dsa::DsaProblem::Create(capacity);
     INTERNAL_CHECK_SPAN(problem && (!prefix || problem->Reserve({0, prefix})), func->span_)
         << "Invalid DSA-RP capacity or reservation in " << MemorySpaceToString(space);
-    PreparedProblem prepared{std::move(*problem), {}, {}};
+    PreparedProblem prepared{std::move(*problem), {}, {}, {}, {}};
     for (size_t index : indices) {
       const auto& lifetime = allocation_plan.intervals[index];
       const size_t local = prepared.strict_problem.Buffers().size();
@@ -159,7 +159,10 @@ PreparedProblems BuildProblems(const FunctionPtr& func, const AllocationPlan& al
       INTERNAL_CHECK(!separation.pipeline_owners.empty()) << "DSA-RP pipeline separation has no stage owner";
       const bool has_hazard = std::binary_search(pipeline_hazards.begin(), pipeline_hazards.end(),
                                                  std::pair{separation.first, separation.second});
-      prepared.pipeline_pairs.push_back({{pair.first, pair.second}, separation.pipeline_owners, has_hazard});
+      const dsa::Separation eligible{pair.first, pair.second};
+      prepared.pipeline_pairs.push_back(eligible);
+      if (has_hazard) prepared.pipeline_hazard_pairs.push_back(eligible);
+      prepared.pipeline_groups.insert(separation.pipeline_owners.begin(), separation.pipeline_owners.end());
     }
   }
 
@@ -192,20 +195,17 @@ PipelineSolveResult SolveWithPipelineIntent(const PreparedProblem& prepared,
   const auto strict_status = strict.status;
   if (prepared.pipeline_pairs.empty() ||
       (strict_status != dsa::SolveStatus::kNoFit && strict_status != dsa::SolveStatus::kHeuristicMiss)) {
-    return {std::move(strict), std::nullopt, {}, strict_status};
+    return {std::move(strict), std::nullopt, strict_status};
   }
 
   // Each eligible pair appears once, even when several pipeline groups own it.
-  std::vector<dsa::Separation> released;
-  released.reserve(prepared.pipeline_pairs.size());
-  for (const auto& pair : prepared.pipeline_pairs) released.push_back(pair.separation);
-
-  auto relaxed = prepared.strict_problem.RelaxSeparationsToPenalties(released, relaxed_pipeline_weight);
-  INTERNAL_CHECK(relaxed) << "DSA-RP pipeline relaxation failed for " << released.size()
+  auto relaxed =
+      prepared.strict_problem.RelaxSeparationsToPenalties(prepared.pipeline_pairs, relaxed_pipeline_weight);
+  INTERNAL_CHECK(relaxed) << "DSA-RP pipeline relaxation failed for " << prepared.pipeline_pairs.size()
                           << " pairs at weight " << relaxed_pipeline_weight
                           << ": invalid separation or total penalty weight overflow";
   auto result = solver.Solve(*relaxed);
-  return {std::move(result), std::move(relaxed), std::move(released), strict_status};
+  return {std::move(result), std::move(relaxed), strict_status};
 }
 
 }  // namespace dsa_adapter
