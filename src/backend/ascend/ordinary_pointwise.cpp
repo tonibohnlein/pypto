@@ -43,6 +43,7 @@
 #include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/auto_name_utils.h"
+#include "pypto/ir/transforms/utils/core_affinity.h"
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
@@ -52,6 +53,7 @@
 #include "src/backend/ascend/ascend_layout_implementation.h"
 #include "src/backend/ascend/ordinary_column_broadcast.h"
 #include "src/backend/ascend/pto_ops_internal.h"
+#include "src/ir/transforms/resolve_backend_op_layouts.h"
 #include "src/ir/transforms/utils/layout/operation_evidence.h"
 
 namespace pypto::backend {
@@ -726,23 +728,73 @@ bool AcceptsFlatArgument(const Backend& backend, const CallPtr& call, size_t slo
   return RequiresFlatArgument(backend, call, slot, flat);
 }
 
-bool HasNzVecOperand(const CallPtr& call) {
-  return std::any_of(call->args_.begin(), call->args_.end(), [](const auto& operand) {
-    const auto type = As<TileType>(operand->GetType());
-    if (!type || type->memory_space_ != ir::MemorySpace::Vec) return false;
-    const auto view = ir::tile_view_semantics::GetEffectiveTileView(*type);
-    return view.blayout == ir::TileLayout::col_major && view.slayout == ir::TileLayout::row_major;
-  });
+bool IsNzVecOperand(const ExprPtr& operand) {
+  const auto type = As<TileType>(operand->GetType());
+  if (!type || type->memory_space_ != ir::MemorySpace::Vec) return false;
+  const auto view = ir::tile_view_semantics::GetEffectiveTileView(*type);
+  return view.blayout == ir::TileLayout::col_major && view.slayout == ir::TileLayout::row_major;
 }
 
-void CheckNativePointwiseOperands(const CallPtr& original, const CallPtr& routed) {
-  CHECK_SPAN(
-      !MayHaveConfiguredPointwise(original) || ir::IsOp(original, "tile.move") || !HasNzVecOperand(routed),
-      routed->span_)
+bool UsesOrdinaryLayoutRepair(const Backend& backend, const la::LayoutAnalysis& graph,
+                              const la::LayoutSite& site, const CallPtr& call) {
+  const auto* spec = backend.GetTileLayoutSpec(call->op_->name_);
+  if (!spec || spec->output_layout != ir::TileLayout::row_major) return false;
+  for (size_t slot = 0; slot < call->args_.size(); ++slot) {
+    const auto& operand = call->args_[slot];
+    if (!IsNzVecOperand(operand)) continue;
+    const auto type = As<TileType>(operand->GetType());
+    const auto geometry = GetVecNzGeometry(type);
+    if (slot >= spec->input_layouts.size() || spec->input_layouts[slot] != ir::TileLayout::row_major ||
+        !geometry || geometry->representation.compact != ir::CompactMode::null) {
+      return false;
+    }
+    const auto use = std::find_if(site.uses.begin(), site.uses.end(), [&](const auto& argument) {
+      return argument.kind == la::UseKind::Argument && argument.slot == slot && argument.operand == operand &&
+             !argument.workspace && argument.tensor;
+    });
+    if (use == site.uses.end()) return false;
+    const auto& source = graph.tensors[*use->tensor];
+    if (source.definition != operand || !source.storage.versions.Covers(use->observed)) return false;
+    if (use->HasCurrentInitialization(source.storage.versions)) continue;
+    const auto producer = As<ir::Call>(graph.sites[source.defined_at].invocation);
+    if (producer && source.storage.fresh && source.storage.root == source.definition &&
+        ir::core_affinity::ClassifyMoveDirection(producer) ==
+            ir::core_affinity::CVDirection::CUBE_TO_VECTOR) {
+      continue;  // Mixed expansion owns the inherited transport and its read.
+    }
+    // Keep the original resolved MemRef on the legacy repair path. A
+    // sized binding is already resolved and never enters the addressed
+    // writer. This path grants no initialization evidence.
+    if (!type->memref_ || source.storage.memref != *type->memref_ ||
+        source.storage.root != (*type->memref_)->base_ || source.storage.window ||
+        (*type->memref_)->size_ < geometry->storage_bytes) {
+      return false;
+    }
+  }
+  // The original dense repair also sees inherited plain NZ descriptors
+  // from boxed Cube receipts before mixed expansion. Leave that binding to
+  // the ordinary resolver. A different result pitch or a rebound NZ input
+  // still needs the configured access proof.
+  try {
+    const auto deduced = InferCall(call, call->args_);
+    return SameTileAddressing(As<TileType>(call->GetType()), As<TileType>(deduced->GetType()));
+  } catch (const TypeError&) {
+    return false;
+  } catch (const ValueError&) {
+    return false;
+  }
+}
+
+void CheckNativePointwiseOperands(const CallPtr& original, const CallPtr& routed, bool ordinary_repair) {
+  CHECK_SPAN(!MayHaveConfiguredPointwise(original) || ir::IsOp(original, "tile.move") ||
+                 std::none_of(routed->args_.begin(), routed->args_.end(), IsNzVecOperand) ||
+                 (ordinary_repair && original->args_ == routed->args_),
+             routed->span_)
       << "Cannot prove full initialized Vec NZ operands for " << original->op_->name_;
 }
 
 struct FallbackPlan {
+  std::unordered_set<const ir::Stmt*> ordinary_nz_repairs;
   std::unordered_map<const ir::Var*, TileTypePtr> flat_types;
   std::unordered_map<const ir::Var*, TileTypePtr> restore;
   std::unordered_map<const ir::Var*, MatchedPointwiseWriter> bounded_restores;
@@ -1047,6 +1099,15 @@ FallbackPlan PlanFallbacks(const Backend& backend, const la::LayoutAnalysis& gra
     }
   }
   FallbackPlan plan;
+  for (const auto& site : graph.sites) {
+    const auto assign = As<ir::AssignStmt>(site.statement);
+    const auto call = As<ir::Call>(site.invocation);
+    if (assign && call && !matches.count(assign.get()) && MayHaveConfiguredPointwise(call) &&
+        std::any_of(call->args_.begin(), call->args_.end(), IsNzVecOperand) &&
+        UsesOrdinaryLayoutRepair(backend, graph, site, call)) {
+      plan.ordinary_nz_repairs.insert(assign.get());
+    }
+  }
   const la::LayoutOperationEvidence evidence(graph);
   for (la::TensorId id = 0; id < count; ++id) {
     const auto& value = graph.tensors[id];
@@ -1149,14 +1210,15 @@ class ConfiguredPointwiseLowering final : public ir::IRMutator {
     const auto call = As<ir::Call>(remapped->value_);
     if (!call) return remapped;
     const auto original = As<ir::Call>(assign->value_);
+    const bool ordinary_repair = fallback_.ordinary_nz_repairs.count(assign.get()) != 0;
     if (remapped->var_->GetType() != assign->var_->GetType()) {
-      if (original) CheckNativePointwiseOperands(original, call);
+      if (original) CheckNativePointwiseOperands(original, call, ordinary_repair);
       auto updated = ir::MutableCopy(remapped);
       updated->value_ = WithResult(call, remapped->var_->GetType());
       return updated;
     }
     if (const auto restore = fallback_.restore.find(assign->var_.get()); restore != fallback_.restore.end()) {
-      if (original) CheckNativePointwiseOperands(original, call);
+      if (original) CheckNativePointwiseOperands(original, call, ordinary_repair);
       const auto name =
           ir::auto_name::ReserveUniqueName(assign->var_->name_hint_ + "_flat", locals_, &suffixes_);
       const auto flat = std::make_shared<ir::Var>(name, restore->second, call->span_);
@@ -1176,7 +1238,7 @@ class ConfiguredPointwiseLowering final : public ir::IRMutator {
       return std::make_shared<ir::SeqStmts>(std::vector<StmtPtr>{arithmetic, write}, assign->span_);
     }
     const auto found = matches_.find(assign.get());
-    if (found == matches_.end() && original) CheckNativePointwiseOperands(original, call);
+    if (found == matches_.end() && original) CheckNativePointwiseOperands(original, call, ordinary_repair);
     const auto destination = As<TileType>(remapped->var_->GetType());
     if (found == matches_.end() && destination && destination->memref_ && MayHaveConfiguredPointwise(call) &&
         !ir::IsOp(call, "tile.move")) {
@@ -1512,18 +1574,30 @@ std::vector<std::optional<layout::ConfiguredOrdinaryEvidence>> AnalyzeConfigured
 ir::Pass LowerConfiguredPointwise(const Backend& backend) {
   return ir::pass::CreateProgramPass(
       [&backend](const ir::ProgramPtr& program) -> ir::ProgramPtr {
-        ConfiguredPointwiseDetector detector;
+        bool found = false;
+        std::shared_ptr<ir::Program> prepared;
         for (const auto& [symbol, function] : program->functions_) {
-          if (ir::IsInCoreType(function->func_type_) && function->body_) detector.VisitStmt(function->body_);
-          if (detector.found) break;
+          if (!ir::IsInCoreType(function->func_type_) || !function->body_) continue;
+          ConfiguredPointwiseDetector detector;
+          detector.VisitStmt(function->body_);
+          if (!detector.found) continue;
+          found = true;
+          // Bind the ordinary external read before new VF calls make the
+          // whole-domain FIFO inventory opaque.
+          const auto repaired = ir::RepairBorrowedBackendInputs(function, backend);
+          if (repaired != function) {
+            if (!prepared) prepared = ir::MutableCopy(program);
+            prepared->functions_.at(symbol) = repaired;
+          }
         }
-        if (!detector.found) return program;
+        if (!found) return program;
 
-        const auto graph = la::AnalyzeLayout(program);
+        const ir::ProgramPtr source = prepared ? prepared : program;
+        const auto graph = la::AnalyzeLayout(source);
         const auto eligibility = AnalyzeConfiguredPointwise(backend, graph);
         const auto& matches = eligibility.matches;
-        return ConfiguredPointwiseLowering(backend, *program, matches, PlanFallbacks(backend, graph, matches))
-            .Run(program);
+        return ConfiguredPointwiseLowering(backend, *source, matches, PlanFallbacks(backend, graph, matches))
+            .Run(source);
       },
       "LowerConfiguredPointwise", ir::pass::kLowerConfiguredPointwiseProperties);
 }

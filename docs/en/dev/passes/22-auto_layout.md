@@ -143,8 +143,18 @@ A shared flat-to-NZ conversion uses the native A5 TMOV when every load stays
 within the initialized tile. The native tail predicates its store while
 loading a full register. For a short row with an addressed vector function
 available, the typed move uses the bounded register writer and gathers only
-active lanes in the final chunk. One allocation for the selected pitch
-serves all eligible readers through their last use.
+active lanes in the final chunk. One allocation serves readers of the same
+SSA value and observed version when their source descriptor, target pitch,
+and proved placement agree. Each occurrence rechecks version and placement.
+The copy stays live from its write through the last reader. Plain and padded
+destinations require separate copies when both are requested. Readers across
+execution boundaries or after an alias mutation keep private packs or the
+ordinary path when no shared placement can be proved.
+
+For a full-row multiply followed by `abs` and two Mat transfers, the declared
+plan can use two private packs. The solver can keep the flat `abs` and share a
+copy, or write the selected NZ layout directly and pass it to both transfers.
+Each plan still carries both FIFO costs and must fit its allocation domain.
 
 On A5, a full rank-two Vec transpose can use `tile.transpose_view` when the
 selected input uses canonical dense ND or DN addressing and every use accepts
@@ -358,6 +368,10 @@ when the backend proves its initialized full FP32 payload from an ordinary FP16
 matmul, exact Vec ring coverage, and a single current store use. The pipe
 reservation covers the receipt. The transpose and its scratch each have a
 separate owned allocation. Default and AutoLayout use the same repair proof.
+When ordinary pointwise lowering can generate a vector helper in the same
+kernel, it binds the proved borrowed-input repair first, while the original
+pipe inventory is visible. Arbitrary call targets remain opaque to that
+inventory check.
 
 The AutoLayout ordinary assignment prices that repair once. Its capacity
 check counts the slot ring once, the owned output through its store, and the

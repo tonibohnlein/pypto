@@ -147,6 +147,7 @@ struct FixedInputBinding {
   UseId use;
   InputPort port;
   std::shared_ptr<const Recipe> ordinary_repair;
+  bool reads_borrowed_storage = false;
 };
 
 [[nodiscard]] std::vector<std::optional<FixedInputBinding>> CollectFixedInputs(

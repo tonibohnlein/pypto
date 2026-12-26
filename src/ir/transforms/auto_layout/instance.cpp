@@ -496,7 +496,7 @@ std::vector<std::optional<FixedInputBinding>> CollectFixedInputs(
         }
         if (!repair) break;
       }
-      inputs[id] = FixedInputBinding{reader, std::move(*port), std::move(repair)};
+      inputs[id] = FixedInputBinding{reader, std::move(*port), std::move(repair), external_source != nullptr};
       break;
     }
   }

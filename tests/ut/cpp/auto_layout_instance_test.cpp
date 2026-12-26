@@ -6150,6 +6150,7 @@ void TestOwnedConfiguredComposition() {
     Native,
     Fixed,
     Stale,
+    DescriptorWrite,
     Partial,
     Ambiguous,
     Borrowed,
@@ -6172,8 +6173,8 @@ void TestOwnedConfiguredComposition() {
 
   for (const auto& [control, trips] :
        {std::pair{Control::Mixed, 1}, std::pair{Control::Mixed, 3}, std::pair{Control::Native, 1},
-        std::pair{Control::Fixed, 1}, std::pair{Control::Stale, 1}, std::pair{Control::Partial, 1},
-        std::pair{Control::Ambiguous, 1}, std::pair{Control::Borrowed, 1},
+        std::pair{Control::Fixed, 1}, std::pair{Control::Stale, 1}, std::pair{Control::DescriptorWrite, 1},
+        std::pair{Control::Partial, 1}, std::pair{Control::Ambiguous, 1}, std::pair{Control::Borrowed, 1},
         std::pair{Control::BorrowedProved, 1}, std::pair{Control::Branch, 1}, std::pair{Control::Swapped, 1},
         std::pair{Control::Selective, 1}}) {
     const auto gm = Var("gm", std::make_shared<ir::TensorType>(flat_type->shape_, flat_type->dtype_));
@@ -6192,6 +6193,14 @@ void TestOwnedConfiguredComposition() {
     const auto input = assign("input", load, flat_type);
     const auto producer = assign("product", registry.Create("tile.mul", {input, input}, kSpan), flat_type);
     const auto first = assign("first", registry.Create("tile.sub", {producer, producer}, kSpan), flat_type);
+    if (control == Control::DescriptorWrite) {
+      const auto alias = Var("alias", flat_type);
+      body.push_back(std::make_shared<ir::AssignStmt>(alias, producer, kSpan));
+      const auto change =
+          registry.Create("tile.set_validshape",
+                          {alias, ir::MakeIndexConst(16, kSpan), ir::MakeIndexConst(112, kSpan)}, kSpan);
+      assign("narrowed", change, change->GetType());
+    }
     const auto second = assign("second", registry.Create("tile.add", {producer, producer}, kSpan), flat_type);
     const auto last = assign("last", registry.Create("tile.abs", {producer}, kSpan), flat_type);
     if (control == Control::Branch) {
@@ -6221,6 +6230,22 @@ void TestOwnedConfiguredComposition() {
         if (control == Control::Stale) use.observed.data = graph.tensors[value].defined_at + 1;
         if (control == Control::Partial) use.initialized = false;
       }
+    }
+
+    if (control == Control::DescriptorWrite || control == Control::Branch) {
+      const auto reader_site = control == Control::DescriptorWrite
+                                   ? second_site
+                                   : graph.tensors[FindValue(graph, last)].defined_at;
+      const auto expected = control == Control::DescriptorWrite ? al::PlacementFailure::Descriptor
+                                                                : al::PlacementFailure::Boundary;
+      const auto& uses = graph.sites[reader_site].uses;
+      size_t rejected = 0;
+      for (size_t i = 0; i < uses.size(); ++i) {
+        if (uses[i].tensor != value) continue;
+        assert(graph.CheckPlacement(value, graph.tensors[value].defined_at, {reader_site, i}) == expected);
+        ++rejected;
+      }
+      assert(rejected == (control == Control::DescriptorWrite ? 2 : 1));
     }
 
     size_t conversion_requests = 0;
@@ -6373,6 +6398,17 @@ void TestOwnedConfiguredComposition() {
       });
       assert(last_read != plan.reads.end() &&
              plan.storage[copy.backing].last == plan.events[last_read->event].time);
+      // The physical footprint of a shared copy persists at every event
+      // through its final reader, including when both uses are in a loop.
+      const auto region = plan.storage[copy.backing].region;
+      al::MemoryLimit limit{region, vec, 1 << 20};
+      auto memory = plan.MemoryRegions({limit}).front();
+      const auto sufficient = al::CheckCapacity(memory);
+      assert(sufficient.error == al::SolveError::None && sufficient.peak >= bytes);
+      limit.bytes = sufficient.peak;
+      assert(al::CheckCapacity(plan.MemoryRegions({limit}).front()).error == al::SolveError::None);
+      --limit.bytes;
+      assert(al::CheckCapacity(plan.MemoryRegions({limit}).front()).error != al::SolveError::None);
       auto inconsistent = plan;
       inconsistent.storage[*plan.tensor_backings[value]].borrowed = true;
       assert(!al::MaterializeLayout(instance, inconsistent, target));

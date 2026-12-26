@@ -10,6 +10,7 @@
 
 """Materialized Ascend NZ producer and shared-pack code generation."""
 
+import itertools
 import json
 import re
 from pathlib import Path
@@ -201,11 +202,11 @@ class _MultiplyAssignments(ir.IRVisitor):
         super().__init__()
         self.assignments: list[ir.AssignStmt] = []
 
-    def visit_assign_stmt(self, statement: ir.AssignStmt) -> None:
-        value = statement.value
+    def visit_assign_stmt(self, op: ir.AssignStmt) -> None:
+        value = op.value
         if isinstance(value, ir.Call) and value.op.name == ir.get_op("tile.mul").name:
-            self.assignments.append(statement)
-        super().visit_assign_stmt(statement)
+            self.assignments.append(op)
+        super().visit_assign_stmt(op)
 
 
 def _multiply_result(program: ir.Program, *, configured: bool, pitch: ir.CompactMode) -> None:
@@ -541,13 +542,15 @@ def test_authored_fallback_restores_physical_layout(
     flat, physical = restore.split(" outs(")
     assert "slayout=none_box" in flat and "slayout=row_major" in physical
     assert ("compact=2" in physical) == (pitch == "row_plus_one")
-    packed = re.search(r"^(%[\w.]+) :", physical)[1]
+    match = re.search(r"^(%[\w.]+) :", physical)
+    assert match is not None
+    packed = match[1]
 
     class FindPackedAllocation(ir.IRVisitor):
-        def visit_assign_stmt(self, stmt: ir.AssignStmt) -> None:
-            if f"%{stmt.var.name_hint}" == packed:
-                self.type = stmt.var.type
-            super().visit_assign_stmt(stmt)
+        def visit_assign_stmt(self, op: ir.AssignStmt) -> None:
+            if f"%{op.var.name_hint}" == packed:
+                self.type = op.var.type
+            super().visit_assign_stmt(op)
 
     allocation = FindPackedAllocation()
     allocation.visit_program(lowered)
@@ -808,18 +811,16 @@ def test_authored_short_vec_move_retains_nz_pitch(
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
 def test_authored_mul_requires_exact_transfer(ascend_backend: BackendType) -> None:
     class ChangeTransfer(ir.IRMutator):
-        def visit_call(self, call: ir.Call) -> ir.Expr:
+        def visit_call(self, op: ir.Call) -> ir.Expr:
             if (
-                call.op.name == ir.get_op("tile.move").name
-                and isinstance(call.args[0].type, ir.TileType)
-                and call.args[0].type.memory_space == ir.MemorySpace.Vec
-                and isinstance(call.type, ir.TileType)
-                and call.type.memory_space in (ir.MemorySpace.Mat, ir.MemorySpace.Left)
+                op.op.name == ir.get_op("tile.move").name
+                and isinstance(op.args[0].type, ir.TileType)
+                and op.args[0].type.memory_space == ir.MemorySpace.Vec
+                and isinstance(op.type, ir.TileType)
+                and op.type.memory_space in (ir.MemorySpace.Mat, ir.MemorySpace.Left)
             ):
-                return ir.Call(
-                    call.op, call.args, {**call.kwargs, "lane_stride": 16}, call.attrs, call.type, call.span
-                )
-            return super().visit_call(call)
+                return ir.Call(op.op, op.args, {**op.kwargs, "lane_stride": 16}, op.attrs, op.type, op.span)
+            return super().visit_call(op)
 
     program = pl.parse_program(
         _BINARY_MATMUL_HEADER
@@ -2271,8 +2272,11 @@ def test_authored_pointwise_reads_full_nz_rows(
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
-def test_authored_pointwise_rejects_uninitialized_nz_reader(ascend_backend: BackendType) -> None:
-    program = _authored_nz_pointwise_chain(16, 128, True, False, "abs", initialized=False)
+@pytest.mark.parametrize("input_padded", [False, True], ids=["plain", "padded"])
+def test_authored_pointwise_rejects_uninitialized_nz_reader(
+    ascend_backend: BackendType, input_padded: bool
+) -> None:
+    program = _authored_nz_pointwise_chain(16, 128, input_padded, False, "abs", initialized=False)
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO):
         for strategy in (OptimizationStrategy.Default, OptimizationStrategy.AutoLayout):
             with pytest.raises(ValueError, match="Cannot prove full initialized Vec NZ operands"):
@@ -2416,10 +2420,11 @@ def _matching_nz_transfer(ledger: dict[str, list[list[str]]], consumer: str, cho
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize(("operation", "opcode", "reads"), [("abs", "abs", 1), ("repeat", "add", 2)])
 def test_pointwise_flat_side_reader_keeps_convertible_nz_tuple(
-    ascend_backend: BackendType, tmp_path: Path
+    ascend_backend: BackendType, tmp_path: Path, operation: str, opcode: str, reads: int
 ) -> None:
-    program = _authored_nz_pointwise_chain(16, 128, None, None, "abs", side_reader=True)
+    program = _authored_nz_pointwise_chain(16, 128, None, None, operation, side_reader=True)
     source = tmp_path / "side_reader.msgpack"
     probe = probe_path()
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=False):
@@ -2429,7 +2434,7 @@ def test_pointwise_flat_side_reader_keeps_convertible_nz_tuple(
         suffix = pipeline(manager.passes[boundary:])
         _, ledger = materialize(probe, source, tmp_path / "ordinary.msgpack", "Ascend950", "declared")
         (producer,) = [row[0] for row in ledger["site"] if row[4] == "tile.mul"]
-        (consumer,) = [row[0] for row in ledger["site"] if row[4] == "tile.abs"]
+        (consumer,) = [row[0] for row in ledger["site"] if row[4] == f"tile.{opcode}"]
         nz_input = {
             row[1]
             for row in ledger["pointwise_input"]
@@ -2450,8 +2455,201 @@ def test_pointwise_flat_side_reader_keeps_convertible_nz_tuple(
             _matching_nz_transfer(ledger, consumer, choice),
         )
         assert [row[4] for row in ledger["choice"] if row[0] == producer and row[3] == "1"] == ["0"]
-        assert len(ledger["selected_copy"]) == 1
+        ((binding, _, users),) = ledger["selected_copy"]
+        assert int(users) == reads
+        uses = ledger["selected_copy_read"]
+        assert all(row[:2] == [binding, consumer] for row in uses)
+        assert len({row[2] for row in uses}) == reads
         bundle, _ = emit(selected, suffix)
     assert "pto.tmul " in bundle.caller_source
     assert len(bundle.helpers) == 1
-    assert "pto.vmi.vabs " in bundle.helpers[0].source
+    assert f"pto.vmi.v{opcode} " in bundle.helpers[0].source
+
+
+def _pointwise_mat_fanout(rows: int) -> ir.Program:
+    return pl.parse_program(f"""
+@pl.program
+class NzPointwiseFanout:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        self,
+        a: pl.Tensor[[{rows}, 128], pl.FP16],
+        b: pl.Tensor[[{rows}, 128], pl.FP16],
+        weight: pl.Tensor[[128, 128], pl.FP16],
+        out0: pl.Out[pl.Tensor[[{rows}, 128], pl.FP32]],
+        out1: pl.Out[pl.Tensor[[{rows}, 128], pl.FP32]],
+    ) -> tuple[pl.Tensor[[{rows}, 128], pl.FP32], pl.Tensor[[{rows}, 128], pl.FP32]]:
+        x = pl.tile.load(a, [0, 0], [{rows}, 128], target_memory=pl.Mem.Vec)
+        y = pl.tile.load(b, [0, 0], [{rows}, 128], target_memory=pl.Mem.Vec)
+        rhs = pl.tile.load(weight, [0, 0], [128, 128], target_memory=pl.Mem.Mat)
+        product = pl.tile.mul(x, y)
+        result = pl.tile.abs(product)
+        mat0 = pl.tile.move(result, target_memory=pl.Mem.Mat)
+        mat1 = pl.tile.move(result, target_memory=pl.Mem.Mat)
+        acc0 = pl.tile.matmul(mat0, rhs)
+        out0 = pl.tile.store(acc0, [0, 0], out0)
+        acc1 = pl.tile.matmul(mat1, rhs)
+        out1 = pl.tile.store(acc1, [0, 0], out1)
+        return out0, out1
+""")
+
+
+def _enumerate_fanout_prices(
+    ledger: dict[str, list[list[str]]], sites: tuple[str, ...]
+) -> dict[tuple[str, ...], float]:
+    """Price all compatible choices from the reported ports, charging each conversion once."""
+    choices = [[row for row in ledger["choice"] if row[0] == site] for site in sites]
+    values = {row[1]: row[0] for row in ledger["tensor"] if row[1] in sites}
+    prices = {(value, source, target): float(cost) for value, source, target, cost in ledger["copy_cost"]}
+    demands: dict[tuple[str, str], list[tuple[str, str, str]]] = {}
+    for site, choice, value, target, native in ledger["demand"]:
+        demands.setdefault((site, choice), []).append((value, target, native))
+    feasible = {}
+    for assignment in itertools.product(*choices):
+        selected = tuple(row[1] for row in assignment)
+        layouts = {values[row[0]]: row[4] for row in assignment}
+        copies = set()
+        valid = True
+        for site, choice in zip(sites, selected, strict=True):
+            for value, target, native in demands[site, choice]:
+                source = layouts.get(value, "0")  # Fixed SSA definitions retain their declared layout.
+                if source == target:
+                    continue
+                copy = (value, source, target)
+                if native == "1" or copy not in prices:
+                    valid = False
+                copies.add(copy)
+        if valid:
+            feasible[selected] = sum(float(row[5]) for row in assignment) + sum(
+                prices[copy] for copy in copies
+            )
+    return feasible
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("rows", [16, 32])
+def test_pointwise_mat_fanout_copies_match_exhaustive_prices(
+    ascend_backend: BackendType, tmp_path: Path, rows: int
+) -> None:
+    program = _pointwise_mat_fanout(rows)
+    source = tmp_path / "fanout.msgpack"
+    target = "Ascend950"
+    probe = probe_path()
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=False):
+        default = PassManager.get_strategy(OptimizationStrategy.Default)
+        cut = default.pass_names.index("NormalizeCubeToVecReceipts") + 1
+        snapshot = pipeline(default.passes[:cut]).run(program)
+        ir.serialize_to_file(snapshot, str(source))
+        suffix = pipeline(default.passes[cut:])
+        declared, ledger = materialize(probe, source, tmp_path / "declared.msgpack", target, "declared")
+        ir.assert_structural_equal(snapshot, declared, enable_auto_mapping=True)
+        (mul,) = [row[0] for row in ledger["site"] if row[4] == "tile.mul"]
+        absolute, readers = _producer_and_readers(ledger, "tile.abs")
+        sites = (mul, absolute, *readers)
+        assert {row[0] for row in ledger["choice"]} == set(sites)
+        oracle = _enumerate_fanout_prices(ledger, sites)
+
+        # Both output pitches are available to each transfer. Discover their
+        # ordered port bindings from the same accepted instance.
+        outputs = {(row[0], row[1]): row[4] for row in ledger["choice"]}
+        baseline = {row[0]: row[1] for row in ledger["choice"] if row[2] == "1"}
+        nz_abs = {
+            row[12]: row[1]
+            for row in ledger["pointwise_output"]
+            if row[0] == absolute
+            and row[9] == "row_major"
+            and any(
+                operand[0:2] == row[0:2] and operand[9] == "none_box" for operand in ledger["pointwise_input"]
+            )
+        }
+        plain = outputs[absolute, nz_abs["null"]]
+        padded = outputs[absolute, nz_abs["row_plus_one"]]
+        moves = {(row[0], row[3]): row[1] for row in ledger["demand"] if row[0] in readers}
+        scenarios = {
+            "private": (tuple(baseline[site] for site in sites), 2, (), 0),
+            "shared": (
+                (baseline[mul], baseline[absolute], *(moves[site, padded] for site in readers)),
+                1,
+                (2,),
+                0,
+            ),
+            "different_pitches": (
+                (baseline[mul], baseline[absolute], moves[readers[0], plain], moves[readers[1], padded]),
+                2,
+                (1, 1),
+                0,
+            ),
+            "direct": (
+                (baseline[mul], nz_abs["row_plus_one"], *(moves[site, padded] for site in readers)),
+                0,
+                (),
+                1,
+            ),
+        }
+        bundles = {}
+        for label, (choices, repacks, copy_users, helpers) in scenarios.items():
+            selected, plan = materialize(
+                probe,
+                source,
+                tmp_path / f"{label}.msgpack",
+                target,
+                "forced",
+                *(f"{site}={choice}" for site, choice in zip(sites, choices, strict=True)),
+            )
+            assert float(plan["selection"][0][2]) == pytest.approx(oracle[choices])
+            assert tuple(sorted(int(row[2]) for row in plan["selected_copy"])) == copy_users
+            for binding, first, last in plan["selected_copy_storage"]:
+                placed = plan["copy"][int(binding)]
+                assert placed[3] == absolute and placed[1] == "0"
+                assert int(placed[5]) == (rows + int(placed[2] == padded)) * 256
+                uses = [row for row in plan["selected_copy_read"] if row[0] == binding]
+                assert {row[1] for row in uses}.issubset(readers)
+                assert len({row[1] for row in uses}) == len(uses)
+                assert int(first) < min(int(row[3]) for row in uses)
+                assert int(last) == max(int(row[3]) for row in uses)
+            if copy_users == (1, 1):
+                copies = [plan["copy"][int(row[0])] for row in plan["selected_copy"]]
+                assert {row[2] for row in copies} == {plain, padded}
+                assert len({row[1] for row in plan["selected_copy"]}) == 2
+            bundle, footprint = emit(selected, suffix)
+            bundles[label] = bundle
+            pto = bundle.caller_source
+            assert all(row[-1] == "ok" for row in plan["capacity"])
+            assert 0 < footprint <= _vec_budget(plan)
+            assert len(bundle.helpers) == helpers
+            assert pto.count("pto.tmatmul ") == pto.count("pto.tpush_to_aic(") == 2
+            assert (
+                sum("pto.tmov " in line and line.count("loc=vec") == 2 for line in pto.splitlines())
+                == repacks
+            )
+            if find_ptoas_binary() is not None:
+                work = tmp_path / label
+                work.mkdir()
+                compile_vf_bundle(bundle, work)
+
+        wrong = (baseline[mul], nz_abs["row_plus_one"], *(moves[site, plain] for site in readers))
+        assert wrong not in oracle
+        with pytest.raises(AssertionError, match="violates numeric layout constraints"):
+            materialize(
+                probe,
+                source,
+                tmp_path / "wrong.msgpack",
+                target,
+                "forced",
+                *(f"{site}={choice}" for site, choice in zip(sites, wrong, strict=True)),
+            )
+        selected, winner = materialize(probe, source, tmp_path / "winner.msgpack", target, "solver")
+        assert float(winner["selection"][0][2]) == pytest.approx(min(oracle.values()))
+        assert not winner["selected_copy"]
+        optimized, footprint = emit(selected, suffix)
+        assert 0 < footprint <= _vec_budget(winner)
+        ordinary, _ = emit(default.run_passes(program))
+        auto, _ = emit(PassManager.get_strategy(OptimizationStrategy.AutoLayout).run_passes(program))
+        assert ordinary.caller_source == bundles["private"].caller_source
+        assert auto.caller_source == optimized.caller_source
+        assert [helper.source for helper in auto.helpers] == [helper.source for helper in optimized.helpers]
+
+
+def _vec_budget(ledger: dict[str, list[list[str]]]) -> int:
+    (capacity,) = [int(row[3]) for row in ledger["capacity"] if row[2] == "Vec"]
+    return capacity

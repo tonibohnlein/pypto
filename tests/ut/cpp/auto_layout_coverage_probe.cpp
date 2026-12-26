@@ -482,6 +482,11 @@ void ReportChoices(const al::LayoutInstance& instance, const b::Backend& target,
     Record("copy", copy.conversion.value, copy.conversion.source, copy.conversion.target,
            copy.placement.after, Number(copy.placement.executions), Number(copy.recipe.recipe.output.bytes),
            copy.recipe.recipe.actions.front().lowering == b::layout::Lowering::Configured);
+    if (include_demands) {
+      double cycles = 0;
+      for (const auto cost : copy.recipe.weighted_cycles) cycles += cost;
+      Record("copy_cost", copy.conversion.value, copy.conversion.source, copy.conversion.target, cycles);
+    }
     if (const auto& proof = copy.external_source) {
       const auto& temporaries = copy.recipe.recipe.temporaries;
       std::optional<uint64_t> scratch;
@@ -706,7 +711,19 @@ void Materialize(const al::LayoutInstance& instance, const b::Backend& target, c
     }
   }
   ReportChoices(instance, target, &choices, true);
-  for (const auto& copy : plan.copies) Record("selected_copy", copy.binding, copy.backing, copy.users.size());
+  std::vector<std::optional<size_t>> copy_bindings(plan.storage.size());
+  for (const auto& copy : plan.copies) {
+    const auto& storage = plan.storage[copy.backing];
+    copy_bindings[copy.backing] = copy.binding;
+    Record("selected_copy", copy.binding, copy.backing, copy.users.size());
+    Record("selected_copy_storage", copy.binding, storage.first, storage.last);
+  }
+  for (const auto& read : plan.reads) {
+    if (const auto binding = copy_bindings[read.backing]) {
+      Record("selected_copy_read", *binding, read.use.site, read.use.occurrence,
+             plan.events[read.event].time);
+    }
+  }
 }
 
 }  // namespace

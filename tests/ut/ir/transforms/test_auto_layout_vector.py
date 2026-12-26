@@ -832,9 +832,13 @@ def test_dn_store_selection(ascend_backend: BackendType, tmp_path: Path, case: s
         ir.assert_structural_equal(declared, snapshot, enable_auto_mapping=True)
         assert len(ordinary["selected_copy"]) == (2 if case == "pinned" else 1)
         if case in ("pinned", "unproved"):
-            ir.assert_structural_equal(snapshot["blocked"], selected["blocked"], enable_auto_mapping=True)
+            original_blocked, selected_blocked = snapshot["blocked"], selected["blocked"]
+            assert original_blocked is not None and selected_blocked is not None
+            ir.assert_structural_equal(original_blocked, selected_blocked, enable_auto_mapping=True)
         if case == "mixed":
-            ir.assert_structural_equal(snapshot["eligible"], selected["eligible"], enable_auto_mapping=True)
+            original_eligible, selected_eligible = snapshot["eligible"], selected["eligible"]
+            assert original_eligible is not None and selected_eligible is not None
+            ir.assert_structural_equal(original_eligible, selected_eligible, enable_auto_mapping=True)
         else:
             assert str(selected["eligible"]).count("pl.tile.transpose_view(") == 1
             assert "pl.tile.transpose(" not in str(selected["eligible"])
@@ -919,7 +923,7 @@ def _ordinary_acc_delivery(
     aliased: bool = False,
     accumulate: bool = False,
     neighbor: str = "",
-    inline_neighbor: bool = False,
+    inline_neighbor: str = "",
 ) -> ir.Program:
     kwargs = {
         "implicit": "",
@@ -940,16 +944,26 @@ def _ordinary_acc_delivery(
     mirror = f", mirror: pl.Out[{mirror_type}]" if inline_neighbor else ""
     result_type = f"tuple[{out_type}, {mirror_type}]" if inline_neighbor else out_type
     result_values = "stored, mirrored" if inline_neighbor else "stored"
-    inline_work = (
-        f"""
-        vec = pl.tile.load(x, [0, 0], [{rows}, 64], target_memory=pl.Mem.Vec)
+    inline_work = ""
+    if inline_neighbor:
+        computation = {
+            "transpose": """
         first = pl.tile.transpose(vec, axis1=0, axis2=1)
         second = pl.tile.transpose(first, axis1=0, axis2=1)
+""",
+            "pointwise": f"""
+        second: pl.Tile[
+            [{rows}, 64], pl.FP16, pl.MemRef("known"), pl.Mem.Vec,
+            pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major,
+                        fractal=512, compact=pl.CompactMode.row_plus_one),
+        ] = pl.tile.mul(vec, vec)
+""",
+        }[inline_neighbor]
+        inline_work = f"""
+        vec = pl.tile.load(x, [0, 0], [{rows}, 64], target_memory=pl.Mem.Vec)
+{computation}
         mirrored = pl.tile.store(second, [0, 0], mirror)
 """
-        if inline_neighbor
-        else ""
-    )
     return pl.parse_program(f"""
 @pl.program
 class AccPipe:
@@ -1122,7 +1136,7 @@ def test_borrowed_cube_receipt_ordinary_budget(
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
 @pytest.mark.parametrize("layout", ["implicit", "nd", "dn"])
 def test_borrowed_cube_receipt_survives_same_kernel_rewrite(ascend_backend: BackendType, layout: str) -> None:
-    program = _ordinary_acc_delivery(64, 128, layout, True, inline_neighbor=True)
+    program = _ordinary_acc_delivery(64, 128, layout, True, inline_neighbor="transpose")
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=True):
         default = PassManager.get_strategy(OptimizationStrategy.Default)
         auto = PassManager.get_strategy(OptimizationStrategy.AutoLayout)
@@ -1198,6 +1212,40 @@ def test_cube_receipt_selection_cost_reversal_and_capacity(
             assert actual == (0 if direct else 4 * payload)
             if find_ptoas_binary() is not None:
                 pto_backend._compile_pto_module(pto, f"{label}_delivery", str(tmp_path))
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("layout", ["implicit", "nd"])
+@pytest.mark.parametrize("strategy", [OptimizationStrategy.Default, OptimizationStrategy.AutoLayout])
+def test_borrowed_cube_receipt_repair_survives_bounded_vf(
+    ascend_backend: BackendType, tmp_path: Path, layout: str, strategy: OptimizationStrategy
+) -> None:
+    program = _ordinary_acc_delivery(64, 128, layout, True, inline_neighbor="pointwise")
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=True):
+        manager = PassManager.get_strategy(strategy)
+        boundary = manager.pass_names.index("ResolveBackendOpLayouts") + 1
+        repaired = pipeline(manager.passes[:boundary]).run(program)
+        bundle, _ = emit(repaired, pipeline(manager.passes[boundary:]))
+    (helper,) = [
+        function for function in repaired.functions.values() if function.func_type == ir.FunctionType.VF
+    ]
+    assert "pl.reg.store(" in str(helper)
+    assert f"self.{helper.name}" in str(repaired)
+    pto = bundle.caller_source
+    assert "pto.tmul " in pto
+    assert pto.count("pto.tpush_to_aiv(") == 1
+    assert pto.count("pto.tfree_from_aic") == 1
+    assert pto.count("pto.tstore ") == 2
+    (pop,) = [line for line in pto.splitlines() if "pto.tpop_from_aic" in line]
+    receives_nd = "blayout=row_major" in pop
+    if layout == "nd" or strategy == OptimizationStrategy.Default:
+        assert receives_nd
+    transpose = r'pl(?:\.tile\.transpose\(|\._dump\.call\("tile\.transpose",)'
+    assert len(re.findall(transpose, str(repaired))) == pto.count("pto.ttrans ") == int(receives_nd)
+    if receives_nd:
+        assert pto.index("pto.tpop_from_aic") < pto.index("pto.ttrans ") < pto.index("pto.tfree_from_aic")
+    if find_ptoas_binary() is not None:
+        pto_backend._compile_pto_module(pto, "cube_receipt_with_vf", str(tmp_path))
 
 
 if __name__ == "__main__":
