@@ -11,23 +11,189 @@
 
 #include "pypto/backend/ascend/ascend_lowering_passes.h"
 
+#include <algorithm>
+#include <any>
 #include <optional>
 #include <utility>
 
+#include "pypto/backend/ascend/ascend_cross_core_plan.h"
 #include "pypto/backend/common/backend.h"
+#include "pypto/backend/common/layout_implementation.h"
 #include "pypto/backend/common/lowering_options.h"
+#include "pypto/ir/op_registry.h"
+#include "pypto/ir/transforms/base/mutator.h"
+#include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/ir_property.h"
 #include "pypto/ir/transforms/pass_context.h"
+#include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/passes.h"
+#include "pypto/ir/transforms/structural_comparison.h"
+#include "pypto/ir/transforms/utils/attrs.h"
+#include "pypto/ir/transforms/utils/cross_core_pipe.h"
+#include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "src/backend/ascend/ordinary_column_broadcast.h"
 #include "src/backend/ascend/ordinary_pointwise.h"
 #include "src/ir/transforms/allocation_capacity_error.h"
 #include "src/ir/transforms/auto_layout/auto_layout_pass.h"
+#include "src/ir/transforms/auto_layout/instance.h"
 #include "src/ir/transforms/scoped_silent_pass_context.h"
+#include "src/ir/transforms/utils/layout/analysis.h"
+#include "src/ir/transforms/utils/layout/operation_evidence.h"
 
 namespace pypto::backend {
 
 namespace {
+
+namespace la = ir::layout_analysis;
+
+// Rebuild the call and its single SSA definition together so consumers
+// receive the typed descriptor rather than the old inferred boxing.
+class CubeReceiptRebinder : public ir::IRMutator {
+ public:
+  CubeReceiptRebinder(ir::AssignStmtPtr original, ir::AssignStmtPtr ordinary)
+      : original_(std::move(original)), ordinary_(std::move(ordinary)) {}
+
+  ir::StmtPtr VisitStmt_(const ir::AssignStmtPtr& statement) override {
+    if (statement != original_) return IRMutator::VisitStmt_(statement);
+    var_remap_.emplace(statement->var_.get(), ordinary_->var_);
+    return ordinary_;
+  }
+
+ private:
+  ir::AssignStmtPtr original_;
+  ir::AssignStmtPtr ordinary_;
+};
+
+bool HasInferredCubeReceiptLayout(const ir::CallPtr& call) {
+  if (!ir::IsOp(call, "tile.move") || call->kwargs_.size() != 1) return false;
+  return std::any_of(call->attrs_.begin(), call->attrs_.end(), [](const auto& attr) {
+    const auto* inferred = std::any_cast<bool>(&attr.second);
+    return attr.first == ir::kCompilerInferredAccToVecLayoutAttr && inferred && *inferred;
+  });
+}
+
+class CubeReceiptProbe : public ir::IRVisitor {
+ public:
+  void VisitExpr_(const ir::CallPtr& call) override { found |= HasInferredCubeReceiptLayout(call); }
+  bool found = false;
+};
+
+ir::AssignStmtPtr TypeOrdinaryReceipt(const la::LayoutAnalysis& graph, const la::LayoutSite& site,
+                                      const ir::AssignStmtPtr& assign, const ir::CallPtr& call) {
+  using namespace ir;
+  if (!HasInferredCubeReceiptLayout(call) || !assign || site.results.size() != 1 || site.opaque_execution ||
+      call->args_.size() != 1 || !site.access || !std::holds_alternative<TransferSiteAccess>(*site.access) ||
+      !structural_equal(assign->var_->GetType(), call->GetType())) {
+    return nullptr;
+  }
+  const auto& value = graph.tensors[site.results.front()];
+  if (!value.storage.fresh || value.storage.root != assign->var_ || value.storage.memref ||
+      value.storage.alias_of || value.storage.window || value.users.empty()) {
+    return nullptr;
+  }
+  // GM layout is independent of the receipt's ordinary layout. Restrict
+  // this change to direct logical sinks without aliases or raw accesses.
+  const bool supported = std::all_of(value.users.begin(), value.users.end(), [&](const auto& reader) {
+    const auto& consumer = graph.sites[reader.site];
+    const auto& use = consumer.uses[reader.occurrence];
+    return consumer.region == site.region && consumer.interval_start == site.interval_start &&
+           !graph.IsFixed(reader.site) && !consumer.opaque_execution && consumer.access &&
+           std::holds_alternative<StoreSiteAccess>(*consumer.access) && use.kind == la::UseKind::Argument &&
+           use.slot == 0 && use.operand == assign->var_;
+  });
+  if (!supported) return nullptr;
+
+  const auto& registry = OpRegistry::GetInstance();
+  const auto inferred = registry.Create("tile.move", call->args_, call->kwargs_, call->span_);
+  if (!structural_equal(inferred->GetType(), call->GetType())) return nullptr;
+  auto kwargs = call->kwargs_;
+  kwargs.emplace_back("blayout", TileLayout::row_major);
+  kwargs.emplace_back("slayout", TileLayout::none_box);
+  auto typed = MutableCopy(registry.Create("tile.move", call->args_, kwargs, call->span_));
+  const auto source = As<TileType>(call->args_[0]->GetType());
+  const auto result = As<TileType>(typed->GetType());
+  if (!source || !result || source->dtype_ != DataType::FP32 || source->shape_.size() != 2 ||
+      !cross_core_pipe::IsFullFlatAccToVec(*source, *result)) {
+    return nullptr;
+  }
+  typed->attrs_ = call->attrs_;
+  auto replacement = MutableCopy(assign);
+  replacement->var_ = std::make_shared<Var>(assign->var_->name_hint_, typed->GetType(), assign->var_->span_);
+  replacement->value_ = typed;
+  return replacement;
+}
+
+// The ordinary choice is ND for either logical store order. Before
+// committing it, verify that any DN sink can execute the same checked repair
+// that ResolveBackendOpLayouts will emit on this snapshot.
+bool CubeReceiptStoresAreExecutable(const Backend& backend, const ir::FunctionPtr& candidate,
+                                    const ir::VarPtr& receipt) {
+  const auto* target = backend.GetExtension<LayoutImplementation>();
+  if (!target) return false;
+  const auto graph = la::AnalyzeLayoutFunction(candidate);
+  const la::LayoutOperationEvidence evidence(graph);
+  const auto inputs = ir::auto_layout::CollectFixedInputs(graph, *target, evidence);
+  for (la::SiteId id = 0; id < graph.sites.size(); ++id) {
+    const auto& site = graph.sites[id];
+    const auto* window = site.access ? std::get_if<ir::StoreSiteAccess>(&*site.access) : nullptr;
+    const auto call = ir::As<ir::Call>(site.invocation);
+    if (window && window->layout == ir::TensorLayout::DN && call && call->args_[0] == receipt &&
+        (id >= inputs.size() || !inputs[id] || !inputs[id]->ordinary_repair)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+ir::Pass NormalizeCubeToVecReceipts(const Backend& backend) {
+  return ir::pass::CreateFunctionPass(
+      [&backend](const ir::FunctionPtr& function) -> ir::FunctionPtr {
+        using namespace ir;
+        const auto* target = backend.GetExtension<AscendCrossCoreSpec>();
+        if (!target || !target->supports_c2v_fixpipe_epilogue || target->requires_gm_pipe_buffer ||
+            function->func_type_ != FunctionType::InCore || !function->body_) {
+          return function;
+        }
+        CubeReceiptProbe probe;
+        probe.VisitStmt(function->body_);
+        if (!probe.found) return function;
+        const auto graph = la::AnalyzeLayoutFunction(function);
+        AssignStmtPtr original;
+        AssignStmtPtr ordinary;
+        bool has_dn_store = false;
+        std::vector<cross_core_pipe::PipeSite> sites;
+        sites.reserve(graph.sites.size());
+        for (const auto& site : graph.sites) {
+          const auto assign = As<AssignStmt>(site.statement);
+          const auto call = As<Call>(site.invocation);
+          const auto typed = TypeOrdinaryReceipt(graph, site, assign, call);
+          if (!typed) {
+            sites.push_back({site.statement, site.invocation,
+                             site.opaque_execution || site.boundary == la::Boundary::Submit});
+            continue;
+          }
+          if (original) return function;
+          ordinary = typed;
+          original = assign;
+          const auto& value = graph.tensors[site.results.front()];
+          has_dn_store = std::any_of(value.users.begin(), value.users.end(), [&](const auto& reader) {
+            const auto& consumer = graph.sites[reader.site];
+            return std::get<StoreSiteAccess>(*consumer.access).layout == TensorLayout::DN;
+          });
+          sites.push_back({typed, typed->value_, false});
+        }
+        if (!original) return function;
+        // Check the complete inventory using the proposed ordinary endpoint.
+        const auto reserve = cross_core_pipe::DescribeAutomaticPipeReservation(
+            *function, sites, backend, MemorySpace::Vec, /*require_single_c2v=*/true);
+        if (!reserve.bytes || reserve.receipts.size() != 1) return function;
+        auto output = MutableCopy(function);
+        output->body_ = CubeReceiptRebinder(original, ordinary).VisitStmt(function->body_);
+        return !has_dn_store || CubeReceiptStoresAreExecutable(backend, output, ordinary->var_) ? output
+                                                                                                : function;
+      },
+      "NormalizeCubeToVecReceipts", ir::pass::kLowerConfiguredPointwiseProperties);
+}
 
 // Both paths use this prefix and the same terminal allocator.
 ir::PassPipeline BuildAllocationPrefix(const Backend& backend, const BackendLoweringOptions& options) {
@@ -117,6 +283,7 @@ void PopulateAscendLoweringPasses(const Backend& backend, ir::PassPipeline& pipe
   pipeline.AddPass(NormalizeColumnBroadcasts());
   pipeline.AddPass(ir::pass::CanonicalizeTileSlice());
   pipeline.AddPass(ir::pass::InferTileMemorySpace());
+  pipeline.AddPass(NormalizeCubeToVecReceipts(backend));
   const auto allocation_prefix = BuildAllocationPrefix(backend, options);
   const auto allocate = options.memory_planner != ir::MemoryPlanner::PtoAS
                             ? std::optional{ir::pass::AllocateMemoryAddr()}

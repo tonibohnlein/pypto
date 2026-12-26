@@ -168,7 +168,8 @@ struct AutomaticPipeReservation {
 [[nodiscard]] AutomaticPipeReservation DescribeAutomaticPipeReservation(const Function& function,
                                                                         const std::vector<PipeSite>& sites,
                                                                         const backend::Backend& backend,
-                                                                        MemorySpace space);
+                                                                        MemorySpace space,
+                                                                        bool require_single_c2v = false);
 
 std::string BuildPipeBufferName(const std::string& func_name, core_affinity::PipeDirection direction);
 

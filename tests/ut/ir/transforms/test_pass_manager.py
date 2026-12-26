@@ -50,6 +50,7 @@ TENSOR_OPTIMIZATION_PASSES = [
     "NormalizeColumnBroadcasts",
     "CanonicalizeTileSlice",
     "InferTileMemorySpace",
+    "NormalizeCubeToVecReceipts",
     "LowerConfiguredPointwise",
     "LowerOrderedColumnBroadcasts",
     "InsertMxScaleAddr",
@@ -119,7 +120,7 @@ class TestPassManagerBasics:
     def test_auto_layout_strategy_inserts_only_auto_layout(self):
         default = ir.PassManager.get_strategy(ir.OptimizationStrategy.Default)
         enabled = ir.PassManager.get_strategy(ir.OptimizationStrategy.AutoLayout)
-        pos = default.pass_names.index("InferTileMemorySpace") + 1
+        pos = default.pass_names.index("NormalizeCubeToVecReceipts") + 1
         assert "AutoLayout" not in default.pass_names
         assert enabled.pass_names == [*default.pass_names[:pos], "AutoLayout", *default.pass_names[pos:]]
         assert enabled.pass_names[pos + 1] == "LowerConfiguredPointwise"

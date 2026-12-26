@@ -58,6 +58,7 @@ Keep the English and Chinese documentation synchronized.
 | 20 | [AutoTileMatmulL0](20-auto_tile_matmul_l0.md) | Picks an L0 tile shape `(m, n, k)` from the backend's L0 capacities and tiles matmuls to it |
 | 21 | [NormalizeColumnBroadcasts](21-canonicalize_tile_slice.md#normalizecolumnbroadcasts), [CanonicalizeTileSlice](21-canonicalize_tile_slice.md) | Selects fused column arithmetic, then canonicalizes tile slices |
 | 22 | [InferTileMemorySpace](22-infer_tile_memory_space.md) | Legalizes on-chip memory spaces |
+| 22 | [NormalizeCubeToVecReceipts](22-auto_layout.md#ordinary-cube-to-vec-delivery) | Normalizes eligible inferred Cube-to-Vec receipts before optional layout selection |
 | 22 | [AutoLayout](22-auto_layout.md) (optional) | Selects target-proved Tile layouts within memory budgets |
 | 22 | [LowerConfiguredPointwise](22-infer_tile_memory_space.md#lowerconfiguredpointwise) | Lowers checked A5 NZ arithmetic and bounded packs |
 | 22 | [LowerOrderedColumnBroadcasts](22-infer_tile_memory_space.md#lowerorderedcolumnbroadcasts) | Expands the row for ordered column arithmetic |

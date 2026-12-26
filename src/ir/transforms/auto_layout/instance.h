@@ -146,7 +146,7 @@ struct FixedInputBinding {
 
 [[nodiscard]] std::vector<std::optional<FixedInputBinding>> CollectFixedInputs(
     const LayoutAnalysis& graph, const backend::LayoutImplementation& target,
-    const layout_analysis::LayoutOperationEvidence& evidence);
+    const layout_analysis::LayoutOperationEvidence& evidence, bool include_external = true);
 
 using BufferId = size_t;
 using EventId = size_t;

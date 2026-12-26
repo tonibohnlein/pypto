@@ -52,6 +52,7 @@ PyPTO IR 变换的参考文档，按阅读顺序组织。实际执行顺序请�
 | 20 | [AutoTileMatmulL0](20-auto_tile_matmul_l0.md) | 依据后端 L0 容量选择 L0 tile 形状 `(m, n, k)` 并据此分块 matmul |
 | 21 | [NormalizeColumnBroadcasts](21-canonicalize_tile_slice.md#normalizecolumnbroadcasts)、[CanonicalizeTileSlice](21-canonicalize_tile_slice.md) | 选择融合的列广播算术，再规范化 tile 切片 |
 | 22 | [InferTileMemorySpace](22-infer_tile_memory_space.md) | 合法化片上内存空间 |
+| 22 | [NormalizeCubeToVecReceipts](22-auto_layout.md#常规-cube-到-vec-传输) | 在可选的布局选择前规范化符合条件的推导 Cube 到 Vec 接收 |
 | 22 | [AutoLayout](22-auto_layout.md)（可选） | 在容量约束内选择后端已验证的 Tile 布局 |
 | 22 | [LowerConfiguredPointwise](22-infer_tile_memory_space.md#lowerconfiguredpointwise) | 降级通过检查的 A5 NZ 算术和有界重排 |
 | 22 | [LowerOrderedColumnBroadcasts](22-infer_tile_memory_space.md#lowerorderedcolumnbroadcasts) | 为保留操作数顺序的列广播算术展开行 |

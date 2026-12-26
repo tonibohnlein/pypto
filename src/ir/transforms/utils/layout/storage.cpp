@@ -710,7 +710,8 @@ class StorageAnalysis {
 
 }  // namespace
 
-PlacementFailure LayoutAnalysis::CheckPlacement(TensorId tensor, SiteId after, UseId reader) const {
+PlacementFailure LayoutAnalysis::CheckPlacement(TensorId tensor, SiteId after, UseId reader,
+                                                bool separately_initialized) const {
   const auto& value = tensors.at(tensor);
   const auto& use_site = sites.at(reader.site);
   const auto& use = use_site.uses.at(reader.occurrence);
@@ -729,7 +730,7 @@ PlacementFailure LayoutAnalysis::CheckPlacement(TensorId tensor, SiteId after, U
   if (use.observed.opaque > value.storage.versions.opaque) return PlacementFailure::Opaque;
   if (use.observed.descriptor > value.storage.versions.descriptor) return PlacementFailure::Descriptor;
   if (use.observed.data > value.storage.versions.data) return PlacementFailure::Data;
-  if (!use.initialized) return PlacementFailure::Uninitialized;
+  if (!use.initialized && !separately_initialized) return PlacementFailure::Uninitialized;
   if (sites[after].interval_start != use_site.interval_start) return PlacementFailure::Boundary;
   return PlacementFailure::None;
 }

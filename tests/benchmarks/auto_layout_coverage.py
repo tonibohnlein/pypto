@@ -8,7 +8,7 @@
 # -----------------------------------------------------------------------------------------------------------
 
 
-"""Collect coverage from exact post-InferTileMemorySpace Program snapshots.
+"""Collect coverage from exact post-NormalizeCubeToVecReceipts Program snapshots.
 
 Run with the worktree's Python package and built C++ unit tests. A CSV manifest
 has columns case_id,target,path and optional planner,mode. Paths are relative
@@ -82,10 +82,10 @@ _COLUMNS = {
 
 
 def capture_after_infer(path: Path) -> _passes.CallbackInstrument:
-    """Serialize the exact program produced by InferTileMemorySpace."""
+    """Serialize the exact program produced by NormalizeCubeToVecReceipts."""
 
     def after_pass(pass_: _passes.Pass, program: _ir.Program) -> None:
-        if pass_.get_name() == "InferTileMemorySpace":
+        if pass_.get_name() == "NormalizeCubeToVecReceipts":
             path.parent.mkdir(parents=True, exist_ok=True)
             _ir.serialize_to_file(program, str(path))
 
@@ -185,7 +185,7 @@ def collect(manifest: Path, cpp_dir: Path) -> dict[str, Any]:
         data = path.read_bytes()
         program = _ir.deserialize(data)
         if not isinstance(program, _ir.Program):
-            raise ValueError(f"{case_id} requires a post-InferTileMemorySpace Program")
+            raise ValueError(f"{case_id} requires a post-NormalizeCubeToVecReceipts Program")
         try:
             identity = _ir.structural_hash(program, enable_auto_mapping=True)
             comparison = "structural"

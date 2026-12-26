@@ -1,7 +1,7 @@
 # AutoLayout
 
 `AutoLayout` runs after [InferTileMemorySpace](22-infer_tile_memory_space.md)
-and before [LowerConfiguredPointwise](22-infer_tile_memory_space.md#lowerconfiguredpointwise).
+and `NormalizeCubeToVecReceipts`, and before [LowerConfiguredPointwise](22-infer_tile_memory_space.md#lowerconfiguredpointwise).
 Select it with `ir.OptimizationStrategy.AutoLayout` in `ir.compile` or
 `PassManager.get_strategy`. The `Default` strategy omits this pass.
 
@@ -301,6 +301,24 @@ that falls back can retain the identical ordinary conversion with the same
 source, placement and reader occurrences. Its work and storage stay in the
 resolved plan, and ordinary layout resolution emits it when that domain stays
 unchanged during materialization.
+
+## Ordinary Cube to Vec delivery
+
+Both Ascend strategies run `NormalizeCubeToVecReceipts` after memory inference.
+For an unsplit A5 kernel with one automatic FP32 Acc-to-Vec receipt, the pass
+rebuilds an inferred move with a typed ND result. It requires compiler provenance
+from an unannotated DSL assignment, a complete pipe inventory, and direct
+logical store uses in the same execution interval. ND and DN GM destinations use
+the same ordinary receipt. Explicit layout fields and explicit Tile views remain
+binding. Aliases, raw accesses, and unproved pipe configurations retain their
+existing form.
+
+A checked DN GM store can use a native DN receipt directly. For an ND receipt,
+the existing transpose and transpose-view expansion can read the borrowed slot
+when the backend proves its initialized full FP32 payload from an ordinary FP16
+matmul, exact Vec ring coverage, and a single current store use. The pipe
+reservation covers the receipt. The transpose and its scratch each have a
+separate owned allocation. Default and AutoLayout use the same repair proof.
 
 ## Design principles
 

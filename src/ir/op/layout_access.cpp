@@ -171,8 +171,8 @@ static std::optional<StoreSiteAccess> ResolveStoreAccess(const OpRegistryEntry& 
     return std::nullopt;
   }
   const auto view = tensor->tensor_view_.value_or(TensorView{});
-  if (view.layout != TensorLayout::DN || (!view.stride.empty() && view.stride.size() != 2) ||
-      view.pad != PadValue::null || view.c0) {
+  if ((view.layout != TensorLayout::DN && view.layout != TensorLayout::ND) ||
+      (!view.stride.empty() && view.stride.size() != 2) || view.pad != PadValue::null || view.c0) {
     return std::nullopt;
   }
   StoreSiteAccess window{view.layout, {}, {}, {}, {}};
@@ -198,7 +198,8 @@ static std::optional<StoreSiteAccess> ResolveStoreAccess(const OpRegistryEntry& 
     }
   }
   if (view.stride.empty()) {
-    window.strides = {1, window.destination[0]};
+    window.strides = view.layout == TensorLayout::DN ? std::array<int64_t, 2>{1, window.destination[0]}
+                                                     : std::array<int64_t, 2>{window.destination[1], 1};
   }
   return window;
 }

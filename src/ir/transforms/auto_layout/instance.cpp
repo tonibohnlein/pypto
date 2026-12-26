@@ -355,9 +355,12 @@ double Cost(const PricedRecipe& recipe) {
 
 std::vector<std::optional<FixedInputBinding>> CollectFixedInputs(
     const LayoutAnalysis& graph, const backend::LayoutImplementation& target,
-    const layout_analysis::LayoutOperationEvidence& evidence) {
+    const layout_analysis::LayoutOperationEvidence& evidence, bool include_external) {
   if (!target.DescribeFixedInput || !target.DescribeOperation || !target.DescribeConversion) return {};
   std::vector<std::optional<FixedInputBinding>> inputs(graph.sites.size());
+  const auto external = include_external && target.DescribeOrdinaryExternalInputs
+                            ? target.DescribeOrdinaryExternalInputs(graph)
+                            : std::vector<std::optional<backend::layout::ExternalResultProof>>{};
   struct CachedRepair {
     Representation layout;
     std::shared_ptr<const Recipe> recipe;
@@ -402,13 +405,17 @@ std::vector<std::optional<FixedInputBinding>> CollectFixedInputs(
       const auto& value = graph.tensors[*use.tensor];
       const auto anchor = value.defined_at;
       const auto& type = evidence.Tensor(*use.tensor);
+      const auto* external_source = external.size() == graph.tensors.size() && external[*use.tensor]
+                                        ? &*external[*use.tensor]
+                                        : nullptr;
       if (!type || !Accepts(*port, type->declared) || use.operand != value.definition ||
-          graph.CheckPlacement(*use.tensor, anchor, reader) != PlacementFailure::None) {
+          graph.CheckPlacement(*use.tensor, anchor, reader, external_source != nullptr) !=
+              PlacementFailure::None) {
         break;
       }
       std::shared_ptr<const Recipe> repair;
       if (!(type->declared == port->layout)) {
-        if (port->native || !evidence.Readable(*use.tensor) || !value.storage.fresh ||
+        if (port->native || (!evidence.Readable(*use.tensor) && !external_source) || !value.storage.fresh ||
             value.storage.root != value.definition || value.storage.memref || value.storage.alias_of ||
             value.storage.window || !As<AssignStmt>(graph.sites[anchor].statement)) {
           break;
@@ -425,7 +432,8 @@ std::vector<std::optional<FixedInputBinding>> CollectFixedInputs(
           producer_facts.ordinary_only = true;
           const auto storage =
               target.DescribeOperation(producer, value.definition, producer_facts).ordinary.output;
-          const backend::layout::PlacementFacts placement{value.definition, facts.context, storage};
+          const backend::layout::PlacementFacts placement{value.definition, facts.context, storage,
+                                                          external_source};
           auto recipe = target.DescribeConversion(*type, type->declared, port->layout, placement);
           if (recipe && recipe->expanded_copy &&
               CheckCopyBinding(*recipe, value.definition, type->declared, port->layout)) {
@@ -489,7 +497,10 @@ class InstanceBuilder {
     stable_alias_sources_.resize(analysis.tensors.size());
     for (SiteId id = 0; id < analysis.sites.size() && !limit_; ++id) CollectSite(id);
     if (!limit_ && !instance_.cost_model_only_) {
-      fixed_inputs_ = CollectFixedInputs(analysis, target_, *evidence_);
+      // Ordinary lowering can obtain a site-specific external read proof.
+      // Keep those stores fixed until conversion admission can carry that
+      // proof through selection and materialization.
+      fixed_inputs_ = CollectFixedInputs(analysis, target_, *evidence_, /*include_external=*/false);
       fixed_layouts_.resize(fixed_inputs_.size());
       requires_ordinary_backing_.resize(analysis.tensors.size());
       for (SiteId id = 0; id < fixed_inputs_.size(); ++id) {

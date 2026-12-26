@@ -1259,6 +1259,23 @@ class ASTParser:
             self.function.shape_dim_aliases[var.unique_id] = value_expr
         return var
 
+    @staticmethod
+    def _record_inferred_move_layout(expr: ir.Expr) -> ir.Expr:
+        """Record layout inference at an unannotated Acc-to-Vec assignment."""
+        if (
+            not isinstance(expr, ir.Call)
+            or expr.op.name != ir.get_op("tile.move").name
+            or len(expr.args) != 1
+            or expr.kwargs != {"target_memory": ir.MemorySpace.Vec}
+        ):
+            return expr
+        source = expr.args[0].type
+        if not isinstance(source, ir.TileType) or source.memory_space != ir.MemorySpace.Acc:
+            return expr
+        attrs = dict(expr.attrs)
+        attrs.setdefault("__compiler_inferred_acc_to_vec_layout", True)
+        return ir.Call(expr.op, expr.args, expr.kwargs, attrs, expr.type, expr.span)
+
     def parse_assignment(self, stmt: ast.Assign) -> None:  # noqa: PLR0912
         """Parse regular assignment: var = value or tuple unpacking.
 
@@ -1394,6 +1411,7 @@ class ASTParser:
                         return
 
                 value_expr = self.parse_expression(stmt.value)
+                value_expr = self._record_inferred_move_layout(value_expr)
                 var = self._assign_or_let(var_name, value_expr, span)
                 self.scope_manager.define_var(var_name, var, span=span)
 

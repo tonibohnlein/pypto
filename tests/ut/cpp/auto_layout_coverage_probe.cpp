@@ -642,7 +642,7 @@ int RunAutoLayoutCoverage(int argc, char** argv) {
     b::BackendConfig::SetBackendType(arch);
     const auto& target = *b::GetBackendInstance(arch);
     const auto program = ir::As<ir::Program>(ir::serialization::DeserializeFromFile(argv[3]));
-    if (!program) throw std::invalid_argument("Expected a post-InferTileMemorySpace Program");
+    if (!program) throw std::invalid_argument("Expected a post-NormalizeCubeToVecReceipts Program");
     ir::PassContext context({}, ir::VerificationLevel::Basic, ir::DiagnosticPhase::PrePipeline, {}, planner,
                             false, ir::kDefaultRuntimeKind, mode == "buffer");
     const ActiveContext active(context);

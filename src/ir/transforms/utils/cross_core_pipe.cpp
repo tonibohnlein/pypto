@@ -484,8 +484,8 @@ std::optional<uint64_t> TryGetAutomaticVecReserve(const Function& function,
 
 AutomaticPipeReservation DescribeAutomaticPipeReservation(const Function& function,
                                                           const std::vector<PipeSite>& sites,
-                                                          const backend::Backend& backend,
-                                                          MemorySpace space) {
+                                                          const backend::Backend& backend, MemorySpace space,
+                                                          bool require_single_c2v) {
   // Only the automatic local Vec ring has a pre-expansion reservation proof.
   // Other borrowed storage remains unknown to the capacity check.
   if (space != MemorySpace::Vec) return {0, {}};
@@ -536,6 +536,7 @@ AutomaticPipeReservation DescribeAutomaticPipeReservation(const Function& functi
     AccumulateSlotSize(c2v ? metadata.c2v : metadata.v2c, *bytes);
     if (c2v) receipts.push_back(assignment->var_.get());
   }
+  if (require_single_c2v && (metadata.v2c.has_ops || receipts.size() != 1)) return {};
   const auto* spec = backend.GetExtension<backend::AscendCrossCoreSpec>();
   const bool domain_local = spec && !spec->requires_gm_pipe_buffer;
   // Mixed expansion may promote Cube GM stores consumed by the vector side

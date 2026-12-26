@@ -221,6 +221,8 @@ struct PlacementFacts {
   ir::VarPtr source;
   ExecutionContext context;
   std::optional<ResultStorage> source_storage = std::nullopt;
+  // Borrowed storage remains external even when its read extent is proved.
+  const ExternalResultProof* external_source = nullptr;
 };
 
 struct FixedWorkspace {
@@ -324,6 +326,12 @@ struct LayoutImplementation {
   // A fixed effectful reader with invariant work once it has this input.
   std::function<std::optional<layout::InputPort>(const ir::CallPtr&, const layout::OperationFacts&)>
       DescribeFixedInput = {};
+
+  // Evidence indexed by the original tensor IDs. The target checks the complete
+  // domain inventory, current payload, and lifetime of each proved receipt.
+  std::function<std::vector<std::optional<layout::ExternalResultProof>>(
+      const ir::layout_analysis::LayoutAnalysis&)>
+      DescribeOrdinaryExternalInputs = {};
 
   [[nodiscard]] bool SupportsConfiguredLowering() const {
     return CanLowerConfiguredOperation && CheckConfiguredResults;

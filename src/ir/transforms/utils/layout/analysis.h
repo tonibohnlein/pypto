@@ -190,7 +190,10 @@ struct LayoutAnalysis {
 
   /// Check a copy placed just after a site in the defining region, before
   /// the specified reader. Physical conversion support is target-owned.
-  [[nodiscard]] PlacementFailure CheckPlacement(TensorId tensor, SiteId after, UseId reader) const;
+  /// A validated external initialization proof can replace the local storage
+  /// analysis's logical coverage, but still needs the same current versions.
+  [[nodiscard]] PlacementFailure CheckPlacement(TensorId tensor, SiteId after, UseId reader,
+                                                bool separately_initialized = false) const;
 };
 
 [[nodiscard]] LayoutAnalysis AnalyzeLayout(ProgramPtr program);

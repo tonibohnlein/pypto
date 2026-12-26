@@ -1100,7 +1100,7 @@ def test_short_cast_has_one_bounded_copy(ascend_backend: BackendType, tmp_path: 
     source = tmp_path / "input.msgpack"
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=True):
         manager = PassManager.get_strategy()
-        split = manager.pass_names.index("InferTileMemorySpace") + 1
+        split = manager.pass_names.index("NormalizeCubeToVecReceipts") + 1
         snapshot = pipeline(manager.passes[:split]).run(CastFanout)
         suffix = pipeline(manager.passes[split:])
         ir.serialize_to_file(snapshot, str(source))
@@ -1230,7 +1230,7 @@ def test_cast_direct_writer(
     probe = probe_path()
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=False):
         manager = PassManager.get_strategy()
-        boundary = manager.pass_names.index("InferTileMemorySpace") + 1
+        boundary = manager.pass_names.index("NormalizeCubeToVecReceipts") + 1
         ir.serialize_to_file(pipeline(manager.passes[:boundary]).run(program), str(source))
         suffix = pipeline(manager.passes[boundary:])
         ordinary, rows = materialize(probe, source, tmp_path / "ordinary.msgpack", "Ascend950", "declared")
@@ -1429,7 +1429,7 @@ def test_bf16_binary_writer_choices(
     program = pl.parse_program(_BINARY_MATMUL_HEADER + kernel)
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=True):
         manager = PassManager.get_strategy()
-        boundary = manager.pass_names.index("InferTileMemorySpace") + 1
+        boundary = manager.pass_names.index("NormalizeCubeToVecReceipts") + 1
         snapshot = pipeline(manager.passes[:boundary]).run(program)
         suffix = pipeline(manager.passes[boundary:])
         ir.serialize_to_file(snapshot, str(source))
@@ -1544,7 +1544,7 @@ def test_row_coefficient_writer_choices(
     probe = probe_path()
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=False):
         manager = PassManager.get_strategy()
-        boundary = manager.pass_names.index("InferTileMemorySpace") + 1
+        boundary = manager.pass_names.index("NormalizeCubeToVecReceipts") + 1
         ir.serialize_to_file(pipeline(manager.passes[:boundary]).run(program), str(source))
         suffix = pipeline(manager.passes[boundary:])
         ordinary, rows = materialize(probe, source, tmp_path / "ordinary.msgpack", "Ascend950", "declared")
@@ -1613,7 +1613,7 @@ class RowMultiply:
     source = tmp_path / "input.msgpack"
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=False):
         manager = PassManager.get_strategy()
-        boundary = manager.pass_names.index("InferTileMemorySpace") + 1
+        boundary = manager.pass_names.index("NormalizeCubeToVecReceipts") + 1
         ir.serialize_to_file(pipeline(manager.passes[:boundary]).run(program), str(source))
     records = coverage(probe_path(), source, "Ascend950", mode="tile")
     (product,) = [row for row in records["site"] if row["op"] == "tile.row_expand_mul"]
@@ -1657,7 +1657,7 @@ def test_unary_writer_choices(
     probe = probe_path()
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=False):
         manager = PassManager.get_strategy()
-        boundary = manager.pass_names.index("InferTileMemorySpace") + 1
+        boundary = manager.pass_names.index("NormalizeCubeToVecReceipts") + 1
         ir.serialize_to_file(pipeline(manager.passes[:boundary]).run(program), str(source))
         suffix = pipeline(manager.passes[boundary:])
         ordinary, rows = materialize(probe, source, tmp_path / "ordinary.msgpack", "Ascend950", "declared")
@@ -1826,7 +1826,7 @@ def test_maximum_joins_registered_pointwise_choices(
     program = maximum_matmul(rows, repeated=repeated)
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=False):
         default = PassManager.get_strategy()
-        split = default.pass_names.index("InferTileMemorySpace") + 1
+        split = default.pass_names.index("NormalizeCubeToVecReceipts") + 1
         ir.serialize_to_file(pipeline(default.passes[:split]).run(program), str(source))
         suffix = pipeline(default.passes[split:])
         declared, ledger = materialize(probe, source, tmp_path / "declared.msgpack", "Ascend950", "declared")
@@ -1900,7 +1900,7 @@ def test_maximum_retains_ordinary_binding_outside_proved_signature(
     program = maximum_matmul(16, dtype=dtype, broadcast=broadcast)
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=False):
         default = PassManager.get_strategy()
-        split = default.pass_names.index("InferTileMemorySpace") + 1
+        split = default.pass_names.index("NormalizeCubeToVecReceipts") + 1
         source = tmp_path / "maximum.msgpack"
         ir.serialize_to_file(pipeline(default.passes[:split]).run(program), str(source))
         trace = coverage(probe_path(), source, "Ascend950", mode="tile")
@@ -1934,7 +1934,7 @@ def test_nz_producer_reaches_fifo(
     target = "Ascend950" if is_a5 else "Ascend910"
     with passes.PassContext([], enable_buffer_ir=False):
         manager = PassManager.get_strategy()
-        split = manager.pass_names.index("InferTileMemorySpace") + 1
+        split = manager.pass_names.index("NormalizeCubeToVecReceipts") + 1
         snapshot = pipeline(manager.passes[:split]).run(Fanout)
         ir.serialize_to_file(snapshot, str(source))
         declared, ledger = materialize(probe, source, tmp_path / "declared.msgpack", target, "declared")

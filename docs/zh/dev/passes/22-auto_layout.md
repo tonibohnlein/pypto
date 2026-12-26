@@ -1,6 +1,6 @@
 # AutoLayout
 
-`AutoLayout` 紧跟在 [InferTileMemorySpace](22-infer_tile_memory_space.md) 之后，
+`AutoLayout` 紧跟在 [InferTileMemorySpace](22-infer_tile_memory_space.md) 及 `NormalizeCubeToVecReceipts` 之后，
 在 [LowerConfiguredPointwise](22-infer_tile_memory_space.md#lowerconfiguredpointwise)
 之前运行。在 `ir.compile` 或 `PassManager.get_strategy` 中选择
 `ir.OptimizationStrategy.AutoLayout` 即可启用。`Default` 策略省略此 Pass。
@@ -196,6 +196,19 @@ IR 通过正式的降级流程和物理地址分配器。检查依据降级后�
 常规方案包含必需的转换。常规布局解析和 AutoLayout 使用同一带类型的展开过程。常规解析
 会保留输入已满足 DN 要求的写回。分配域退回常规方案时，可以保留源、放置位置及读取位置均
 相同的常规转换。其成本和存储仍计入已解析的方案，物化保留该域时，由常规布局解析生成转换。
+
+## 常规 Cube 到 Vec 传输
+
+两种 Ascend 策略都在内存推断之后运行 `NormalizeCubeToVecReceipts`。
+对于未拆分且仅含一个自动 FP32 Acc 到 Vec 接收的 A5 内核，该 pass 将推断出的搬运重建为
+带 ND 类型的结果。它要求来自未标注 DSL 赋值的编译器来源信息、完整的通信管道清单，
+以及同一执行区间内的直接逻辑写回使用。ND 和 DN GM 目标使用相同的常规接收布局。
+显式布局参数和显式 Tile 视图均保留其约束。别名、原始访问及未经证明的管道配置保留原有形式。
+
+通过检查的 DN GM 写回可以直接读取原生 DN 接收。对 ND 接收，当后端证明普通 FP16
+矩阵乘法初始化了完整 FP32 数据、Vec 环形缓冲区精确覆盖接收存储且仅有一个当前写回
+使用时，现有的转置和转置视图展开可以读取借用的槽位。管道保留区覆盖接收存储。
+转置和临时 Tile 分别使用独立分配。Default 和 AutoLayout 使用相同的修复证明。
 
 ## 设计原则
 

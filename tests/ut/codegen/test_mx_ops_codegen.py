@@ -961,7 +961,7 @@ class Program:
         # intentionally differ until this pass runs, as in the normal pipeline.
         with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO):
             default = PassManager.get_strategy(OptimizationStrategy.Default)
-            split = default.pass_names.index("InferTileMemorySpace") + 1
+            split = default.pass_names.index("NormalizeCubeToVecReceipts") + 1
             inferred = program
             for stage in default.passes[:split]:
                 inferred = stage(inferred)

@@ -296,7 +296,7 @@ def test_nested_transfers_default(ascend_backend: BackendType) -> None:
     """The default strategy still lowers the two original Vec repacks."""
     with passes.PassContext([], enable_buffer_ir=True):
         default = PassManager.get_strategy()
-        split = default.pass_names.index("InferTileMemorySpace") + 1
+        split = default.pass_names.index("NormalizeCubeToVecReceipts") + 1
         snapshot = pipeline(default.passes[:split]).run(_transfers())
         assert "AutoLayout" not in default.pass_names
         assert [kind for kind, *_ in _loop_contracts(snapshot)] == [
@@ -318,7 +318,7 @@ def test_nested_transfers_materialized(ascend_backend: BackendType, tmp_path: Pa
     with passes.PassContext([], enable_buffer_ir=True):
         default = PassManager.get_strategy()
         opt_in = PassManager.get_strategy(OptimizationStrategy.AutoLayout)
-        split = default.pass_names.index("InferTileMemorySpace") + 1
+        split = default.pass_names.index("NormalizeCubeToVecReceipts") + 1
         assert opt_in.pass_names == [*default.pass_names[:split], "AutoLayout", *default.pass_names[split:]]
         snapshot = pipeline(default.passes[:split]).run(_transfers())
         ir.serialize_to_file(snapshot, str(source))
@@ -389,7 +389,7 @@ def test_direct_transfer_withholds_unsupported_routes(
     probe = probe_path()
     with passes.PassContext([], enable_buffer_ir=True):
         default = PassManager.get_strategy()
-        capture = default.pass_names.index("InferTileMemorySpace") + 1
+        capture = default.pass_names.index("NormalizeCubeToVecReceipts") + 1
         snapshot = pipeline(default.passes[:capture]).run(_transfers(width, pad=pad, split=split))
         source = tmp_path / "input.msgpack"
         ir.serialize_to_file(snapshot, str(source))
@@ -406,7 +406,7 @@ def test_direct_transfer_withholds_unsupported_routes(
 def test_expand_revalidates_transfer_marker(ascend_backend: BackendType, width: int, pad: bool) -> None:
     with passes.PassContext([], enable_buffer_ir=True):
         manager = PassManager.get_strategy()
-        boundary = manager.pass_names.index("InferTileMemorySpace") + 1
+        boundary = manager.pass_names.index("NormalizeCubeToVecReceipts") + 1
         snapshot = pipeline(manager.passes[:boundary]).run(_transfers(width, pad=pad))
         stale = _StaleDirectMarker()
         marked = stale.visit_program(snapshot)
@@ -451,7 +451,7 @@ class LoadTransfer:
     target = "Ascend950" if ascend_backend == BackendType.Ascend950 else "Ascend910"
     with passes.PassContext([], enable_buffer_ir=True):
         manager = PassManager.get_strategy()
-        capture = manager.pass_names.index("InferTileMemorySpace") + 1
+        capture = manager.pass_names.index("NormalizeCubeToVecReceipts") + 1
         snapshot = pipeline(manager.passes[:capture]).run(program)
         source = tmp_path / "load.msgpack"
         ir.serialize_to_file(snapshot, str(source))
@@ -907,6 +907,130 @@ class SharedStore:
     assert auto_bundle.caller_source.count("pto.ttrans ") == 1
     if find_ptoas_binary() is not None:
         pto_backend._compile_pto_module(auto_bundle.caller_source, "shared_dn_store", str(tmp_path))
+
+
+def _ordinary_acc_delivery(
+    rows: int,
+    cols: int,
+    layout: str,
+    dn_store: bool,
+    *,
+    stride: int | None = None,
+    aliased: bool = False,
+    accumulate: bool = False,
+    neighbor: str = "",
+) -> ir.Program:
+    kwargs = {
+        "implicit": "",
+        "nd": ", blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.none_box",
+        "partial": ", blayout=pl.TileLayout.col_major",
+        "dn": ", blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.none_box",
+    }[layout]
+    view = f", pl.TensorView(stride=[1, {stride or rows}], layout=pl.TensorLayout.DN)" if dn_store else ""
+    extra = "        acc = pl.tile.matmul_acc(acc, a, b)\n" if accumulate else ""
+    alias = "        aliased = receipt\n" if aliased else ""
+    stored_value = "aliased" if aliased else "receipt"
+    out_type = f"pl.Tensor[[{rows}, {cols}], pl.FP32{view}]"
+    return pl.parse_program(f"""
+@pl.program
+class AccPipe:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        self, x: pl.Tensor[[{rows}, 64], pl.FP16], y: pl.Tensor[[64, {cols}], pl.FP16],
+        out: pl.Out[{out_type}],
+    ) -> {out_type}:
+        a = pl.tile.load(x, [0, 0], [{rows}, 64], target_memory=pl.Mem.Mat)
+        b = pl.tile.load(y, [0, 0], [64, {cols}], target_memory=pl.Mem.Mat)
+        acc = pl.tile.matmul(a, b)
+{extra}        receipt = pl.tile.move(acc, pl.Mem.Vec{kwargs})
+{alias}        stored = pl.tile.store({stored_value}, [0, 0], out)
+        return stored
+{neighbor}
+""")
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize(
+    ("layout", "rows", "cols", "dn_store"),
+    [("implicit", 64, 128, True), ("nd", 64, 128, True), ("dn", 64, 128, True), ("implicit", 32, 64, False)],
+)
+def test_ordinary_acc_to_vec_delivery(
+    ascend_backend: BackendType, tmp_path: Path, layout: str, rows: int, cols: int, dn_store: bool
+) -> None:
+    program = _ordinary_acc_delivery(rows, cols, layout, dn_store)
+    ir.assert_structural_equal(program, pl.parse_program(ir.python_print(program)), enable_auto_mapping=True)
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=True):
+        default = PassManager.get_strategy(OptimizationStrategy.Default)
+        auto = PassManager.get_strategy(OptimizationStrategy.AutoLayout)
+        boundary = auto.pass_names.index("AutoLayout")
+        snapshot = pipeline(default.passes[:boundary]).run(program)
+        ir.assert_structural_equal(snapshot, pipeline(auto.passes[:boundary]).run(program))
+        ir.assert_structural_equal(
+            snapshot, pl.parse_program(ir.python_print(snapshot)), enable_auto_mapping=True
+        )
+        ir.assert_structural_equal(snapshot, default.passes[boundary - 1](snapshot))
+        for manager in (default, auto):
+            bundle, _ = emit(manager.run_passes(program))
+            pto = bundle.caller_source
+            # Both strategies retain the ordinary endpoints. An ND receipt
+            # needs one physical repair for DN GM; the DN receipt is direct.
+            assert pto.count("pto.ttrans ") == int(dn_store and layout != "dn")
+            assert pto.count("pto.tstore ") == 1
+            assert pto.count("pto.tpush_to_aiv(") == 1
+            assert pto.count("pto.tfree_from_aic") == 1
+            (pop,) = [line for line in pto.splitlines() if "pto.tpop_from_aic" in line]
+            assert ("blayout=col_major" if layout == "dn" else "blayout=row_major") in pop
+            if find_ptoas_binary() is not None:
+                pto_backend._compile_pto_module(pto, f"{layout}_{manager.strategy.name}", str(tmp_path))
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("case", ["partial_pin", "view_pin", "alias", "unsupported_stride", "accumulate"])
+def test_cube_receipt_normalization_preserves_unproved_layouts(
+    ascend_backend: BackendType, case: str
+) -> None:
+    program = _ordinary_acc_delivery(
+        64,
+        128,
+        "partial" if case == "partial_pin" else "implicit",
+        True,
+        stride=72 if case == "unsupported_stride" else None,
+        aliased=case == "alias",
+        accumulate=case == "accumulate",
+    )
+    if case == "view_pin":
+        # The printer includes an explicit result view. Removing its
+        # serialized provenance yields an authored annotation.
+        text = ir.python_print(program)
+        without_inference = text.replace(', attrs={"__compiler_inferred_acc_to_vec_layout": True}', "")
+        assert text != without_inference
+        program = pl.parse_program(without_inference)
+    manager = PassManager.get_strategy(OptimizationStrategy.Default)
+    boundary = manager.pass_names.index("NormalizeCubeToVecReceipts")
+    with passes.PassContext([], enable_buffer_ir=True):
+        inferred = pipeline(manager.passes[:boundary]).run(program)
+        ir.assert_structural_equal(inferred, manager.passes[boundary](inferred))
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+def test_ordinary_cube_receipt_preserves_independent_selection(ascend_backend: BackendType) -> None:
+    neighbor = """
+    @pl.function(type=pl.FunctionType.InCore)
+    def neighbor(
+        self, data: pl.Tensor[[32, 64], pl.FP32], out: pl.Out[pl.Tensor[[32, 64], pl.FP32]]
+    ) -> pl.Tensor[[32, 64], pl.FP32]:
+        value = pl.tile.load(data, [0, 0], [32, 64], target_memory=pl.Mem.Vec)
+        first = pl.tile.transpose(value, axis1=0, axis2=1)
+        second = pl.tile.transpose(first, axis1=0, axis2=1)
+        stored = pl.tile.store(second, [0, 0], out)
+        return stored
+"""
+    program = _ordinary_acc_delivery(64, 128, "implicit", True, neighbor=neighbor)
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=True):
+        default, _ = emit(PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program))
+        auto, _ = emit(PassManager.get_strategy(OptimizationStrategy.AutoLayout).run_passes(program))
+    assert default.caller_source.count("pto.ttrans ") == 3
+    assert auto.caller_source.count("pto.ttrans ") == 1
 
 
 if __name__ == "__main__":
