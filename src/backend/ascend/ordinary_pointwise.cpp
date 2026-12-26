@@ -102,8 +102,8 @@ class DirectWriter {
   DirectWriter(const Backend& backend, const char* arithmetic, ExprPtr scalar, bool negate_operand,
                const VecNzGeometry& geometry, const A5PointwiseTraversal& traversal,
                const std::vector<std::optional<ir::Projection>>& projections,
-               const std::vector<TypePtr>& inputs, const TileTypePtr& destination, const Span& span,
-               const Kwargs& arithmetic_attrs)
+               const std::vector<std::optional<VecNzGeometry>>& nz_inputs, const std::vector<TypePtr>& inputs,
+               const TileTypePtr& destination, const Span& span, const Kwargs& arithmetic_attrs)
       : backend_(backend),
         arithmetic_(arithmetic),
         scalar_(std::move(scalar)),
@@ -111,6 +111,7 @@ class DirectWriter {
         geometry_(geometry),
         traversal_(traversal),
         projections_(projections),
+        nz_inputs_(nz_inputs),
         arithmetic_attrs_(arithmetic_attrs),
         span_(span),
         dtype_(destination->dtype_),
@@ -248,6 +249,15 @@ class DirectWriter {
       } else if (projections_[slot] == kBroadcastRow) {
         ordered[slot] =
             Load(chunk, names[slot], formals_[slot], column, mask, indices, repetitions, work_.row_loads);
+      } else if (slot < nz_inputs_.size() && nz_inputs_[slot]) {
+        const auto& source = *nz_inputs_[slot];
+        // The source's element width determines the row block, and its
+        // own pitch determines the distance between panels in this chunk.
+        const auto offset = ir::MakeAdd(ir::MakeMul(row, Constant(source.panel_columns), span_),
+                                        ir::MakeMul(column, Constant(source.panel_rows), span_), span_);
+        work_.block_loads += row_repetitions;
+        ordered[slot] = Bind(body, names[slot], "reg.load", {formals_[slot], offset},
+                             {{"lanes", lanes_}, {"block_stride", static_cast<int>(source.panel_rows)}});
       } else {
         ordered[slot] = Load(body, names[slot], formals_[slot], input_offset, mask, indices, row_repetitions,
                              work_.matrix_loads);
@@ -283,6 +293,7 @@ class DirectWriter {
   const VecNzGeometry& geometry_;
   const A5PointwiseTraversal& traversal_;
   const std::vector<std::optional<ir::Projection>>& projections_;
+  const std::vector<std::optional<VecNzGeometry>>& nz_inputs_;
   const Kwargs& arithmetic_attrs_;
   Span span_;
   DataType dtype_;
@@ -315,7 +326,7 @@ DirectWriter MakeWriter(const Backend& backend, const CallPtr& call, const Match
   inputs.reserve(call->args_.size());
   for (const auto& arg : call->args_) inputs.push_back(arg->GetType());
   return DirectWriter(backend, match.arithmetic, match.scalar, match.negate_operand, match.geometry,
-                      match.traversal, match.projections, inputs,
+                      match.traversal, match.projections, match.nz_inputs, inputs,
                       As<TileType>(ir::CloneTypeWithoutMemRef(call->GetType())), call->span_,
                       match.arithmetic_attributes);
 }
@@ -325,7 +336,7 @@ std::optional<A5VectorCounts> CheckWriter(const Backend& backend, const CallPtr&
   constexpr auto max_trip_count = std::numeric_limits<int16_t>::max();
   const auto& traversal = match.traversal;
   const auto& destination = As<TileType>(call->GetType());
-  if (!match.geometry.FitsRegisterStoreFields() || traversal.rows > max_trip_count ||
+  if (!match.geometry.FitsRegisterBlockAccessFields() || traversal.rows > max_trip_count ||
       traversal.full_chunks > max_trip_count ||
       (traversal.tail_columns && destination->dtype_.GetByte() < 2) ||
       backend.CheckTypeSupport(destination, true).status != OpSupportStatus::Supported ||
@@ -376,7 +387,7 @@ std::optional<NativePointwiseWork> DescribeNativeWork(const MatchedPointwiseWrit
 }  // namespace
 
 std::optional<PointwiseModel> AnalyzePointwise(const Backend& backend, const CallPtr& call,
-                                               const TileTypePtr& result) {
+                                               const TileTypePtr& result, bool allow_nz_inputs) {
   const auto* entry = LookupOpEntry(call->op_);
   const auto* indexing = entry && entry->GetLogicalAccess()
                              ? std::get_if<ir::PointwiseAccess>(&*entry->GetLogicalAccess())
@@ -431,6 +442,8 @@ std::optional<PointwiseModel> AnalyzePointwise(const Backend& backend, const Cal
   bool runtime_scalar = false;
   bool broadcast = false;
   bool coefficient = false;
+  std::vector<std::optional<VecNzGeometry>> nz_inputs(arity);
+  auto native_args = call->args_;
   for (size_t slot = 0; slot < arity; ++slot) {
     const auto& argument = call->args_[slot];
     const auto& projection = access->inputs[slot];
@@ -450,9 +463,23 @@ std::optional<PointwiseModel> AnalyzePointwise(const Backend& backend, const Cal
     const bool row = binary_tiles && binding->AllowsColumnBroadcast() && projection == kBroadcastRow;
     const bool column = binary_tiles && binding->native == PointwiseInstruction::kRowExpand &&
                         projection == ir::kRowCoefficient;
-    if ((!row && !column && projection != kMatrix) ||
-        !(column ? IsDenseRowCoefficient(tile) : FullDenseVec(tile)) || tile->dtype_ != source_dtype) {
+    if (!tile || tile->dtype_ != source_dtype || (!row && !column && projection != kMatrix)) {
       return std::nullopt;
+    }
+    if (!(column ? IsDenseRowCoefficient(tile) : FullDenseVec(tile))) {
+      // This path reads whole NZ rows only. Aliases, named or borrowed
+      // storage and projections need another checked input contract.
+      if (!allow_nz_inputs || projection != kMatrix || tile->memref_ ||
+          !ir::ValidExtentsEqual(tile->shape_, result->shape_)) {
+        return std::nullopt;
+      }
+      nz_inputs[slot] = GetVecNzGeometry(tile);
+      if (!nz_inputs[slot]) return std::nullopt;
+      // Check native arithmetic support using its ordinary flat operand.
+      // The configured helper reads the actual NZ operand.
+      const auto flat = std::make_shared<TileType>(tile->shape_, tile->dtype_, std::nullopt, std::nullopt,
+                                                   ir::MemorySpace::Vec);
+      native_args[slot] = std::make_shared<ir::Var>("native_operand", flat, argument->span_);
     }
     broadcast |= row;
     coefficient |= column;
@@ -462,6 +489,23 @@ std::optional<PointwiseModel> AnalyzePointwise(const Backend& backend, const Cal
   if (!plain) return std::nullopt;
   const auto lanes = kA5VectorRegisterBytes / std::max(source_dtype.GetByte(), dtype.GetByte());
   const auto traversal = MakeA5PointwiseTraversal(*plain, lanes);
+  const bool has_nz = native_args != call->args_;
+  for (const auto& source : nz_inputs) {
+    if (!source) continue;
+    const auto last = source->ElementOffset(source->rows - 1, source->columns - 1);
+    // Each issue accesses complete 32-byte blocks within the full initialized
+    // row. FP16 widening uses the 64-lane VSLDB predicate for four
+    // source panels. Other audited loads fill their source register.
+    const bool full_register = lanes * source_dtype.GetByte() == kA5VectorRegisterBytes;
+    const bool widening_load =
+        exact_cast && source_dtype == DataType::FP16 && dtype == DataType::FP32 && lanes == 64;
+    if (traversal.tail_columns || (!full_register && !widening_load) || lanes % source->panel_columns ||
+        !source->FitsRegisterBlockAccessFields() || !last ||
+        *last >= source->storage_bytes / source_dtype.GetByte()) {
+      return std::nullopt;
+    }
+  }
+  if (has_nz && (coefficient || broadcast)) return std::nullopt;
   const bool widening = source_dtype.GetByte() < dtype.GetByte();
   // Matrix arithmetic and native row coefficients need no column fusion.
   // A row projection additionally needs a proved ordinary broadcast binding.
@@ -471,7 +515,8 @@ std::optional<PointwiseModel> AnalyzePointwise(const Backend& backend, const Cal
   const auto ordinary_binding = implicit ? DescribeOrdinaryColumnBroadcast(*call, result) : std::nullopt;
   if (implicit && !ordinary_binding) return std::nullopt;
   const bool ordered = ordinary_binding && !ordinary_binding->fused_op;
-  auto native = WithResult(call, result);
+  auto native =
+      std::make_shared<ir::Call>(call->op_, native_args, call->kwargs_, call->attrs_, result, call->span_);
   if (ordinary_binding && ordinary_binding->fused_op) {
     const auto row = ordinary_binding->row_operand;
     native = std::make_shared<ir::Call>(ir::OpRegistry::GetInstance().GetOp(ordinary_binding->fused_op),
@@ -485,7 +530,8 @@ std::optional<PointwiseModel> AnalyzePointwise(const Backend& backend, const Cal
                                 arithmetic, std::move(scalar), std::move(arithmetic_attrs),
                                 subs,       runtime_scalar,    exact_cast,
                                 widening};
-  auto work = DescribeNativeWork(writer, coefficient, broadcast, ordered);
+  writer.nz_inputs = std::move(nz_inputs);
+  auto work = has_nz ? std::nullopt : DescribeNativeWork(writer, coefficient, broadcast, ordered);
   return PointwiseModel{std::move(writer), std::move(work), ordinary_legal, ordered};
 }
 
@@ -537,7 +583,8 @@ std::optional<MatchedPointwiseWriter> MatchConfiguredPointwise(const Backend& ba
   } else {
     const auto flat = std::make_shared<TileType>(result->shape_, result->dtype_, std::nullopt, std::nullopt,
                                                  ir::MemorySpace::Vec);
-    const auto local = analyzed ? std::nullopt : AnalyzePointwise(backend, call, flat);
+    const auto local =
+        analyzed ? std::nullopt : AnalyzePointwise(backend, call, flat, /*allow_nz_inputs=*/true);
     const auto* pointwise = analyzed ? analyzed : local ? &*local : nullptr;
     if (!pointwise || !pointwise->ordinary_legal || !pointwise->writer.arithmetic ||
         !*pointwise->writer.arithmetic) {
@@ -679,6 +726,22 @@ bool AcceptsFlatArgument(const Backend& backend, const CallPtr& call, size_t slo
   return RequiresFlatArgument(backend, call, slot, flat);
 }
 
+bool HasNzVecOperand(const CallPtr& call) {
+  return std::any_of(call->args_.begin(), call->args_.end(), [](const auto& operand) {
+    const auto type = As<TileType>(operand->GetType());
+    if (!type || type->memory_space_ != ir::MemorySpace::Vec) return false;
+    const auto view = ir::tile_view_semantics::GetEffectiveTileView(*type);
+    return view.blayout == ir::TileLayout::col_major && view.slayout == ir::TileLayout::row_major;
+  });
+}
+
+void CheckNativePointwiseOperands(const CallPtr& original, const CallPtr& routed) {
+  CHECK_SPAN(
+      !MayHaveConfiguredPointwise(original) || ir::IsOp(original, "tile.move") || !HasNzVecOperand(routed),
+      routed->span_)
+      << "Cannot prove full initialized Vec NZ operands for " << original->op_->name_;
+}
+
 struct FallbackPlan {
   std::unordered_map<const ir::Var*, TileTypePtr> flat_types;
   std::unordered_map<const ir::Var*, TileTypePtr> restore;
@@ -730,7 +793,8 @@ std::unordered_set<const ir::Var*> ReadOnlyVfParameters(const la::LayoutAnalysis
   return read_only;
 }
 
-void PlanFlatArguments(const Backend& backend, const la::LayoutAnalysis& graph, FallbackPlan& plan) {
+void PlanFlatArguments(const Backend& backend, const la::LayoutAnalysis& graph, const Matches& matches,
+                       FallbackPlan& plan) {
   std::unordered_map<const ir::Var*, la::TensorId> restored_roots;
   for (la::TensorId id = 0; id < graph.tensors.size(); ++id) {
     const auto& tensor = graph.tensors[id];
@@ -780,8 +844,9 @@ void PlanFlatArguments(const Backend& backend, const la::LayoutAnalysis& graph, 
       const auto call = As<ir::Call>(site.invocation);
       const auto assign = As<ir::AssignStmt>(site.statement);
       const auto eval = As<ir::EvalStmt>(site.statement);
-      if (!call || (assign ? assign->value_ != call : !eval || eval->expr_ != call) ||
-          !ReadOnlyUse(site, use) || !RequiresFlatArgument(backend, call, use.slot, flat_type)) {
+      if (matches.count(assign.get()) || !call ||
+          (assign ? assign->value_ != call : !eval || eval->expr_ != call) || !ReadOnlyUse(site, use) ||
+          !RequiresFlatArgument(backend, call, use.slot, flat_type)) {
         continue;
       }
       const bool same_region = site.region == definition.region && value.defined_at < reader.site;
@@ -885,6 +950,12 @@ FallbackPlan PlanFallbacks(const Backend& backend, const la::LayoutAnalysis& gra
         }
       }
       if (!use.tensor || !flat[*use.tensor]) continue;
+      if (matches.count(assign.get())) {
+        // A selected writer must see the arguments used in its checked
+        // access plan. Fallback cannot alter their addressing underneath it.
+        fixed[*use.tensor] = true;
+        continue;
+      }
       if (call && !site.opaque_execution && !use.workspace && use.kind == la::UseKind::Argument &&
           use.slot < args.size() && use.operand == call->args_[use.slot] && ir::AsVarLike(use.operand) &&
           AcceptsFlatArgument(backend, call, use.slot, flat[*use.tensor])) {
@@ -992,7 +1063,7 @@ FallbackPlan PlanFallbacks(const Backend& backend, const la::LayoutAnalysis& gra
       }
     }
   }
-  PlanFlatArguments(backend, graph, plan);
+  PlanFlatArguments(backend, graph, matches, plan);
   return plan;
 }
 
@@ -1077,12 +1148,15 @@ class ConfiguredPointwiseLowering final : public ir::IRMutator {
     }
     const auto call = As<ir::Call>(remapped->value_);
     if (!call) return remapped;
+    const auto original = As<ir::Call>(assign->value_);
     if (remapped->var_->GetType() != assign->var_->GetType()) {
+      if (original) CheckNativePointwiseOperands(original, call);
       auto updated = ir::MutableCopy(remapped);
       updated->value_ = WithResult(call, remapped->var_->GetType());
       return updated;
     }
     if (const auto restore = fallback_.restore.find(assign->var_.get()); restore != fallback_.restore.end()) {
+      if (original) CheckNativePointwiseOperands(original, call);
       const auto name =
           ir::auto_name::ReserveUniqueName(assign->var_->name_hint_ + "_flat", locals_, &suffixes_);
       const auto flat = std::make_shared<ir::Var>(name, restore->second, call->span_);
@@ -1102,6 +1176,7 @@ class ConfiguredPointwiseLowering final : public ir::IRMutator {
       return std::make_shared<ir::SeqStmts>(std::vector<StmtPtr>{arithmetic, write}, assign->span_);
     }
     const auto found = matches_.find(assign.get());
+    if (found == matches_.end() && original) CheckNativePointwiseOperands(original, call);
     const auto destination = As<TileType>(remapped->var_->GetType());
     if (found == matches_.end() && destination && destination->memref_ && MayHaveConfiguredPointwise(call) &&
         !ir::IsOp(call, "tile.move")) {
@@ -1159,6 +1234,55 @@ struct ConfiguredEligibility {
   std::unordered_set<const ir::Var*> reader_rejections;
 };
 
+// A structural NZ read grant for another configured pointwise call is
+// conditional on that reader surviving its own eligibility checks. Reject
+// each connected group of dependent matches once, then plan ordinary
+// fallback with a stable set of writer bindings.
+void RejectIncompleteNzChains(const la::LayoutAnalysis& graph,
+                              const std::vector<std::vector<bool>>& direct_uses,
+                              ConfiguredEligibility& eligibility) {
+  std::vector<std::vector<la::SiteId>> dependent(graph.sites.size());
+  std::vector<la::SiteId> rejected;
+  std::vector<bool> pending(graph.sites.size());
+  auto reject = [&](la::SiteId id) {
+    if (pending[id]) return;
+    pending[id] = true;
+    rejected.push_back(id);
+  };
+  for (const auto& tensor : graph.tensors) {
+    const auto& writer = graph.sites[tensor.defined_at];
+    const auto assign = As<ir::AssignStmt>(writer.statement);
+    if (!eligibility.matches.count(assign.get()) || ir::IsOp(As<ir::Call>(writer.invocation), "tile.move")) {
+      continue;
+    }
+    for (const auto& user : tensor.users) {
+      const auto& reader = graph.sites[user.site];
+      const auto& grants = direct_uses[user.site];
+      if (user.occurrence >= grants.size() || !grants[user.occurrence] || !reader.access ||
+          !std::holds_alternative<ir::PointwiseSiteAccess>(*reader.access)) {
+        continue;
+      }
+      const auto reader_assign = As<ir::AssignStmt>(reader.statement);
+      if (!eligibility.matches.count(reader_assign.get())) {
+        reject(tensor.defined_at);
+        continue;
+      }
+      // Either endpoint may become ordinary. The reader can no longer use
+      // the proof supplied by this writer, and the writer cannot keep its
+      // NZ result for a reader that has fallen back.
+      dependent[tensor.defined_at].push_back(user.site);
+      dependent[user.site].push_back(tensor.defined_at);
+    }
+  }
+  for (size_t head = 0; head < rejected.size(); ++head) {
+    const auto id = rejected[head];
+    const auto assign = As<ir::AssignStmt>(graph.sites[id].statement);
+    eligibility.matches.erase(assign.get());
+    eligibility.reader_rejections.insert(assign->var_.get());
+    for (auto neighbor : dependent[id]) reject(neighbor);
+  }
+}
+
 ConfiguredEligibility AnalyzeConfiguredPointwise(const Backend& backend, const la::LayoutAnalysis& graph) {
   la::LayoutOperationEvidence evidence(graph);
   std::vector<std::vector<bool>> direct_uses(graph.sites.size());
@@ -1194,6 +1318,16 @@ ConfiguredEligibility AnalyzeConfiguredPointwise(const Backend& backend, const l
             ? MatchConfiguredPointwise(backend, call, facts.context)
             : std::nullopt;
     if (match) {
+      bool proved_backing = true;
+      for (size_t slot = 0; slot < match->nz_inputs.size(); ++slot) {
+        if (!match->nz_inputs[slot]) continue;
+        const auto& input = facts.inputs[slot];
+        proved_backing &= input.tensor && input.tensor->fresh &&
+                          input.initialization == layout::OperandInitialization::Defined;
+      }
+      if (!proved_backing) match.reset();
+    }
+    if (match) {
       const layout::OrdinaryEvidence configured{
           {match->geometry.storage_bytes}, layout::kNoExtraWorkspace, true};
       if (evidence.CanPublish(id, *output, facts, configured, inputs_defined)) {
@@ -1211,6 +1345,7 @@ ConfiguredEligibility AnalyzeConfiguredPointwise(const Backend& backend, const l
     evidence.Publish(id, *output, facts, ordinary, inputs_defined);
     if (ir::IsOp(call, "tile.set_validshape")) evidence.PublishPadding(*output);
   }
+  RejectIncompleteNzChains(graph, direct_uses, eligibility);
   return eligibility;
 }
 

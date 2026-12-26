@@ -187,6 +187,17 @@ bounded input rows. Unsupported layouts and calls with explicit scratch
 retain ordinary execution. Readers can share a repack when the retained
 result is independently proved readable and the conversion is legal.
 
+An authored A5 pointwise result can also consume full NZ matrix rows directly.
+The checked helper addresses each source by its own panel width and pitch,
+independently of the destination. Every read must use the current initialized
+version of a fresh, bounded backing. The traversal counts one strided load per
+source occurrence and register chunk. FP16-to-FP32 widening uses a 64-lane
+predicate to read four source panels. A short final chunk, unsupported
+projection or unproved backing stays on a checked ordinary path where
+available. If a configured reader cannot lower, its dependent writers return
+to ordinary lowering as a group. Both strategies use this same lowering for
+the authored layout.
+
 Ordinary Mat-to-Left/Right extracts and in-place matrix accumulations can also
 prove zero additional workspace. Accumulation keeps its original Acc backing.
 For an unsplit Vec-to-Mat transfer captured by a fixed extract in a nested

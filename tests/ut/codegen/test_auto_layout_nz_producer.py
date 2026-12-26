@@ -363,22 +363,34 @@ def test_authored_ordinary_evidence_matches_configured_eligibility(
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
 @pytest.mark.parametrize("strategy", [OptimizationStrategy.Default, OptimizationStrategy.AutoLayout])
-@pytest.mark.parametrize("side_reader", [False, True], ids=["flat-pointwise", "flat-store-and-fifo"])
+@pytest.mark.parametrize(
+    ("reader", "dtype"),
+    [("add", "BF16"), ("log", "FP16"), (None, "BF16")],
+    ids=["nz-pointwise", "flat-pointwise", "flat-store-and-fifo"],
+)
 def test_authored_mul_retains_flat_reader(
-    ascend_backend: BackendType, tmp_path: Path, strategy: OptimizationStrategy, side_reader: bool
+    ascend_backend: BackendType,
+    tmp_path: Path,
+    strategy: OptimizationStrategy,
+    reader: str | None,
+    dtype: str,
 ) -> None:
-    kernel = _binary_matmul_kernel(16, side_reader=side_reader)
-    if not side_reader:
-        kernel = kernel.replace(
-            "pl.tile.matmul(scaled, right)", "pl.tile.matmul(pl.tile.add(scaled, x), right)"
-        )
-    program = pl.parse_program(_BINARY_MATMUL_HEADER + _with_authored_nz_result(kernel))
+    kernel = _binary_matmul_kernel(16, dtype=dtype, side_reader=reader is None)
+    if reader is not None:
+        expression = "pl.tile.add(scaled, x)" if reader == "add" else "pl.tile.log(scaled)"
+        kernel = kernel.replace("pl.tile.matmul(scaled, right)", f"pl.tile.matmul({expression}, right)")
+    program = pl.parse_program(_BINARY_MATMUL_HEADER + _with_authored_nz_result(kernel, dtype=dtype))
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=True):
         lowered = PassManager.get_strategy(strategy).run_passes(program)
         bundle, _ = emit(lowered)
-    assert "pto.tmul " in bundle.caller_source
     assert "pto.tmatmul " in bundle.caller_source
-    assert all("pto.vmi.vmul " not in helper.source for helper in bundle.helpers)
+    if reader == "add":
+        assert "pto.tmul " not in bundle.caller_source
+        assert any("pto.vmi.vmul " in helper.source for helper in bundle.helpers)
+        assert any("pto.vmi.vadd " in helper.source for helper in bundle.helpers)
+    else:
+        assert "pto.tmul " in bundle.caller_source
+        assert all("pto.vmi.vmul " not in helper.source for helper in bundle.helpers)
     for line in bundle.caller_source.splitlines():
         if "pto.tmov " in line and line.count("loc=vec") == 2:
             source, destination = line.split(" outs(")
@@ -2145,3 +2157,159 @@ class SharedAuthoredSlot:
             final = pipeline(manager.passes[boundary:]).run(configured)
             lowered = ir.python_print(final, format=False)
             assert "known: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 4352, pinned=True)" in lowered
+
+
+def _authored_nz_pointwise_chain(
+    rows: int,
+    width: int,
+    input_padded: bool,
+    output_padded: bool,
+    operation: str,
+    *,
+    initialized: bool = True,
+) -> ir.Program:
+    source_dtype, result_dtype, operation_code = {
+        "abs": ("FP16", "FP16", "pl.tile.abs(squared)"),
+        "widen": ("FP16", "FP32", 'pl.tile.cast(squared, target_type=pl.FP32, mode="rint")'),
+        "narrow": (
+            "FP32",
+            "FP16",
+            'pl.tile.cast(squared, target_type=pl.FP16, mode="rint", saturation_mode="off")',
+        ),
+    }[operation]
+
+    def annotation(dtype: str, padded: bool) -> str:
+        compact = ", compact=pl.CompactMode.row_plus_one" if padded else ""
+        return f"""pl.Tile[
+            [{rows}, {width}], pl.{dtype}, pl.Mem.Vec,
+            pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major,
+                        fractal=512{compact}),
+        ]"""
+
+    first = (
+        "pl.tile.mul(value, value)"
+        if initialized
+        else f"pl.tile.create([{rows}, {width}], pl.{source_dtype}, target_memory=pl.Mem.Vec)"
+    )
+    return pl.parse_program(f"""
+@pl.program
+class AuthoredNzPointwiseChain:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, x: pl.Tensor[[{rows}, {width}], pl.{source_dtype}],
+               y: pl.Tensor[[{width}, 64], pl.{result_dtype}],
+               out: pl.Out[pl.Tensor[[{rows}, 64], pl.FP32]]) -> pl.Tensor[[{rows}, 64], pl.FP32]:
+        value = pl.tile.load(x, [0, 0], [{rows}, {width}], target_memory=pl.Mem.Vec)
+        squared: {annotation(source_dtype, input_padded)} = {first}
+        result: {annotation(result_dtype, output_padded)} = {operation_code}
+        right = pl.tile.load(y, [0, 0], [{width}, 64], target_memory=pl.Mem.Mat)
+        acc = pl.tile.matmul(result, right)
+        return pl.tile.store(acc, [0, 0], out)
+""")
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize(("rows", "input_padded", "output_padded"), [(16, True, False), (32, False, True)])
+@pytest.mark.parametrize("operation", ["abs", "widen", "narrow"])
+def test_authored_pointwise_reads_full_nz_rows(
+    ascend_backend: BackendType,
+    tmp_path: Path,
+    rows: int,
+    input_padded: bool,
+    output_padded: bool,
+    operation: str,
+) -> None:
+    program = _authored_nz_pointwise_chain(rows, 128, input_padded, output_padded, operation)
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=True):
+        default = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program)
+        optimized = PassManager.get_strategy(OptimizationStrategy.AutoLayout).run_passes(program)
+        ordinary, _ = emit(default)
+        selected, _ = emit(optimized)
+    assert ordinary.caller_source == selected.caller_source
+    assert [helper.source for helper in ordinary.helpers] == [helper.source for helper in selected.helpers]
+    assert len(ordinary.helpers) == 2
+    # A block-strided load and store in the same helper have independently
+    # determined pitches. The widening/narrowing cases also use different
+    # element widths to compute source and destination row offsets.
+    lowered = ir.python_print(default, format=False)
+    source_stride = rows + int(input_padded)
+    target_stride = rows + int(output_padded)
+    reg_op = "vabs" if operation == "abs" else "vcvt"
+    (consumer_index,) = [
+        index for index, helper in enumerate(ordinary.helpers) if f"pto.vmi.{reg_op}" in helper.source
+    ]
+    consumer = ordinary.helpers[consumer_index].source
+    assert f"arith.constant {source_stride} : i16" in consumer
+    assert f"arith.constant {target_stride} : i16" in consumer
+    source_block = 8 if operation == "narrow" else 16
+    target_block = 8 if operation == "widen" else 16
+    assert re.search(rf"pl\.reg\.load\(lhs[^\n]*\* {source_block}[^\n]*block_stride={source_stride}", lowered)
+    assert re.search(
+        rf"pl\.reg\.store\(destination[^\n]*\* {target_block}[^\n]*block_stride={target_stride}", lowered
+    )
+    if find_ptoas_binary() is not None:
+        compile_vf_bundle(ordinary, tmp_path)
+        if operation == "widen":
+            llvm = (tmp_path / f"helper_{consumer_index}.ll").read_text()
+            # A full unmasked 128-lane FP16 issue would read past the
+            # last four source panels. PAT_VL64 is enum value 8 in PTOAS.
+            predicate = re.search(r"(%\w+) = call [^\n]+pset\.b16\(i32 8\)", llvm)
+            assert predicate
+            assert re.search(rf"call [^\n]+vsldb\.v128f16\([^\n]* {predicate[1]}\)", llvm)
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+def test_authored_pointwise_rejects_uninitialized_nz_reader(ascend_backend: BackendType) -> None:
+    program = _authored_nz_pointwise_chain(16, 128, True, False, "abs", initialized=False)
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO):
+        for strategy in (OptimizationStrategy.Default, OptimizationStrategy.AutoLayout):
+            with pytest.raises(ValueError, match="Cannot prove full initialized Vec NZ operands"):
+                PassManager.get_strategy(strategy).run_passes(program)
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("input_padded", [False, True])
+def test_nz_chain_uses_flat_fallback_when_final_reader_requires_it(
+    ascend_backend: BackendType, input_padded: bool
+) -> None:
+    input_compact = ", compact=pl.CompactMode.row_plus_one" if input_padded else ""
+    program = pl.parse_program(f"""
+@pl.program
+class AuthoredNzFlatStore:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, x: pl.Tensor[[16, 128], pl.FP16],
+               out: pl.Out[pl.Tensor[[16, 128], pl.FP16]]) -> pl.Tensor[[16, 128], pl.FP16]:
+        value = pl.tile.load(x, [0, 0], [16, 128], target_memory=pl.Mem.Vec)
+        squared: pl.Tile[
+            [16, 128], pl.FP16, pl.Mem.Vec,
+            pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major,
+                        fractal=512{input_compact}),
+        ] = pl.tile.mul(value, value)
+        result: pl.Tile[
+            [16, 128], pl.FP16, pl.Mem.Vec,
+            pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major,
+                        fractal=512, compact=pl.CompactMode.row_plus_one),
+        ] = pl.tile.abs(squared)
+        saved = pl.tile.store(result, [0, 0], out)
+        return saved
+""")
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO):
+        for strategy in (OptimizationStrategy.Default, OptimizationStrategy.AutoLayout):
+            bundle, _ = emit(PassManager.get_strategy(strategy).run_passes(program))
+            assert not bundle.helpers
+            assert bundle.caller_source.count("pto.tmul ") == 1
+            assert bundle.caller_source.count("pto.tabs ") == 1
+            assert bundle.caller_source.count("pto.tstore ") == 1
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+def test_nz_chain_keeps_flat_reads_for_incomplete_loads(ascend_backend: BackendType) -> None:
+    program = _authored_nz_pointwise_chain(16, 112, True, False, "abs")
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO):
+        for strategy in (OptimizationStrategy.Default, OptimizationStrategy.AutoLayout):
+            bundle, _ = emit(PassManager.get_strategy(strategy).run_passes(program))
+            assert "pto.tmul " in bundle.caller_source
+            assert "pto.tabs " in bundle.caller_source or "pto.tcvt " in bundle.caller_source
+            assert not any(
+                "pto.vmi.vabs" in helper.source or "pto.vmi.vcvt" in helper.source
+                for helper in bundle.helpers
+            )

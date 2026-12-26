@@ -47,6 +47,7 @@ struct A5VectorCounts {
   uint64_t coefficient_loads = 0;
   uint64_t selects = 0;
   uint64_t lane_rearrangements = 0;
+  uint64_t block_loads = 0;
 };
 
 struct A5FifoCounts {
@@ -89,6 +90,7 @@ struct A5VectorRates {
   std::optional<double> scalar_arithmetic = 1;
   std::optional<double> select = 1;
   std::optional<double> lane_rearrangement = 1;
+  std::optional<double> block_load = 1;
 };
 
 struct A5FifoRates {

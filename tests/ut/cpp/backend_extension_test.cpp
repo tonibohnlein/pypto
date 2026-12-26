@@ -348,7 +348,7 @@ void TestVecNzGeometry() {
         assert(geometry->register_chunks == (panel_count == 9 ? 2 : 1));
         assert(geometry->logical_bytes == payload && geometry->storage_bytes == footprint);
         assert(geometry->panel_step_bytes == (rows + int64_t{padded}) * 32);
-        assert(geometry->FitsRegisterStoreFields());
+        assert(geometry->FitsRegisterBlockAccessFields());
 
         // Simulate a physical panel walk. Advance an independent cursor
         // through each live row and every padding row, including the final one.
@@ -462,7 +462,7 @@ void TestVecNzCapabilityGuards() {
   // Exercise each field independently of hardware memory capacity.
   const auto large_mat = NzModel(32768, 128, bf16);
   const auto large_nz = b::MakeVecNzTile(large_mat, CompactMode::row_plus_one);
-  assert(large_nz && !b::GetVecNzGeometry(large_nz)->FitsRegisterStoreFields());
+  assert(large_nz && !b::GetVecNzGeometry(large_nz)->FitsRegisterBlockAccessFields());
   assert(b::DescribeA5VecNzPack(a5, NzPack(NzModel(32768, 128, bf16, MemorySpace::Vec), large_nz)));
   assert(b::DescribeA5VecNzTransfer(a5, NzPush(large_nz), large_mat));
   const auto wide_mat = NzModel(16, 4096 * 8, DataType::FP32);
@@ -486,6 +486,23 @@ void TestA5LayoutPricing() {
     if (!match) throw pypto::ValueError("Expected checked pointwise writer for " + ir::PythonPrint(call));
     return match->work;
   };
+  const auto padded_input =
+      b::MakeVecNzTile(NzModel(rows, 128, DataType::FP16), ir::CompactMode::row_plus_one);
+  const auto plain_result = b::MakeVecNzTile(NzModel(rows, 128, DataType::FP16), ir::CompactMode::null);
+  const auto nz_abs = b::MatchConfiguredPointwise(
+      a5, Call("tile.abs", {NzOperand(padded_input)}, {}, plain_result), execution);
+  assert(nz_abs && nz_abs->nz_inputs.front() && nz_abs->nz_inputs.front()->panel_rows == rows + 1 &&
+         nz_abs->geometry.panel_rows == rows);
+  assert(nz_abs->work.block_loads == rows && nz_abs->work.matrix_loads == 0 &&
+         nz_abs->work.block_stores == rows);
+  b::A5VectorRates strided_rates;
+  const auto unit_load = b::PriceA5Vector(nz_abs->work, strided_rates);
+  strided_rates.block_load = 7;
+  const auto expensive_load = b::PriceA5Vector(nz_abs->work, strided_rates);
+  assert(unit_load && expensive_load &&
+         expensive_load->recurring_cycles == unit_load->recurring_cycles + 6 * rows);
+  strided_rates.block_load.reset();
+  assert(!b::PriceA5Vector(nz_abs->work, strided_rates));
   // Per-invocation coefficient injection: no term shares a value with
   // another term, so replacing one instruction kind with another is visible.
   const b::A5VectorRates rates{2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31};

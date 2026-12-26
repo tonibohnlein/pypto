@@ -390,7 +390,7 @@ void ReportVectorWork(al::SiteId site, size_t choice, std::string_view step, con
   Record("pointwise_work", site, choice, step, work.row_iterations, work.chunk_iterations, work.predicates,
          work.matrix_loads, work.row_loads, work.coefficient_loads, work.gathers, work.arithmetic,
          work.scalar_operations, work.flat_stores, work.block_stores, work.index_generations,
-         work.unstaggered_panel_addresses, work.selects, work.lane_rearrangements);
+         work.unstaggered_panel_addresses, work.selects, work.lane_rearrangements, work.block_loads);
 }
 
 void ReportPointwiseChoice(const al::LayoutInstance& instance, const b::Backend& target, al::OpId op,

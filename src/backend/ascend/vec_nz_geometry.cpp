@@ -94,7 +94,7 @@ std::optional<uint64_t> VecNzGeometry::ElementOffset(uint64_t row, uint64_t colu
   return ((column / panel_columns) * panel_rows + row) * panel_columns + column % panel_columns;
 }
 
-bool VecNzGeometry::FitsRegisterStoreFields() const {
+bool VecNzGeometry::FitsRegisterBlockAccessFields() const {
   constexpr uint64_t kMaxBlockStride = std::numeric_limits<int16_t>::max();
   constexpr uint64_t kMaxElementOffset = std::numeric_limits<int32_t>::max();
   return panel_columns >= 8 && panel_rows <= kMaxBlockStride &&

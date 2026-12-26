@@ -1252,6 +1252,17 @@ OperationDescription DescribeAscendOperation(const Backend& backend, const Ascen
     return {};
   }
   const auto tile = As<ir::TileType>(type);
+  if (facts.configured_reader_query && facts.access &&
+      std::holds_alternative<ir::PointwiseSiteAccess>(*facts.access) && MayHaveConfiguredPointwise(call)) {
+    // This is a structural grant only. The shared ordered-use analysis
+    // separately requires that each granted operand's backing is current.
+    if (const auto match = MatchConfiguredPointwise(backend, call, facts.context)) {
+      layout::OrdinaryEvidence reader;
+      for (const auto& source : match->nz_inputs)
+        reader.direct_configured_inputs.push_back(source.has_value());
+      return {std::move(reader), {}};
+    }
+  }
   if (result && tile && tile->shape_.size() == 1 && IsOp(call, "tile.load")) {
     return {DescribeOrdinaryRankOneLoad(backend, call, tile), {}};
   }

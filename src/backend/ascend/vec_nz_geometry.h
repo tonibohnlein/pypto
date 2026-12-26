@@ -40,7 +40,7 @@ struct VecNzGeometry {
 
   [[nodiscard]] std::optional<uint64_t> ElementOffset(uint64_t row, uint64_t column) const;
   /// Encoding bounds only. The instruction, operands and traversal need their own checks.
-  [[nodiscard]] bool FitsRegisterStoreFields() const;
+  [[nodiscard]] bool FitsRegisterBlockAccessFields() const;
 };
 
 /// Read a canonical full NZ descriptor and check its physical allocation size.

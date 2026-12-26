@@ -79,7 +79,7 @@ _COLUMNS = {
     "pointwise_work": (
         "site choice step row_iterations chunk_iterations predicates matrix_loads row_loads "
         "coefficient_loads gathers arithmetic scalar_operations flat_stores block_stores index_generations "
-        "unstaggered_panel_addresses selects lane_rearrangements"
+        "unstaggered_panel_addresses selects lane_rearrangements block_loads"
     ),
     "copy": "tensor source target after executions output_bytes requires_writer",
 }

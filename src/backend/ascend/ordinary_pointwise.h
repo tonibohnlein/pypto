@@ -38,6 +38,9 @@ struct MatchedPointwiseWriter {
   bool cast;
   bool widening;
   A5VectorCounts work = {};
+  // Full NZ matrix addressing indexed by the original argument position.
+  // An empty entry keeps that occurrence on the ordinary dense addressing.
+  std::vector<std::optional<VecNzGeometry>> nz_inputs = {};
 };
 
 struct NativePointwiseWork {
@@ -54,7 +57,8 @@ struct PointwiseModel {
 };
 
 std::optional<PointwiseModel> AnalyzePointwise(const Backend& backend, const ir::CallPtr& call,
-                                               const ir::TileTypePtr& flat_result);
+                                               const ir::TileTypePtr& flat_result,
+                                               bool allow_nz_inputs = false);
 std::optional<MatchedPointwiseWriter> MatchConfiguredPointwise(const Backend& backend,
                                                                const ir::CallPtr& call,
                                                                const layout::ExecutionContext& execution,

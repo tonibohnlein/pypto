@@ -163,6 +163,7 @@ std::optional<layout::Estimate> PriceA5Vector(const A5VectorCounts& work, const 
                 {work.chunk_iterations, rates.chunk_loop},
                 {work.predicates, rates.predicate},
                 {work.matrix_loads, rates.load},
+                {work.block_loads, rates.block_load},
                 {work.row_loads, rates.load},
                 {work.coefficient_loads, rates.load},
                 {work.selects, rates.select},
