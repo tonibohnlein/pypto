@@ -924,6 +924,10 @@ def _ordinary_acc_delivery(
     kwargs = {
         "implicit": "",
         "nd": ", blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.none_box",
+        "stale_nd": (
+            ", blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.none_box,"
+            ' attrs={"__compiler_inferred_acc_to_vec_layout": True}'
+        ),
         "partial": ", blayout=pl.TileLayout.col_major",
         "dn": ", blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.none_box",
     }[layout]
@@ -968,7 +972,13 @@ class AccPipe:
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
 @pytest.mark.parametrize(
     ("layout", "rows", "cols", "dn_store"),
-    [("implicit", 64, 128, True), ("nd", 64, 128, True), ("dn", 64, 128, True), ("implicit", 32, 64, False)],
+    [
+        ("implicit", 64, 128, True),
+        ("nd", 64, 128, True),
+        ("dn", 64, 128, True),
+        ("stale_nd", 64, 128, True),
+        ("implicit", 32, 64, False),
+    ],
 )
 def test_ordinary_acc_to_vec_delivery(
     ascend_backend: BackendType, tmp_path: Path, layout: str, rows: int, cols: int, dn_store: bool
@@ -1033,7 +1043,9 @@ def test_cube_receipt_normalization_preserves_unproved_layouts(
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
-def test_ordinary_cube_receipt_preserves_independent_selection(ascend_backend: BackendType) -> None:
+def test_ordinary_cube_receipt_preserves_independent_selection(
+    ascend_backend: BackendType, tmp_path: Path
+) -> None:
     neighbor = """
     @pl.function(type=pl.FunctionType.InCore)
     def neighbor(
@@ -1048,10 +1060,34 @@ def test_ordinary_cube_receipt_preserves_independent_selection(ascend_backend: B
     program = _ordinary_acc_delivery(64, 128, "implicit", True, neighbor=neighbor)
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=True):
         default, _ = emit(PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program))
-        auto, _ = emit(PassManager.get_strategy(OptimizationStrategy.AutoLayout).run_passes(program))
+        manager = PassManager.get_strategy(OptimizationStrategy.AutoLayout)
+        auto, _ = emit(manager.run_passes(program))
+        boundary = manager.pass_names.index("AutoLayout")
+        snapshot = pipeline(manager.passes[:boundary]).run(program)
+        source = tmp_path / "source.msgpack"
+        ir.serialize_to_file(snapshot, str(source))
+        recovered, report = materialize(
+            probe_path(),
+            source,
+            tmp_path / "recovered.msgpack",
+            "Ascend950",
+            "retry",
+            "kernel",
+            mode="buffer",
+        )
+        retried, _ = emit(recovered, pipeline(manager.passes[boundary + 1 :]))
     assert default.caller_source.count("pto.ttrans ") == 3
     assert auto.caller_source.count("pto.ttrans ") == 0
     assert auto.caller_source.count("layout = nz2dn, quant = no_convert, relu = no_relu") == 2
+    # The Vec rejection is attributed to the original mixed kernel. The
+    # independent function keeps its two views and the fallback repairs once.
+    assert report["preflight"] == [["2", "0", "1"]]
+    assert retried.caller_source.count("pto.ttrans ") == 1
+    assert retried.caller_source.count("pto.tstore ") == 2
+    assert retried.caller_source.count("pto.tpush_to_aiv(") == 1
+    assert retried.caller_source.count("pto.tpop_from_aic") == 1
+    assert retried.caller_source.count("pto.tfree_from_aic") == 1
+    assert "nz2dn" not in retried.caller_source
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
@@ -1102,6 +1138,66 @@ def test_borrowed_cube_receipt_survives_same_kernel_rewrite(ascend_backend: Back
     assert optimized.caller_source.count("pto.tpush_to_aiv(") == 1
     assert optimized.caller_source.count("pto.tfree_from_aic") == 1
     assert optimized.caller_source.count("pto.tstore ") == 2
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize(("rows", "cols"), [(64, 128), (32, 64)])
+def test_cube_receipt_selection_cost_reversal_and_capacity(
+    ascend_backend: BackendType, tmp_path: Path, rows: int, cols: int
+) -> None:
+    probe = probe_path()
+    program = _ordinary_acc_delivery(rows, cols, "implicit", True)
+    payload = rows * cols * 4
+    ring = 2 * payload
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=True):
+        manager = PassManager.get_strategy(OptimizationStrategy.AutoLayout)
+        boundary = manager.pass_names.index("AutoLayout")
+        snapshot = pipeline(manager.passes[:boundary]).run(program)
+        source = tmp_path / "receipt.msgpack"
+        ir.serialize_to_file(snapshot, str(source))
+        suffix = pipeline(manager.passes[boundary + 1 :])
+        scenarios = (
+            ("direct", 12, 0, 12, True),
+            ("repair", 20, 0, 16, False),
+            ("pressure", 20, ring, 20, True),
+        )
+        for label, dn_cost, budget, winner_cost, direct in scenarios:
+            selected, report = materialize(
+                probe,
+                source,
+                tmp_path / f"{label}.msgpack",
+                "Ascend950",
+                "delivery",
+                "10",
+                str(dn_cost),
+                "6",
+                str(budget),
+                mode="buffer",
+            )
+            assert report["selection"] == [["delivery", "0", str(winner_cost)]]
+            assert len(report["selected_copy"]) == int(not direct)
+            assert [int(row[2]) for row in report["reserve_c2v"]] == [ring]
+            (capacity,) = [row for row in report["capacity"] if row[2] == "Vec"]
+            assert capacity[5] == "ok"
+            assert int(capacity[4]) == (ring if direct else 4 * payload)
+            if not direct:
+                ir.assert_structural_equal(selected, snapshot, enable_auto_mapping=True)
+            bundle, actual = emit(selected, suffix)
+            pto = bundle.caller_source
+            (init,) = [line for line in pto.splitlines() if "pto.aiv_initialize_pipe" in line]
+            assert f"slot_size = {payload}, slot_num = 2" in init
+            (reserve,) = [line for line in pto.splitlines() if "pto.reserve_buffer" in line]
+            assert f"size = {ring}," in reserve
+            assert pto.count("pto.tpush_to_aiv(") == 1
+            (pop,) = [line for line in pto.splitlines() if "pto.tpop_from_aic" in line]
+            assert ("blayout=col_major" if direct else "blayout=row_major") in pop
+            assert pto.count("pto.tfree_from_aic") == 1
+            assert pto.count("pto.tstore ") == 1
+            assert pto.count("pto.ttrans ") == int(not direct)
+            assert pto.count("layout = nz2dn, quant = no_convert, relu = no_relu") == 2 * int(direct)
+            assert actual == (0 if direct else 4 * payload)
+            if find_ptoas_binary() is not None:
+                pto_backend._compile_pto_module(pto, f"{label}_delivery", str(tmp_path))
 
 
 if __name__ == "__main__":

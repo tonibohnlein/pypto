@@ -33,19 +33,23 @@
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/backend/common/backend_type.h"
+#include "pypto/backend/common/lowering_options.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/serialization/deserializer.h"
 #include "pypto/ir/serialization/serializer.h"
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/pass_context.h"
+#include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/printer.h"
 #include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
 #include "pypto/ir/type_inference.h"
 #include "src/backend/ascend/ordinary_pointwise.h"
+#include "src/ir/transforms/auto_layout/auto_layout_pass.h"
 #include "src/ir/transforms/auto_layout/instance.h"
 #include "src/ir/transforms/auto_layout/materialize.h"
 #include "src/ir/transforms/auto_layout/search.h"
+#include "src/ir/transforms/scoped_silent_pass_context.h"
 
 namespace {
 
@@ -567,15 +571,101 @@ al::LayoutSearchScore ScoreAssignment(const al::Problem& problem, const al::Assi
   return score;
 }
 
+// Use the real executable recipes and edge bindings. Change only test
+// coefficients and the Vec budget in the numeric problem sent to search.
+al::Problem RepriceCubeDelivery(const al::LayoutInstance& instance, al::LayoutMemoryConstraints& constraints,
+                                char** options) {
+  if (instance.Sites().size() != 1 || instance.Copies().size() != 1) {
+    throw std::invalid_argument("Expected one selectable receipt and one ordinary repair");
+  }
+  auto problem = constraints.Numeric(instance);
+  auto& operation = problem.operations.front();
+  const auto ordinary = instance.Baseline()->front();
+  const auto& binding = instance.Sites().front();
+  const auto& copy = instance.Copies().front();
+  if (operation.choices.size() != 2 || !copy.external_source || !instance.HasOrdinaryCopy(0) ||
+      copy.conversion.value != operation.output ||
+      copy.conversion.source != operation.choices[ordinary].output_layout ||
+      !binding.choices[1 - ordinary].recipe.changed_external_result ||
+      copy.conversion.target != operation.choices[1 - ordinary].output_layout) {
+    throw std::invalid_argument("Expected the two checked endpoints of an ordinary borrowed repair");
+  }
+  operation.choices[ordinary].cost = static_cast<double>(ParseIndex(options[0]));
+  operation.choices[1 - ordinary].cost = static_cast<double>(ParseIndex(options[1]));
+  auto& value = problem.values[operation.output];
+  const auto source = copy.conversion.source;
+  const auto destination = copy.conversion.target;
+  value.conversion_costs.at(source * value.boundary_counts.size() + destination) =
+      static_cast<double>(ParseIndex(options[2]));
+
+  const auto budget = ParseIndex(options[3]);
+  const auto region = instance.Analysis().sites[binding.site].region;
+  const auto limit =
+      std::find_if(constraints.limits.begin(), constraints.limits.end(), [&](const auto& known) {
+        return known.region == constraints.roots[region] && known.space == ir::MemorySpace::Vec;
+      });
+  if (limit == constraints.limits.end()) throw std::invalid_argument("Missing receipt Vec capacity");
+  if (budget != 0) limit->bytes = budget;
+  return problem;
+}
+
+void RetryCubeDelivery(const ir::ProgramPtr& program, const b::Backend& target, bool buffer,
+                       const std::string& output, const std::string& function) {
+  b::BackendLoweringOptions options;
+  options.enable_buffer_ir = buffer;
+  options.enable_auto_layout = true;
+  ir::PassPipeline backend_pipeline;
+  target.PopulateLoweringPasses(backend_pipeline, options);
+  ir::PassPipeline prefix;
+  std::optional<ir::Pass> allocate;
+  bool after_selection = false;
+  for (const auto& pass : backend_pipeline.GetPasses()) {
+    if (pass.GetName() == "AutoLayout") {
+      after_selection = true;
+      continue;
+    }
+    if (!after_selection) continue;
+    if (pass.GetName() == "AllocateMemoryAddr") {
+      allocate = pass;
+      break;
+    }
+    prefix.AddPass(pass);
+  }
+  if (!allocate) throw std::runtime_error("Missing Ascend allocation preflight");
+
+  size_t checks = 0;
+  const auto select = ir::pass::AutoLayoutWithPreflight(
+      &target, [&](const ir::ProgramPtr& candidate) -> std::optional<ir::pass::LayoutPreflightFailure> {
+        const ir::ScopedSilentPassContext context(ir::PassContext::Current());
+        const auto lowered = prefix.Run(candidate);
+        // Run the actual allocation on both paths. Simulate an allocator
+        // rejection on the first valid result to exercise Group-to-AIV
+        // attribution and local recovery without a target-capacity override.
+        (void)(*allocate)(lowered);
+        ++checks;
+        if (checks != 1) return std::nullopt;
+        const auto aiv = lowered->GetFunction(function + "_aiv");
+        if (!aiv || aiv->func_type_ != ir::FunctionType::AIV) {
+          throw std::runtime_error("Missing expanded C2V consumer");
+        }
+        return ir::pass::LayoutPreflightFailure{{ir::MemorySpace::Vec, aiv->name_}, lowered};
+      });
+  const auto selected = select(program);
+  ir::serialization::SerializeToFile(selected, output);
+  Record("preflight", checks, selected == program,
+         selected->GetFunction(function) == program->GetFunction(function));
+}
+
 void Materialize(const al::LayoutInstance& instance, const b::Backend& target, const std::string& output,
                  std::string_view selection, int override_count, char** overrides) {
   if (!instance.Baseline()) throw std::runtime_error("Missing declared assignment");
   const auto& baseline = *instance.Baseline();
-  const auto constraints = al::BuildLayoutMemoryConstraints(instance, target);
+  auto constraints = al::BuildLayoutMemoryConstraints(instance, target);
   const auto& limits = constraints.limits;
-  const auto& problem = constraints.Numeric(instance);
+  const auto problem = selection == "delivery" ? RepriceCubeDelivery(instance, constraints, overrides)
+                                               : constraints.Numeric(instance);
   auto choices = baseline;
-  if (selection == "solver") {
+  if (selection == "solver" || selection == "delivery") {
     const auto winner = al::SolveLayout(instance, problem, constraints);
     if (!winner.Feasible()) {
       throw std::runtime_error("No feasible solver assignment: " + std::string(Error(winner.error)));
@@ -629,7 +719,10 @@ int RunAutoLayoutCoverage(int argc, char** argv) {
           "Usage: pypto_auto_layout_instance_test --coverage Ascend910|Ascend950 INPUT.msgpack "
           "[PyPTO|PtoAS|DsaRP] [buffer|tile]\n"
           "       pypto_auto_layout_instance_test --materialize Ascend910|Ascend950 INPUT.msgpack "
-          "PyPTO|PtoAS|DsaRP buffer|tile OUTPUT.msgpack declared|solver|forced [SITE=CHOICE ...]");
+          "PyPTO|PtoAS|DsaRP buffer|tile OUTPUT.msgpack declared|solver|forced [SITE=CHOICE ...]\n"
+          "       Test selections: delivery ND_CYCLES DN_CYCLES COPY_CYCLES VEC_BYTES (0 uses target "
+          "capacity), "
+          "or retry FUNCTION");
     }
     const std::string_view target_name = argv[2];
     const std::string_view planner_name = argc >= 5 ? argv[4] : "PyPTO";
@@ -637,8 +730,10 @@ int RunAutoLayoutCoverage(int argc, char** argv) {
     const std::string_view selection = materialize ? argv[7] : "";
     const bool forced = selection == "forced" && argc > 8;
     const bool unforced = (selection == "declared" || selection == "solver") && argc == 8;
-    if (materialize && !forced && !unforced) {
-      throw std::invalid_argument("Expected declared, solver, or forced with at least one SITE=CHOICE");
+    const bool delivery = selection == "delivery" && argc == 12;
+    const bool retry = selection == "retry" && argc == 9 && planner_name == "PyPTO";
+    if (materialize && !forced && !unforced && !delivery && !retry) {
+      throw std::invalid_argument("Invalid materialization selection or arguments");
     }
     if (target_name != "Ascend910" && target_name != "Ascend950")
       throw std::invalid_argument("Invalid target");
@@ -657,6 +752,10 @@ int RunAutoLayoutCoverage(int argc, char** argv) {
     ir::PassContext context({}, ir::VerificationLevel::Basic, ir::DiagnosticPhase::PrePipeline, {}, planner,
                             false, ir::kDefaultRuntimeKind, mode == "buffer");
     const ActiveContext active(context);
+    if (retry) {
+      RetryCubeDelivery(program, target, mode == "buffer", argv[6], argv[8]);
+      return 0;
+    }
     const auto instance = al::BuildLayoutInstance(al::AnalyzeLayout(program), target, true);
 
     std::cout << std::setprecision(std::numeric_limits<double>::max_digits10);
