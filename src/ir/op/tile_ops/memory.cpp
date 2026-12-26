@@ -1690,6 +1690,7 @@ REGISTER_OP("tile.create")
 
 REGISTER_OP("tile.load")
     .set_op_category("TileOp")
+    .set_logical_access(LoadAccess{})
     .functional_execution_memory_access()
     .set_description("Copy data from tensor to unified buffer (tile)")
     .add_argument("tensor", "Source tensor (TensorType)")

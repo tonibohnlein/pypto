@@ -168,7 +168,8 @@ OperationFacts LayoutOperationEvidence::ForCall(SiteId id, const CallPtr& call,
   if (site.results.size() == 1 && graph.tensors[site.results.front()].field.empty()) {
     output = site.results.front();
     facts.output = facts_[*output];
-    const bool loaded = site.load_coverage && !graph.tensors[*output].storage.initialized.empty();
+    const bool loaded = site.access && std::holds_alternative<LoadSiteAccess>(*site.access) &&
+                        !graph.tensors[*output].storage.initialized.empty();
     facts.load_initialized = loaded && !site.retained_load;
     facts.retained_load_initialized = loaded && site.retained_load;
   }

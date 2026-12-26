@@ -21,12 +21,14 @@
 #include <tuple>
 
 #include "pypto/core/dtype.h"
+#include "pypto/core/error.h"
 #include "pypto/ir/comm.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
+#include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/type_inference.h"
 
 namespace pypto::ir {
@@ -70,7 +72,9 @@ static bool SwappedDomain(const TileTypePtr& source, const TileTypePtr& result) 
 
 std::optional<size_t> AccessTemporary(const SiteAccess& access) {
   const auto* swap = std::get_if<AxisSwapSiteAccess>(&access);
-  return swap ? swap->temporary : std::nullopt;
+  if (swap) return swap->temporary;
+  if (const auto* reduction = std::get_if<ReductionSiteAccess>(&access)) return reduction->scratch;
+  return std::nullopt;
 }
 
 bool SameLogicalAccess(const SiteAccess& original, const SiteAccess& rebound) {
@@ -90,6 +94,23 @@ bool SameLogicalAccess(const SiteAccess& original, const SiteAccess& rebound) {
     return std::tie(store->layout, store->destination, store->offsets, store->extents, store->strides) ==
            std::tie(replacement.layout, replacement.destination, replacement.offsets, replacement.extents,
                     replacement.strides);
+  }
+  if (const auto* load = std::get_if<LoadSiteAccess>(&original)) {
+    const auto& other = std::get<LoadSiteAccess>(rebound);
+    return load->source == other.source && load->layout == other.layout && load->cache == other.cache &&
+           load->clamp == other.clamp && ValidExtentsEqual(load->source_shape, other.source_shape) &&
+           ValidExtentsEqual(load->offsets, other.offsets) && ValidExtentsEqual(load->shape, other.shape) &&
+           ValidExtentsEqual(load->valid, other.valid) && ValidExtentsEqual(load->strides, other.strides);
+  }
+  if (const auto* reduction = std::get_if<ReductionSiteAccess>(&original)) {
+    const auto& other = std::get<ReductionSiteAccess>(rebound);
+    return std::tie(reduction->input, reduction->axis, reduction->scratch) ==
+           std::tie(other.input, other.axis, other.scratch);
+  }
+  if (const auto* contraction = std::get_if<ContractionSiteAccess>(&original)) {
+    const auto& other = std::get<ContractionSiteAccess>(rebound);
+    return contraction->left == other.left && contraction->right == other.right &&
+           contraction->axes == other.axes && ProvedEqual(contraction->extent, other.extent);
   }
   // Resolved transfers have one source at slot zero with identity indexing.
   return std::holds_alternative<TransferSiteAccess>(original);
@@ -204,6 +225,195 @@ static std::optional<StoreSiteAccess> ResolveStoreAccess(const OpRegistryEntry& 
   return window;
 }
 
+static bool SameLoadDescriptor(const TileType& expected, const TileType& actual) {
+  return !actual.memref_ && expected.dtype_ == actual.dtype_ &&
+         expected.memory_space_ == actual.memory_space_ &&
+         ValidExtentsEqual(expected.shape_, actual.shape_) &&
+         tile_view_semantics::GetEffectiveTileView(expected) ==
+             tile_view_semantics::GetEffectiveTileView(actual);
+}
+
+static std::optional<LoadSiteAccess> ResolveLoadAccess(const Call& call, const OpRegistryEntry& entry,
+                                                       const TileTypePtr& result) {
+  if (!result || call.args_.size() != 4 ||
+      entry.GetExecutionMemoryAccessEvidence() != ExecutionMemoryAccessEvidence::Functional ||
+      entry.GetIRStage() != OpIRStage::Functional) {
+    return {};
+  }
+  if (!call.attrs_.empty() ||
+      std::any_of(call.args_.begin(), call.args_.end(), [](const auto& arg) { return !arg; })) {
+    return {};
+  }
+  std::optional<int> cache;
+  bool clamp = false;
+  for (const auto& [key, value] : call.kwargs_) {
+    if (key == "cache" && value.type() == typeid(int)) {
+      cache = std::any_cast<int>(value);
+    } else if (key == "clamp" && value.type() == typeid(bool)) {
+      clamp = std::any_cast<bool>(value);
+    } else if (key != "target_memory" || value.type() != typeid(MemorySpace)) {
+      return {};
+    }
+  }
+  const auto source_var = AsVarLike(call.args_[0]);
+  const auto source = source_var ? As<TensorType>(source_var->GetType()) : nullptr;
+  const auto offsets = As<MakeTuple>(call.args_[1]);
+  const auto declared = As<TileType>(call.GetType());
+  if (!source || !offsets || !declared || source->shape_.size() != 2 || offsets->elements_.size() != 2 ||
+      source->dtype_.IsPackedFp4()) {
+    return {};
+  }
+  const auto source_view = source->tensor_view_.value_or(TensorView{});
+  const auto layout = source_view.layout;
+  if (!source_view.stride.empty() && source_view.stride.size() != 2) return {};
+  if (layout != TensorLayout::ND && layout != TensorLayout::DN) return {};
+
+  // The operator owns the result extent, including the clamp. A hand-built
+  // call or assignment may claim a different view or a larger valid region.
+  TileTypePtr inferred;
+  try {
+    inferred = As<TileType>(entry.GetDeduceType()(call.args_, call.kwargs_));
+  } catch (const ValueError&) {
+    return {};
+  } catch (const TypeError&) {
+    return {};
+  }
+  if (!inferred || !SameLoadDescriptor(*inferred, *declared) || !SameLoadDescriptor(*inferred, *result)) {
+    return {};
+  }
+
+  auto valid = GetValidShape(inferred);
+  const auto& source_valid = GetEffectiveTensorValidShape(*source);
+  if (valid.size() != 2 || source_valid.size() != 2) return {};
+  const auto zero = std::make_shared<ConstInt>(0, DataType::INDEX, call.span_);
+  bool independently_bounded = true;
+  for (size_t axis = 0; axis < valid.size(); ++axis) {
+    const auto& offset = offsets->elements_[axis];
+    const auto zero_offset = ProveValidExtentEqual(offset, zero) == ProofResult::kTrue;
+    // Dynamic window conditions can be preconditions on an authored
+    // load. They are insufficient for moving the load or reading new bytes.
+    const auto valid_nonnegative = ProveValidExtentLessEqual(zero, valid[axis]);
+    const auto within_tile = ProveValidExtentLessEqual(valid[axis], inferred->shape_[axis]);
+    const auto nonnegative = ProveValidExtentLessEqual(zero, offset);
+    if (nonnegative == ProofResult::kFalse || valid_nonnegative == ProofResult::kFalse ||
+        within_tile == ProofResult::kFalse) {
+      return {};
+    }
+    independently_bounded &= nonnegative == ProofResult::kTrue && valid_nonnegative == ProofResult::kTrue &&
+                             within_tile == ProofResult::kTrue;
+    for (const auto* bound : {&source->shape_[axis], &source_valid[axis]}) {
+      const auto in_bounds = ProveValidExtentLessEqual(offset, *bound);
+      const auto covered =
+          ProveValidExtentLessEqual(valid[axis], zero_offset ? *bound : MakeSub(*bound, offset));
+      if (in_bounds == ProofResult::kFalse || covered == ProofResult::kFalse) return {};
+      independently_bounded &= in_bounds == ProofResult::kTrue && covered == ProofResult::kTrue;
+    }
+  }
+  auto strides = source_view.stride;
+  if (strides.empty()) {
+    strides = tensor_view_semantics::BuildLogicalStridesFromLayout(source->shape_, layout);
+  }
+  return LoadSiteAccess{0,
+                        source_var,
+                        layout,
+                        source->shape_,
+                        offsets->elements_,
+                        result->shape_,
+                        std::move(valid),
+                        std::move(strides),
+                        result->memory_space_,
+                        tile_view_semantics::GetEffectiveTileView(*result),
+                        cache,
+                        clamp,
+                        independently_bounded};
+}
+
+static bool HasMatchingElementDomain(const TileTypePtr& declared, const TileTypePtr& result) {
+  return IsElementTile(declared) && IsElementTile(result) && declared->dtype_ == result->dtype_ &&
+         (!declared->memory_space_ || declared->memory_space_ == result->memory_space_) &&
+         ValidExtentsEqual(declared->shape_, result->shape_) &&
+         ValidExtentsEqual(GetValidShape(declared), GetValidShape(result));
+}
+
+static std::optional<ReductionSiteAccess> ResolveReductionAccess(const ReductionAccess& access,
+                                                                 const OpRegistryEntry& entry,
+                                                                 const Call& call,
+                                                                 const TileTypePtr& result) {
+  // Legacy reductions declare their temporary through the scratch role.
+  // AccessTemporary marks the write for layout analysis without changing the
+  // allocator's separate lifetime policy for explicit workspace operands.
+  if (call.args_.size() != 2 || access.input >= 2 || access.scratch >= 2 || access.input == access.scratch ||
+      access.axis >= 2 || !call.args_[access.input] || !call.args_[access.scratch] || !call.kwargs_.empty() ||
+      !call.attrs_.empty() || entry.GetOutputReusesInputArg() || entry.IsInplaceSafe() ||
+      entry.GetLaneInvariantArgKind(access.scratch) != LaneInvariantArg::Scratch ||
+      entry.GetArgEffect(access.input, call.kwargs_) != ArgEffect::Read ||
+      (entry.HasDeclaredArgEffect(access.scratch) &&
+       entry.GetArgEffect(access.scratch, call.kwargs_) != ArgEffect::Write) ||
+      !HasMatchingElementDomain(As<TileType>(call.GetType()), result)) {
+    return {};
+  }
+  const auto input = As<TileType>(call.args_[access.input]->GetType());
+  const auto scratch = As<TileType>(call.args_[access.scratch]->GetType());
+  if (!IsElementTile(input) || !IsElementTile(scratch) || input->dtype_ != result->dtype_ ||
+      scratch->dtype_ != input->dtype_) {
+    return {};
+  }
+  auto shape = input->shape_;
+  auto valid = GetValidShape(input);
+  const auto one = MakeIndexConst(1, call.span_);
+  if (ProveValidExtentLessEqual(one, valid[access.axis]) != ProofResult::kTrue) return {};
+  shape[access.axis] = one;
+  valid[access.axis] = one;
+  if (!ValidExtentsEqual(result->shape_, shape) || !ValidExtentsEqual(GetValidShape(result), valid))
+    return {};
+  for (size_t axis = 0; axis < 2; ++axis) {
+    if (ProveValidExtentLessEqual(input->shape_[axis], scratch->shape_[axis]) != ProofResult::kTrue)
+      return {};
+  }
+  return ReductionSiteAccess{access.input, access.axis, access.scratch};
+}
+
+static std::optional<ContractionSiteAccess> ResolveContractionAccess(const ContractionAccess& access,
+                                                                     const OpRegistryEntry& entry,
+                                                                     const Call& call,
+                                                                     const TileTypePtr& result) {
+  // Phase-qualified, scaled and accumulating contractions need a separate
+  // result-definition contract. Keep this to the ordinary independent write.
+  if (call.args_.size() != 2 || access.left >= 2 || access.right >= 2 || access.left == access.right ||
+      access.axes[0] >= 2 || access.axes[1] >= 2 || !call.args_[access.left] || !call.args_[access.right] ||
+      !call.kwargs_.empty() || !call.attrs_.empty() || entry.GetOutputReusesInputArg() ||
+      entry.GetArgEffect(access.left, call.kwargs_) != ArgEffect::Read ||
+      entry.GetArgEffect(access.right, call.kwargs_) != ArgEffect::Read ||
+      !HasMatchingElementDomain(As<TileType>(call.GetType()), result)) {
+    return {};
+  }
+  const auto left = As<TileType>(call.args_[access.left]->GetType());
+  const auto right = As<TileType>(call.args_[access.right]->GetType());
+  if (!IsElementTile(left) || !IsElementTile(right) || left->memory_space_ != MemorySpace::Left ||
+      right->memory_space_ != MemorySpace::Right || result->memory_space_ != MemorySpace::Acc) {
+    return {};
+  }
+  const auto lv = GetValidShape(left);
+  const auto rv = GetValidShape(right);
+  const auto [lk, rk] = access.axes;
+  const auto one = MakeIndexConst(1, call.span_);
+  if (!ProvedEqual(left->shape_[lk], right->shape_[rk]) || !ProvedEqual(lv[lk], rv[rk]) ||
+      ProveValidExtentLessEqual(one, lv[lk]) != ProofResult::kTrue ||
+      !ValidExtentsEqual(result->shape_, {left->shape_[1 - lk], right->shape_[1 - rk]}) ||
+      !ValidExtentsEqual(GetValidShape(result), {lv[1 - lk], rv[1 - rk]})) {
+    return {};
+  }
+  try {
+    const auto expected = As<TileType>(entry.GetDeduceType()(call.args_, call.kwargs_));
+    if (!HasMatchingElementDomain(expected, result)) return {};
+  } catch (const ValueError&) {
+    return {};
+  } catch (const TypeError&) {
+    return {};
+  }
+  return ContractionSiteAccess{access.left, access.right, access.axes, lv[lk]};
+}
+
 std::optional<SiteAccess> ResolveSiteAccess(const OpRegistryEntry& entry, const Call& call,
                                             const TileTypePtr& result, AccessFailure& failure) {
   const auto& semantics = entry.GetLogicalAccess();
@@ -215,6 +425,21 @@ std::optional<SiteAccess> ResolveSiteAccess(const OpRegistryEntry& entry, const 
     const auto window = ResolveStoreAccess(entry, call);
     failure = window ? AccessFailure::None : AccessFailure::IncompatibleCall;
     return window ? std::optional<SiteAccess>{*window} : std::nullopt;
+  }
+  if (std::holds_alternative<LoadAccess>(*semantics)) {
+    const auto load = ResolveLoadAccess(call, entry, result);
+    failure = load ? AccessFailure::None : AccessFailure::IncompatibleCall;
+    return load ? std::optional<SiteAccess>{*load} : std::nullopt;
+  }
+  if (const auto* reduction = std::get_if<ReductionAccess>(&*semantics)) {
+    const auto access = ResolveReductionAccess(*reduction, entry, call, result);
+    failure = access ? AccessFailure::None : AccessFailure::IncompatibleCall;
+    return access ? std::optional<SiteAccess>{*access} : std::nullopt;
+  }
+  if (const auto* contraction = std::get_if<ContractionAccess>(&*semantics)) {
+    const auto access = ResolveContractionAccess(*contraction, entry, call, result);
+    failure = access ? AccessFailure::None : AccessFailure::IncompatibleCall;
+    return access ? std::optional<SiteAccess>{*access} : std::nullopt;
   }
   if (!IsElementTile(result)) {
     failure = AccessFailure::NonElementResult;

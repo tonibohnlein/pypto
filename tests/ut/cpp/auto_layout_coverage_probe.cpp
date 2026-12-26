@@ -121,6 +121,9 @@ std::string Access(const al::LayoutSite& site) {
   if (std::holds_alternative<ir::TransferSiteAccess>(*site.access)) return "transfer";
   if (std::holds_alternative<ir::AxisSwapSiteAccess>(*site.access)) return "axis_swap";
   if (std::holds_alternative<ir::StoreSiteAccess>(*site.access)) return "store_window";
+  if (std::holds_alternative<ir::LoadSiteAccess>(*site.access)) return "load_window";
+  if (std::holds_alternative<ir::ReductionSiteAccess>(*site.access)) return "reduction";
+  if (std::holds_alternative<ir::ContractionSiteAccess>(*site.access)) return "contraction";
   const auto* pointwise = std::get_if<ir::PointwiseSiteAccess>(&*site.access);
   if (!pointwise) throw std::logic_error("Unreported site access variant");
   std::string result = "pointwise";
@@ -133,6 +136,20 @@ std::string Access(const al::LayoutSite& site) {
     for (auto index : *projection) result += Name(index, {"i", "j", "0"});
   }
   return result;
+}
+
+void ReportFixedAccess(al::SiteId id, const ir::SiteAccess& access) {
+  if (const auto* load = std::get_if<ir::LoadSiteAccess>(&access)) {
+    Record("load_window", id, load->source_slot, load->source->name_hint_,
+           ir::TensorLayoutToString(load->layout), Shape(load->source_shape), Shape(load->strides),
+           Shape(load->offsets), Shape(load->shape), Shape(load->valid), Number(load->cache), load->clamp,
+           load->independently_bounded);
+  } else if (const auto* reduction = std::get_if<ir::ReductionSiteAccess>(&access)) {
+    Record("reduction", id, reduction->input, reduction->axis, reduction->scratch);
+  } else if (const auto* contraction = std::get_if<ir::ContractionSiteAccess>(&access)) {
+    Record("contraction", id, contraction->left, contraction->right, contraction->axes[0],
+           contraction->axes[1], ir::PythonPrint(contraction->extent, "pl", true));
+  }
 }
 
 void ReportDiagnostic(const al::BuildDiagnostic& diagnostic) {
@@ -218,6 +235,12 @@ void ReportSites(const al::LayoutInstance& instance, const b::Backend& target) {
            ordinary ? Number(ordinary->output.alias_argument) : "", evidence.scratch_unknown,
            ordinary ? std::to_string(evidence.offered) : "", ordinary ? std::to_string(evidence.priced) : "",
            choices[id], evidence.readable_result);
+    if (site.access) ReportFixedAccess(id, *site.access);
+    if (ordinary && ordinary->memory.workspace) {
+      const auto& workspace = *ordinary->memory.workspace;
+      Record("ordinary_workspace", id, workspace.space ? ir::MemorySpaceToString(*workspace.space) : "",
+             workspace.bytes);
+    }
     for (size_t i = 0; i < site.uses.size(); ++i) {
       const auto& use = site.uses[i];
       Record("use", id, i, Name(use.kind, {"argument", "dependency", "value", "yield", "metadata"}), use.slot,

@@ -225,6 +225,7 @@ TypePtr DeduceTileColReductionType(const std::vector<ExprPtr>& args,
 
 REGISTER_OP("tile.row_sum")
     .set_op_category("TileOp")
+    .set_logical_access(ReductionAccess{0, 1, 1})
     .set_description("Row-wise sum reduction (reduces along axis=1, maps to TROWSUM)")
     .add_argument("tile", "Input tile (TileType)")
     .add_argument("tmp_tile", "Same-dtype scratch tile at least as large as the input (TileType)")

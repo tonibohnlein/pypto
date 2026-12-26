@@ -210,6 +210,12 @@ preserves the input IR and supplies no selection baseline.
 - `DescribeOperation` receives the typed call, its assignment result when present,
   and available logical, operand, and execution facts. It returns evidence for
   the ordinary lowering and may offer alternative layouts with their recipes.
+  For a fixed producer, return the output binding and workspace evidence
+  directly. Set `defines_valid_result` only for a proved write. Publication also
+  checks storage versions and initialization. A load needs GM window coverage
+  even though it has no Tile data ports. A reduction's explicit scratch operand
+  is already charged to its live allocation. A contraction must distinguish a
+  fresh Acc write from reuse of an existing accumulator.
 - `DescribeConversion` receives the value's tile facts, source and destination
   layouts, and placement facts. Returning no recipe rules out that conversion.
 - `DescribeFixedInput` specifies the layout for a checked effectful reader whose

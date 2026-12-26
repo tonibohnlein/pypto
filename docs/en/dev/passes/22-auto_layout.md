@@ -239,6 +239,40 @@ absent from ordinary evidence. Private repacks that vary between choices
 remain priced. A fixed producer can feed a changed reader when it guarantees
 the valid result and the new reader proves its own access bounds.
 
+Three fixed producer families illustrate how those checks compose.
+
+- A rank-two `tile.load` records the GM handle and window, including source
+  layout and strides, offsets, tile and valid extents, cache policy, clamp
+  and destination descriptor. The GM handle is separate from Tile input ports.
+  The original load must read a current GM version. A retained dynamic window
+  can establish validity at its original use without authorizing a new GM read.
+- `tile.row_sum` reads slot 0 along axis 1. Slot 1 is a separate writable
+  scratch Tile. Its allocation stays live through the reduction and is counted
+  once. A5 can publish a fully valid column for complete native FP16 or FP32
+  rows with adequate scratch. A reader such as `tile.row_expand_mul` can
+  change layout without changing the reduction order.
+- A plain `tile.matmul` reads Left and Right in that order and contracts axes
+  1 and 0. Physical and valid contraction extents must agree. The fresh Acc
+  result requires current inputs and a checked native layout. Accumulation
+  reuses its accumulator. Phased, scaled and accumulating calls do not inherit
+  the fresh-result guarantee.
+
+An A5 load directly from DN GM to Mat uses the native ZN descriptor. Loading
+through Vec has a different storage contract. For a full, aligned, dense FP16
+DN window, the ordinary PyPTO lowering can load a native DN Vec tile, view its
+bytes as the transpose and gather the original logical rows into NZ. This
+requires an independent, unsplit kernel and a native NZ input grant from
+every Mat reader. One incompatible use rules out the shared pack. The view
+shares the staging allocation, and the readers need no private pack. Both
+`Default` and `AutoLayout` preserve the Mat shape and layout pins. The solver
+has no transposed FIFO alternative for this load.
+
+The coverage probe records access, ordinary storage, readable results, prices
+and solver choices separately. Run `tests/benchmarks/auto_layout_coverage.py`
+with `--emit` to also run the production pass and lowering suffix on each
+distinct snapshot. Emission reports PTO generation for the program. It does
+not establish device execution or confirm a diagnostic solver assignment.
+
 A rewrite requires legal operand bindings, known affected storage, a feasible
 assignment, and a verified replacement IR. The instance builder checks each
 replacement binding before weighting its cycle estimate. The same checker

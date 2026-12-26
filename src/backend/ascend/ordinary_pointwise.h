@@ -41,6 +41,7 @@ struct MatchedPointwiseWriter {
   // Full NZ matrix addressing indexed by the original argument position.
   // An empty entry keeps that occurrence on the ordinary dense addressing.
   std::vector<std::optional<VecNzGeometry>> nz_inputs = {};
+  bool transposed_source = false;
 };
 
 struct NativePointwiseWork {

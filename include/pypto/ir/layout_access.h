@@ -55,11 +55,47 @@ struct StoreSiteAccess {
   std::array<int64_t, 2> extents;
   std::array<int64_t, 2> strides;
 };
-using SiteAccess = std::variant<PointwiseSiteAccess, TransferSiteAccess, AxisSwapSiteAccess, StoreSiteAccess>;
+struct LoadSiteAccess {
+  size_t source_slot;
+  VarPtr source;
+  TensorLayout layout;
+  std::vector<ExprPtr> source_shape;
+  std::vector<ExprPtr> offsets;
+  std::vector<ExprPtr> shape;
+  std::vector<ExprPtr> valid;
+  std::vector<ExprPtr> strides;
+  std::optional<MemorySpace> destination_space;
+  TileView destination_layout;
+  std::optional<int> cache;
+  bool clamp;
+  // The source's current GM version is proved separately in storage analysis.
+  bool independently_bounded;
+};
+
+struct ReductionSiteAccess {
+  size_t input;
+  size_t axis;
+  size_t scratch;
+};
+
+struct ContractionSiteAccess {
+  size_t left;
+  size_t right;
+  std::array<size_t, 2> axes;
+  ExprPtr extent;
+};
+
+using SiteAccess = std::variant<PointwiseSiteAccess, TransferSiteAccess, AxisSwapSiteAccess, StoreSiteAccess,
+                                LoadSiteAccess, ReductionSiteAccess, ContractionSiteAccess>;
 
 inline bool ReadsDataArgument(const SiteAccess& access, size_t slot) {
   if (const auto* pointwise = std::get_if<PointwiseSiteAccess>(&access)) {
     return slot < pointwise->inputs.size() && pointwise->inputs[slot].has_value();
+  }
+  if (std::holds_alternative<LoadSiteAccess>(access)) return false;  // The GM handle is not a Tile port.
+  if (const auto* reduction = std::get_if<ReductionSiteAccess>(&access)) return slot == reduction->input;
+  if (const auto* contraction = std::get_if<ContractionSiteAccess>(&access)) {
+    return slot == contraction->left || slot == contraction->right;
   }
   return slot == 0;
 }

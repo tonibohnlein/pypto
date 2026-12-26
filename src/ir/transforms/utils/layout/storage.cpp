@@ -568,6 +568,7 @@ class StorageAnalysis {
     // Check incoming payload and descriptor versions before propagating
     // initialization. A write at this site can forbid a cached copy, but
     // the original operation reads its own inputs before that write.
+    const auto* load = site.access ? std::get_if<LoadSiteAccess>(&*site.access) : nullptr;
     bool inputs_initialized = true;
     std::vector<bool> initialized_args(site.access && call ? call->args_.size() : 0);
     for (size_t slot = 0; slot < initialized_args.size(); ++slot) {
@@ -664,13 +665,13 @@ class StorageAnalysis {
         }
       } else if ((site.boundary == Boundary::Entry && !region.enclosing_site &&
                   region.function->param_directions_[result.result_slot] != ParamDirection::Out) ||
-                 (site.access && inputs_initialized)) {
+                 (site.access && !load && inputs_initialized)) {
         storage.initialized = ValidShape(*result.descriptor);
         storage.versions.data = id;
       } else if (storage.fresh && inputs_initialized && DefinesFullPadding(call, *result.descriptor)) {
         storage.initialized = result.descriptor->shape_;
         storage.full_padding = true;
-      } else if (const auto& load = site.load_coverage; load && storage.fresh) {
+      } else if (load && storage.fresh) {
         const auto source = load->source.get();
         const auto& readable = region.enclosing_site ? read_only_gm_inputs_ : readable_gm_inputs_;
         const bool independent =
@@ -679,7 +680,7 @@ class StorageAnalysis {
                              !retained_gm_hazards_.count(region.function.get()) &&
                              (ValidExtentsEqual(load->valid, result.descriptor->shape_) ||
                               IsFlatVecView(*result.descriptor)) &&
-                             !call->GetKwarg<bool>("clamp", false);
+                             !load->clamp;
         if (independent || site.retained_load) {
           // The loaded Tile owns the bytes at the original read point. This
           // does not preserve a prior GM value or authorize another GM read.
@@ -749,10 +750,10 @@ CallPtr CurrentIndependentFullLoad(const LayoutAnalysis& analysis, UseId reader)
   const auto& tensor = analysis.tensors[*use.tensor];
   const auto& storage = tensor.storage;
   const auto& producer = analysis.sites[tensor.defined_at];
-  if (!producer.load_coverage || !producer.load_coverage->independently_bounded || producer.retained_load ||
-      producer.region != site.region || use.operand != tensor.definition || !storage.fresh ||
-      storage.root != tensor.definition || storage.memref || storage.window ||
-      !use.HasCurrentInitialization(storage.versions) ||
+  const auto* load = producer.access ? std::get_if<LoadSiteAccess>(&*producer.access) : nullptr;
+  if (!load || !load->independently_bounded || producer.retained_load || producer.region != site.region ||
+      use.operand != tensor.definition || !storage.fresh || storage.root != tensor.definition ||
+      storage.memref || storage.window || !use.HasCurrentInitialization(storage.versions) ||
       !ValidExtentsEqual(storage.initialized, tensor.descriptor->shape_)) {
     return nullptr;
   }

@@ -249,31 +249,33 @@ bool OrdinaryMatLoad(const Backend& backend, const ir::CallPtr& call, const ir::
     return false;
   }
 
-  // TLOAD_TILE_IMPL uses TLoadCube's direct ND-to-NZ DMA path. The native
-  // destination must contain whole boxes, and the source pitch must fit the
-  // DMA field. Coverage of the actual window is proved by storage analysis.
+  // TLoadCube's direct rectangle must use the native orientation for
+  // its GM pitch. Extend ordinary evidence only to whole destination boxes.
+  const auto* window = facts.access ? std::get_if<ir::LoadSiteAccess>(&*facts.access) : nullptr;
+  if (!window) return false;
+  const bool dn = window->layout == ir::TensorLayout::DN;
+  auto expected = view::GetImplicitTileView(tile->shape_, MemorySpace::Mat);
+  if (dn) std::swap(expected.blayout, expected.slayout);
   const auto dst = view::GetEffectiveTileView(*tile);
-  if (dst != view::GetImplicitTileView(tile->shape_, MemorySpace::Mat) || !FullBox(output, dst)) {
-    return false;
-  }
-  const auto src = As<ir::TensorType>(call->args_[0]->GetType());
-  if (!src || src->shape_.size() != 2 || src->dtype_ != output.dtype) return false;
+  if (dst != expected || !FullBox(output, dst)) return false;
+  const auto src = As<ir::TensorType>(call->args_[window->source_slot]->GetType());
+  if (!src || src->dtype_ != output.dtype) return false;
   constexpr uint64_t kMaxRows = 16384;  // TLoadCubeCheck's L1 row limit.
   constexpr uint64_t kMaxElements = 512 * 1024;
   constexpr uint64_t kMaxSrcStride = (1ULL << 40) - 1;
   constexpr uint64_t kMaxDstWidth = std::numeric_limits<uint32_t>::max();
   const auto bytes_per_element = output.dtype.GetByte();
-  const auto cols = As<ir::ConstInt>(src->shape_[1]);
-  if (!cols || cols->value_ <= 0 || static_cast<uint64_t>(cols->value_) > kMaxSrcStride / bytes_per_element ||
+  const auto pitch_axis = dn ? 1 : 0;
+  const auto stride = As<ir::ConstInt>(window->strides[pitch_axis]);
+  if (!stride || stride->value_ <= 0 ||
+      static_cast<uint64_t>(stride->value_) > kMaxSrcStride / bytes_per_element ||
       output.shape[0] > kMaxRows || output.shape[1] > kMaxDstWidth ||
       output.shape[1] > kMaxElements / output.shape[0]) {
     return false;
   }
-  if (!src->tensor_view_) return true;
-  const auto& source_view = *src->tensor_view_;
-  const auto one = ir::MakeIndexConst(1, call->span_);
-  return source_view.layout == ir::TensorLayout::ND &&
-         (source_view.stride.empty() || ir::ValidExtentsEqual(source_view.stride, {src->shape_[1], one}));
+  return ir::IsConstValue(window->strides[1 - pitch_axis], 1) &&
+         ir::ProveValidExtentEqual(window->strides[pitch_axis], window->source_shape[1 - pitch_axis]) ==
+             ir::ProofResult::kTrue;
 }
 
 bool OrdinarySelsWorkspace(const Backend& backend, const ir::CallPtr& call, const ir::TileTypePtr& tile,
@@ -497,6 +499,71 @@ layout::OrdinaryEvidence DescribeOrdinaryExtract(const Backend& backend, const i
   // proves any additional access to the result.
   const auto bytes = ir::utils::StaticPhysicalAllocationBytes(tile, space, backend);
   return bytes ? layout::OrdinaryEvidence{{bytes}, layout::kNoExtraWorkspace, false, 0}
+               : layout::OrdinaryEvidence{};
+}
+
+layout::OrdinaryEvidence DescribeOrdinaryReduction(const Backend& backend, const ir::CallPtr& call,
+                                                   const ir::TileTypePtr& tile, const OperationFacts& facts,
+                                                   const ir::ReductionSiteAccess& access) {
+  const auto* target = backend.GetExtension<AscendTargetSpec>();
+  if (!target || target->target != AscendPtoTarget::kA5 || !tile || tile->memref_ || !facts.output ||
+      !facts.output->fresh || access.input >= facts.inputs.size() || access.scratch >= facts.inputs.size()) {
+    return {};
+  }
+  const auto& input = facts.inputs[access.input].tensor;
+  const auto& scratch = facts.inputs[access.scratch].tensor;
+  const auto& output = *facts.output;
+  if (!input || !scratch || !scratch->fresh || !FlatVec(input->declared) || !FlatVec(scratch->declared) ||
+      output.declared.space != MemorySpace::Vec || output.declared.block != ir::TileLayout::col_major ||
+      output.declared.scatter != ir::TileLayout::none_box || !PlainAddressing(output.declared) ||
+      input->valid != input->shape || scratch->valid != scratch->shape || output.valid != output.shape ||
+      (input->dtype != DataType::FP16 && input->dtype != DataType::FP32) ||
+      input->shape[access.axis] % (kA5VectorRegisterBytes / input->dtype.GetByte()) != 0 ||
+      // The flat temporary and the reduced column need whole 32-byte blocks.
+      scratch->shape[1] % (kA5NzBlockBytes / input->dtype.GetByte()) != 0 ||
+      output.shape[0] % (kA5NzBlockBytes / input->dtype.GetByte()) != 0) {
+    return {};
+  }
+  const auto src = As<ir::TileType>(call->args_[access.input]->GetType());
+  const auto tmp = As<ir::TileType>(call->args_[access.scratch]->GetType());
+  const auto source_bytes = ir::utils::StaticPhysicalAllocationBytes(src, MemorySpace::Vec, backend);
+  const auto scratch_bytes = ir::utils::StaticPhysicalAllocationBytes(tmp, MemorySpace::Vec, backend);
+  const auto output_bytes = ir::utils::StaticPhysicalAllocationBytes(tile, MemorySpace::Vec, backend);
+  if (!source_bytes || !scratch_bytes || !output_bytes || *scratch_bytes < *source_bytes ||
+      *scratch_bytes > backend.GetMemSize(MemorySpace::Vec) ||
+      backend.CheckOpSupport(call).status != OpSupportStatus::Supported) {
+    return {};
+  }
+  // The scratch argument is already a tracked Tile read/write interval. The
+  // native reduction uses that buffer and preserves the registered order.
+  return {{output_bytes}, layout::kNoExtraWorkspace, true};
+}
+
+layout::OrdinaryEvidence DescribeOrdinaryContraction(const Backend& backend, const ir::CallPtr& call,
+                                                     const ir::TileTypePtr& tile, const OperationFacts& facts,
+                                                     const ir::ContractionSiteAccess& access) {
+  if (!tile || tile->memref_ || !facts.output || !facts.output->fresh || facts.context.has_split_aiv ||
+      facts.context.split_axis || access.left >= facts.inputs.size() || access.right >= facts.inputs.size()) {
+    return {};
+  }
+  const auto& lhs = facts.inputs[access.left].tensor;
+  const auto& rhs = facts.inputs[access.right].tensor;
+  const auto canonical_box = [](const layout::TensorFacts& tensor, const ir::TileTypePtr& type) {
+    if (!type) return false;
+    const auto layout = view::GetEffectiveTileView(*type);
+    return layout == view::GetImplicitTileView(type->shape_, tensor.declared.space) &&
+           FullBox(tensor, layout);
+  };
+  if (!lhs || !rhs || lhs->dtype != rhs->dtype ||
+      (lhs->dtype != DataType::FP16 && lhs->dtype != DataType::BF16 && lhs->dtype != DataType::FP32) ||
+      !canonical_box(*lhs, As<ir::TileType>(call->args_[access.left]->GetType())) ||
+      !canonical_box(*rhs, As<ir::TileType>(call->args_[access.right]->GetType())) ||
+      !canonical_box(*facts.output, tile) ||
+      backend.CheckOpSupport(call).status != OpSupportStatus::Supported) {
+    return {};
+  }
+  const auto bytes = ir::utils::StaticPhysicalAllocationBytes(tile, MemorySpace::Acc, backend);
+  return bytes ? layout::OrdinaryEvidence{{bytes}, layout::kNoExtraWorkspace, true}
                : layout::OrdinaryEvidence{};
 }
 
@@ -1275,9 +1342,21 @@ OperationDescription DescribeAscendOperation(const Backend& backend, const Ascen
     return {ordinary, {}};
   }
   if (result && IsOp(call, "tile.extract")) return {DescribeOrdinaryExtract(backend, call, tile), {}};
-  if (result && IsOp(call, "tile.matmul_acc")) return {DescribeOrdinaryMatmulAcc(backend, call, tile), {}};
   const bool prospective_buffer =
       facts.context.buffer_may_select && SupportsAscendBufferIRSelection(&backend);
+  if (facts.access) {
+    if (const auto* reduction = std::get_if<ir::ReductionSiteAccess>(&*facts.access)) {
+      auto ordinary = DescribeOrdinaryReduction(backend, call, tile, facts, *reduction);
+      ordinary.defines_valid_result &= !prospective_buffer;
+      return {ordinary, {}};
+    }
+    if (const auto* contraction = std::get_if<ir::ContractionSiteAccess>(&*facts.access)) {
+      auto ordinary = DescribeOrdinaryContraction(backend, call, tile, facts, *contraction);
+      ordinary.defines_valid_result &= !prospective_buffer;
+      if (ordinary.output.bytes) return {ordinary, {}};
+    }
+  }
+  if (result && IsOp(call, "tile.matmul_acc")) return {DescribeOrdinaryMatmulAcc(backend, call, tile), {}};
   if (const auto* swap = facts.access ? std::get_if<ir::AxisSwapSiteAccess>(&*facts.access) : nullptr) {
     return prospective_buffer ? OperationDescription{}
                               : DescribeA5Transpose(backend, call, tile, facts, *swap, pricing);

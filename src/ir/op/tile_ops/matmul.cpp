@@ -401,6 +401,7 @@ TypePtr DeduceTileGemvBiasType(const std::vector<ExprPtr>& args,
 // phase's type and value explicitly in type deduction instead.
 REGISTER_OP("tile.matmul")
     .set_op_category("TileOp")
+    .set_logical_access(ContractionAccess{0, 1, {1, 0}})
     .functional_execution_memory_access()
     .set_description("Matrix multiplication of two tiles")
     .add_argument("lhs", "Left-hand side tile (TileType, 2D)")
@@ -408,6 +409,8 @@ REGISTER_OP("tile.matmul")
     .set_input_memory(0, MemorySpace::Left)
     .set_input_memory(1, MemorySpace::Right)
     .set_output_memory(MemorySpace::Acc)
+    .set_arg_effect(0, ArgEffect::Read)
+    .set_arg_effect(1, ArgEffect::Read)
     .f_deduce_type([](const std::vector<ExprPtr>& args,
                       const std::vector<std::pair<std::string, std::any>>& kwargs) {
       ValidateAccPhase(kwargs, "tile.matmul");

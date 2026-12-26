@@ -153,12 +153,6 @@ struct LayoutRegion {
   }
 };
 
-struct LoadSiteCoverage {
-  VarPtr source;
-  std::vector<ExprPtr> valid;
-  bool independently_bounded = false;
-};
-
 struct LayoutSite {
   RegionId region;
   // Null at function and structured body entry. Yield sites use the original body.
@@ -170,8 +164,6 @@ struct LayoutSite {
   std::vector<TensorId> results;
   std::vector<LayoutUse> uses;
   bool opaque_execution = false;  ///< An unmodelled nested invocation.
-  // A direct load covers these inferred extents if its GM source is initialized.
-  std::optional<LoadSiteCoverage> load_coverage = std::nullopt;
   AccessFailure access_failure = AccessFailure::None;
   bool retained_load = false;   ///< Ordinary result coverage, without a proof for a new GM read.
   bool blocked_suffix = false;  ///< A preceding control may not return to this site.

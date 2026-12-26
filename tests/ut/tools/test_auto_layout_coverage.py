@@ -14,6 +14,11 @@ import runpy
 from pathlib import Path
 
 import pytest
+from pypto import ir, passes
+from pypto.backend import BackendType
+from pypto.ir.pass_manager import OptimizationStrategy, PassManager
+
+from tests.auto_layout_cases import maximum_matmul, pipeline, probe_path
 
 COLLECTOR = Path(__file__).resolve().parents[2] / "benchmarks" / "auto_layout_coverage.py"
 _collector = runpy.run_path(str(COLLECTOR))
@@ -127,6 +132,26 @@ def test_invariant_site_preserves_evidence_without_a_priced_offer() -> None:
     assert counts["selectable"] == 1
     assert counts["single_ordinary_offer"] == 1
     assert counts["fixed_missing_price"] == 1
+    assert counts["recognized_access"] == 4 and counts["priced_choices"] == 3
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+def test_coverage_emission_requires_production_lowering(ascend_backend: BackendType, tmp_path: Path) -> None:
+    cpp_dir = probe_path().parent
+    with passes.PassContext([], enable_buffer_ir=False):
+        manager = PassManager.get_strategy(OptimizationStrategy.AutoLayout)
+        boundary = manager.pass_names.index("AutoLayout")
+        snapshot = pipeline(manager.passes[:boundary]).run(maximum_matmul(32))
+        ir.serialize_to_file(snapshot, str(tmp_path / "input.msgpack"))
+    manifest = tmp_path / "cases.csv"
+    manifest.write_text("case_id,target,path,mode\nproduct,Ascend950,input.msgpack,tile\n", encoding="utf-8")
+    diagnostic = _collector["collect"](manifest, cpp_dir)
+    assert not diagnostic["emission_observed"]
+    assert diagnostic["programs"][0]["emission"]["status"] == "unobserved"
+    report = _collector["collect"](manifest, cpp_dir, emit=True)
+    assert report["emission_observed"] and report["programs"][0]["emission"]["status"] == "emitted"
+    assert report["site_counts_by_target"]["Ascend950"]["fixed_readable_results"] > 0
+    assert report["programs"][0]["records"] == diagnostic["programs"][0]["records"]
 
 
 if __name__ == "__main__":

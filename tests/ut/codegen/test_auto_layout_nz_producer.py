@@ -1026,7 +1026,9 @@ def test_binary_writers_require_independent_peer_units(
     fixed = [row for row in rows["site"] if row["op"] == "tile.load"]
     assert fixed and all(row["offered"] == row["priced"] == "0" for row in fixed)
     reasons = {(row["site"], row["fixed_reason"]) for row in rows["diagnostic"] if row["issue"] == "fixed"}
-    assert all((row["id"], "access") in reasons for row in fixed)
+    assert all(
+        row["access"] == "load_window" and (row["id"], "missing_ordinary_offer") in reasons for row in fixed
+    )
 
     multiply = ir.get_op("tile.mul").name
     products = [row for row in rows["site"] if row["op"] == multiply]

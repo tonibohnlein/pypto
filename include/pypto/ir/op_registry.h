@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <any>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -87,7 +88,20 @@ struct AxisSwapAccess {};  ///< Source followed by the two axis indices and opti
 
 struct StoreAccess {};  ///< Full rectangular tile written to an in-bounds GM window.
 
-using LogicalAccess = std::variant<PointwiseAccess, TransferAccess, AxisSwapAccess, StoreAccess>;
+struct LoadAccess {};  ///< Rectangular GM window materialized at the authored read point.
+struct ReductionAccess {
+  size_t input;
+  size_t axis;
+  size_t scratch;
+};
+struct ContractionAccess {
+  size_t left;
+  size_t right;
+  std::array<size_t, 2> axes;
+};
+
+using LogicalAccess = std::variant<PointwiseAccess, TransferAccess, AxisSwapAccess, StoreAccess, LoadAccess,
+                                   ReductionAccess, ContractionAccess>;
 
 /// Access to buffer data or descriptor metadata. None is explicit: an
 /// unclassified buffer argument must never silently become a read-only one.

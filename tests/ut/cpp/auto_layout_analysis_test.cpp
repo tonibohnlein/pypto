@@ -897,6 +897,98 @@ void TestUnboundInOutWrite() {
 
 // Reviewed dispositions for public Tile names lacking an access contract.
 // This inventory belongs to the audit. Compiler behavior uses registry and call facts.
+void TestFixedProducerAccesses() {
+  const auto& registry = ir::OpRegistry::GetInstance();
+  const auto pair = [](int64_t rows, int64_t columns) {
+    return std::make_shared<ir::MakeTuple>(std::vector{Extent(rows), Extent(columns)}, kSpan);
+  };
+  for (const int64_t rows : {16, 32}) {
+    constexpr auto vec = ir::MemorySpace::Vec;
+    ir::TensorView dn;
+    dn.layout = ir::TensorLayout::DN;
+    dn.stride = {Extent(1), Extent(rows * 2)};
+    const auto gm =
+        Variable("gm", std::make_shared<ir::TensorType>(std::vector{Extent(rows * 2), Extent(128)},
+                                                        DataType::FP16, std::nullopt, dn));
+    const auto load = registry.Create("tile.load", {gm, pair(rows, 0), pair(rows, 128), pair(rows, 128)},
+                                      {{"target_memory", vec}, {"cache", 0}}, kSpan);
+    const auto input = Variable("input", load->GetType());
+    const auto read = Assign(input, load);
+    const auto tmp = registry.Create("tile.create", {pair(rows, 128)},
+                                     {{"target_memory", vec}, {"dtype", DataType::FP16}}, kSpan);
+    const auto scratch = Variable("scratch", tmp->GetType());
+    const auto reduce = registry.Create("tile.row_sum", {input, scratch}, kSpan);
+    const auto sum = Variable("sum", reduce->GetType());
+    const auto reduction = Assign(sum, reduce);
+    const auto left = Variable("left", TileGeometry({Extent(rows), Extent(128)}, {}, ir::MemorySpace::Left));
+    const auto right = Variable("right", TileGeometry({Extent(128), Extent(64)}, {}, ir::MemorySpace::Right));
+    const auto mm = registry.Create("tile.matmul", {left, right}, kSpan);
+    const auto acc = Variable("acc", mm->GetType());
+    const auto matmul = Assign(acc, mm);
+    const auto program =
+        Program({Function("fixed", {gm, left, right}, {}, {read, Assign(scratch, tmp), reduction, matmul})});
+    const auto graph = la::AnalyzeLayout(program);
+    const auto& load_site = graph.sites[SiteFor(graph, read)];
+    const auto* window = std::get_if<ir::LoadSiteAccess>(&*load_site.access);
+    assert(window && window->source_slot == 0 && window->source == gm &&
+           window->layout == ir::TensorLayout::DN);
+    assert(window->cache == 0 && !window->clamp && window->independently_bounded);
+    assert(ir::IsConstValue(window->offsets[0], rows) && ir::IsConstValue(window->strides[1], rows * 2));
+    assert(window->destination_space == vec &&
+           window->destination_layout.blayout == ir::TileLayout::row_major);
+    assert(ir::ValidExtentsEqual(window->shape, window->valid) &&
+           !ir::ReadsDataArgument(*load_site.access, 0));
+    assert(ir::ValidExtentsEqual(graph.tensors[TensorFor(graph, input)].storage.initialized, window->valid));
+
+    const auto& reduction_site = graph.sites[SiteFor(graph, reduction)];
+    const auto* row_sum = std::get_if<ir::ReductionSiteAccess>(&*reduction_site.access);
+    assert(row_sum && row_sum->axis == 1 && row_sum->input == 0 && row_sum->scratch == 1);
+    assert(ir::ReadsDataArgument(*reduction_site.access, 0) &&
+           !ir::ReadsDataArgument(*reduction_site.access, 1));
+    assert(reduction_site.uses.size() == 2 && !reduction_site.uses[0].workspace &&
+           reduction_site.uses[0].initialized && reduction_site.uses[1].workspace &&
+           reduction_site.uses[1].fixed && !reduction_site.uses[1].initialized);
+    assert(reduction_site.uses[1].observed.data == SiteFor(graph, reduction));
+    assert(reduction_site.uses[0].forbids_output_alias && reduction_site.uses[1].forbids_output_alias);
+    const auto& reduced = graph.tensors[TensorFor(graph, sum)].storage;
+    assert(reduced.fresh && !reduced.alias_of &&
+           ir::ValidExtentsEqual(reduced.initialized, {Extent(rows), Extent(1)}));
+
+    const auto& contraction_site = graph.sites[SiteFor(graph, matmul)];
+    const auto* product = std::get_if<ir::ContractionSiteAccess>(&*contraction_site.access);
+    assert(product && product->left == 0 && product->right == 1 &&
+           (product->axes == std::array<size_t, 2>{1, 0}) && ir::IsConstValue(product->extent, 128));
+    assert(ir::ReadsDataArgument(*contraction_site.access, 0) &&
+           ir::ReadsDataArgument(*contraction_site.access, 1));
+    assert(contraction_site.uses[0].operand == left && contraction_site.uses[1].operand == right);
+    assert(ir::ValidExtentsEqual(graph.tensors[TensorFor(graph, acc)].storage.initialized,
+                                 {Extent(rows), Extent(64)}));
+
+    // The same bounds are valid for the Out argument, but do not establish
+    // initialized GM bytes. Access recognition must never bypass version/entry proofs.
+    auto out_function = ir::MutableCopy(program->GetFunction("fixed"));
+    out_function->param_directions_[0] = ir::ParamDirection::Out;
+    const auto out_graph = la::AnalyzeLayoutFunction(out_function);
+    assert(out_graph.sites[SiteFor(out_graph, read)].access);
+    assert(out_graph.tensors[TensorFor(out_graph, input)].storage.initialized.empty());
+    assert(out_graph.tensors[TensorFor(out_graph, sum)].storage.initialized.empty());
+
+    const auto too_small = Variable("undersized", TileGeometry({Extent(rows), Extent(64)}));
+    const auto& sum_entry = registry.GetEntry("tile.row_sum");
+    ir::AccessFailure failure;
+    const auto invalid_sum = Builtin("tile.row_sum", sum->GetType(), {input, too_small});
+    assert(!ir::ResolveSiteAccess(sum_entry, *invalid_sum, ir::As<ir::TileType>(sum->GetType()), failure));
+    assert(failure == ir::AccessFailure::IncompatibleCall);
+    const auto wrong_k =
+        Variable("wrong_k", TileGeometry({Extent(64), Extent(64)}, {}, ir::MemorySpace::Right));
+    const auto invalid_mm = Builtin("tile.matmul", acc->GetType(), {left, wrong_k});
+    const auto& matmul_entry = registry.GetEntry("tile.matmul");
+    assert(!ir::ResolveSiteAccess(matmul_entry, *invalid_mm, ir::As<ir::TileType>(acc->GetType()), failure));
+    assert(failure == ir::AccessFailure::IncompatibleCall);
+    assert(!registry.GetEntry("tile.matmul_acc").GetLogicalAccess());
+  }
+}
+
 void AuditPublicTileAccess(bool report) {
   std::map<std::string, std::string> dispositions;
   const auto review = [&](const char* why, std::initializer_list<const char*> names) {
@@ -909,18 +1001,18 @@ void AuditPublicTileAccess(bool report) {
   };
   review("pending allocation and initialization proof",
          {"tile.alloc", "tile.ci", "tile.create", "tile.full", "tile.random", "tile.tri"});
-  review("pending reduction domain and workspace proof",
-         {"tile.col_argmax", "tile.col_argmin", "tile.col_max", "tile.col_min", "tile.col_prod",
-          "tile.col_sum", "tile.row_argmax", "tile.row_argmin", "tile.row_max", "tile.row_min",
-          "tile.row_prod", "tile.row_sum"});
+  review(
+      "pending reduction domain and workspace proof",
+      {"tile.col_argmax", "tile.col_argmin", "tile.col_max", "tile.col_min", "tile.col_prod", "tile.col_sum",
+       "tile.row_argmax", "tile.row_argmin", "tile.row_max", "tile.row_min", "tile.row_prod"});
   review("pending projected domain and workspace proof",
          {"tile.col_expand", "tile.col_expand_div", "tile.col_expand_expdif", "tile.col_expand_max",
           "tile.col_expand_min", "tile.expands", "tile.row_expand", "tile.row_expand_div",
           "tile.row_expand_expdif", "tile.row_expand_max", "tile.row_expand_min"});
   review("pending contraction staging and accumulation proof",
          {"tile.gemv", "tile.gemv_acc", "tile.gemv_bias", "tile.gemv_mx", "tile.gemv_mx_acc",
-          "tile.gemv_mx_bias", "tile.matmul", "tile.matmul_acc", "tile.matmul_bias", "tile.matmul_mx",
-          "tile.matmul_mx_acc", "tile.matmul_mx_bias"});
+          "tile.gemv_mx_bias", "tile.matmul_acc", "tile.matmul_bias", "tile.matmul_mx", "tile.matmul_mx_acc",
+          "tile.matmul_mx_bias"});
   review("execution context query with no tile element access",
          {"tile.get_block_idx", "tile.get_block_num", "tile.get_subblock_idx"});
   review("indexed or indirect effect boundary",
@@ -948,7 +1040,7 @@ void AuditPublicTileAccess(bool report) {
   review("pending sorting domain and workspace proof",
          {"tile.mrgsort_format1", "tile.mrgsort_format2", "tile.sort32"});
   review("pending transfer or window initialization proof",
-         {"tile.assemble", "tile.concat", "tile.extract", "tile.extract_into", "tile.load"});
+         {"tile.assemble", "tile.concat", "tile.extract", "tile.extract_into"});
   review("pending numeric conversion and packed storage proof",
          {"tile.dequant", "tile.quant", "tile.tmov_x2zz", "tile.tquant_mx_raw"});
   review("pending metadata and alias proof", {"tile.reinterpret_view", "tile.reshape", "tile.set_validshape",
@@ -975,6 +1067,12 @@ void AuditPublicTileAccess(bool report) {
         kind = "AxisSwapAccess";
       } else if (std::holds_alternative<ir::StoreAccess>(*access)) {
         kind = "StoreAccess";
+      } else if (std::holds_alternative<ir::LoadAccess>(*access)) {
+        kind = "LoadAccess";
+      } else if (std::holds_alternative<ir::ReductionAccess>(*access)) {
+        kind = "ReductionAccess";
+      } else if (std::holds_alternative<ir::ContractionAccess>(*access)) {
+        kind = "ContractionAccess";
       } else {
         std::cerr << "Unreviewed logical access variant: " << name << '\n';
         assert(false);
@@ -1016,6 +1114,7 @@ int main(int argc, char** argv) {
   TestExplicitRowCoefficients();
   TestAccessOnlyPointwise();
   TestTransferAccesses();
+  TestFixedProducerAccesses();
   TestStorageWindows();
   TestInitializedRegionsAndVersions();
   TestWritesAndConflictingPins();

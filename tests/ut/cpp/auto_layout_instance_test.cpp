@@ -1884,7 +1884,13 @@ void TestFixedCallsUseOnlyOrdinaryEvidence() {
       ++configured_matches;
       return actual.CanLowerConfiguredOperation(call, execution);
     };
-    const auto instance = al::BuildLayoutInstance(al::AnalyzeLayout(fixture.program), provider, true);
+    // A resolved GM window no longer implies a tuple boundary. Pin this
+    // producer explicitly to exercise the ordinary-only provider contract.
+    auto analysis = al::AnalyzeLayout(fixture.program);
+    const auto load = analysis.tensors[FindValue(analysis, fixture.matrix)].defined_at;
+    assert(!analysis.IsFixed(load) && analysis.sites[load].access);
+    analysis.sites[load].boundary = al::Boundary::Tuple;
+    const auto instance = al::BuildLayoutInstance(std::move(analysis), provider, true);
     assert(instance.Baseline() && ordinary_queries == 1 && offer_queries == 1);
     const auto& graph = instance.Analysis();
     const auto matrix = graph.tensors[FindValue(graph, fixture.matrix)].defined_at;
@@ -1894,7 +1900,7 @@ void TestFixedCallsUseOnlyOrdinaryEvidence() {
            (configured_matches > 0) == !conflict);
     assert(std::any_of(
         instance.Diagnostics().begin(), instance.Diagnostics().end(), [&](const auto& diagnostic) {
-          return diagnostic.site == matrix && diagnostic.fixed_reason == al::FixedReason::Access;
+          return diagnostic.site == matrix && diagnostic.fixed_reason == al::FixedReason::Boundary;
         }));
     const auto best = al::Solve(instance.Numeric());
     assert(best.Feasible());
@@ -2529,7 +2535,8 @@ void TestAscendRetainedLoadAndCast() {
     };
     const auto read = site_for(fixture.matrix);
     const auto converted = site_for(fixture.row);
-    assert(graph.sites[read].retained_load && !graph.sites[read].load_coverage->independently_bounded);
+    assert(graph.sites[read].retained_load && graph.sites[read].access);
+    assert(!std::get<ir::LoadSiteAccess>(*graph.sites[read].access).independently_bounded);
     assert(instance.SiteEvidence()[read].readable_result);
     assert(instance.SiteEvidence()[converted].readable_result);
     const auto& ops = instance.Numeric().operations;
@@ -5114,7 +5121,7 @@ void TestExternalDescriptorReservation() {
                              : result == right.changed || result == right.fixed ? &right
                                                                                 : nullptr;
       if (owner) description.ordinary.output = {std::nullopt, true};
-      if (facts.ordinary_only || !facts.access) return description;
+      if (facts.ordinary_only || !facts.access || !ir::IsOp(call, "tile.move")) return description;
       assert(facts.inputs.size() == 1 && facts.inputs[0].tensor);
       const std::vector<bl::InputPort> ports{{flat, true, {}}};
       const bl::Work ordinary{
@@ -5314,7 +5321,8 @@ void TestOwnedMoveConfiguration() {
           const auto output = facts.output->declared;
           const auto bytes = AllocationBytes(*facts.output, output);
           bl::OperationDescription description{{{bytes}, bl::kNoExtraWorkspace, true}, {}};
-          if (facts.ordinary_only || !facts.access) return description;
+          if (facts.ordinary_only || !facts.access || !ir::ReadsDataArgument(*facts.access, 0))
+            return description;
           const bool move = ir::IsOp(call, "tile.move");
           const auto work = move ? bl::WorkKind::Transfer : bl::WorkKind::Pointwise;
           const std::vector<bl::InputPort> ports(facts.inputs.size(), {output, true, {}});
@@ -5631,7 +5639,7 @@ void TestMixedOperandEqualCostChoices() {
   constexpr uint64_t bytes = 2048;
   const backend::LayoutImplementation target{
       [=](const auto& call, const auto&, const bl::OperationFacts& facts) {
-        if (!facts.access) {
+        if (!facts.access || ir::IsOp(call, "tile.load")) {
           if (!facts.output) return bl::OperationDescription{};
           const auto& value = *facts.output;
           return bl::OperationDescription{
@@ -5782,7 +5790,7 @@ void TestComposedAdapterRecipes() {
         [=](const auto&, const ir::VarPtr& result, const bl::OperationFacts& facts) {
           bl::OperationDescription desc{
               {{bytes}, bl::kNoExtraWorkspace, facts.load_initialized || facts.access.has_value()}, {}};
-          if (!facts.access || !facts.output) return desc;
+          if (!facts.access || !facts.output || !ir::ReadsDataArgument(*facts.access, 0)) return desc;
           const auto& declared = facts.inputs[0].tensor->declared;
           const auto& out = facts.output->declared;
           const bl::Work ordinary{bl::WorkKind::Transfer,
@@ -5930,7 +5938,7 @@ void TestSelectableViewStorage() {
             return bl::OperationDescription{{{std::nullopt, true}, bl::kNoExtraWorkspace}, {}};
           bl::OperationDescription desc{
               {{bytes}, bl::kNoExtraWorkspace, facts.load_initialized || facts.access.has_value()}, {}};
-          if (!facts.access || !facts.output) return desc;
+          if (!facts.access || !facts.output || !ir::ReadsDataArgument(*facts.access, 0)) return desc;
           const auto in = facts.inputs.front().tensor->declared;
           const auto to = facts.output->declared;
           const std::vector<bl::InputPort> ports{{in, true, {}}};

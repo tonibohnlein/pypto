@@ -1105,6 +1105,57 @@ def test_ordinary_cube_receipt_preserves_independent_selection(
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("rows,cols", [(64, 128), (32, 64)])
+@pytest.mark.parametrize("accumulate", [False, True])
+@pytest.mark.parametrize("buffer", [True, False])
+def test_fixed_contraction_and_accumulator_reuse(
+    ascend_backend: BackendType, tmp_path: Path, rows: int, cols: int, accumulate: bool, buffer: bool
+) -> None:
+    program = _ordinary_acc_delivery(rows, cols, "implicit", True, accumulate=accumulate)
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=buffer):
+        manager = PassManager.get_strategy(OptimizationStrategy.AutoLayout)
+        boundary = manager.pass_names.index("AutoLayout")
+        snapshot = pipeline(manager.passes[:boundary]).run(program)
+        path = tmp_path / "input.msgpack"
+        ir.serialize_to_file(snapshot, str(path))
+        records = coverage(probe_path(), path, "Ascend950", mode="buffer" if buffer else "tile")
+        bundle, _ = emit(snapshot, pipeline(manager.passes[boundary:]))
+
+    (contraction,) = records["contraction"]
+    assert (contraction["left"], contraction["right"]) == ("0", "1")
+    assert (contraction["left_axis"], contraction["right_axis"], contraction["extent"]) == ("1", "0", "64")
+    (product,) = [s for s in records["site"] if s["id"] == contraction["site"]]
+    assert product["op"] == "tile.matmul" and product["readable_result"] == "1"
+    assert product["ordinary_binding"] == "owned" and int(product["ordinary_bytes"]) == rows * cols * 4
+    assert product["choices"] == product["priced"] == product["scratch_unknown"] == "0"
+    tensors = {t["id"]: t for t in records["tensor"]}
+    inputs = [u for u in records["use"] if u["site"] == product["id"]]
+    assert [(u["slot"], tensors[u["tensor"]]["memory"], u["initialized"]) for u in inputs] == [
+        ("0", "Left", "1"),
+        ("1", "Right", "1"),
+    ]
+    (acc,) = [t for t in tensors.values() if t["definition_site"] == product["id"]]
+    assert (
+        acc["memory"] == "Acc" and acc["dtype"] == "FP32" and acc["initialized_shape"] == f"{rows} x {cols}"
+    )
+    assert bundle.caller_source.count("pto.tmatmul ") == 1
+    assert bundle.caller_source.count("pto.tmatmul.acc ") == int(accumulate)
+    if accumulate:
+        (update,) = [s for s in records["site"] if s["op"] == "tile.matmul_acc"]
+        assert update["ordinary_alias"] == "0" and update["readable_result"] == "0"
+        assert update["access_failure"] == "undeclared" and update["choices"] == "0"
+        (reused,) = [t for t in tensors.values() if t["definition_site"] == update["id"]]
+        assert reused["fresh"] == "0" and reused["initialized_shape"] == acc["initialized_shape"]
+        (prior,) = [u for u in records["use"] if u["site"] == update["id"] and u["slot"] == "0"]
+        assert prior["tensor"] == acc["id"] and prior["initialized"] == "1"
+        assert "nz2dn" not in bundle.caller_source
+    else:
+        (receipt,) = [s for s in records["site"] if s["ordinary_binding"] == "borrowed"]
+        assert receipt["choices"] == receipt["priced"] == "2"
+        assert "nz2dn" in bundle.caller_source and "pto.ttrans " not in bundle.caller_source
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
 @pytest.mark.parametrize("layout", ["implicit", "nd"])
 @pytest.mark.parametrize("rows,cols", [(64, 128), (32, 64)])
 def test_borrowed_cube_receipt_ordinary_budget(
