@@ -55,6 +55,21 @@ A5 NZ allocations with the same descriptor, Ascend copies the valid payload
 of each panel using views at the original physical addresses. The views
 retain the pitch and leave inter-panel padding untouched.
 
+Type re-deduction carries the requested Vec NZ addressing through compatible
+rewrites, including the final hop of an INT32-to-FP32-to-FP16 cast. The
+destination's defining assignment retains its allocation binding. For an
+unsized single-slot named allocation, ordinary lowering can compute in a
+separate flat temporary and restore into the named slot. The allocator sizes
+that slot from the unchanged NZ descriptor. A flat consumer can reuse the
+temporary only when it reads the current SSA definition of that slot. Explicitly
+undersized or incompatible backing is rejected before code generation.
+
+After allocation, a raw register helper that accesses a padded NZ tile must
+fit its actual backing. When its offset varies with static register loops, the
+compiler checks the full offset range, block alignment and exclusion of the
+padding row. A padded FP16 `16 × 128` descriptor uses 4352 bytes. Its last
+complete row read with pitch 17 ends at byte 4320.
+
 The same writer supports audited forms of `abs`, `neg`, `adds`, `muls`,
 `subs`, and default FP16/FP32 `exp`, `sqrt`, and `relu`. The `neg` writer multiplies by a
 typed −1, matching native TNEG. Supported floating-point `subs` negates

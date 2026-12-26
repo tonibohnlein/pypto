@@ -1999,3 +1999,149 @@ def test_nz_producer_reaches_fifo(
             if explicit_producer:
                 adapter = bundle.helpers[0].adapter_symbol
                 assert f"  {adapter}(" in cpp
+
+
+def _authored_nz_raw_reader(
+    rows: int,
+    op: str,
+    binding: str = "",
+    *,
+    padded: bool = True,
+    offset: str = "row * 16",
+    trip_count: int | None = None,
+) -> ir.Program:
+    dtype, compute = {
+        "mul": ("FP16", "pl.tile.mul(source, source)"),
+        "cast": ("FP32", 'pl.tile.cast(source, target_type=pl.FP16, mode="rint")'),
+        "legalized": ("INT32", 'pl.tile.cast(source, target_type=pl.FP16, mode="rint")'),
+    }[op]
+    pitch = rows + int(padded)
+    compact = ", compact=pl.CompactMode.row_plus_one" if padded else ""
+    return pl.parse_program(f"""
+@pl.program
+class AuthoredNzReader:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, inp: pl.Tensor[[{rows}, 128], pl.{dtype}],
+               out: pl.Out[pl.Tensor[[{rows}, 128], pl.FP16]]) -> pl.Tensor[[{rows}, 128], pl.FP16]:
+        source = pl.tile.load(inp, [0, 0], [{rows}, 128], target_memory=pl.Mem.Vec)
+        product: pl.Tile[
+            [{rows}, 128], pl.FP16, {binding}pl.Mem.Vec,
+            pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major,
+                        fractal=512{compact}),
+        ] = {compute}
+        result = pl.tile.create([{rows}, 128], pl.FP16, target_memory=pl.Mem.Vec)
+        with pl.reg_scope():
+            for row in pl.hardware_loop({trip_count or rows}):
+                address = {offset}
+                lanes = pl.reg.load(product, address, lanes=128, block_stride={pitch})
+                written = pl.reg.store(result, row * 128, lanes)
+        stored = pl.tile.store(result, [0, 0], out)
+        return stored
+""")
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("rows,padded", [(16, True), (32, True), (16, False)])
+@pytest.mark.parametrize("op", ["mul", "cast", "legalized"])
+@pytest.mark.parametrize("named", [False, True], ids=["free", "named"])
+def test_authored_nz_backing_reaches_raw_reader(
+    ascend_backend: BackendType, tmp_path: Path, rows: int, padded: bool, op: str, named: bool
+) -> None:
+    program = _authored_nz_raw_reader(rows, op, 'pl.MemRef("known"), ' if named else "", padded=padded)
+    pitch = rows + int(padded)
+    storage = pitch * 128 * 2
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO):
+        for strategy in (OptimizationStrategy.Default, OptimizationStrategy.AutoLayout):
+            lowered = PassManager.get_strategy(strategy).run_passes(program)
+            printed = ir.python_print(lowered, format=False)
+            # Slot sizing alone does not prove the reader still uses the
+            # authored pitch. Check the actual Tile captured by the raw VF.
+            (reader,) = [
+                line
+                for line in printed.splitlines()
+                if "pl.reg.load(product" in line and f"block_stride={pitch}" in line
+            ]
+            capture = re.search(r"pl\.reg\.load\((\w+),", reader)
+            assert capture
+            (result,) = [line for line in printed.splitlines() if line.lstrip().startswith(capture[1] + ":")]
+            assert f", {storage})" in result
+            assert "blayout=pl.TileLayout.col_major" in result
+            assert "slayout=pl.TileLayout.row_major" in result
+            assert ("compact=pl.CompactMode.row_plus_one" in result) == padded
+            if named:
+                assert "pl.MemRef(known," in result
+                assert f"known: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, {storage}, pinned=True)" in printed
+            if op == "legalized":
+                assert "target_type=pl.FP32" in printed or '"target_type": pl.FP32' in printed
+            bundle, _ = emit(lowered)
+            (helper,) = bundle.helpers
+            assert f"arith.constant {pitch} : i16" in helper.source
+            if find_ptoas_binary() is not None:
+                sdk_dir = tmp_path / strategy.name
+                sdk_dir.mkdir()
+                compile_vf_bundle(bundle, sdk_dir)
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize(
+    ("binding", "offset", "trip_count", "message"),
+    [
+        ('pl.MemRef("known", 0, 4096), ', "row * 16", 16, r"backing has 4096 bytes but needs 4352"),
+        ("", "row", 17, r"Cannot prove register access"),
+        ("", "row * 16", 17, r"Cannot prove register access"),
+        ("", "row * 16 + 17 * 16", 16, r"Register access exceeds capacity"),
+    ],
+    ids=["undersized", "misaligned", "padding-row", "after-final-panel"],
+)
+def test_authored_nz_rejects_unproved_raw_backing(
+    ascend_backend: BackendType, binding: str, offset: str, trip_count: int, message: str
+) -> None:
+    program = _authored_nz_raw_reader(16, "mul", binding, offset=offset, trip_count=trip_count)
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO):
+        for strategy in (OptimizationStrategy.Default, OptimizationStrategy.AutoLayout):
+            with pytest.raises(ValueError, match=message):
+                PassManager.get_strategy(strategy).run_passes(program)
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("read_stale_value", [False, True], ids=["current", "overwritten"])
+def test_authored_nz_restores_two_results_in_one_slot(
+    ascend_backend: BackendType, read_stale_value: bool
+) -> None:
+    annotation = """pl.Tile[
+        [16, 128], pl.FP16, pl.MemRef("known"), pl.Mem.Vec,
+        pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major,
+                    fractal=512, compact=pl.CompactMode.row_plus_one),
+    ]"""
+    second_input = "first" if read_stale_value else "second"
+    program = pl.parse_program(f"""
+@pl.program
+class SharedAuthoredSlot:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, x: pl.Tensor[[16, 128], pl.FP16], y: pl.Tensor[[16, 128], pl.FP16],
+               out: pl.Out[pl.Tensor[[32, 128], pl.FP16]]) -> pl.Tensor[[32, 128], pl.FP16]:
+        left = pl.tile.load(x, [0, 0], [16, 128], target_memory=pl.Mem.Vec)
+        right = pl.tile.load(y, [0, 0], [16, 128], target_memory=pl.Mem.Vec)
+        first: {annotation} = pl.tile.mul(left, left)
+        first_store = pl.tile.store(first, [0, 0], out)
+        second: {annotation} = pl.tile.mul(right, right)
+        second_store = pl.tile.store({second_input}, [16, 0], first_store)
+        return second_store
+""")
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO):
+        for strategy in (OptimizationStrategy.Default, OptimizationStrategy.AutoLayout):
+            manager = PassManager.get_strategy(strategy)
+            if read_stale_value:
+                with pytest.raises(ValueError, match="requires the current flat value"):
+                    manager.run_passes(program)
+                continue
+            boundary = manager.pass_names.index("LowerConfiguredPointwise") + 1
+            configured = pipeline(manager.passes[:boundary]).run(program)
+            text = ir.python_print(configured, format=False)
+            stores = [line for line in text.splitlines() if "pl.tile.store(" in line]
+            assert len(stores) == 2
+            assert "pl.tile.store(first__ssa_v0_flat" in stores[0]
+            assert "pl.tile.store(second__ssa_v0_flat" in stores[1]
+            final = pipeline(manager.passes[boundary:]).run(configured)
+            lowered = ir.python_print(final, format=False)
+            assert "known: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 4352, pinned=True)" in lowered

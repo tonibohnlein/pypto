@@ -39,6 +39,7 @@
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/base/visitor.h"
+#include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/vf_helpers.h"
 #include "pypto/ir/type.h"
@@ -304,6 +305,118 @@ void MergeRoots(Map& parent, Map& child, Merge collision) {
     if (!fresh) collision(root, it->second, value, swapped);
   }
 }
+struct IndexRange {
+  int64_t first;
+  int64_t last;
+};
+
+using IndexRanges = std::unordered_map<const Var*, IndexRange>;
+using IndexDefinitions = std::unordered_map<const Var*, ExprPtr>;
+
+// The row walk uses affine offsets over constant register loops. Reducing
+// each coefficient modulo the panel pitch removes complete panel steps
+// before checking that all remaining row offsets avoid the padding row.
+std::optional<IndexRange> RegisterIndexRange(const ExprPtr& expr, const IndexRanges& loops,
+                                             const IndexDefinitions& definitions, size_t& work, int64_t scale,
+                                             int64_t modulus) {
+  // Follow bounded SSA expressions without expanding an arbitrary scalar DAG.
+  if (!work) return std::nullopt;
+  --work;
+  if (modulus) scale %= modulus;
+  if (auto constant = As<ConstInt>(expr)) {
+    int64_t value;
+    if (__builtin_mul_overflow(scale, constant->value_, &value)) return std::nullopt;
+    if (modulus) value %= modulus;
+    return IndexRange{value, value};
+  }
+  if (auto variable = As<Var>(expr)) {
+    const auto found = loops.find(variable.get());
+    if (found == loops.end()) {
+      const auto defined = definitions.find(variable.get());
+      return defined == definitions.end()
+                 ? std::nullopt
+                 : RegisterIndexRange(defined->second, loops, definitions, work, scale, modulus);
+    }
+    int64_t first, last;
+    if (__builtin_mul_overflow(scale, found->second.first, &first) ||
+        __builtin_mul_overflow(scale, found->second.last, &last)) {
+      return std::nullopt;
+    }
+    return IndexRange{std::min(first, last), std::max(first, last)};
+  }
+  if (auto product = As<Mul>(expr)) {
+    const auto left = As<ConstInt>(product->left_);
+    const auto right = As<ConstInt>(product->right_);
+    const auto factor = left ? left : right;
+    if (!factor || __builtin_mul_overflow(scale, factor->value_, &scale)) return std::nullopt;
+    return RegisterIndexRange(left ? product->right_ : product->left_, loops, definitions, work, scale,
+                              modulus);
+  }
+  if (auto sum = As<Add>(expr)) {
+    const auto left = RegisterIndexRange(sum->left_, loops, definitions, work, scale, modulus);
+    const auto right = RegisterIndexRange(sum->right_, loops, definitions, work, scale, modulus);
+    int64_t first, last;
+    if (left && right && !__builtin_add_overflow(left->first, right->first, &first) &&
+        !__builtin_add_overflow(left->last, right->last, &last)) {
+      return IndexRange{first, last};
+    }
+  }
+  return std::nullopt;
+}
+
+void CheckBackedPaddedRegisterAccess(const CallPtr& call, const RegMemoryEffect& effect,
+                                     const IndexRanges& loops, const IndexDefinitions& definitions) {
+  const auto tile = As<TileType>(effect.target->GetType());
+  if (!tile || !tile->memref_ || !tile->tile_view_ ||
+      tile->tile_view_->compact != CompactMode::row_plus_one) {
+    return;
+  }
+  const auto& memory = **tile->memref_;
+  const auto expected = utils::StaticPhysicalAllocationBytes(tile, MemorySpace::Vec);
+  CHECK_SPAN(expected && memory.size_ >= *expected, call->span_)
+      << "Register NZ backing has " << memory.size_ << " bytes, but its padded descriptor requires "
+      << expected.value_or(0);
+  const auto base = As<ConstInt>(memory.byte_offset_);
+  CHECK_SPAN(base && base->value_ >= 0 && base->value_ % 32 == 0, call->span_)
+      << "Register NZ backing requires a known aligned allocation offset";
+  // Type deduction checks the descriptor for static accesses. Check its
+  // addressed end against the bound memory as well.
+  if (effect.begin && effect.end) {
+    const auto element_bytes = static_cast<int64_t>(tile->dtype_.GetByte());
+    const auto base_elements = base->value_ / element_bytes;
+    CHECK_SPAN(*effect.begin >= base_elements && *effect.end >= *effect.begin &&
+                   static_cast<uint64_t>(*effect.end - base_elements) <= memory.size_ / element_bytes,
+               call->span_)
+        << "Register access exceeds its padded NZ backing";
+    return;
+  }
+  const auto row_count = As<ConstInt>(tile->shape_[0]);
+  INTERNAL_CHECK_SPAN(row_count && row_count->value_ > 0, call->span_)
+      << "Padded register access must have static rows";
+  const auto block = static_cast<int64_t>(32 / tile->dtype_.GetByte());
+  const auto pitch = row_count->value_ + 1;
+  CHECK_SPAN(pitch <= std::numeric_limits<int64_t>::max() / block, call->span_)
+      << "Register NZ panel pitch overflows the index type";
+  const auto& offset = call->args_[1];
+  const auto bounds = [&](int64_t modulus) {
+    size_t work = 128;
+    return RegisterIndexRange(offset, loops, definitions, work, 1, modulus);
+  };
+  const auto range = bounds(0);
+  const auto row = bounds(pitch * block);
+  const auto alignment = bounds(block);
+  CHECK_SPAN(range && range->first >= 0 && row && row->first >= 0 && row->last < (pitch - 1) * block &&
+                 alignment && alignment->first == 0 && alignment->last == 0,
+             call->span_)
+      << "Cannot prove register access stays in the initialized rows of its padded NZ backing";
+
+  // Reuse register type deduction for the maximum address; it checks the
+  // last addressed block, including the gaps introduced by block_stride.
+  auto args = call->args_;
+  args[1] = MakeIndexConst(range->last, offset->span_);
+  (void)OpRegistry::GetInstance().Create(call->op_->name_, args, call->kwargs_, call->span_);
+}
+
 class RegisterRoots : public RegMemoryVisitor {
  public:
   SliceGeometry geometry;
@@ -329,6 +442,8 @@ class RegisterRoots : public RegMemoryVisitor {
  private:
   std::map<const Var*, std::vector<const Var*>> sources_;
   size_t nodes_ = 0;
+  IndexRanges index_ranges_;
+  IndexDefinitions index_definitions_;
   void RecordYields(const Results& results, const Body& body) {
     ForEachTileYield(results, body, [&](const VarPtr& dst, const ExprPtr& src) {
       ++nodes_;
@@ -339,6 +454,10 @@ class RegisterRoots : public RegMemoryVisitor {
   }
   void VisitStmt_(const AssignStmtPtr& stmt) override {
     IRVisitor::VisitStmt_(stmt);
+    if (const auto scalar = As<ScalarType>(stmt->var_->GetType());
+        scalar && scalar->dtype_ == DataType::INDEX) {
+      index_definitions_.emplace(stmt->var_.get(), stmt->value_);
+    }
     auto call = As<Call>(stmt->value_);
     if (call && IsOp(call, "tile.slice")) return geometry.Slice(stmt->var_, call);
     geometry.Alias(stmt->var_, op_predicates::GetBufferAliasSource(stmt->value_));
@@ -361,7 +480,16 @@ class RegisterRoots : public RegMemoryVisitor {
       if (i < stmt->return_vars_.size()) geometry.Alias(stmt->return_vars_[i], arg);
     }
     if (TripCount(stmt) == 0) return;
+    const auto loop = As<ForStmt>(stmt);
+    if (loop) {
+      const auto start = As<ConstInt>(loop->start_);
+      const auto stop = As<ConstInt>(loop->stop_);
+      if (start && stop && start->value_ < stop->value_ && IsConstValue(loop->step_, 1)) {
+        index_ranges_.emplace(loop->loop_var_.get(), IndexRange{start->value_, stop->value_ - 1});
+      }
+    }
     IRVisitor::VisitLoopStmt_(stmt);
+    if (loop) index_ranges_.erase(loop->loop_var_.get());
     RecordYields(stmt->return_vars_, stmt->body_);
   }
   void VisitExpr_(const CallPtr& call) override {
@@ -378,6 +506,7 @@ class RegisterRoots : public RegMemoryVisitor {
     }
     if (IsRegMemoryAccess(call)) {
       const auto& effect = accesses.try_emplace(call.get(), GetRegMemoryEffect(call)).first->second;
+      CheckBackedPaddedRegisterAccess(call, effect, index_ranges_, index_definitions_);
       if (effect.root) {
         roots.insert(effect.root.get());
         const bool dynamic_write = effect.access != ArgEffect::Read && (!effect.begin || !effect.end);

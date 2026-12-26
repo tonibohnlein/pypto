@@ -27,6 +27,7 @@
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/transforms/base/visitor.h"
+#include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/type_inference.h"
 
@@ -141,7 +142,8 @@ ControlFlowBodyPtr Substitute(const ControlFlowBodyPtr& body,
 
 CallPtr CarryPhysicalResultLayout(const CallPtr& original, const CallPtr& rebuilt) {
   const auto* entry = LookupOpEntry(original->op_);
-  if (!entry || !entry->GetLogicalAccess() || original->args_.size() != rebuilt->args_.size()) {
+  if (!entry || !entry->GetLogicalAccess() || entry->GetOutputReusesInputArg() ||
+      original->args_.size() != rebuilt->args_.size()) {
     return rebuilt;
   }
   const auto& access = *entry->GetLogicalAccess();
@@ -167,7 +169,8 @@ CallPtr CarryPhysicalResultLayout(const CallPtr& original, const CallPtr& rebuil
   const auto before = As<TileType>(original->GetType());
   const auto after = As<TileType>(rebuilt->GetType());
   if (!before || !after || !before->tile_view_ || before->dtype_ != after->dtype_ ||
-      !compatible_space(*before, *after) || !ValidExtentsEqual(before->shape_, after->shape_)) {
+      !compatible_space(*before, *after) || !ValidExtentsEqual(before->shape_, after->shape_) ||
+      (after->memref_ && (!before->memref_ || !structural_equal(*before->memref_, *after->memref_)))) {
     return rebuilt;
   }
   auto inferred = tile_view_semantics::GetEffectiveTileView(*after);
@@ -175,7 +178,7 @@ CallPtr CarryPhysicalResultLayout(const CallPtr& original, const CallPtr& rebuil
   if (authored.blayout != TileLayout::col_major || authored.slayout != TileLayout::row_major ||
       !ValidExtentsEqual(authored.valid_shape, inferred.valid_shape) || authored == inferred ||
       authored.stride != inferred.stride || authored.start_offset != inferred.start_offset ||
-      authored.pad != inferred.pad || before->memref_ || after->memref_) {
+      authored.pad != inferred.pad) {
     return rebuilt;
   }
   if (transfer) {
@@ -189,8 +192,8 @@ CallPtr CarryPhysicalResultLayout(const CallPtr& original, const CallPtr& rebuil
       return rebuilt;
     }
   }
-  // Carry the physical addressing fields, using inferred shape, validity
-  // and placement. Result allocations and changed logical maps are separate.
+  // Preserve physical addressing independently of allocation ownership.
+  // The defining assignment carries its binding through its storage remap.
   inferred.blayout = authored.blayout;
   inferred.slayout = authored.slayout;
   inferred.fractal = authored.fractal;

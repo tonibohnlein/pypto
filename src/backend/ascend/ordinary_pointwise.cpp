@@ -44,6 +44,7 @@
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/auto_name_utils.h"
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
+#include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type_inference.h"
@@ -314,7 +315,8 @@ DirectWriter MakeWriter(const Backend& backend, const CallPtr& call, const Match
   inputs.reserve(call->args_.size());
   for (const auto& arg : call->args_) inputs.push_back(arg->GetType());
   return DirectWriter(backend, match.arithmetic, match.scalar, match.negate_operand, match.geometry,
-                      match.traversal, match.projections, inputs, As<TileType>(call->GetType()), call->span_,
+                      match.traversal, match.projections, inputs,
+                      As<TileType>(ir::CloneTypeWithoutMemRef(call->GetType())), call->span_,
                       match.arithmetic_attributes);
 }
 
@@ -623,6 +625,26 @@ TileTypePtr FlatAlternative(const la::LayoutTensor& tensor) {
                                                              std::nullopt, ir::MemorySpace::Vec));
 }
 
+// An unsized named declaration obtains its backing from InitMemRef.
+// Only the geometry query uses an unbound type; the final write keeps the
+// named binding so InitMemRef sizes that slot from the authored descriptor.
+TileTypePtr DeferredNzDestination(const TileTypePtr& type) {
+  if (!type || !type->memref_) return nullptr;
+  const auto& memory = *type->memref_;
+  if (!memory->is_pinned_ || memory->size_ != 0 || !memory->base_ ||
+      !As<ir::PtrType>(memory->base_->GetType()) || memory->slot_index_ || memory->slot_count_ != 1 ||
+      !ir::IsConstValue(memory->byte_offset_, 0)) {
+    return nullptr;
+  }
+  const auto detached = As<TileType>(ir::CloneTypeWithoutMemRef(type));
+  return GetVecNzGeometry(detached) ? detached : nullptr;
+}
+
+CallPtr RestoreGeometryCall(const CallPtr& move) {
+  const auto detached = DeferredNzDestination(As<TileType>(move->GetType()));
+  return detached ? WithResult(move, detached) : move;
+}
+
 CallPtr InferCall(const CallPtr& call, const std::vector<ExprPtr>& args) {
   return ir::OpRegistry::GetInstance().Create(call->op_->name_, args, call->kwargs_, call->span_);
 }
@@ -712,9 +734,11 @@ void PlanFlatArguments(const Backend& backend, const la::LayoutAnalysis& graph, 
   std::unordered_map<const ir::Var*, la::TensorId> restored_roots;
   for (la::TensorId id = 0; id < graph.tensors.size(); ++id) {
     const auto& tensor = graph.tensors[id];
-    if (plan.restore.count(tensor.definition.get())) restored_roots.emplace(tensor.storage.root.get(), id);
+    if (tensor.storage.fresh && plan.restore.count(tensor.definition.get())) {
+      restored_roots.emplace(tensor.storage.root.get(), id);
+    }
   }
-  if (restored_roots.empty()) return;
+  if (plan.restore.empty()) return;
 
   // A fresh root that never escapes or receives a descriptor or data write
   // can cross an opaque scheduling barrier (such as a raw register scope).
@@ -741,9 +765,13 @@ void PlanFlatArguments(const Backend& backend, const la::LayoutAnalysis& graph, 
   }
   for (la::TensorId id = 0; id < graph.tensors.size(); ++id) {
     const auto& tensor = graph.tensors[id];
+    const bool named = tensor.storage.memref && plan.restore.count(tensor.definition.get());
     const auto root = restored_roots.find(tensor.storage.root.get());
-    if (root == restored_roots.end()) continue;
-    const auto& value = graph.tensors[root->second];
+    if (!named && root == restored_roots.end()) continue;
+    // A named slot can hold several SSA results. The proof always starts
+    // from the result used by this reader, never the first write to a base.
+    const auto origin = named ? id : root->second;
+    const auto& value = graph.tensors[origin];
     const auto& definition = graph.sites[value.defined_at];
     const auto& flat_type = plan.restore.at(value.definition.get());
     for (const auto& reader : tensor.users) {
@@ -763,13 +791,14 @@ void PlanFlatArguments(const Backend& backend, const la::LayoutAnalysis& graph, 
       // of later users that might cause the original root to escape.
       const auto& region = graph.regions[site.region];
       const bool observed_versions = !region.enclosing_site || region.allows_local_choices;
-      const bool current = observed_versions && id == root->second && use.observed.data &&
+      const bool current = observed_versions && id == origin && use.observed.data &&
+                           (!named || value.storage.versions.data == use.observed.data) &&
                            value.storage.versions.Covers(use.observed);
-      const auto change = first_possible_change.find(root->first);
+      const auto change = first_possible_change.find(tensor.storage.root.get());
       // In an unmodeled loop a later write can precede a read in another
       // iteration. Use an independent immutability proof there.
-      const bool unchanged =
-          change == first_possible_change.end() || (observed_versions && reader.site < change->second);
+      const bool unchanged = !named && (change == first_possible_change.end() ||
+                                        (observed_versions && reader.site < change->second));
       const bool direct_value = !tensor.storage.window && use.operand == tensor.definition;
       const auto* source = same_region && same_descriptor && direct_value && (current || unchanged)
                                ? value.definition.get()
@@ -876,9 +905,10 @@ FallbackPlan PlanFallbacks(const Backend& backend, const la::LayoutAnalysis& gra
       for (const auto id : arguments) fixed[id] = true;
       continue;
     }
-    const bool candidate = output && graph.tensors[*output].storage.fresh &&
-                           MayHaveConfiguredPointwise(call) && !ir::IsOp(call, "tile.move") &&
-                           !matches.count(assign.get());
+    const bool pointwise = output && MayHaveConfiguredPointwise(call) && !ir::IsOp(call, "tile.move") &&
+                           !matches.count(assign.get()) && !entry->GetOutputReusesInputArg();
+    const auto named = pointwise ? DeferredNzDestination(graph.tensors[*output].descriptor) : nullptr;
+    const bool candidate = pointwise && (graph.tensors[*output].storage.fresh || named);
     if (!candidate && arguments.empty()) continue;
     bool accepted = false;
     try {
@@ -887,9 +917,16 @@ FallbackPlan PlanFallbacks(const Backend& backend, const la::LayoutAnalysis& gra
       const auto result = As<TileType>(call->GetType());
       const auto deduced = As<TileType>(after->GetType());
       const auto inherited = ChangedInheritedTile(result, before->GetType(), deduced);
-      if (candidate && flat[*output] && SameTileDomain(result, deduced) &&
-          ir::tile_view_semantics::GetEffectiveTileView(*flat[*output]) ==
-              ir::tile_view_semantics::GetEffectiveTileView(*deduced)) {
+      if (candidate && named && arguments.empty() && SameTileDomain(named, deduced) &&
+          FullDenseVec(deduced)) {
+        // Read the arithmetic operands into a distinct flat allocation
+        // before writing the named slot, which may share a declared base.
+        arithmetic[*output] = deduced;
+        fixed[*output] = true;
+        accepted = true;
+      } else if (candidate && flat[*output] && SameTileDomain(result, deduced) &&
+                 ir::tile_view_semantics::GetEffectiveTileView(*flat[*output]) ==
+                     ir::tile_view_semantics::GetEffectiveTileView(*deduced)) {
         defined[*output] = true;
         if (inherited && !recoverable_arguments) {
           // Keep native layout inference coupled to its operands. A pinned
@@ -950,7 +987,7 @@ FallbackPlan PlanFallbacks(const Backend& backend, const la::LayoutAnalysis& gra
           MakeVecNzMove(std::make_shared<ir::Var>("flat", arithmetic[id], value.definition->span_),
                         value.descriptor, value.definition->span_);
       const auto& execution = evidence.Context(graph.sites[value.defined_at].region);
-      if (auto match = MatchConfiguredPointwise(backend, move, execution)) {
+      if (auto match = MatchConfiguredPointwise(backend, RestoreGeometryCall(move), execution)) {
         plan.bounded_restores.emplace(value.definition.get(), std::move(*match));
       }
     }
@@ -1052,8 +1089,8 @@ class ConfiguredPointwiseLowering final : public ir::IRMutator {
       flat_results_.emplace(assign->var_.get(), flat);
       const auto arithmetic =
           std::make_shared<ir::AssignStmt>(flat, WithResult(call, restore->second), assign->span_);
-      const auto move = MakeVecNzMove(flat, As<TileType>(call->GetType()), call->span_);
-      const auto pack = DescribeA5VecNzPack(backend_, move);
+      const auto move = MakeVecNzMove(flat, As<TileType>(assign->var_->GetType()), call->span_);
+      const auto pack = DescribeA5VecNzPack(backend_, RestoreGeometryCall(move));
       CHECK_SPAN(pack, call->span_) << call->op_->name_ << " cannot restore its authored Vec NZ layout";
       StmtPtr write = std::make_shared<ir::AssignStmt>(assign->var_, move, assign->span_);
       if (!pack->reads_within_tile) {
@@ -1065,6 +1102,17 @@ class ConfiguredPointwiseLowering final : public ir::IRMutator {
       return std::make_shared<ir::SeqStmts>(std::vector<StmtPtr>{arithmetic, write}, assign->span_);
     }
     const auto found = matches_.find(assign.get());
+    const auto destination = As<TileType>(remapped->var_->GetType());
+    if (found == matches_.end() && destination && destination->memref_ && MayHaveConfiguredPointwise(call) &&
+        !ir::IsOp(call, "tile.move")) {
+      const auto& memory = **destination->memref_;
+      const auto bytes =
+          ir::utils::StaticPhysicalAllocationBytes(destination, ir::MemorySpace::Vec, backend_);
+      CHECK_SPAN(!bytes || memory.size_ == 0 || memory.size_ >= *bytes, call->span_)
+          << "Declared Vec NZ backing has " << memory.size_ << " bytes but needs " << *bytes;
+      CHECK_SPAN(false, call->span_)
+          << call->op_->name_ << " cannot restore its authored Vec NZ layout into the declared backing";
+    }
     return found == matches_.end() ? remapped : EmitWriter(remapped, call, found->second);
   }
 
@@ -1178,7 +1226,7 @@ layout::OrdinaryEvidence DescribeRestoredPointwise(const Backend& backend, const
                                                    bool bounded) {
   const auto move =
       MakeVecNzMove(std::make_shared<ir::Var>("flat", flat, call->span_), physical, call->span_);
-  const auto pack = DescribeA5VecNzPack(backend, move);
+  const auto pack = DescribeA5VecNzPack(backend, RestoreGeometryCall(move));
   if (!pack || (!pack->reads_within_tile && !bounded)) return {};
   layout::OrdinaryEvidence ordinary{{pack->geometry.storage_bytes}, {}};
   // The arithmetic destination is scratch only when all of its uses end

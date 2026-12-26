@@ -60,6 +60,7 @@
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/packed_fp4_cast.h"
 #include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
+#include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 
 namespace pypto {
@@ -419,7 +420,14 @@ class LegalizeTileCastMutator : public IRMutator {
       final_args.push_back(VisitExpr(call->args_[i]));
     }
     auto final_assign = MutableCopy(op);
-    final_assign->value_ = OpRegistry::GetInstance().Create("tile.cast", final_args, final_kwargs, op->span_);
+    const auto deduced = OpRegistry::GetInstance().Create("tile.cast", final_args, final_kwargs, op->span_);
+    // The intermediate changes the arithmetic input's dtype. The last hop
+    // still targets exactly the destination requested by the original cast.
+    const auto destination = std::make_shared<Call>(deduced->op_, final_args, final_kwargs, call->attrs_,
+                                                    op->var_->GetType(), call->span_);
+    const auto inferred = std::make_shared<Call>(deduced->op_, final_args, final_kwargs, call->attrs_,
+                                                 deduced->GetType(), deduced->span_);
+    final_assign->value_ = transform_utils::CarryPhysicalResultLayout(destination, inferred);
     stmts.push_back(std::move(final_assign));
 
     if (stmts.size() == 1) return stmts.front();
