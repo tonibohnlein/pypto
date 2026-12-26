@@ -6290,6 +6290,9 @@ void TestOwnedConfiguredComposition() {
           } else if (var == last) {
             inputs[0] = {packed, true, {}};
           }
+          for (auto& input_port : inputs) {
+            if (input_port.layout == packed) input_port.owned_bytes = bytes;
+          }
           bl::Work configured{bl::WorkKind::Pointwise, {}, {}, bl::Lowering::Configured, bl::Estimate{0, 1}};
           configured.configured_result = var == producer ? packed_type : flat_type;
           const auto output = var == producer ? packed : flat;
@@ -6340,6 +6343,23 @@ void TestOwnedConfiguredComposition() {
     const auto rewritten = al::MaterializeLayout(instance, plan, target);
     assert(rewritten);
 
+    if (control == Control::Ambiguous) {
+      // The NZ producer choices disagree on the descriptor. No reader can
+      // demand that representation. The configured flat/flat add remains legal.
+      bool selected_flat_add = false;
+      for (size_t i = 0; i < instance.Sites().size(); ++i) {
+        const auto& operation = instance.Numeric().operations[i];
+        for (const auto& choice : operation.choices) {
+          for (const auto& demand : choice.inputs) {
+            if (demand.value == value) assert(demand.layout == 0);
+          }
+        }
+        if (instance.Sites()[i].site == second_site) {
+          selected_flat_add = best.choices[i] != (*instance.Baseline())[i];
+        }
+      }
+      assert(selected_flat_add);
+    }
     if (control == Control::Mixed) {
       assert(conversion_requests == 1 && plan.copies.size() == 1);
       const auto& copy = plan.copies.front();

@@ -52,6 +52,9 @@ struct VecNzGeometry {
 [[nodiscard]] ir::TileTypePtr MakeVecNzTile(const ir::TileTypePtr& model, ir::CompactMode compact,
                                             bool allow_pad = false);
 
+/// Execution contract of the ordinary flat-to-NZ copy used by layout conversion.
+[[nodiscard]] bool CanConvertA5VecNz(const layout::ExecutionContext& execution);
+
 /// Construct a move with the destination's exact addressing, including its pitch.
 [[nodiscard]] ir::CallPtr MakeVecNzMove(const ir::ExprPtr& source, const ir::TileTypePtr& destination,
                                         const ir::Span& span);

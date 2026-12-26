@@ -546,6 +546,7 @@ class InstanceBuilder {
     instance_.fixed_memory_.resize(analysis.sites.size());
     fixed_reads_.resize(analysis.sites.size());
     stable_alias_sources_.resize(analysis.tensors.size());
+    producers_.resize(analysis.tensors.size());
     for (SiteId id = 0; id < analysis.sites.size() && !limit_; ++id) CollectSite(id);
     if (!limit_ && !instance_.cost_model_only_) {
       if (!external_storage_ && target_.DescribeOrdinaryExternalInputs) external_storage_.emplace(analysis);
@@ -909,6 +910,24 @@ class InstanceBuilder {
     std::optional<UseId> rejected;
     const auto fixed_reason = CollectPorts(call, facts, output, id, ports, rejected);
     facts.ordinary_only = fixed_reason.has_value() || facts.context.buffer_selected;
+    if (!facts.ordinary_only) {
+      for (const auto port : ports) {
+        const auto& use = site.uses[port.occurrence];
+        const auto producer = producers_[*use.tensor];
+        if (!producer || use.fixed || facts.inputs[use.slot].initialization != OperandInitialization::Defined)
+          continue;
+        auto& layouts = facts.inputs[use.slot].owned_source_layouts;
+        for (const auto& choice : modeled_[*producer].choices) {
+          const auto& recipe = choice.recipe.recipe;
+          if (!recipe.proves_valid_access || !recipe.output.bytes || recipe.output.borrowed ||
+              recipe.output.alias_argument ||
+              std::find(layouts.begin(), layouts.end(), choice.output) != layouts.end()) {
+            continue;
+          }
+          layouts.push_back(choice.output);
+        }
+      }
+    }
     if (!facts.ordinary_only && output && target_.DescribeOrdinaryExternalInputs) {
       if (!external_storage_) external_storage_.emplace(graph);
       facts.ordinary_external = external_storage_->OrdinaryInput(target_, *output);
@@ -1071,6 +1090,7 @@ class InstanceBuilder {
       if (!pending.choices.empty()) Note(id, BuildIssue::Baseline);
       return;
     }
+    producers_[pending.output] = modeled_.size();
     modeled_.push_back(std::move(pending));
   }
 
@@ -1207,13 +1227,11 @@ class InstanceBuilder {
       requests_.emplace_back(count);
     }
     sources_.resize(values.size());
-    producers_.resize(values.size());
     copy_indices_.resize(values.size());
     std::vector<std::vector<bool>> modeled_uses;
     for (const auto& site : graph.sites) modeled_uses.emplace_back(site.uses.size());
     for (size_t model = 0; model < modeled_.size(); ++model) {
       const auto& site = modeled_[model];
-      producers_[site.output] = model;
       for (auto use : site.ports) modeled_uses[use.site][use.occurrence] = true;
       for (size_t i = 0; i < site.choices.size(); ++i) {
         const auto& choice = site.choices[i];
@@ -1516,20 +1534,29 @@ class InstanceBuilder {
         continue;
       }
       TileTypePtr type;
+      std::optional<ResultStorage> storage;
       if (from == demand.layout) {
         const auto source = AgreedSource(demand.value, from);
         if (!source.readable) return nullptr;
         type = source.descriptor;
+        storage = source.storage;
       } else {
         for (const auto index : copy_indices_[demand.value]) {
           const auto& copy = instance_.copies_[index];
           if (copy.conversion.source == from && copy.conversion.target == demand.layout) {
             type = CopyResultType(copy.recipe.recipe);
+            storage = copy.recipe.recipe.output;
             break;
           }
         }
       }
       if (!type || (agreed && !structural_equal(type, agreed))) return nullptr;
+      if (port.owned_bytes &&
+          (!storage || storage->borrowed || storage->alias_argument || storage->bytes != port.owned_bytes ||
+           type->memref_ ||
+           utils::StaticPhysicalAllocationBytes(type, port.layout.space) != port.owned_bytes)) {
+        return nullptr;
+      }
       agreed = std::move(type);
     }
     return agreed;
@@ -1551,6 +1578,10 @@ class InstanceBuilder {
       const auto& port = choice.inputs[i];
       const auto& demand = choice.numeric.inputs[i];
       authored &= port.native && demand.layout == 0;
+      if (port.owned_bytes && graph.CheckPlacement(demand.value, graph.tensors[demand.value].defined_at,
+                                                   model.ports[i]) != PlacementFailure::None) {
+        return false;
+      }
       if (proof && OrdinaryExternal(model.output, 0)) {
         // No other binding can reuse the target's proof for the fixed
         // original input. Rechecking the result later also rechecks its

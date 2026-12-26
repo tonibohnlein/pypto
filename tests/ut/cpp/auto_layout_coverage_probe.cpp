@@ -44,6 +44,7 @@
 #include "pypto/ir/transforms/printer.h"
 #include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
 #include "pypto/ir/type_inference.h"
+#include "src/backend/ascend/layout_pointwise.h"
 #include "src/backend/ascend/ordinary_pointwise.h"
 #include "src/ir/transforms/auto_layout/auto_layout_pass.h"
 #include "src/ir/transforms/auto_layout/instance.h"
@@ -421,18 +422,19 @@ void ReportPointwiseChoice(const al::LayoutInstance& instance, const b::Backend&
     const auto slot = site.uses[binding.ports[i].occurrence].slot;
     report_layout("pointwise_input", slot, selected.inputs[i].value, selected.inputs[i].layout);
   }
-  // Current Ascend pointwise offers read the authored descriptors. If a
-  // later capability varies input layouts, report its ports without
-  // rebuilding a work plan from a different set of operands.
-  if (std::any_of(selected.inputs.begin(), selected.inputs.end(),
-                  [](const auto& input) { return input.layout != 0; })) {
-    return;
-  }
   if (action.configured_result) {
-    const auto typed = std::make_shared<ir::Call>(call->op_, call->args_, call->kwargs_, call->attrs_,
-                                                  action.configured_result, call->span_);
-    if (const auto match = b::MatchConfiguredPointwise(target, typed, *binding.execution)) {
-      ReportVectorWork(binding.site, choice, "configured", match->work);
+    std::vector<std::pair<size_t, b::layout::Representation>> nz_inputs;
+    for (size_t i = 0; i < selected.inputs.size(); ++i) {
+      const auto& input = selected.inputs[i];
+      if (input.layout == 0) continue;
+      const auto slot = site.uses[binding.ports[i].occurrence].slot;
+      nz_inputs.emplace_back(slot, *instance.Layouts(input.value)[input.layout]);
+    }
+    const auto typed = b::BindA5PointwiseLayouts(call, action.configured_result, nz_inputs);
+    if (typed) {
+      if (const auto match = b::MatchConfiguredPointwise(target, typed, *binding.execution)) {
+        ReportVectorWork(binding.site, choice, "configured", match->work);
+      }
     }
   } else if (const auto model = b::AnalyzePointwise(target, call, ir::As<ir::TileType>(call->GetType()));
              model && model->ordinary_legal && model->native_work) {

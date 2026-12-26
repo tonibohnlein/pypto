@@ -242,6 +242,19 @@ produces the proposed descriptor. This configuration requires a fresh owned
 result and proved zero scratch. Alternatives that change borrowed backing or
 aliasing require their own storage proof.
 
+A5 enumerates pointwise input tuples from the owned layouts that earlier
+producers can offer. A tuple can keep flat operands, change one distinct matrix
+source to a supported NZ pitch, or read both matrix sources at a common NZ
+pitch. Repeated occurrences of one source request the same representation and
+keep their separate ordered arguments. The result pitch varies independently.
+Each tuple is priced using the ordinary register matcher. A native port needs
+the matching producer layout. A convertible port can instead use a checked,
+priced flat-to-NZ copy. A flat-only side reader can pin the producer to flat
+while a compatible consumer reads such a copy. Every NZ read requires an
+agreed descriptor, exact owned footprint and current initialization at its
+original occurrence. Selection checks the rebound operands and their readers
+again before allocation.
+
 A configured writer
 or bounded copy requires both a local binding check and a batch check of the
 rebound results and their readers. Ordinary lowering uses the same structural

@@ -12,13 +12,22 @@
 #ifndef PYPTO_SRC_BACKEND_ASCEND_LAYOUT_POINTWISE_H_
 #define PYPTO_SRC_BACKEND_ASCEND_LAYOUT_POINTWISE_H_
 
+#include <cstddef>
 #include <optional>
+#include <utility>
+#include <vector>
 
 #include "src/backend/ascend/layout_pricing.h"
 
 namespace pypto::backend {
 
-/// Ordinary and direct implementations of pointwise arithmetic on dense Vec inputs.
+/// Construct the candidate invocation for analysis and diagnostics. Only changed NZ
+/// argument representations are supplied, in terms of their original slots.
+[[nodiscard]] ir::CallPtr BindA5PointwiseLayouts(
+    const ir::CallPtr& call, const ir::TileTypePtr& result,
+    const std::vector<std::pair<size_t, layout::Representation>>& nz_inputs);
+
+/// Ordinary and direct implementations of pointwise arithmetic on Vec inputs.
 /// The caller has checked addressed pointwise eligibility for this execution context.
 [[nodiscard]] std::optional<layout::OperationDescription> DescribeA5Pointwise(
     const Backend& backend, const ir::CallPtr& call, const ir::TileTypePtr& result,

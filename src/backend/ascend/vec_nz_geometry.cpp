@@ -158,6 +158,13 @@ TileTypePtr MakeVecNzTile(const TileTypePtr& model, CompactMode compact, bool al
   return GetVecNzGeometry(tile, allow_pad) ? tile : nullptr;
 }
 
+bool CanConvertA5VecNz(const layout::ExecutionContext& execution) {
+  // The standalone pack is inserted before A5's mixed-core split. There is
+  // no equivalent binding for a selected buffer kernel or split execution.
+  return execution.function_type == ir::FunctionType::InCore && !execution.split_axis &&
+         !execution.has_split_aiv && !execution.buffer_selected;
+}
+
 ir::CallPtr MakeVecNzMove(const ir::ExprPtr& source, const ir::TileTypePtr& destination,
                           const ir::Span& span) {
   const auto layout = view::GetEffectiveTileView(*destination);

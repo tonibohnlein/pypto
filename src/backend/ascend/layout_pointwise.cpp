@@ -11,6 +11,7 @@
 
 #include "src/backend/ascend/layout_pointwise.h"
 
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -21,6 +22,30 @@
 #include "src/backend/ascend/ordinary_pointwise.h"
 
 namespace pypto::backend {
+
+ir::CallPtr BindA5PointwiseLayouts(const ir::CallPtr& call, const ir::TileTypePtr& result,
+                                   const std::vector<std::pair<size_t, layout::Representation>>& nz_inputs) {
+  if (!call || !result) return nullptr;
+  auto args = call->args_;
+  for (const auto& [slot, representation] : nz_inputs) {
+    if (slot >= args.size() || args[slot] != call->args_[slot]) return nullptr;
+    const auto original = ir::AsVarLike(args[slot]);
+    if (!original) return nullptr;
+    const auto type = MakeVecNzTile(ir::As<ir::TileType>(original->GetType()), representation.compact);
+    const auto geometry = GetVecNzGeometry(type);
+    if (!geometry || !(geometry->representation == representation)) return nullptr;
+    // Preserve equality of repeated occurrences when both read the same representation.
+    const auto existing = std::find_if(nz_inputs.begin(), nz_inputs.end(), [&](const auto& binding) {
+      return binding.first < slot && call->args_[binding.first] == original &&
+             binding.second == representation && args[binding.first] != original;
+    });
+    args[slot] = existing == nz_inputs.end()
+                     ? std::make_shared<ir::Var>(original->name_hint_, type, original->span_)
+                     : args[existing->first];
+  }
+  return std::make_shared<ir::Call>(call->op_, std::move(args), call->kwargs_, call->attrs_, result,
+                                    call->span_);
+}
 
 std::optional<layout::OperationDescription> DescribeA5Pointwise(
     const Backend& backend, const ir::CallPtr& call, const ir::TileTypePtr& result,
@@ -71,25 +96,72 @@ std::optional<layout::OperationDescription> DescribeA5Pointwise(
        {}});
   if (!ordinary_price) return description;
 
-  for (const auto pitch : {ir::CompactMode::null, ir::CompactMode::row_plus_one}) {
+  constexpr ir::Projection kMatrix{ir::Index::Row, ir::Index::Column};
+  using CandidateInputs = std::vector<std::pair<size_t, layout::Representation>>;
+  std::vector<CandidateInputs> tuples(1);  // The unchanged input tuple.
+  const auto pitches = {ir::CompactMode::null, ir::CompactMode::row_plus_one};
+  for (const auto pitch : pitches) {
+    CandidateInputs uniform;
+    for (const auto slot : disjoint_slots) {
+      if (pointwise.writer.projections[slot] != kMatrix) continue;
+      const auto operand = ir::AsVarLike(call->args_[slot]);
+      const auto input = operand ? ir::As<ir::TileType>(operand->GetType()) : nullptr;
+      const auto geometry = GetVecNzGeometry(MakeVecNzTile(input, pitch));
+      const auto& available = facts.inputs[slot].owned_source_layouts;
+      if (!input || input->memref_ || !geometry ||
+          std::find(available.begin(), available.end(), geometry->representation) == available.end()) {
+        continue;
+      }
+      uniform.emplace_back(slot, geometry->representation);
+    }
+    // Vary one distinct matrix source at a time, preserving repeated
+    // occurrences as separate slots that request the same representation.
+    // A binary writer also supports reading both sources at a uniform
+    // pitch. Output pitch is independent. Fixed flat sources add no rows.
+    if (uniform.size() == 2 && call->args_[uniform[0].first] != call->args_[uniform[1].first]) {
+      for (const auto& source : uniform) tuples.push_back({source});
+    }
+    if (!uniform.empty()) tuples.push_back(std::move(uniform));
+  }
+  for (const auto pitch : pitches) {
     const auto type = MakeVecNzTile(result, pitch);
     if (!type) continue;
-    const auto typed =
-        std::make_shared<ir::Call>(call->op_, call->args_, call->kwargs_, call->attrs_, type, call->span_);
-    const auto match = MatchConfiguredPointwise(backend, typed, facts.context, &pointwise);
-    if (!match) continue;
-    const auto price = PriceA5Vector(match->work, pricing.vector);
-    if (!price) continue;
-    layout::Work action{layout::WorkKind::Pointwise, {}, {}, layout::Lowering::Configured, price};
-    action.configured_result = type;
-    description.offers.push_back({ports,
-                                  match->geometry.representation,
-                                  {{std::move(action)},
-                                   {match->geometry.storage_bytes, false},
-                                   std::vector<layout::Temporary>{},
-                                   true},
-                                  false,
-                                  disjoint_slots});
+    for (const auto& tuple : tuples) {
+      const auto typed = BindA5PointwiseLayouts(call, type, tuple);
+      if (!typed) continue;
+      const auto match =
+          MatchConfiguredPointwise(backend, typed, facts.context, tuple.empty() ? &pointwise : nullptr);
+      if (!match) continue;
+      const auto price = PriceA5Vector(match->work, pricing.vector);
+      if (!price) continue;
+      auto inputs = ports;
+      for (size_t i = 0; i < disjoint_slots.size(); ++i) {
+        const size_t slot = disjoint_slots[i];
+        if (slot >= match->nz_inputs.size() || !match->nz_inputs[slot]) continue;
+        const auto& geometry = *match->nz_inputs[slot];
+        auto& port = inputs[i];
+        const auto authored = port.layout;
+        port.layout = geometry.representation;
+        port.owned_bytes = geometry.storage_bytes;
+        // Conversion is separate work. The instance may route this
+        // occurrence from its authored flat producer only if it can bind
+        // and price an actual flat-to-NZ conversion.
+        if (CanConvertA5VecNz(facts.context)) {
+          port.native = false;
+          port.sources = std::vector{port.layout, authored};
+        }
+      }
+      layout::Work action{layout::WorkKind::Pointwise, {}, {}, layout::Lowering::Configured, price};
+      action.configured_result = type;
+      description.offers.push_back({std::move(inputs),
+                                    match->geometry.representation,
+                                    {{std::move(action)},
+                                     {match->geometry.storage_bytes, false},
+                                     std::vector<layout::Temporary>{},
+                                     true},
+                                    false,
+                                    disjoint_slots});
+    }
   }
   return description;
 }

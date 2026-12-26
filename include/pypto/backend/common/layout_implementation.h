@@ -70,6 +70,9 @@ struct InputPort {
   // Absent means any authorized source. Otherwise list every accepted
   // source, including identity if original backing is also accepted.
   std::optional<std::vector<Representation>> sources;
+  // When set, this reader needs a distinct owned allocation with this physical
+  // extent in the requested descriptor. A borrowed or alias result cannot supply it.
+  std::optional<uint64_t> owned_bytes = std::nullopt;
 };
 
 enum class WorkKind { Pointwise, Transfer, Repack, ByteCopy, View };
@@ -208,6 +211,9 @@ struct OperandFacts {
   bool full_padding = false;           ///< The unchanged view refers to the current full pad definition.
   bool aliases_owned_tile = false;     ///< An unbound non-window alias of a fresh allocation.
   bool independent_full_load = false;  ///< Current full coverage from the original GM window.
+  // Priced representations already offered by this occurrence's producer.
+  // They bound tuple enumeration. They do not certify a selected producer.
+  std::vector<Representation> owned_source_layouts = {};
 };
 
 struct OperationFacts {

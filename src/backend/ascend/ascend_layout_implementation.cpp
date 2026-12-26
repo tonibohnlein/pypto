@@ -1124,10 +1124,8 @@ std::optional<layout::Recipe> DescribeAscendConversion(const Backend& backend,
   if (to.block == ir::TileLayout::col_major && to.scatter == ir::TileLayout::none_box) {
     return DescribeFlatVecTransposeCopy(backend, tensor, from, to, placement, pricing);
   }
-  if (!placement.source || placement.context.buffer_selected ||
-      placement.context.function_type != ir::FunctionType::InCore || placement.context.split_axis ||
-      placement.context.has_split_aiv || !tensor.fresh || !(from == tensor.declared) || !FlatVec(from) ||
-      to.space != MemorySpace::Vec) {
+  if (!placement.source || !CanConvertA5VecNz(placement.context) || !tensor.fresh ||
+      !(from == tensor.declared) || !FlatVec(from) || to.space != MemorySpace::Vec) {
     return std::nullopt;
   }
   const auto source = As<ir::TileType>(placement.source->GetType());

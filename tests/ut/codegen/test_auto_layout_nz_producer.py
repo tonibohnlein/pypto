@@ -2162,14 +2162,17 @@ class SharedAuthoredSlot:
 def _authored_nz_pointwise_chain(
     rows: int,
     width: int,
-    input_padded: bool,
-    output_padded: bool,
+    input_padded: bool | None,
+    output_padded: bool | None,
     operation: str,
     *,
     initialized: bool = True,
+    side_reader: bool = False,
 ) -> ir.Program:
     source_dtype, result_dtype, operation_code = {
         "abs": ("FP16", "FP16", "pl.tile.abs(squared)"),
+        "repeat": ("FP16", "FP16", "pl.tile.add(squared, squared)"),
+        "mixed": ("FP16", "FP16", "pl.tile.add(squared, value)"),
         "widen": ("FP16", "FP32", 'pl.tile.cast(squared, target_type=pl.FP32, mode="rint")'),
         "narrow": (
             "FP32",
@@ -2178,9 +2181,11 @@ def _authored_nz_pointwise_chain(
         ),
     }[operation]
 
-    def annotation(dtype: str, padded: bool) -> str:
+    def annotation(dtype: str, padded: bool | None) -> str:
+        if padded is None:
+            return ""
         compact = ", compact=pl.CompactMode.row_plus_one" if padded else ""
-        return f"""pl.Tile[
+        return f""": pl.Tile[
             [{rows}, {width}], pl.{dtype}, pl.Mem.Vec,
             pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major,
                         fractal=512{compact}),
@@ -2191,19 +2196,27 @@ def _authored_nz_pointwise_chain(
         if initialized
         else f"pl.tile.create([{rows}, {width}], pl.{source_dtype}, target_memory=pl.Mem.Vec)"
     )
+    side_arg = f", side: pl.Out[pl.Tensor[[{rows}, {width}], pl.{source_dtype}]]" if side_reader else ""
+    result_type = f"pl.Tensor[[{rows}, 64], pl.FP32]"
+    if side_reader:
+        result_type = f"tuple[{result_type}, pl.Tensor[[{rows}, {width}], pl.{source_dtype}]]"
+    side_read = "flat = pl.tile.store(squared, [0, 0], side)" if side_reader else ""
+    result = "output, flat" if side_reader else "output"
     return pl.parse_program(f"""
 @pl.program
 class AuthoredNzPointwiseChain:
     @pl.function(type=pl.FunctionType.InCore)
     def kernel(self, x: pl.Tensor[[{rows}, {width}], pl.{source_dtype}],
                y: pl.Tensor[[{width}, 64], pl.{result_dtype}],
-               out: pl.Out[pl.Tensor[[{rows}, 64], pl.FP32]]) -> pl.Tensor[[{rows}, 64], pl.FP32]:
+               out: pl.Out[pl.Tensor[[{rows}, 64], pl.FP32]]{side_arg}) -> {result_type}:
         value = pl.tile.load(x, [0, 0], [{rows}, {width}], target_memory=pl.Mem.Vec)
-        squared: {annotation(source_dtype, input_padded)} = {first}
-        result: {annotation(result_dtype, output_padded)} = {operation_code}
+        squared{annotation(source_dtype, input_padded)} = {first}
+        {side_read}
+        result{annotation(result_dtype, output_padded)} = {operation_code}
         right = pl.tile.load(y, [0, 0], [{width}, 64], target_memory=pl.Mem.Mat)
         acc = pl.tile.matmul(result, right)
-        return pl.tile.store(acc, [0, 0], out)
+        output = pl.tile.store(acc, [0, 0], out)
+        return {result}
 """)
 
 
@@ -2313,3 +2326,132 @@ def test_nz_chain_keeps_flat_reads_for_incomplete_loads(ascend_backend: BackendT
                 "pto.vmi.vabs" in helper.source or "pto.vmi.vcvt" in helper.source
                 for helper in bundle.helpers
             )
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize(("rows", "operation"), [(16, "abs"), (32, "repeat"), (16, "mixed")])
+def test_pointwise_nz_choices_agree_with_authored_lowering(
+    ascend_backend: BackendType, tmp_path: Path, rows: int, operation: str
+) -> None:
+    program = _authored_nz_pointwise_chain(rows, 128, None, None, operation)
+    source = tmp_path / "chain.msgpack"
+    target = "Ascend950"
+    probe = probe_path()
+    consumer_name = "tile.abs" if operation == "abs" else "tile.add"
+    input_count = 1 if operation == "abs" else 2
+    nz_count = 2 if operation == "repeat" else 1
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=False):
+        manager = PassManager.get_strategy()
+        boundary = manager.pass_names.index("NormalizeCubeToVecReceipts") + 1
+        ir.serialize_to_file(pipeline(manager.passes[:boundary]).run(program), str(source))
+        suffix = pipeline(manager.passes[boundary:])
+        _, ledger = materialize(probe, source, tmp_path / "ordinary.msgpack", target, "declared")
+        (producer,) = [row[0] for row in ledger["site"] if row[4] == "tile.mul"]
+        (consumer,) = [row[0] for row in ledger["site"] if row[4] == consumer_name]
+        producers = {
+            row[12]: row[1]
+            for row in ledger["pointwise_output"]
+            if row[0] == producer and row[9] == "row_major"
+        }
+        assert set(producers) == {"null", "row_plus_one"}
+        assert len([row for row in ledger["choice"] if row[0] == producer]) == 3
+        by_choice = {}
+        for site, choice, slot, value, _, _, _, _, _, scatter, _, _, pitch in ledger["pointwise_input"]:
+            if site == consumer:
+                by_choice.setdefault(choice, []).append((slot, value, scatter, pitch))
+        tuples = {}
+        for row in ledger["pointwise_output"]:
+            site, choice, *_ = row
+            if site != consumer or row[9] != "row_major":
+                continue
+            operands = by_choice[choice]
+            assert [slot for slot, *_ in operands] == list(map(str, range(input_count)))
+            assert len({value for _, value, _, _ in operands}) == (2 if operation == "mixed" else 1)
+            blocked = [(slot, pitch) for slot, _, scatter, pitch in operands if scatter == "row_major"]
+            if blocked:
+                assert [slot for slot, _ in blocked] == list(map(str, range(nz_count)))
+                assert len({pitch for _, pitch in blocked}) == 1
+                tuples[blocked[0][1], row[12]] = choice
+        assert set(tuples) == {(left, right) for left in producers for right in producers}
+        for (left, right), choice in tuples.items():
+            transfer = _matching_nz_transfer(ledger, consumer, choice)
+            (work,) = [row for row in ledger["pointwise_work"] if row[:2] == [consumer, choice]]
+            assert int(work[6]) == rows * (input_count - nz_count)
+            assert int(work[-1]) == rows * nz_count
+            authored = _authored_nz_pointwise_chain(
+                rows, 128, left == "row_plus_one", right == "row_plus_one", operation
+            )
+            authored = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(authored)
+            expected, _ = emit(authored)
+            selected, selected_ledger = materialize(
+                probe,
+                source,
+                tmp_path / f"{left}-{right}.msgpack",
+                target,
+                "forced",
+                f"{producer}={producers[left]}",
+                f"{consumer}={choice}",
+                transfer,
+            )
+            actual, _ = emit(selected, suffix)
+            assert not selected_ledger["selected_copy"]
+            assert actual.caller_source == expected.caller_source
+            assert [helper.source for helper in actual.helpers] == [
+                helper.source for helper in expected.helpers
+            ]
+        if find_ptoas_binary() is not None:
+            compile_vf_bundle(actual, tmp_path)
+
+
+def _matching_nz_transfer(ledger: dict[str, list[list[str]]], consumer: str, choice: str) -> str:
+    (value,) = [row[3] for row in ledger["pointwise_output"] if row[:2] == [consumer, choice]]
+    (layout,) = [row[4] for row in ledger["choice"] if row[:2] == [consumer, choice]]
+    moves = {row[0] for row in ledger["site"] if row[4] == "tile.move"}
+    ((site, transfer),) = [
+        (site, transfer)
+        for site, transfer, tensor, requested, _ in ledger["demand"]
+        if site in moves and tensor == value and requested == layout
+    ]
+    return f"{site}={transfer}"
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+def test_pointwise_flat_side_reader_keeps_convertible_nz_tuple(
+    ascend_backend: BackendType, tmp_path: Path
+) -> None:
+    program = _authored_nz_pointwise_chain(16, 128, None, None, "abs", side_reader=True)
+    source = tmp_path / "side_reader.msgpack"
+    probe = probe_path()
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=False):
+        manager = PassManager.get_strategy()
+        boundary = manager.pass_names.index("NormalizeCubeToVecReceipts") + 1
+        ir.serialize_to_file(pipeline(manager.passes[:boundary]).run(program), str(source))
+        suffix = pipeline(manager.passes[boundary:])
+        _, ledger = materialize(probe, source, tmp_path / "ordinary.msgpack", "Ascend950", "declared")
+        (producer,) = [row[0] for row in ledger["site"] if row[4] == "tile.mul"]
+        (consumer,) = [row[0] for row in ledger["site"] if row[4] == "tile.abs"]
+        nz_input = {
+            row[1]
+            for row in ledger["pointwise_input"]
+            if row[0] == consumer and row[9] == "row_major" and row[12] == "null"
+        }
+        (choice,) = [
+            row[1]
+            for row in ledger["pointwise_output"]
+            if row[0] == consumer and row[1] in nz_input and row[12] == "row_plus_one"
+        ]
+        selected, ledger = materialize(
+            probe,
+            source,
+            tmp_path / "packed.msgpack",
+            "Ascend950",
+            "forced",
+            f"{consumer}={choice}",
+            _matching_nz_transfer(ledger, consumer, choice),
+        )
+        assert [row[4] for row in ledger["choice"] if row[0] == producer and row[3] == "1"] == ["0"]
+        assert len(ledger["selected_copy"]) == 1
+        bundle, _ = emit(selected, suffix)
+    assert "pto.tmul " in bundle.caller_source
+    assert len(bundle.helpers) == 1
+    assert "pto.vmi.vabs " in bundle.helpers[0].source
