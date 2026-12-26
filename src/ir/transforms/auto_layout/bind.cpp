@@ -92,12 +92,16 @@ CallPtr RebuildTransfer(const CallPtr& original, const Work& configuration, cons
         layout != TileLayout::none_box) {
       return nullptr;
     }
-    // An explicit layout is pinned. A configuration can supply missing
-    // destination fields while retaining every authored kwarg as written.
+    // A configuration can supply missing fields and replace fields whose
+    // compiler provenance is validated by the operator registry.
     if (!authored_keys.count(key)) {
       kwargs.emplace_back(key, layout);
     } else if (original->GetKwarg<TileLayout>(key) != layout) {
-      return nullptr;
+      if (!transfer->has_inferred_layout_fields || !transfer->has_inferred_layout_fields(*original))
+        return nullptr;
+      const auto field =
+          std::find_if(kwargs.begin(), kwargs.end(), [&](const auto& item) { return item.first == key; });
+      field->second = layout;
     }
   }
   const auto inferred = OpRegistry::GetInstance().Create(original->op_->name_, args, kwargs, original->span_);

@@ -328,6 +328,17 @@ revalidates the rebuilt copy and reservation before allocator preflight. The
 copy is then the receipt's last reader. A pinned DN receipt with a direct DN
 store needs the same ring proof and no owned repair.
 
+For an eligible inferred receipt, AutoLayout can also bind a typed DN move.
+The original Acc producer and operand version stay fixed. ND and DN require
+the same local ring and deliver the same full FP32 payload. One native Fixpipe
+delivery performs either layout conversion, so the analytical estimate
+charges one invocation, one contiguous transfer and its payload blocks for
+each mode. A DN reader can use the DN receipt directly or request the checked
+conversion from ND. An ND reader without a legal reverse conversion keeps
+the ND receipt. Both initializers must agree on the selected slot geometry
+and epilogue. Ascend rechecks the current backing, producer and last reader
+after the SSA result and its uses are rebound.
+
 ## Design principles
 
 ### The optimization problem

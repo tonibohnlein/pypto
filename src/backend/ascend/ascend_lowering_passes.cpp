@@ -117,6 +117,9 @@ ir::AssignStmtPtr TypeOrdinaryReceipt(const la::LayoutAnalysis& graph, const la:
     return nullptr;
   }
   typed->attrs_ = call->attrs_;
+  for (auto& [key, _] : typed->attrs_) {
+    if (key == kCompilerInferredAccToVecLayoutAttr) key = kCompilerNormalizedAccToVecLayoutAttr;
+  }
   auto replacement = MutableCopy(assign);
   replacement->var_ = std::make_shared<Var>(assign->var_->name_hint_, typed->GetType(), assign->var_->span_);
   replacement->value_ = typed;

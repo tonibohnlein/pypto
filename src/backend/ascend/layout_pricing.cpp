@@ -229,6 +229,15 @@ std::optional<layout::Estimate> PriceA5VecNzPack(const VecNzPack& pack, const A5
   return PriceA5Vector(CountA5VecNzPack(pack), rates);
 }
 
+std::optional<layout::Estimate> PriceA5AccFifo(uint64_t payload_bytes, const A5FifoRates& rates) {
+  constexpr uint64_t kBlockBytes = 32;
+  if (!payload_bytes || payload_bytes % kBlockBytes) return std::nullopt;
+  // One FIXPIPE delivery writes the full contiguous slot. NZ2ND and
+  // NZ2DN perform the layout conversion in this instruction. Both count
+  // the same payload blocks and one launch, with no software repack.
+  return Price({{1, rates.invocation}, {1, rates.burst}, {payload_bytes / kBlockBytes, rates.block}});
+}
+
 std::optional<layout::Estimate> PriceA5VecNzTransfer(const VecNzTransfer& transfer,
                                                      const A5FifoRates& rates) {
   // copy_ubuf_to_cbuf sees the gap only between bursts. It does not transfer

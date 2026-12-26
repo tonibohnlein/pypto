@@ -41,6 +41,7 @@
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/tile_view_semantics.h"
+#include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
@@ -2092,7 +2093,26 @@ REGISTER_OP("tile.move")
             return kwarg.first == "target_memory" || kwarg.first == "blayout" || kwarg.first == "slayout";
           });
         },
-        {"blayout", "slayout"}})
+        {"blayout", "slayout"},
+        [](const Call& call) {
+          if (call.args_.size() != 1 || call.attrs_.size() != 1 || call.kwargs_.size() != 3 ||
+              !call.HasKwarg("target_memory") || !call.HasKwarg("blayout") || !call.HasKwarg("slayout")) {
+            return false;
+          }
+          const auto& marker = call.attrs_.front();
+          const auto* enabled = std::any_cast<bool>(&marker.second);
+          const auto source = As<TileType>(call.args_.front()->GetType());
+          const auto result = As<TileType>(call.GetType());
+          if (marker.first != kCompilerNormalizedAccToVecLayoutAttr || !enabled || !*enabled || !source ||
+              !result || source->memory_space_ != MemorySpace::Acc ||
+              result->memory_space_ != MemorySpace::Vec ||
+              call.GetKwarg<TileLayout>("blayout") != TileLayout::row_major ||
+              call.GetKwarg<TileLayout>("slayout") != TileLayout::none_box) {
+            return false;
+          }
+          const auto view = tile_view_semantics::GetEffectiveTileView(*result);
+          return view.blayout == TileLayout::row_major && view.slayout == TileLayout::none_box;
+        }})
     .set_description(
         "Move a tile between memory levels, optionally applying a FIXPIPE scale on Acc-to-Mat writeback")
     .add_argument("tile", "Input tile (TileType)")

@@ -988,14 +988,18 @@ def test_ordinary_acc_to_vec_delivery(
         for manager in (default, auto):
             bundle, _ = emit(manager.run_passes(program))
             pto = bundle.caller_source
-            # Both strategies retain the ordinary endpoints. An ND receipt
-            # needs one physical repair for DN GM; the DN receipt is direct.
-            assert pto.count("pto.ttrans ") == int(dn_store and layout != "dn")
+            selects_dn = layout == "dn" or (
+                manager.strategy == OptimizationStrategy.AutoLayout and layout == "implicit" and dn_store
+            )
+            # The equally priced delivery modes transfer the same payload.
+            # The DN endpoint avoids the separate transpose when the store can use it.
+            assert pto.count("pto.ttrans ") == int(dn_store and not selects_dn)
             assert pto.count("pto.tstore ") == 1
             assert pto.count("pto.tpush_to_aiv(") == 1
             assert pto.count("pto.tfree_from_aic") == 1
             (pop,) = [line for line in pto.splitlines() if "pto.tpop_from_aic" in line]
-            assert ("blayout=col_major" if layout == "dn" else "blayout=row_major") in pop
+            assert ("blayout=col_major" if selects_dn else "blayout=row_major") in pop
+            assert pto.count("layout = nz2dn, quant = no_convert, relu = no_relu") == 2 * int(selects_dn)
             if find_ptoas_binary() is not None:
                 pto_backend._compile_pto_module(pto, f"{layout}_{manager.strategy.name}", str(tmp_path))
 
@@ -1046,7 +1050,8 @@ def test_ordinary_cube_receipt_preserves_independent_selection(ascend_backend: B
         default, _ = emit(PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program))
         auto, _ = emit(PassManager.get_strategy(OptimizationStrategy.AutoLayout).run_passes(program))
     assert default.caller_source.count("pto.ttrans ") == 3
-    assert auto.caller_source.count("pto.ttrans ") == 1
+    assert auto.caller_source.count("pto.ttrans ") == 0
+    assert auto.caller_source.count("layout = nz2dn, quant = no_convert, relu = no_relu") == 2
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
@@ -1064,7 +1069,8 @@ def test_borrowed_cube_receipt_ordinary_budget(
         path = tmp_path / "input.msgpack"
         ir.serialize_to_file(snapshot, str(path))
         ledger = coverage(probe, path, "Ascend950")
-        _, actual = emit(manager.run_passes(program))
+        # Measure the ordinary path, which always includes this priced repair.
+        _, actual = emit(PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program))
     payload = rows * cols * 4
     (copy,) = ledger["borrowed_copy"]
     assert float(copy["weighted_cycles"]) > 0
@@ -1089,11 +1095,10 @@ def test_borrowed_cube_receipt_survives_same_kernel_rewrite(ascend_backend: Back
         selected = auto.passes[boundary](snapshot)
         ordinary, _ = emit(default.run_passes(program))
         optimized, _ = emit(selected, pipeline(auto.passes[boundary + 1 :]))
-    needs_repair = int(layout != "dn")
-    # Selecting the two typed views in the same allocation domain must
-    # keep a single borrowed-store repair, including after ordinary lowering.
-    assert ordinary.caller_source.count("pto.ttrans ") == 2 + needs_repair
-    assert optimized.caller_source.count("pto.ttrans ") == needs_repair
+    # Selecting the two typed views in the same allocation domain retains
+    # a single repair for pinned ND and no repair for a direct DN receipt.
+    assert ordinary.caller_source.count("pto.ttrans ") == 2 + int(layout != "dn")
+    assert optimized.caller_source.count("pto.ttrans ") == int(layout == "nd")
     assert optimized.caller_source.count("pto.tpush_to_aiv(") == 1
     assert optimized.caller_source.count("pto.tfree_from_aic") == 1
     assert optimized.caller_source.count("pto.tstore ") == 2

@@ -500,6 +500,12 @@ void TestA5LayoutPricing() {
   transpose_rates.chunk_loop = 5;
   const auto wide = b::PriceA5Transpose(64, 256, 2, transpose_rates);
   assert(wide && wide->recurring_cycles == 2 + 64 * (3 + 5) + 128 * (29 + 3 * 17 + 11 + 37) + 2 * 7);
+  b::A5FifoRates fifo_rates{2, 3, 5, std::nullopt, std::nullopt};
+  const auto acc_delivery = b::PriceA5AccFifo(32 * 64 * 4, fifo_rates);
+  assert(acc_delivery && acc_delivery->setup_once == 0 && acc_delivery->recurring_cycles == 2 + 3 + 256 * 5);
+  assert(!b::PriceA5AccFifo(31, fifo_rates));
+  fifo_rates.block.reset();
+  assert(!b::PriceA5AccFifo(32 * 64 * 4, fifo_rates));
   const auto single_row = b::CountA5UnaryArithmetic({1, 1, 16});
   assert(single_row.row_iterations == 0 && single_row.chunk_iterations == 2 && single_row.predicates == 2 &&
          single_row.matrix_loads == 2 && single_row.arithmetic == 2 && single_row.flat_stores == 2);

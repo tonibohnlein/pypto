@@ -78,6 +78,9 @@ struct TransferAccess {
   // Only these kwargs may change when rebinding the same transfer. For
   // example, destination boxing is physical, while a quantization mode is not.
   std::vector<std::string> layout_fields = {};
+  // Ordinary lowering may populate fields before selection. A registered
+  // proof distinguishes such compiler-owned fields from authored pins.
+  bool (*has_inferred_layout_fields)(const Call&) = nullptr;
 };
 
 struct AxisSwapAccess {};  ///< Source followed by the two axis indices and optional temporary.

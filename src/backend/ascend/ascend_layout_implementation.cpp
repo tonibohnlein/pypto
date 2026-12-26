@@ -577,9 +577,9 @@ std::optional<VecNzTransfer> DescribePush(const Backend& backend, const ir::Expr
   return DescribeA5VecNzTransfer(backend, push, target, allow_pad);
 }
 
-layout::Work TransferWork(const VecNzTransfer& transfer, const A5LayoutPricing& pricing) {
-  return {layout::WorkKind::Transfer, std::nullopt, std::nullopt, layout::Lowering::KeepOriginal,
-          PriceA5VecNzTransfer(transfer, pricing.fifo)};
+layout::Work TransferWork(std::optional<layout::Estimate> estimate,
+                          layout::Lowering lowering = layout::Lowering::KeepOriginal) {
+  return {layout::WorkKind::Transfer, std::nullopt, std::nullopt, lowering, estimate};
 }
 
 bool CanUseDirectFlatTransfer(const Backend& backend, const ir::CallPtr& call, const ir::TileTypePtr& receipt,
@@ -682,7 +682,7 @@ OperationDescription DescribeCrossing(const Backend& backend, const AscendCrossC
   }
 
   const auto work = [&](const VecNzTransfer& candidate) {
-    auto transfer = TransferWork(candidate, pricing);
+    auto transfer = TransferWork(PriceA5VecNzTransfer(candidate, pricing.fifo));
     // The final Cube move is kept by every implementation and has the same
     // cost. Only the Vec adapter and transport vary between candidates.
     if (cube_move) transfer.borrowed_receipt = MemorySpace::Mat;
@@ -998,9 +998,64 @@ bool ValidateA5C2VResult(const Backend& backend, const ir::CallPtr& call,
       result->dtype_ != DataType::FP32 || !call->HasKwarg("blayout") || !call->HasKwarg("slayout")) {
     return false;
   }
+  const auto rows = result->shape_.size() == 2 ? As<ir::ConstInt>(result->shape_[0]) : nullptr;
+  const auto cols = result->shape_.size() == 2 ? As<ir::ConstInt>(result->shape_[1]) : nullptr;
+  // These dense FIFO endpoints transfer complete 16-by-16 FP32 Acc
+  // boxes. Keep compact, dynamic and partial boxes out of selection.
+  const auto box = view::GetBoxedTileAlignment(*source);
+  if (!box || !rows || !cols || rows->value_ <= 0 || cols->value_ <= 0 || rows->value_ > UINT16_MAX ||
+      cols->value_ > UINT16_MAX || rows->value_ % box->rows || cols->value_ % box->cols) {
+    return false;
+  }
   const auto bytes = ir::utils::StaticPhysicalAllocationBytes(result, MemorySpace::Vec, backend);
   return bytes && *bytes == proof.readable_bytes &&
          backend.CheckOpSupport(call).status == OpSupportStatus::Supported;
+}
+
+OperationDescription DescribeCubeDelivery(const Backend& backend, const ir::CallPtr& call,
+                                          const ir::VarPtr& assigned, const OperationFacts& facts,
+                                          const A5LayoutPricing& pricing) {
+  // Automatic expansion gives the Vector consumer the C2V slot itself.
+  // The shared reservation owns the physical storage for both endpoints.
+  const layout::ResultStorage borrowed{std::nullopt, true};
+  OperationDescription result{{borrowed, layout::kNoExtraWorkspace}, {}};
+  const auto* proof = facts.ordinary_external;
+  const auto* entry = ir::LookupOpEntry(call->op_);
+  const auto* transfer = entry && entry->GetLogicalAccess()
+                             ? std::get_if<ir::TransferAccess>(&*entry->GetLogicalAccess())
+                             : nullptr;
+  if (facts.ordinary_only || facts.configured_reader_query || !proof || proof->backing != assigned ||
+      !transfer || !transfer->has_inferred_layout_fields || !transfer->has_inferred_layout_fields(*call) ||
+      !ValidateA5C2VResult(backend, call, *proof)) {
+    return result;
+  }
+  // Describe the endpoint layouts independently of the sink. The pipe
+  // geometry and native FIXPIPE work are common across the dense modes.
+  const auto estimate = PriceA5AccFifo(proof->readable_bytes, pricing.fifo);
+  if (!estimate) return result;
+  const auto nd = facts.output->declared;
+  auto dn = nd;
+  dn.block = ir::TileLayout::col_major;
+  const std::vector<layout::InputPort> ports{{facts.inputs[0].tensor->declared, true, std::nullopt}};
+  layout::Recipe ordinary{{TransferWork(estimate)}, borrowed, std::vector<layout::Temporary>{}, true};
+  ordinary.preserved_external_result = assigned;
+  result.offers.push_back({ports, nd, std::move(ordinary), true, {}});
+
+  const auto& registry = ir::OpRegistry::GetInstance();
+  auto kwargs = call->kwargs_;
+  for (auto& [key, value] : kwargs) {
+    if (key == "blayout") value = dn.block;
+  }
+  const auto typed = registry.Create(call->op_->name_, call->args_, kwargs, call->span_);
+  const auto type = As<ir::TileType>(typed->GetType());
+  if (!type || !ValidateA5C2VResult(backend, typed, *proof)) return result;
+  auto direct_work = TransferWork(estimate, layout::Lowering::Configured);
+  direct_work.configured_result = type;
+  direct_work.layout_kwargs = {{"blayout", dn.block}, {"slayout", dn.scatter}};
+  layout::Recipe direct{{std::move(direct_work)}, borrowed, std::vector<layout::Temporary>{}, true};
+  direct.changed_external_result = *proof;
+  result.offers.push_back({ports, dn, std::move(direct), false, {}});
+  return result;
 }
 
 std::optional<layout::Recipe> DescribeFlatVecTransposeCopy(
@@ -1273,9 +1328,7 @@ OperationDescription DescribeAscendOperation(const Backend& backend, const Ascen
         !cross_core.requires_gm_pipe_buffer && facts.context.function_type == ir::FunctionType::InCore &&
         !facts.context.split_axis && !facts.context.has_split_aiv && facts.output->fresh &&
         ir::cross_core_pipe::IsFullFlatAccToVec(*source, *tile)) {
-      // Automatic mixed expansion exposes the C2V slot itself to the
-      // Vector consumer. The shared reservation owns that storage.
-      return {{{std::nullopt, true}, layout::kNoExtraWorkspace}, {}};
+      return DescribeCubeDelivery(backend, call, result, facts, pricing);
     }
     if (direction != ir::core_affinity::CVDirection::NONE || !source) return {};
     const bool vec_nz = cross_core.requires_vto_c_fractal_adapt &&

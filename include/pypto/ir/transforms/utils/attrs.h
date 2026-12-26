@@ -31,9 +31,13 @@ namespace ir {
 /// deliberately do not carry it.
 inline constexpr const char* kCompilerTensorToTileMatBridgeAttr = "__compiler_tensor_to_tile_mat_bridge";
 
-/// The DSL inferred both Acc-to-Vec layout fields. A checked ordinary
-/// receipt may materialize the fields without making them authored pins.
+/// The DSL inferred both Acc-to-Vec layout fields on an unannotated assignment.
 inline constexpr const char* kCompilerInferredAccToVecLayoutAttr = "__compiler_inferred_acc_to_vec_layout";
+
+/// Ordinary lowering materialized both compiler-owned ND fields. An inferred
+/// marker from an earlier snapshot cannot authorize overriding authored kwargs.
+inline constexpr const char* kCompilerNormalizedAccToVecLayoutAttr =
+    "__compiler_normalized_acc_to_vec_layout";
 
 /// FlattenTileNdTo2D supplied the optional temporary for this transpose.
 inline constexpr const char* kCompilerTransposeTemporaryAttr = "__compiler_transpose_temporary";

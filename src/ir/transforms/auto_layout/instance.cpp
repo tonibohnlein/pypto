@@ -255,6 +255,14 @@ bool Accepts(const InputPort& port, const Representation& source) {
          std::find(port.sources->begin(), port.sources->end(), source) != port.sources->end();
 }
 
+bool HasProvedExternalInputs(const OperationFacts& facts, const Offer& offer) {
+  const auto* ordinary = facts.ordinary_external;
+  const auto& changed = offer.recipe.changed_external_result;
+  return ordinary && changed && ordinary->backing == changed->backing &&
+         ordinary->domain == changed->domain && ordinary->release_after == changed->release_after &&
+         ordinary->SameStorage(*changed);
+}
+
 bool CompleteRecipe(const Recipe& recipe) {
   if (recipe.actions.empty() || !recipe.temporaries) return false;
   const bool external = recipe.output.borrowed || recipe.output.alias_argument.has_value();
@@ -638,6 +646,7 @@ class InstanceBuilder {
     const auto& tensor = graph.tensors[pending.output];
     const auto& storage = tensor.storage;
     const bool cost_model_only = instance_.cost_model_only_;
+    const bool retains_proved_inputs = HasProvedExternalInputs(facts, offer);
     if (offer.recipe.output.borrowed && (storage.memref || storage.alias_of || storage.window)) return false;
     if (offer.recipe.preserved_external_result &&
         (!offer.recipe.output.borrowed || offer.recipe.preserved_external_result != tensor.definition)) {
@@ -647,7 +656,7 @@ class InstanceBuilder {
         (!facts.output->fresh || offer.declared ||
          (offer.recipe.output.borrowed && !offer.recipe.changed_external_result) ||
          (!offer.recipe.actions.empty() && offer.recipe.actions.back().lowering == Lowering::KeepOriginal) ||
-         storage.initialized.empty())) {
+         (storage.initialized.empty() && !retains_proved_inputs))) {
       return false;
     }
     std::vector<std::optional<size_t>> port_for_slot(facts.inputs.size());
@@ -660,7 +669,15 @@ class InstanceBuilder {
       if (port.layout.space != input->declared.space) return false;
       const auto& source_site = graph.sites[graph.tensors[*use.tensor].defined_at];
       const bool fixed_port = use.fixed || source_site.interval_start != site.interval_start;
-      if (fixed_port || initialization != OperandInitialization::Defined) {
+      if (retains_proved_inputs) {
+        // The external payload proof is for the original native call.
+        // Keep the exact input version and placement that it certified.
+        if (!port.native || !(port.layout == input->declared) || !Accepts(port, input->declared) ||
+            graph.CheckPlacement(*use.tensor, graph.tensors[*use.tensor].defined_at, pending.ports[i],
+                                 /*separately_initialized=*/true) != PlacementFailure::None) {
+          return false;
+        }
+      } else if (fixed_port || initialization != OperandInitialization::Defined) {
         if (!offer.declared || !(port.layout == input->declared) || offer.recipe.actions.empty() ||
             offer.recipe.actions.back().lowering != Lowering::KeepOriginal) {
           return false;
@@ -892,6 +909,10 @@ class InstanceBuilder {
     std::optional<UseId> rejected;
     const auto fixed_reason = CollectPorts(call, facts, output, id, ports, rejected);
     facts.ordinary_only = fixed_reason.has_value() || facts.context.buffer_selected;
+    if (!facts.ordinary_only && output && target_.DescribeOrdinaryExternalInputs) {
+      if (!external_storage_) external_storage_.emplace(graph);
+      facts.ordinary_external = external_storage_->OrdinaryInput(target_, *output);
+    }
     auto description = target_.DescribeOperation(call, result, facts);
     if (!configured_ordinary_.empty() && configured_ordinary_[id]) {
       const auto& configured = *configured_ordinary_[id];
@@ -979,7 +1000,8 @@ class InstanceBuilder {
                               }));
     pending.escapes = EscapesInterval(graph, value) || borrowed_escape;
     for (auto& offer : description.offers) {
-      if (!offer.declared && (!offer.recipe.proves_valid_access || !inputs_defined)) {
+      if (!offer.declared && (!offer.recipe.proves_valid_access ||
+                              (!inputs_defined && !HasProvedExternalInputs(facts, offer)))) {
         Note(id, BuildIssue::PhysicalAccess);
         continue;
       }
@@ -1527,13 +1549,21 @@ class InstanceBuilder {
     for (size_t i = 0; i < model.ports.size(); ++i) {
       const auto& use = site.uses[model.ports[i].occurrence];
       const auto& port = choice.inputs[i];
-      authored &= port.native && choice.numeric.inputs[i].layout == 0;
-      const auto type = ConfiguredInput(choice.numeric.inputs[i], port);
+      const auto& demand = choice.numeric.inputs[i];
+      authored &= port.native && demand.layout == 0;
+      if (proof && OrdinaryExternal(model.output, 0)) {
+        // No other binding can reuse the target's proof for the fixed
+        // original input. Rechecking the result later also rechecks its
+        // actual producer in the rebound graph.
+        const auto producer = producers_[demand.value];
+        if (!port.native || demand.layout != 0 || (producer && !modeled_[*producer].fixed)) return false;
+        continue;
+      }
+      const auto type = ConfiguredInput(demand, port);
       if (!type) return false;
       if (!structural_equal(type, call->args_[use.slot]->GetType())) {
         const auto operand = AsVarLike(call->args_[use.slot]);
         if (!operand) return false;
-        const auto& demand = choice.numeric.inputs[i];
         const auto key = std::make_pair(demand.value, demand.layout);
         const auto existing =
             std::find_if(rebound.begin(), rebound.end(), [&](const auto& port) { return port.first == key; });

@@ -102,8 +102,9 @@ struct Work {
   // Exact result descriptor of a checked ordinary backend configuration.
   ir::TileTypePtr configured_result = nullptr;
   // Destination fields the operator authorizes the binder to supply when
-  // absent. An explicitly authored field remains pinned to its original
-  // value. Other kwargs and attributes come from the original invocation.
+  // absent or the registry proves it was inferred by the compiler. An
+  // authored field remains pinned. Other kwargs and attributes are carried
+  // from the original invocation.
   std::vector<std::pair<std::string, ir::TileLayout>> layout_kwargs = {};
 };
 
@@ -221,6 +222,10 @@ struct OperationFacts {
   // A structural reader query cannot rely on speculative publication of
   // configured operands. Only the per-argument read contract is consumed.
   bool configured_reader_query = false;
+  // The current ordinary invocation with its original ordered operands
+  // produces this initialized external payload. This proof does not
+  // authorize changing the operands or publishing them as initialized.
+  const ExternalResultProof* ordinary_external = nullptr;
 };
 
 struct PlacementFacts {

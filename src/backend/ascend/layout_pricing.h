@@ -116,6 +116,8 @@ struct A5LayoutPricing {
                                                                const A5VectorRates& rates);
 [[nodiscard]] std::optional<layout::Estimate> PriceA5VecNzPack(const VecNzPack& pack,
                                                                const A5VectorRates& rates);
+[[nodiscard]] std::optional<layout::Estimate> PriceA5AccFifo(uint64_t payload_bytes,
+                                                             const A5FifoRates& rates);
 [[nodiscard]] std::optional<layout::Estimate> PriceA5VecNzTransfer(const VecNzTransfer& transfer,
                                                                    const A5FifoRates& rates);
 
