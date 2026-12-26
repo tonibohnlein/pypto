@@ -38,6 +38,7 @@ class Backend;
 
 namespace pypto::ir::auto_layout {
 
+using backend::layout::ExternalResultProof;
 using backend::layout::InputPort;
 using backend::layout::Offer;
 using backend::layout::Recipe;
@@ -77,6 +78,8 @@ class ExternalStorageIndex {
   [[nodiscard]] bool CoversReservation(const backend::LayoutImplementation& target, RegionId domain,
                                        MemorySpace space, std::optional<uint64_t> bytes,
                                        const std::vector<VarPtr>& backings);
+  [[nodiscard]] const ExternalResultProof* OrdinaryInput(const backend::LayoutImplementation& target,
+                                                         TensorId value);
   [[nodiscard]] bool CheckChangedResult(const backend::LayoutImplementation& target,
                                         const backend::layout::ExternalResultProof& proof,
                                         const CallPtr& configured);
@@ -94,6 +97,7 @@ class ExternalStorageIndex {
   std::map<std::pair<RegionId, const Var*>, std::optional<TensorId>> results_;
   std::map<std::pair<RegionId, const Stmt*>, std::optional<SiteId>> statements_;
   std::map<std::pair<RegionId, MemorySpace>, IndexedReservation> reservations_;
+  std::optional<std::vector<std::optional<ExternalResultProof>>> ordinary_inputs_;
 };
 
 struct Placement {
@@ -130,6 +134,7 @@ struct CopyBinding {
   PricedRecipe recipe;
   std::optional<ResultStorage> source_storage = std::nullopt;
   std::optional<backend::layout::ExecutionContext> execution = std::nullopt;
+  std::optional<ExternalResultProof> external_source = std::nullopt;
 };
 
 struct BoundaryBinding {
@@ -146,7 +151,12 @@ struct FixedInputBinding {
 
 [[nodiscard]] std::vector<std::optional<FixedInputBinding>> CollectFixedInputs(
     const LayoutAnalysis& graph, const backend::LayoutImplementation& target,
-    const layout_analysis::LayoutOperationEvidence& evidence, bool include_external = true);
+    const layout_analysis::LayoutOperationEvidence& evidence, ExternalStorageIndex* external = nullptr);
+
+/// Check the backing and the exact original read released by an external
+/// proof. Other occurrences still require independent initialization.
+[[nodiscard]] bool ProvesExternalRead(const LayoutAnalysis& graph, TensorId value, UseId reader,
+                                      const ExternalResultProof* proof);
 
 using BufferId = size_t;
 using EventId = size_t;

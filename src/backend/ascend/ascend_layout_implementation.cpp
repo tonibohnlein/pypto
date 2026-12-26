@@ -877,6 +877,26 @@ bool IsInitializedFullAccumulator(const Backend& backend, const la::LayoutAnalys
   return operands[0] && operands[1];
 }
 
+bool IsBoundedC2VTransposeRead(const Backend& backend, const la::LayoutSite& reader,
+                               const ir::TileTypePtr& source) {
+  const auto call = As<ir::Call>(reader.invocation);
+  const auto* swap = reader.access ? std::get_if<ir::AxisSwapSiteAccess>(&*reader.access) : nullptr;
+  if (!IsOp(call, "tile.transpose") || !swap || swap->temporary != 3 || call->args_.size() != 4 ||
+      source->shape_.size() != 2 ||
+      view::GetEffectiveTileView(*source).blayout != ir::TileLayout::row_major) {
+    return false;
+  }
+  const auto scratch = As<ir::TileType>(call->args_[3]->GetType());
+  const auto rows = As<ir::ConstInt>(source->shape_[0]);
+  const auto cols = As<ir::ConstInt>(source->shape_[1]);
+  const auto bytes = source->dtype_.GetByte();
+  return rows && cols && rows->value_ > 0 && cols->value_ > 0 &&
+         FitsA5Transpose(rows->value_, cols->value_, bytes) &&
+         (rows->value_ >= cols->value_ || cols->value_ % (256 / bytes) == 0) && scratch &&
+         !scratch->memref_ && ir::structural_equal(scratch, source) &&
+         backend.CheckOpSupport(call).status == OpSupportStatus::Supported;
+}
+
 std::optional<uint64_t> ProveOrdinaryC2VPayload(const Backend& backend, const la::LayoutAnalysis& graph,
                                                 const la::LayoutTensor& value) {
   const auto& site = graph.sites[value.defined_at];
@@ -890,7 +910,8 @@ std::optional<uint64_t> ProveOrdinaryC2VPayload(const Backend& backend, const la
   const auto reader = value.users.front();
   const auto& store = graph.sites[reader.site];
   const auto& input = store.uses[reader.occurrence];
-  if (!store.access || !std::holds_alternative<ir::StoreSiteAccess>(*store.access) ||
+  const bool logical_store = store.access && std::holds_alternative<ir::StoreSiteAccess>(*store.access);
+  if ((!logical_store && !IsBoundedC2VTransposeRead(backend, store, value.descriptor)) ||
       input.kind != la::UseKind::Argument || input.slot != 0 || input.operand != value.definition ||
       graph.IsFixed(reader.site) ||
       graph.CheckPlacement(*input.tensor, value.defined_at, reader, /*separately_initialized=*/true) !=
@@ -903,7 +924,8 @@ std::optional<uint64_t> ProveOrdinaryC2VPayload(const Backend& backend, const la
       continue;
     }
     const auto& acc = graph.tensors[*use.tensor];
-    if (!IsInitializedFullAccumulator(backend, graph, acc, {value.defined_at, occurrence})) {
+    if (!ir::cross_core_pipe::IsFullFlatAccToVec(*acc.descriptor, *value.descriptor) ||
+        !IsInitializedFullAccumulator(backend, graph, acc, {value.defined_at, occurrence})) {
       return std::nullopt;
     }
     const auto bytes = ir::cross_core_pipe::TryGetTileSlotSizeBytes(acc.descriptor);
@@ -957,6 +979,28 @@ std::vector<std::optional<layout::ExternalResultProof>> DescribeOrdinaryC2VInput
                                     "a5_automatic_c2v", graph.sites[value.users.front().site].statement};
   }
   return proofs;
+}
+
+// The shared inventory has checked the original domain and release. The
+// candidate still needs the same dense payload on an executable Acc path.
+bool ValidateA5C2VResult(const Backend& backend, const ir::CallPtr& call,
+                         const layout::ExternalResultProof& proof) {
+  const auto* cross_core = backend.GetExtension<AscendCrossCoreSpec>();
+  if (!cross_core || !cross_core->supports_c2v_fixpipe_epilogue || cross_core->requires_gm_pipe_buffer ||
+      proof.protocol != "a5_automatic_c2v" || proof.space != MemorySpace::Vec || !IsOp(call, "tile.move") ||
+      call->args_.size() != 1 || call->GetKwarg<int>("split", 0) != 0 ||
+      call->GetKwarg<int>("lane_stride", 0) != 0) {
+    return false;
+  }
+  const auto source = As<ir::TileType>(call->args_.front()->GetType());
+  const auto result = As<ir::TileType>(call->GetType());
+  if (!source || !result || !ir::cross_core_pipe::IsFullFlatAccToVec(*source, *result) ||
+      result->dtype_ != DataType::FP32 || !call->HasKwarg("blayout") || !call->HasKwarg("slayout")) {
+    return false;
+  }
+  const auto bytes = ir::utils::StaticPhysicalAllocationBytes(result, MemorySpace::Vec, backend);
+  return bytes && *bytes == proof.readable_bytes &&
+         backend.CheckOpSupport(call).status == OpSupportStatus::Supported;
 }
 
 std::optional<layout::Recipe> DescribeFlatVecTransposeCopy(
@@ -1335,7 +1379,9 @@ LayoutImplementation MakeAscendLayoutImplementation(const Backend& backend, A5La
             return layout::ExternalStorageReservation{reserve.bytes, std::move(reserve.receipts),
                                                       reserve.domain_local};
           },
-          {},
+          [&backend](const auto&, const auto& call, const auto& proof) {
+            return ValidateA5C2VResult(backend, call, proof);
+          },
           std::move(fixed_reader),
           std::move(external_inputs)};
 }

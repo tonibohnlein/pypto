@@ -919,6 +919,7 @@ def _ordinary_acc_delivery(
     aliased: bool = False,
     accumulate: bool = False,
     neighbor: str = "",
+    inline_neighbor: bool = False,
 ) -> ir.Program:
     kwargs = {
         "implicit": "",
@@ -931,20 +932,35 @@ def _ordinary_acc_delivery(
     alias = "        aliased = receipt\n" if aliased else ""
     stored_value = "aliased" if aliased else "receipt"
     out_type = f"pl.Tensor[[{rows}, {cols}], pl.FP32{view}]"
+    mirror_type = f"pl.Tensor[[{rows}, 64], pl.FP16]"
+    mirror = f", mirror: pl.Out[{mirror_type}]" if inline_neighbor else ""
+    result_type = f"tuple[{out_type}, {mirror_type}]" if inline_neighbor else out_type
+    result_values = "stored, mirrored" if inline_neighbor else "stored"
+    inline_work = (
+        f"""
+        vec = pl.tile.load(x, [0, 0], [{rows}, 64], target_memory=pl.Mem.Vec)
+        first = pl.tile.transpose(vec, axis1=0, axis2=1)
+        second = pl.tile.transpose(first, axis1=0, axis2=1)
+        mirrored = pl.tile.store(second, [0, 0], mirror)
+"""
+        if inline_neighbor
+        else ""
+    )
     return pl.parse_program(f"""
 @pl.program
 class AccPipe:
     @pl.function(type=pl.FunctionType.InCore)
     def kernel(
         self, x: pl.Tensor[[{rows}, 64], pl.FP16], y: pl.Tensor[[64, {cols}], pl.FP16],
-        out: pl.Out[{out_type}],
-    ) -> {out_type}:
+        out: pl.Out[{out_type}]{mirror},
+    ) -> {result_type}:
+{inline_work}
         a = pl.tile.load(x, [0, 0], [{rows}, 64], target_memory=pl.Mem.Mat)
         b = pl.tile.load(y, [0, 0], [64, {cols}], target_memory=pl.Mem.Mat)
         acc = pl.tile.matmul(a, b)
 {extra}        receipt = pl.tile.move(acc, pl.Mem.Vec{kwargs})
 {alias}        stored = pl.tile.store({stored_value}, [0, 0], out)
-        return stored
+        return {result_values}
 {neighbor}
 """)
 
@@ -1031,6 +1047,56 @@ def test_ordinary_cube_receipt_preserves_independent_selection(ascend_backend: B
         auto, _ = emit(PassManager.get_strategy(OptimizationStrategy.AutoLayout).run_passes(program))
     assert default.caller_source.count("pto.ttrans ") == 3
     assert auto.caller_source.count("pto.ttrans ") == 1
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("layout", ["implicit", "nd"])
+@pytest.mark.parametrize("rows,cols", [(64, 128), (32, 64)])
+def test_borrowed_cube_receipt_ordinary_budget(
+    ascend_backend: BackendType, tmp_path: Path, rows: int, cols: int, layout: str
+) -> None:
+    program = _ordinary_acc_delivery(rows, cols, layout, True)
+    probe = probe_path()
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=True):
+        manager = PassManager.get_strategy(OptimizationStrategy.AutoLayout)
+        boundary = manager.pass_names.index("AutoLayout")
+        snapshot = pipeline(manager.passes[:boundary]).run(program)
+        path = tmp_path / "input.msgpack"
+        ir.serialize_to_file(snapshot, str(path))
+        ledger = coverage(probe, path, "Ascend950")
+        _, actual = emit(manager.run_passes(program))
+    payload = rows * cols * 4
+    (copy,) = ledger["borrowed_copy"]
+    assert float(copy["weighted_cycles"]) > 0
+    assert int(copy["reservation_bytes"]) == 2 * payload
+    assert {int(copy[field]) for field in ("covered_bytes", "readable_bytes", "scratch_bytes")} == {payload}
+    (ordinary,) = [row for row in ledger["plan"] if row["label"] == "declared"]
+    assert ordinary["resolve_status"] == "ok"
+    assert ordinary["copies"] == "1"
+    (vec,) = [row for row in ledger["capacity"] if row["plan"] == "declared" and row["memory"] == "Vec"]
+    assert int(vec["peak_bytes"]) == 4 * payload == actual
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("layout", ["implicit", "nd", "dn"])
+def test_borrowed_cube_receipt_survives_same_kernel_rewrite(ascend_backend: BackendType, layout: str) -> None:
+    program = _ordinary_acc_delivery(64, 128, layout, True, inline_neighbor=True)
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=True):
+        default = PassManager.get_strategy(OptimizationStrategy.Default)
+        auto = PassManager.get_strategy(OptimizationStrategy.AutoLayout)
+        boundary = auto.pass_names.index("AutoLayout")
+        snapshot = pipeline(auto.passes[:boundary]).run(program)
+        selected = auto.passes[boundary](snapshot)
+        ordinary, _ = emit(default.run_passes(program))
+        optimized, _ = emit(selected, pipeline(auto.passes[boundary + 1 :]))
+    needs_repair = int(layout != "dn")
+    # Selecting the two typed views in the same allocation domain must
+    # keep a single borrowed-store repair, including after ordinary lowering.
+    assert ordinary.caller_source.count("pto.ttrans ") == 2 + needs_repair
+    assert optimized.caller_source.count("pto.ttrans ") == needs_repair
+    assert optimized.caller_source.count("pto.tpush_to_aiv(") == 1
+    assert optimized.caller_source.count("pto.tfree_from_aic") == 1
+    assert optimized.caller_source.count("pto.tstore ") == 2
 
 
 if __name__ == "__main__":

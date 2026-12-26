@@ -143,6 +143,7 @@ std::optional<int64_t> GetCommonSlotSizeBytes(const CrossCorePipeMetadata& metad
 
 /// Ordinary unsplit Acc-to-Vec moves of this form receive directly into the
 /// local Vec ring, with neither a separate tile allocation nor an adapter.
+/// A DN descriptor also needs a pipe-wide FIXPIPE epilogue proof.
 bool IsFullFlatAccToVec(const TileType& source, const TileType& destination);
 
 /// Allocator floor for the automatically generated C2V ring. The caller

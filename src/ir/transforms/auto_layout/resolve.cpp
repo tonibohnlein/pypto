@@ -189,8 +189,12 @@ class Resolver {
             (producer ? SelectedRecipe(*producer).recipe.output : fixed_storage_[demand.value]))) {
         return false;
       }
-      if (graph_.CheckPlacement(demand.value, binding.placement.after, use) != PlacementFailure::None)
+      const auto* proof = binding.external_source ? &*binding.external_source : nullptr;
+      const bool covered = ProvesExternalRead(graph_, demand.value, use, proof);
+      if ((proof && !covered) || graph_.CheckPlacement(demand.value, binding.placement.after, use, covered) !=
+                                     PlacementFailure::None) {
         return false;
+      }
       if (!copy_for_binding_[copy]) {
         copy_for_binding_[copy] = plan_.copies.size();
         copies_at_[binding.placement.after].push_back(copy);
@@ -507,6 +511,16 @@ class Resolver {
           plan_.error = SolveError::InvalidLifetime;
           continue;
         }
+      }
+      if (const auto& proof = binding.external_source) {
+        auto& storage = plan_.storage[*root];
+        if (!storage.HasExternalBacking(proof->backing.get()) || storage.space != proof->space ||
+            (storage.external_reservation_bytes &&
+             storage.external_reservation_bytes != proof->reservation_bytes)) {
+          plan_.error = SolveError::InvalidLifetime;
+          continue;
+        }
+        storage.external_reservation_bytes = proof->reservation_bytes;
       }
       selected.backing = Allocate(events.front(), events.back(), instance_.Layouts(value)[target]->space,
                                   recipe.output.bytes, binding.conversion);

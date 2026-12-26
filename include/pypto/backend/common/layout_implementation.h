@@ -143,6 +143,14 @@ struct ExternalResultProof {
   uint64_t readable_bytes;     ///< Initialized address extent in this backing.
   std::string protocol;
   ir::StmtPtr release_after;
+
+  // Rebinding creates new SSA anchors. Their identities are checked
+  // separately from the physical storage and transport contracts.
+  [[nodiscard]] bool SameStorage(const ExternalResultProof& other) const {
+    return std::tie(space, reservation_bytes, covered_bytes, readable_bytes, protocol) ==
+           std::tie(other.space, other.reservation_bytes, other.covered_bytes, other.readable_bytes,
+                    other.protocol);
+  }
 };
 
 // A target-owned, fully typed expansion for one conversion action.

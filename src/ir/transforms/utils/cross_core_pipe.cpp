@@ -457,8 +457,10 @@ bool IsFullFlatAccToVec(const TileType& source, const TileType& destination) {
   return source.memory_space_ == MemorySpace::Acc && destination.memory_space_ == MemorySpace::Vec &&
          !destination.memref_ && source.dtype_ == destination.dtype_ &&
          ValidExtentsEqual(source.shape_, destination.shape_) && from.compact == CompactMode::null &&
-         to.compact == CompactMode::null && to.blayout == TileLayout::row_major &&
-         to.slayout == TileLayout::none_box && ValidExtentsEqual(from.valid_shape, source.shape_) &&
+         to.compact == CompactMode::null &&
+         (to.blayout == TileLayout::row_major || to.blayout == TileLayout::col_major) &&
+         to.slayout == TileLayout::none_box && to.stride.empty() && !to.start_offset &&
+         to.pad == PadValue::null && ValidExtentsEqual(from.valid_shape, source.shape_) &&
          ValidExtentsEqual(to.valid_shape, destination.shape_);
 }
 
@@ -496,6 +498,7 @@ AutomaticPipeReservation DescribeAutomaticPipeReservation(const Function& functi
   CrossCorePipeMetadata metadata;
   std::vector<const Var*> receipts;
   bool cube_work = false;
+  bool column_receipt = false;
   for (const auto& site : sites) {
     if (site.opaque_execution || As<SplitAivScopeStmt>(site.statement) || As<InlineStmt>(site.statement)) {
       return {};
@@ -534,10 +537,19 @@ AutomaticPipeReservation DescribeAutomaticPipeReservation(const Function& functi
     if (!bytes || *bytes <= 0) return {};
     // The reservation only needs the maximum, so skip collecting distinct sizes for diagnostics.
     AccumulateSlotSize(c2v ? metadata.c2v : metadata.v2c, *bytes);
-    if (c2v) receipts.push_back(assignment->var_.get());
+    if (c2v) {
+      if (tile_view_semantics::GetEffectiveTileView(*output).blayout == TileLayout::col_major) {
+        // A pipe chooses one FIXPIPE epilogue. Automatic DN requires an
+        // explicit layout field, a single Acc endpoint and no V2C traffic.
+        if (input->dtype_ != DataType::FP32 || !call->HasKwarg("blayout")) return {};
+        column_receipt = true;
+      }
+      receipts.push_back(assignment->var_.get());
+    }
   }
-  if (require_single_c2v && (metadata.v2c.has_ops || receipts.size() != 1)) return {};
+  if ((require_single_c2v || column_receipt) && (metadata.v2c.has_ops || receipts.size() != 1)) return {};
   const auto* spec = backend.GetExtension<backend::AscendCrossCoreSpec>();
+  if (column_receipt && (!spec || !spec->supports_c2v_fixpipe_epilogue)) return {};
   const bool domain_local = spec && !spec->requires_gm_pipe_buffer;
   // Mixed expansion may promote Cube GM stores consumed by the vector side
   // when there are no authored boundary moves. The full inventory rules out

@@ -145,6 +145,14 @@ class Materializer final : public IRMutator {
     SiteId site;
   };
 
+  struct ExternalCopyCheck {
+    const ExternalResultProof* proof;
+    VarPtr source;
+    VarPtr output;
+    StmtPtr reader;
+    SiteId site;
+  };
+
   struct FixedInputCheck {
     SiteId site;
     StmtPtr statement;
@@ -197,7 +205,7 @@ class Materializer final : public IRMutator {
 
   bool CheckSnapshotBindings(const ProgramPtr& program, std::vector<SiteId>* rejected) const {
     if (retained_checks_.empty() && external_checks_.empty() && reservations_.empty() &&
-        fixed_input_checks_.empty()) {
+        fixed_input_checks_.empty() && external_copy_checks_.empty()) {
       return true;
     }
     const auto* implementation = backend_.GetExtension<backend::LayoutImplementation>();
@@ -235,6 +243,20 @@ class Materializer final : public IRMutator {
         reject(check.site);
       }
     }
+    // A rebound copy shifts the receipt's release to the physical copy.
+    // Validate its exact source and footprint on the actual program, then
+    // allow its fully written output to satisfy its original DN store.
+    std::unordered_set<const Var*> external_copy_results;
+    for (const auto& check : external_copy_checks_) {
+      const auto domain = inventory.Domain(program->GetFunction(check.proof->domain->name_).get());
+      const auto result = domain ? inventory.FindResult(*domain, check.source.get()) : std::nullopt;
+      const auto* actual = result ? inventory.OrdinaryInput(*implementation, *result) : nullptr;
+      if (!actual || !actual->SameStorage(*check.proof) || actual->release_after != check.reader) {
+        reject(check.site);
+        continue;
+      }
+      external_copy_results.insert(check.output.get());
+    }
     for (const auto& check : fixed_input_checks_) {
       const auto& original_site = graph_.sites[check.site];
       const auto& function = graph_.regions[original_site.region].function;
@@ -252,8 +274,16 @@ class Materializer final : public IRMutator {
       const auto& uses = snapshot.sites[*site].uses;
       const auto& operand = check.call->args_.front();
       const auto current_read = std::any_of(uses.begin(), uses.end(), [&](const auto& use) {
-        return use.kind == UseKind::Argument && use.slot == 0 && use.tensor && use.operand == operand &&
-               use.HasCurrentInitialization(snapshot.tensors[*use.tensor].storage.versions);
+        if (use.kind != UseKind::Argument || use.slot != 0 || !use.tensor || use.operand != operand)
+          return false;
+        const auto& tensor = snapshot.tensors[*use.tensor];
+        if (use.HasCurrentInitialization(tensor.storage.versions)) return true;
+        const UseId reader{*site, static_cast<size_t>(&use - uses.data())};
+        const auto* proof = inventory.OrdinaryInput(*implementation, *use.tensor);
+        const bool covered = ProvesExternalRead(snapshot, *use.tensor, reader, proof) ||
+                             external_copy_results.count(tensor.definition.get());
+        return covered && snapshot.CheckPlacement(*use.tensor, tensor.defined_at, reader, true) ==
+                              PlacementFailure::None;
       });
       if (!port || !current_read || !HasLayout(operand->GetType(), port->layout)) reject(check.site);
     }
@@ -372,9 +402,11 @@ class Materializer final : public IRMutator {
         const auto read = reads[use.site].find(use.occurrence);
         const bool bound =
             (assign && operations_.count(assign.get())) || fixed_inputs_.count(reader.statement.get());
+        const auto* proof = binding.external_source ? &*binding.external_source : nullptr;
+        const bool covered = ProvesExternalRead(graph_, binding.conversion.value, use, proof);
         if (!bound || occurrence.kind != UseKind::Argument || occurrence.tensor != binding.conversion.value ||
-            read == reads[use.site].end() || read->second->backing != copy.backing ||
-            graph_.CheckPlacement(binding.conversion.value, anchor, use) != PlacementFailure::None ||
+            read == reads[use.site].end() || read->second->backing != copy.backing || (proof && !covered) ||
+            graph_.CheckPlacement(binding.conversion.value, anchor, use, covered) != PlacementFailure::None ||
             !copy_uses_[use.site].emplace(use.occurrence, i).second) {
           return false;
         }
@@ -577,10 +609,27 @@ class Materializer final : public IRMutator {
 
     const auto span = graph_.sites[binding.placement.after].statement->span_;
     if (recipe.expanded_copy) {
+      const auto before = statements.size();
       copy_vars_[id] = BindExpandedCopy(
           *recipe.expanded_copy, source, [&] { return FreshLocal("auto_layout_copy_"); }, statements);
+      if (const auto& proof = binding.external_source) {
+        const auto& live = plan_.storage[*source_backing];
+        if (live.external_reservation_bytes != proof->reservation_bytes || live.space != proof->space)
+          return false;
+        StmtPtr reader;
+        for (size_t i = before; i < statements.size(); ++i) {
+          const auto call = As<Call>(As<AssignStmt>(statements[i])->value_);
+          if (std::find(call->args_.begin(), call->args_.end(), source) == call->args_.end()) continue;
+          if (reader) return false;
+          reader = statements[i];
+        }
+        const auto var = AsVarLike(source);
+        if (!reader || !var) return false;
+        external_copy_checks_.push_back({&*proof, var, copy_vars_[id], reader, binding.placement.after});
+      }
       return true;
     }
+    if (binding.external_source) return false;
     const auto& action = recipe.actions.front();
     const auto result = std::make_shared<Var>(FreshLocal("auto_layout_copy_"), target, span);
     const auto move = BindCallTemplate(action.call_template, source, span);
@@ -733,6 +782,7 @@ class Materializer final : public IRMutator {
   std::vector<LocalCheck> local_checks_;
   std::vector<RetainedCheck> retained_checks_;
   std::vector<ExternalCheck> external_checks_;
+  std::vector<ExternalCopyCheck> external_copy_checks_;
   std::unordered_map<const Stmt*, const BoundaryBinding*> fixed_inputs_;
   std::vector<FixedInputCheck> fixed_input_checks_;
   std::unordered_map<const Stmt*, StmtPtr> release_anchors_;

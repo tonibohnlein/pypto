@@ -476,6 +476,17 @@ void ReportChoices(const al::LayoutInstance& instance, const b::Backend& target,
     Record("copy", copy.conversion.value, copy.conversion.source, copy.conversion.target,
            copy.placement.after, Number(copy.placement.executions), Number(copy.recipe.recipe.output.bytes),
            copy.recipe.recipe.actions.front().lowering == b::layout::Lowering::Configured);
+    if (const auto& proof = copy.external_source) {
+      const auto& temporaries = copy.recipe.recipe.temporaries;
+      std::optional<uint64_t> scratch;
+      if (temporaries) {
+        scratch = 0;
+        for (const auto& temporary : *temporaries) *scratch += temporary.bytes;
+      }
+      Record("borrowed_copy", copy.conversion.value, copy.conversion.source, copy.conversion.target,
+             proof->protocol, proof->reservation_bytes, proof->covered_bytes, proof->readable_bytes,
+             copy.recipe.weighted_cycles.front(), Number(scratch));
+    }
   }
 }
 

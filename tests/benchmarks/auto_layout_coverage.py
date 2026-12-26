@@ -60,6 +60,10 @@ _COLUMNS = {
     "solve": "status numerically_feasible violations initial_cycles selected_cycles termination",
     "capacity_solve": "status feasible violations initial_cycles selected_cycles termination",
     "capacity_choice": "site id",
+    "borrowed_copy": (
+        "value source target protocol reservation_bytes covered_bytes readable_bytes "
+        "weighted_cycles scratch_bytes"
+    ),
     "choice": (
         "site id declared probe_selected output_layout modeled_cycles output_bytes alias_argument "
         "borrowed temporary_count"

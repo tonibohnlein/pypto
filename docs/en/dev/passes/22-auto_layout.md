@@ -320,6 +320,14 @@ matmul, exact Vec ring coverage, and a single current store use. The pipe
 reservation covers the receipt. The transpose and its scratch each have a
 separate owned allocation. Default and AutoLayout use the same repair proof.
 
+The AutoLayout ordinary assignment prices that repair once. Its capacity
+check counts the slot ring once, the owned output through its store, and the
+scratch at the transpose. The external read proof is scoped to the exact SSA
+backing and its final read. When another choice changes the kernel, the pass
+revalidates the rebuilt copy and reservation before allocator preflight. The
+copy is then the receipt's last reader. A pinned DN receipt with a direct DN
+store needs the same ring proof and no owned repair.
+
 ## Design principles
 
 ### The optimization problem

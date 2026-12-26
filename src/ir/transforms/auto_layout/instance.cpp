@@ -121,6 +121,40 @@ bool ExternalStorageIndex::CoversReservation(const backend::LayoutImplementation
                      [&](const VarPtr& backing) { return covered.count(backing.get()) != 0; });
 }
 
+const ExternalResultProof* ExternalStorageIndex::OrdinaryInput(const backend::LayoutImplementation& target,
+                                                               TensorId value) {
+  if (!target.DescribeOrdinaryExternalInputs) return nullptr;
+  if (!ordinary_inputs_) ordinary_inputs_ = target.DescribeOrdinaryExternalInputs(graph_);
+  if (ordinary_inputs_->size() != graph_.tensors.size() || !(*ordinary_inputs_)[value]) return nullptr;
+  const auto& proof = *(*ordinary_inputs_)[value];
+  const auto& tensor = graph_.tensors[value];
+  const auto domain = Domain(proof.domain.get());
+  if (!domain || FindResult(*domain, proof.backing.get()) != value ||
+      graph_.regions[graph_.sites[tensor.defined_at].region].function != proof.domain ||
+      proof.backing != tensor.definition || tensor.storage.root != proof.backing || tensor.storage.memref ||
+      tensor.storage.alias_of || tensor.storage.window || proof.space != tensor.descriptor->memory_space_ ||
+      !proof.release_after || proof.protocol.empty() || !proof.readable_bytes ||
+      proof.readable_bytes > proof.covered_bytes || proof.covered_bytes > proof.reservation_bytes) {
+    return nullptr;
+  }
+  const auto bytes = utils::StaticPhysicalAllocationBytes(tensor.descriptor, proof.space);
+  if (!bytes || *bytes > proof.readable_bytes ||
+      !CoversReservation(target, *domain, proof.space, proof.reservation_bytes, {proof.backing})) {
+    return nullptr;
+  }
+  return &proof;
+}
+
+bool ProvesExternalRead(const LayoutAnalysis& graph, TensorId value, UseId reader,
+                        const ExternalResultProof* proof) {
+  if (!proof) return false;
+  const auto& site = graph.sites[reader.site];
+  const auto& use = site.uses[reader.occurrence];
+  return site.statement == proof->release_after && use.kind == UseKind::Argument && !use.workspace &&
+         use.tensor == value && use.operand == proof->backing &&
+         graph.tensors[value].definition == proof->backing;
+}
+
 bool ExternalStorageIndex::CheckChangedResult(const backend::LayoutImplementation& target,
                                               const backend::layout::ExternalResultProof& proof,
                                               const CallPtr& configured) {
@@ -135,6 +169,11 @@ bool ExternalStorageIndex::CheckChangedResult(const backend::LayoutImplementatio
   if (!value || !release) return false;
   const auto& tensor = graph_.tensors[*value];
   const auto& site = graph_.sites[tensor.defined_at];
+  const auto* ordinary = OrdinaryInput(target, *value);
+  if (target.DescribeOrdinaryExternalInputs &&
+      (!ordinary || !ordinary->SameStorage(proof) || ordinary->release_after != proof.release_after)) {
+    return false;
+  }
   const auto type = As<TileType>(configured->GetType());
   if (!type || type->memory_space_ != proof.space) return false;
   const auto bytes = utils::StaticPhysicalAllocationBytes(type, proof.space);
@@ -158,7 +197,9 @@ bool ExternalStorageIndex::CheckChangedResult(const backend::LayoutImplementatio
     if (reader.site > *release || use.kind != UseKind::Argument || use.workspace ||
         use.operand != proof.backing || !entry || entry->GetIRStage() != OpIRStage::Functional ||
         entry->GetArgEffect(use.slot, call->kwargs_) != ArgEffect::Read ||
-        graph_.CheckPlacement(*value, tensor.defined_at, reader) != PlacementFailure::None) {
+        graph_.CheckPlacement(*value, tensor.defined_at, reader,
+                              ProvesExternalRead(graph_, *value, reader, ordinary)) !=
+            PlacementFailure::None) {
       return false;
     }
   }
@@ -355,12 +396,14 @@ double Cost(const PricedRecipe& recipe) {
 
 std::vector<std::optional<FixedInputBinding>> CollectFixedInputs(
     const LayoutAnalysis& graph, const backend::LayoutImplementation& target,
-    const layout_analysis::LayoutOperationEvidence& evidence, bool include_external) {
+    const layout_analysis::LayoutOperationEvidence& evidence, ExternalStorageIndex* external) {
   if (!target.DescribeFixedInput || !target.DescribeOperation || !target.DescribeConversion) return {};
   std::vector<std::optional<FixedInputBinding>> inputs(graph.sites.size());
-  const auto external = include_external && target.DescribeOrdinaryExternalInputs
-                            ? target.DescribeOrdinaryExternalInputs(graph)
-                            : std::vector<std::optional<backend::layout::ExternalResultProof>>{};
+  std::optional<ExternalStorageIndex> local_external;
+  if (!external && target.DescribeOrdinaryExternalInputs) {
+    local_external.emplace(graph);
+    external = &*local_external;
+  }
   struct CachedRepair {
     Representation layout;
     std::shared_ptr<const Recipe> recipe;
@@ -405,9 +448,9 @@ std::vector<std::optional<FixedInputBinding>> CollectFixedInputs(
       const auto& value = graph.tensors[*use.tensor];
       const auto anchor = value.defined_at;
       const auto& type = evidence.Tensor(*use.tensor);
-      const auto* external_source = external.size() == graph.tensors.size() && external[*use.tensor]
-                                        ? &*external[*use.tensor]
-                                        : nullptr;
+      const auto* ordinary = external ? external->OrdinaryInput(target, *use.tensor) : nullptr;
+      const auto* external_source =
+          ProvesExternalRead(graph, *use.tensor, reader, ordinary) ? ordinary : nullptr;
       if (!type || !Accepts(*port, type->declared) || use.operand != value.definition ||
           graph.CheckPlacement(*use.tensor, anchor, reader, external_source != nullptr) !=
               PlacementFailure::None) {
@@ -497,10 +540,9 @@ class InstanceBuilder {
     stable_alias_sources_.resize(analysis.tensors.size());
     for (SiteId id = 0; id < analysis.sites.size() && !limit_; ++id) CollectSite(id);
     if (!limit_ && !instance_.cost_model_only_) {
-      // Ordinary lowering can obtain a site-specific external read proof.
-      // Keep those stores fixed until conversion admission can carry that
-      // proof through selection and materialization.
-      fixed_inputs_ = CollectFixedInputs(analysis, target_, *evidence_, /*include_external=*/false);
+      if (!external_storage_ && target_.DescribeOrdinaryExternalInputs) external_storage_.emplace(analysis);
+      fixed_inputs_ = CollectFixedInputs(analysis, target_, *evidence_,
+                                         external_storage_ ? &*external_storage_ : nullptr);
       fixed_layouts_.resize(fixed_inputs_.size());
       requires_ordinary_backing_.resize(analysis.tensors.size());
       for (SiteId id = 0; id < fixed_inputs_.size(); ++id) {
@@ -1217,13 +1259,19 @@ class InstanceBuilder {
     bool readable = false;
   };
 
+  const ExternalResultProof* OrdinaryExternal(ValueId value, uint16_t layout) const {
+    return layout == 0 && external_storage_ ? external_storage_->OrdinaryInput(target_, value) : nullptr;
+  }
+
   ProducedSource AgreedSource(ValueId value, uint16_t layout) const {
     const auto& graph = instance_.analysis_;
     const auto& authored = graph.tensors[value];
     const auto producer = producers_[value];
     if (!producer || modeled_[*producer].fixed) {
       if (layout != 0) return {};
-      return {authored.descriptor, instance_.fixed_storage_[value], evidence_->Readable(value)};
+      const auto& storage = instance_.fixed_storage_[value];
+      return {authored.descriptor, storage,
+              evidence_->Readable(value) || (storage.borrowed && OrdinaryExternal(value, layout))};
     }
 
     ProducedSource result;
@@ -1244,9 +1292,11 @@ class InstanceBuilder {
       // and preserves its original backing. The allocation remains borrowed.
       const bool readable =
           recipe.output.borrowed
-              ? recipe.proves_valid_access &&
-                    (recipe.changed_external_result ||
-                     (recipe.preserved_external_result == authored.definition && evidence_->Readable(value)))
+              ? (recipe.proves_valid_access &&
+                 (recipe.changed_external_result ||
+                  (recipe.preserved_external_result == authored.definition && evidence_->Readable(value)))) ||
+                    (recipe.preserved_external_result == authored.definition &&
+                     OrdinaryExternal(value, layout))
           : choice.declared ? evidence_->Readable(value)
                             : recipe.proves_valid_access;
       if (first) {
@@ -1291,12 +1341,17 @@ class InstanceBuilder {
             Note(anchor, BuildIssue::PhysicalAccess, copy);
             continue;
           }
+          const auto* external = OrdinaryExternal(value, from);
           auto first_failure = PlacementFailure::None;
           std::optional<UseId> failed_reader;
           const auto legal_reader = [&](const Request& request) {
             if (!accepts(request)) return false;
             const auto use = request.use;
-            const auto failure = graph.CheckPlacement(value, anchor, use);
+            // Keeping a FIFO receipt proves this release occurrence only.
+            // An unrelated reader cannot inherit the external read extent.
+            const bool covered = ProvesExternalRead(graph, value, use, external);
+            const auto failure = external && !covered ? PlacementFailure::Uninitialized
+                                                      : graph.CheckPlacement(value, anchor, use, covered);
             if (failure != PlacementFailure::None && !failed_reader) {
               first_failure = failure;
               failed_reader = use;
@@ -1324,6 +1379,7 @@ class InstanceBuilder {
               continue;
             }
             facts.source_storage = source.storage;
+            if (source.storage->borrowed) facts.external_source = external;
             if (!structural_equal(definition->GetType(), source.descriptor)) {
               facts.source =
                   std::make_shared<Var>(definition->name_hint_, source.descriptor, definition->span_);
@@ -1361,7 +1417,8 @@ class InstanceBuilder {
           numeric.conversion_costs[from * layouts.size() + to] = Cost(*priced);
           copy_indices_[value].push_back(instance_.copies_.size());
           instance_.copies_.push_back(
-              {copy, placement, std::move(*priced), facts.source_storage, facts.context});
+              {copy, placement, std::move(*priced), facts.source_storage, facts.context,
+               facts.external_source ? std::optional{*facts.external_source} : std::nullopt});
         }
       }
     }
@@ -1380,9 +1437,12 @@ class InstanceBuilder {
     for (uint16_t from = 0; from < layouts.size(); ++from) {
       if (!(sources_[demand.value] & Bit(from)) || (masks[from] & Bit(demand.layout))) continue;
       const bool accepts = Accepts(port, *layouts[from]);
-      const auto placement = accepts && from != demand.layout
-                                 ? graph.CheckPlacement(demand.value, anchor, use)
-                                 : PlacementFailure::None;
+      const auto placement =
+          accepts && from != demand.layout
+              ? graph.CheckPlacement(
+                    demand.value, anchor, use,
+                    ProvesExternalRead(graph, demand.value, use, OrdinaryExternal(demand.value, from)))
+              : PlacementFailure::None;
       // CheckPlacement already checks this occurrence's current logical data,
       // descriptor and opaque versions. Keep the producer's physical proof too.
       if (!accepts || placement != PlacementFailure::None) {
