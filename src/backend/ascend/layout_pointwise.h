@@ -31,7 +31,8 @@ namespace pypto::backend {
 /// The caller has checked addressed pointwise eligibility for this execution context.
 [[nodiscard]] std::optional<layout::OperationDescription> DescribeA5Pointwise(
     const Backend& backend, const ir::CallPtr& call, const ir::TileTypePtr& result,
-    const layout::OperationFacts& facts, const A5LayoutPricing& pricing, bool defines_valid_result);
+    const layout::OperationFacts& facts, const A5LayoutPricing& pricing, bool defines_valid_result,
+    std::optional<A5VectorCounts> bounded_native_work = std::nullopt);
 
 }  // namespace pypto::backend
 

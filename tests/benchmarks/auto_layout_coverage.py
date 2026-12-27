@@ -56,7 +56,10 @@ _COLUMNS = {
         "site slot source layout source_shape strides offsets shape valid_shape cache clamp bounded"
     ),
     "reduction": "site input axis scratch",
-    "contraction": "site left right left_axis right_axis extent",
+    "contraction": (
+        "site left right left_axis right_axis extent accumulator bias left_scale right_scale "
+        "init_condition batched"
+    ),
     "ordinary_workspace": "site memory bytes",
     "diagnostic": (
         "site issue fixed_reason placement_failure tensor source target reader_site reader_occurrence"

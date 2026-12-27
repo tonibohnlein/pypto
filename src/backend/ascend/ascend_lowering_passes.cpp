@@ -206,10 +206,15 @@ bool CubeReceiptReadersAreExecutable(const Backend& backend, const ir::FunctionP
   if (readers.empty()) return false;
   std::optional<la::UseId> repair;
   for (const auto reader : readers) {
-    const auto access = CheckA5ReceiptRead(backend, graph, *tensor, reader);
-    if (access == A5ReceiptReader::Pointwise && external.OrdinaryInput(*target, *tensor)) continue;
-    if (access != A5ReceiptReader::Store) return false;
-    const auto& window = std::get<ir::StoreSiteAccess>(*graph.sites[reader.site].access);
+    const auto& site = graph.sites[reader.site];
+    if (site.access && std::holds_alternative<ir::PointwiseSiteAccess>(*site.access)) {
+      // The external inventory validates the native reader and its peers as
+      // part of proving this exact release. Reuse that single verdict.
+      if (readers.size() != 1 || !external.OrdinaryInput(*target, *tensor)) return false;
+      continue;
+    }
+    if (CheckA5ReceiptRead(backend, graph, *tensor, reader) != A5ReceiptReader::Store) return false;
+    const auto& window = std::get<ir::StoreSiteAccess>(*site.access);
     if (window.layout == ir::TensorLayout::DN) {
       if (repair) return false;
       repair = reader;

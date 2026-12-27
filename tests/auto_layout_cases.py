@@ -28,8 +28,10 @@ def maximum_matmul(
     repeated: bool = True,
     broadcast: bool = False,
     pitch: str | None = None,
+    operation: str = "maximum",
+    reverse: bool = False,
 ) -> ir.Program:
-    """Feed the result of a maximum into a Vec-to-Cube transfer."""
+    """Feed a matrix comparison result into a Vec-to-Cube transfer."""
     second_rows = 1 if broadcast else rows
     has_second = broadcast or not repeated
     second_param = f"        other: pl.Tensor[[{second_rows}, 128], pl.{dtype}],\n" if has_second else ""
@@ -47,6 +49,7 @@ def maximum_matmul(
         if pitch
         else ""
     )
+    left, right = ("y", "x") if reverse else ("x", "y" if has_second else "x")
     return pl.parse_program(f"""
 @pl.program
 class MaximumMatmul:
@@ -59,7 +62,7 @@ class MaximumMatmul:
     ) -> pl.Tensor[[{rows}, 64], pl.FP32]:
         x = pl.tile.load(data, [0, 0], [{rows}, 128], target_memory=pl.Mem.Vec)
 {second_load}        right = pl.tile.load(rhs, [0, 0], [128, 64], target_memory=pl.Mem.Mat)
-        scaled{result_type} = pl.tile.maximum(x, {"y" if has_second else "x"})
+        scaled{result_type} = pl.tile.{operation}({left}, {right})
         result = pl.tile.matmul(scaled, right)
         return pl.tile.store(result, [0, 0], out)
 """)

@@ -77,7 +77,9 @@ class Transposes:
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
 @pytest.mark.parametrize("g_first", [False, True])
-@pytest.mark.parametrize("operation", [None, "log", "sqrt"], ids=["none", "log", "sqrt"])
+@pytest.mark.parametrize(
+    "operation", [None, "precise_log", "log", "sqrt"], ids=["none", "unproved-log", "native-log", "sqrt"]
+)
 def test_transpose_views_independent_memory_domains(
     ascend_backend: BackendType, tmp_path: Path, g_first: bool, operation: str | None
 ) -> None:
@@ -86,7 +88,10 @@ def test_transpose_views_independent_memory_domains(
     f, g = ("z_f", "a_g") if g_first else ("a_f", "z_g")
 
     def kernel(name: str, finish_op: str | None = None) -> str:
-        finish = f"        result = pl.tile.{finish_op}(second)\n" if finish_op else ""
+        if finish_op == "precise_log":
+            finish = "        result = pl.tile.log(second, high_precision=True)\n"
+        else:
+            finish = f"        result = pl.tile.{finish_op}(second)\n" if finish_op else ""
         result = "result" if finish_op else "second"
         return f"""
     @pl.function(type=pl.FunctionType.InCore)
@@ -106,19 +111,20 @@ def test_transpose_views_independent_memory_domains(
         prefix = pipeline(manager.passes[:boundary])
         snapshot = prefix.run(program)
         selected = manager.passes[boundary](snapshot)
-        if operation == "log":
+        if operation == "precise_log":
             ordinary_g, selected_g = snapshot[g], selected[g]
             assert ordinary_g is not None and selected_g is not None
             ir.assert_structural_equal(ordinary_g, selected_g)
             alone = prefix.run(pl.parse_program(header + kernel(g, operation)))
             ir.assert_structural_equal(alone, manager.passes[boundary](alone))
-        if operation == "log" and g_first:
+        if operation == "precise_log" and g_first:
             clean = prefix.run(pl.parse_program(header + kernel(f) + kernel(g)))
         bundle, _ = emit(selected, pipeline(manager.passes[boundary + 1 :]))
-    assert bundle.caller_source.count("pto.ttrans ") == (2 if operation == "log" else 0)
+    assert bundle.caller_source.count("pto.ttrans ") == (2 if operation == "precise_log" else 0)
     if operation is not None:
-        assert bundle.caller_source.count(f"pto.t{operation} ") == 1
-    if operation == "log" and g_first:
+        instruction = "log" if operation == "precise_log" else operation
+        assert bundle.caller_source.count(f"pto.t{instruction} ") == 1
+    if operation == "precise_log" and g_first:
         source = tmp_path / "input.msgpack"
         ir.serialize_to_file(snapshot, str(source))
         probe = probe_path()
@@ -803,7 +809,7 @@ def _dn_store_kernels(*, pinned: bool = False, unproved: bool = False, mixed: bo
     header = "@pl.program\nclass DnStore:\n"
     problem = ""
     if pinned:
-        problem = kernel("blocked", 16, "        unused = pl.tile.log(source)\n")
+        problem = kernel("blocked", 16, "        unused = pl.tile.log(source, high_precision=True)\n")
     elif unproved:
         problem = f"""
     @pl.function(type=pl.FunctionType.InCore)
@@ -926,6 +932,9 @@ def _ordinary_acc_delivery(
     inline_neighbor: str = "",
     reader: str = "store",
 ) -> ir.Program:
+    late_peer = reader == "max_late"
+    if late_peer:
+        reader = "max_left"
     kwargs = {
         "implicit": "",
         "nd": ", blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.none_box",
@@ -946,6 +955,32 @@ def _ordinary_acc_delivery(
             f"        magnitude = pl.tile.abs({stored_value})\n"
             "        stored = pl.tile.store(magnitude, [0, 0], out)"
         ),
+        "log": (
+            f"        transformed = pl.tile.log({stored_value})\n"
+            "        stored = pl.tile.store(transformed, [0, 0], out)"
+        ),
+        "max_left": (
+            f"        maximum = pl.tile.maximum({stored_value}, peer)\n"
+            "        stored = pl.tile.store(maximum, [0, 0], out)"
+        ),
+        "max_right": (
+            f"        maximum = pl.tile.maximum(peer, {stored_value})\n"
+            "        stored = pl.tile.store(maximum, [0, 0], out)"
+        ),
+        "max_create": (
+            f"        peer = pl.tile.create([{rows}, {cols}], pl.FP32, target_memory=pl.Mem.Vec)\n"
+            f"        maximum = pl.tile.maximum({stored_value}, peer)\n"
+            "        stored = pl.tile.store(maximum, [0, 0], out)"
+        ),
+        "max_repeat": (
+            f"        maximum = pl.tile.maximum({stored_value}, {stored_value})\n"
+            "        stored = pl.tile.store(maximum, [0, 0], out)"
+        ),
+        "max_alias": (
+            "        alias = peer\n"
+            f"        maximum = pl.tile.maximum({stored_value}, alias)\n"
+            "        stored = pl.tile.store(maximum, [0, 0], out)"
+        ),
         "pinned_abs": (
             f'        magnitude: pl.Tile[[{rows}, {cols}], pl.FP32, pl.MemRef("known"), pl.Mem.Vec,'
             " pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major)]"
@@ -964,6 +999,13 @@ def _ordinary_acc_delivery(
             f"        pl.tile.store({stored_value}, [0, 0], stored)"
         ),
     }[reader]
+    has_peer = reader in {"max_left", "max_right", "max_alias"}
+    other = f"other: pl.Tensor[[{rows}, {cols}], pl.FP32], " if has_peer else ""
+    peer = (
+        f"        peer = pl.tile.load(other, [0, 0], [{rows}, {cols}], target_memory=pl.Mem.Vec)\n"
+        if has_peer
+        else ""
+    )
     out_type = f"pl.Tensor[[{rows}, {cols}], pl.FP32{view}]"
     mirror_type = f"pl.Tensor[[{rows}, 64], pl.FP16]"
     mirror = f", mirror: pl.Out[{mirror_type}]" if inline_neighbor else ""
@@ -995,9 +1037,9 @@ class AccPipe:
     @pl.function(type=pl.FunctionType.InCore)
     def kernel(
         self, x: pl.Tensor[[{rows}, 64], pl.FP16], y: pl.Tensor[[64, {cols}], pl.FP16],
-        out: pl.Out[{out_type}]{mirror},
+        {other}out: pl.Out[{out_type}]{mirror},
     ) -> {result_type}:
-{inline_work}
+{"" if late_peer else peer}{inline_work}{peer if late_peer else ""}
         a = pl.tile.load(x, [0, 0], [{rows}, 64], target_memory=pl.Mem.Mat)
         b = pl.tile.load(y, [0, 0], [64, {cols}], target_memory=pl.Mem.Mat)
         acc = pl.tile.matmul(a, b)
@@ -1146,7 +1188,7 @@ def test_fixed_contraction_and_accumulator_reuse(
         records = coverage(probe_path(), path, "Ascend950", mode="buffer" if buffer else "tile")
         bundle, _ = emit(snapshot, pipeline(manager.passes[boundary:]))
 
-    (contraction,) = records["contraction"]
+    (contraction,) = [row for row in records["contraction"] if row["accumulator"] == ""]
     assert (contraction["left"], contraction["right"]) == ("0", "1")
     assert (contraction["left_axis"], contraction["right_axis"], contraction["extent"]) == ("1", "0", "64")
     (product,) = [s for s in records["site"] if s["id"] == contraction["site"]]
@@ -1168,7 +1210,9 @@ def test_fixed_contraction_and_accumulator_reuse(
     if accumulate:
         (update,) = [s for s in records["site"] if s["op"] == "tile.matmul_acc"]
         assert update["ordinary_alias"] == "0" and update["readable_result"] == "0"
-        assert update["access_failure"] == "undeclared" and update["choices"] == "0"
+        assert update["access"] == "contraction" and update["choices"] == "0"
+        (accumulation,) = [row for row in records["contraction"] if row["site"] == update["id"]]
+        assert (accumulation["accumulator"], accumulation["left"], accumulation["right"]) == ("0", "1", "2")
         (reused,) = [t for t in tensors.values() if t["definition_site"] == update["id"]]
         assert reused["fresh"] == "0" and reused["initialized_shape"] == acc["initialized_shape"]
         (prior,) = [u for u in records["use"] if u["site"] == update["id"] and u["slot"] == "0"]
@@ -1284,7 +1328,18 @@ def test_unpriced_store_repair_keeps_physical_work(
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
 @pytest.mark.parametrize(
-    ("layout", "reader"), [("implicit", "store"), ("nd", "store"), ("dn", "store"), ("implicit", "abs")]
+    ("layout", "reader"),
+    [
+        ("implicit", "store"),
+        ("nd", "store"),
+        ("dn", "store"),
+        ("implicit", "abs"),
+        ("implicit", "log"),
+        ("implicit", "max_left"),
+        ("implicit", "max_right"),
+        ("nd", "max_left"),
+        ("nd", "max_right"),
+    ],
 )
 def test_borrowed_cube_receipt_survives_same_kernel_rewrite(
     ascend_backend: BackendType, layout: str, reader: str
@@ -1307,15 +1362,17 @@ def test_borrowed_cube_receipt_survives_same_kernel_rewrite(
     assert optimized.caller_source.count("pto.tpush_to_aiv(") == 1
     assert optimized.caller_source.count("pto.tfree_from_aic") == 1
     assert optimized.caller_source.count("pto.tstore ") == 2
-    if reader == "abs":
-        assert optimized.caller_source.index("pto.tabs ") < optimized.caller_source.index(
+    if reader != "store":
+        mnemonic = "max" if reader.startswith("max_") else reader
+        assert optimized.caller_source.count(f"pto.t{mnemonic} ") == 1
+        assert optimized.caller_source.index(f"pto.t{mnemonic} ") < optimized.caller_source.index(
             "pto.tfree_from_aic"
         )
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
 @pytest.mark.parametrize(("rows", "cols"), [(32, 64), (64, 128)])
-@pytest.mark.parametrize("reader", ["store", "abs", "two_stores"])
+@pytest.mark.parametrize("reader", ["store", "abs", "log", "max_left", "max_right", "two_stores"])
 def test_cube_receipt_native_nd_readers(
     ascend_backend: BackendType, tmp_path: Path, rows: int, cols: int, reader: str
 ) -> None:
@@ -1334,6 +1391,7 @@ def test_cube_receipt_native_nd_readers(
         )
         inferred_default, _ = emit(default.run_passes(inferred))
         inferred_auto, _ = emit(selected, pipeline(manager.passes[boundary + 1 :]))
+        authored_auto, _ = emit(manager.run_passes(authored))
 
     sites = coverage(probe_path(), source, "Ascend950", mode="tile")["site"]
     (receipt,) = [site for site in sites if site["ordinary_binding"] == "borrowed"]
@@ -1341,23 +1399,30 @@ def test_cube_receipt_native_nd_readers(
     choices = [row for row in ledger["choice"] if row[0] == receipt["id"]]
     assert [row[4] for row in choices if row[3] == "1"] == ([] if reader == "two_stores" else ["0"])
     assert not ledger["selected_copy"]
-    if reader == "abs":
-        (magnitude,) = [site for site in sites if site["op"] == "tile.abs"]
-        (nd,) = [row for row in ledger["demand"] if row[0] == magnitude["id"]]
-        assert nd[-2:] == ["0", "1"]
+    arithmetic = {"abs": "abs", "log": "log", "max_left": "maximum", "max_right": "maximum"}.get(reader)
+    if arithmetic:
+        (operation,) = [site for site in sites if site["op"] == f"tile.{arithmetic}"]
+        demands = [row for row in ledger["demand"] if row[0] == operation["id"]]
+        assert len(demands) == (2 if arithmetic == "maximum" else 1)
+        assert all(row[-2:] == ["0", "1"] for row in demands)
+        [borrowed] = [row[0] for row in ledger["tensor"] if row[1] == receipt["id"]]
+        assert demands[int(reader == "max_right")][2] == borrowed
 
-    for bundle in (control, inferred_default, inferred_auto):
+    for bundle in (control, inferred_default, inferred_auto, authored_auto):
         pto = bundle.caller_source
         assert pto.count("pto.tpush_to_aiv(") == pto.count("pto.tpop_from_aic") == 1
         assert pto.count("pto.tfree_from_aic") == 1
         assert pto.count("pto.tstore ") == (2 if reader == "two_stores" else 1)
         assert "pto.ttrans " not in pto and "nz2dn" not in pto
-        if reader == "abs":
-            assert pto.count("pto.tabs ") == 1 and pto.index("pto.tabs ") < pto.index("pto.tfree_from_aic")
+        if arithmetic:
+            mnemonic = "max" if arithmetic == "maximum" else arithmetic
+            assert pto.count(f"pto.t{mnemonic} ") == 1
+            assert pto.index(f"pto.t{mnemonic} ") < pto.index("pto.tfree_from_aic")
+            assert not bundle.helpers
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
-@pytest.mark.parametrize("reader", ["pinned_abs", "mixed_pointwise"])
+@pytest.mark.parametrize("reader", ["pinned_abs", "mixed_pointwise", "max_create", "max_repeat", "max_alias"])
 def test_cube_receipt_keeps_unsupported_reader_unchanged(ascend_backend: BackendType, reader: str) -> None:
     program = _ordinary_acc_delivery(32, 64, "implicit", False, reader=reader)
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=False):
@@ -1365,6 +1430,19 @@ def test_cube_receipt_keeps_unsupported_reader_unchanged(ascend_backend: Backend
         normalize = auto.pass_names.index("NormalizeCubeToVecReceipts")
         before = pipeline(auto.passes[:normalize]).run(program)
         after = auto.passes[normalize](before)
+    ir.assert_structural_equal(before, after, enable_auto_mapping=True)
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+def test_cube_receipt_withholds_peer_loaded_after_gm_write(ascend_backend: BackendType) -> None:
+    program = _ordinary_acc_delivery(
+        64, 128, "implicit", False, reader="max_late", inline_neighbor="transpose"
+    )
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=True):
+        manager = PassManager.get_strategy(OptimizationStrategy.AutoLayout)
+        normalize = manager.pass_names.index("NormalizeCubeToVecReceipts")
+        before = pipeline(manager.passes[:normalize]).run(program)
+        after = manager.passes[normalize](before)
     ir.assert_structural_equal(before, after, enable_auto_mapping=True)
 
 

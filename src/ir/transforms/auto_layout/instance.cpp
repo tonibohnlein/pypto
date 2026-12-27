@@ -345,7 +345,7 @@ class InstanceBuilder {
     if (limit_) return std::move(instance_);
     AdmitConversions();
     FixLostBaselines();
-    ValidateConfiguredChoices();
+    PruneUnreachableChoices();
     FreezeChoices();
     RetireUnusedConversions();
     if (!limit_ && BaselineLegal()) instance_.baseline_ = std::move(baseline_);
@@ -697,19 +697,6 @@ class InstanceBuilder {
           input.initialization = OperandInitialization::Defined;
           instance_.ordinary_external_reads_.push_back({port, *proof});
         }
-        const auto producer = producers_[*use.tensor];
-        if (!producer || use.fixed || facts.inputs[use.slot].initialization != OperandInitialization::Defined)
-          continue;
-        auto& layouts = facts.inputs[use.slot].owned_source_layouts;
-        for (const auto& choice : modeled_[*producer].choices) {
-          const auto& recipe = choice.recipe.recipe;
-          if (!recipe.proves_valid_access || !recipe.output.bytes || recipe.output.borrowed ||
-              recipe.output.alias_argument ||
-              std::find(layouts.begin(), layouts.end(), choice.output) != layouts.end()) {
-            continue;
-          }
-          layouts.push_back(choice.output);
-        }
       }
     }
     if (!facts.ordinary_only && output && target_.DescribeOrdinaryExternalInputs) {
@@ -768,7 +755,7 @@ class InstanceBuilder {
 
     // Both publication of the ordinary result and admission of a replacement
     // use the same per-argument state. Storage already checks workspace disjointness.
-    const bool inputs_defined = layout_analysis::LayoutOperationEvidence::InputsDefined(facts);
+    const bool inputs_defined = evidence_->InputsDefined(id, facts);
     const auto publish_readable = [&](bool unambiguous, bool preserves_borrowed_backing = false) {
       if (unambiguous && output &&
           evidence_->Publish(id, *output, facts, description.ordinary, inputs_defined,
@@ -1167,8 +1154,7 @@ class InstanceBuilder {
           if (!(sources_[value] & Bit(from))) continue;
           const auto anchor = graph.tensors[value].defined_at;
           const auto accepts = [&](const Request& request) {
-            return (!request.required || !request.port->native || from == to) &&
-                   AcceptsInputSource(*request.port, *layouts[from]);
+            return (!request.port->native || from == to) && AcceptsInputSource(*request.port, *layouts[from]);
           };
           if (!std::any_of(wanted.begin(), wanted.end(), accepts) ||
               std::any_of(wanted.begin(), wanted.end(),
@@ -1419,19 +1405,25 @@ class InstanceBuilder {
                                                         evidence_->Context(site.region)));
   }
 
-  void ValidateConfiguredChoices() {
-    if (instance_.cost_model_only_) return;
+  void PruneUnreachableChoices() {
+    // Models are collected in definition order. Once a producer has lost
+    // its last choice for a layout, later readers cannot request that
+    // layout unless another reachable source has an admitted conversion.
     for (auto& model : modeled_) {
       if (model.fixed) continue;
+      uint64_t reachable = 0;
       for (auto& pending : model.choices) {
-        if (pending.recipe.recipe.actions.back().lowering != Lowering::Configured) continue;
         auto& choice = pending.numeric;
         for (size_t i = 0; i < choice.inputs.size(); ++i) {
-          if (!GuardPort(choice.inputs[i], pending.inputs[i], model.ports[i])) choice.incompatible = true;
+          if (GuardPort(choice.inputs[i], pending.inputs[i], model.ports[i])) continue;
+          choice.incompatible = true;
+          break;
         }
         if (!choice.incompatible && !MatchesConfiguredInputs(model, pending)) choice.incompatible = true;
         if (choice.incompatible) Note(model.site, BuildIssue::Offer);
+        else reachable |= Bit(choice.output_layout);
       }
+      sources_[model.output] &= reachable;
     }
   }
 
@@ -1448,11 +1440,6 @@ class InstanceBuilder {
       for (auto& pending : model.choices) {
         auto& choice = pending.numeric;
         if (choice.incompatible) continue;
-        bool legal = true;
-        for (size_t i = 0; i < choice.inputs.size(); ++i) {
-          legal &= GuardPort(choice.inputs[i], pending.inputs[i], model.ports[i]);
-        }
-        if (!legal) continue;
         if (pending.declared && std::all_of(choice.inputs.begin(), choice.inputs.end(),
                                             [&](const Demand& demand) { return Satisfies(demand, 0); })) {
           declared = static_cast<uint16_t>(op.choices.size());

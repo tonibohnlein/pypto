@@ -11,6 +11,7 @@
 
 #include "src/ir/transforms/utils/layout/analysis.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -354,6 +355,9 @@ class Analyzer final : public IRVisitor {
       auto& site = result_.sites[site_];
       site.invocation = call;
       const auto* entry = LookupOpEntry(call->op_);
+      const auto* mapping = entry && entry->GetLogicalAccess() ? &*entry->GetLogicalAccess() : nullptr;
+      const bool load = mapping && std::holds_alternative<LoadAccess>(*mapping);
+      const bool store = mapping && std::holds_alternative<StoreAccess>(*mapping);
       if (As<GlobalVar>(call->op_)) {
         site.boundary = Boundary::Call;
       } else if (entry) {
@@ -361,40 +365,36 @@ class Analyzer final : public IRVisitor {
         if (const auto tile_result = As<TileType>(result_type);
             tile_result && As<TileType>(call->GetType())) {
           site.boundary = Boundary::None;
-        } else if (entry->GetLogicalAccess() &&
-                   std::holds_alternative<StoreAccess>(*entry->GetLogicalAccess())) {
+        } else if (store) {
           site.access = ResolveSiteAccess(*entry, *call, nullptr, site.access_failure);
           if (site.access) site.boundary = Boundary::None;
         }
       }
+      const auto tile_result = As<TileType>(result_type);
+      if (load) site.load = ResolveLoadAccess(*call, *entry, tile_result);
       if (entry && site.boundary == Boundary::None && !site.access) {
-        site.access = ResolveSiteAccess(*entry, *call, As<TileType>(result_type), site.access_failure);
+        if (load) {
+          if (site.load) {
+            site.access = *site.load;
+          } else {
+            site.access_failure = AccessFailure::IncompatibleCall;
+          }
+        } else {
+          site.access = ResolveSiteAccess(*entry, *call, tile_result, site.access_failure);
+        }
         if (!site.access) site.boundary = Boundary::Opaque;
       }
-      if (site.access && std::holds_alternative<LoadSiteAccess>(*site.access)) {
-        // Only the load's GM handle is a data operand. The tuples describe its window.
-        RecordOperand(call->args_[0], UseKind::Argument, 0);
-        for (size_t slot = 1; slot < call->args_.size(); ++slot) {
-          RecordOperand(call->args_[slot], UseKind::Metadata, slot);
-        }
-      } else if (site.access && std::holds_alternative<StoreSiteAccess>(*site.access)) {
-        RecordStoreOperands(call, *entry);
-      } else {
-        RecordOperands(call->args_, UseKind::Argument);
+      for (size_t slot = 0; slot < call->args_.size(); ++slot) {
+        const bool window_metadata = (load && slot != 0) || (store && slot == 1);
+        const bool descriptor = entry && entry->IsDescriptorArg(slot);
+        RecordOperand(call->args_[slot], window_metadata || descriptor ? UseKind::Metadata : UseKind::Argument,
+                      slot);
       }
       RecordAttributes(call->attrs_, 0);
       RecordAttributes(call->kwargs_, call->attrs_.size());
-      if (entry) {
-        const auto temporary = site.access ? AccessTemporary(*site.access) : std::nullopt;
-        for (auto& use : site.uses) {
-          if (use.kind == UseKind::Argument && use.tensor) {
-            use.workspace = (entry->IsWorkspaceArg(use.slot) || temporary == use.slot) &&
-                            use.operand == call->args_[use.slot];
-            use.fixed |= use.workspace;
-            use.forbids_output_alias =
-                !entry->IsInplaceSafe() || entry->ForbidOutputAliasArgs().count(use.slot);
-          }
-        }
+      if (entry && entry->GetIRStage() == OpIRStage::Functional) {
+        ResolveEffects(site, *call, *entry, tile_result);
+        if (store) RecordStoreOperands(site, *call, *entry);
       }
     } else if (const auto submit = As<Submit>(value)) {
       result_.sites[site_].invocation = submit;
@@ -413,30 +413,84 @@ class Analyzer final : public IRVisitor {
     }
   }
 
-  void RecordStoreOperands(const CallPtr& call, const OpRegistryEntry& entry) {
-    auto& site = result_.sites[site_];
-    const auto destination_slot = entry.GetOutputReusesInputArg();
-    const auto valid_destination = destination_slot && *destination_slot < call->args_.size() &&
-                                   entry.GetArgEffect(*destination_slot, call->kwargs_) == ArgEffect::Write;
-    if (valid_destination) {
-      auto destination = AsVarLike(call->args_[*destination_slot]);
-      if (destination) site.store_operands = StoreOperands{std::nullopt, *destination_slot, destination};
+  void ResolveEffects(LayoutSite& site, const Call& call, const OpRegistryEntry& entry,
+                      const TileTypePtr& result) {
+    const auto execution = entry.GetExecutionMemoryAccessEvidence();
+    const auto coverage = entry.GetTileResultCoverage(call);
+    const bool functional = execution == ExecutionMemoryAccessEvidence::Functional;
+    const bool no_access = execution == ExecutionMemoryAccessEvidence::NoAccess;
+    site.result_allocation = functional || entry.AllocatesTileResult();
+    site.result_may_write = !no_access;
+    site.unknown_effects = !functional && !no_access && !entry.HasDeclaredArgEffects() &&
+                           !entry.HasCompleteCallOperandRoles(call);
+    if (const auto patch = entry.ResolveTileOriginWrite(call)) {
+      site.origin_write = std::array{patch->destination, patch->source};
     }
+    for (auto& use : site.uses) {
+      if (use.kind != UseKind::Argument ||
+          (!use.tensor && !As<TileType>(use.operand->GetType()) && !AsTensorTypeLike(use.operand->GetType()))) {
+        continue;
+      }
+      if (use.operand != call.args_[use.slot]) {
+        use.effect = OperandEffect::Unknown;
+        continue;
+      }
+      const auto role = entry.ResolveCallOperandRole(call, use.slot);
+      use.workspace = entry.IsWorkspaceArg(use.slot) || role == CallOperandRole::Scratch;
+      use.fixed |= use.workspace || entry.GetOutputReusesInputArg() == use.slot;
+      use.forbids_output_alias = !entry.IsInplaceSafe() || entry.ForbidOutputAliasArgs().count(use.slot);
+      if (use.workspace) {
+        use.effect = OperandEffect::Write;
+      } else if (no_access) {
+        if (entry.GetOutputReusesInputArg() == use.slot) use.effect = OperandEffect::DescriptorWrite;
+      } else if (role == CallOperandRole::Read) {
+        use.effect = OperandEffect::Read;
+      } else if (entry.HasExplicitArgEffect(use.slot)) {
+        switch (entry.GetArgEffect(use.slot, call.kwargs_)) {
+          case ArgEffect::Read:
+            use.effect = OperandEffect::Read;
+            break;
+          case ArgEffect::Write:
+            use.effect = OperandEffect::Write;
+            break;
+          case ArgEffect::ReadWrite:
+            use.effect = OperandEffect::ReadWrite;
+            break;
+        }
+      } else if (functional && (use.tensor || As<TileType>(use.operand->GetType()))) {
+        use.effect = OperandEffect::Read;
+      } else if (entry.HasDeclaredArgEffect(use.slot)) {
+        use.effect = OperandEffect::ReadOnly;
+      } else {
+        use.effect = OperandEffect::Unknown;
+      }
+    }
+    const auto declared = As<TileType>(call.GetType());
+    if (declared && result && declared->dtype_ == result->dtype_ &&
+        (!declared->memory_space_ || !result->memory_space_ || declared->memory_space_ == result->memory_space_) &&
+        ValidExtentsEqual(declared->shape_, result->shape_) &&
+        ValidExtentsEqual(GetValidShape(declared), GetValidShape(result))) {
+      site.result_defines_valid = coverage == TileResultCoverage::ValidRegion ||
+                                  (coverage == TileResultCoverage::CheckedDomain && site.access.has_value());
+    }
+  }
+
+  void RecordStoreOperands(LayoutSite& site, const Call& call, const OpRegistryEntry& entry) {
+    const auto slot = entry.GetOutputReusesInputArg();
+    if (!slot || *slot >= call.args_.size() || !entry.HasExplicitArgEffect(*slot) ||
+        entry.GetArgEffect(*slot, call.kwargs_) != ArgEffect::Write) {
+      return;
+    }
+    auto destination = AsVarLike(call.args_[*slot]);
+    if (!destination) return;
+    site.store_operands = StoreOperands{std::nullopt, *slot, std::move(destination)};
+    if (!site.access) return;
     size_t tile_ports = 0;
-    for (size_t slot = 0; slot < call->args_.size(); ++slot) {
-      const bool data = ReadsDataArgument(*site.access, slot);
-      const bool reads_tile =
-          data && entry.GetArgEffect(slot, call->kwargs_) == ArgEffect::Read && !entry.IsWorkspaceArg(slot);
-      const auto occurrence = site.uses.size();
-      // Window offsets are scalar metadata. Only the data and GM handle
-      // slots participate in the store's argument effects.
-      const auto kind = data || slot == destination_slot ? UseKind::Argument : UseKind::Metadata;
-      RecordOperand(call->args_[slot], kind, slot);
-      if (!reads_tile || !site.store_operands) continue;
+    for (size_t occurrence = 0; occurrence < site.uses.size(); ++occurrence) {
+      const auto& use = site.uses[occurrence];
+      if (use.effect != OperandEffect::Read || !ReadsDataArgument(*site.access, use.slot)) continue;
       auto& input = site.store_operands->input_occurrence;
-      ++tile_ports;
-      if (tile_ports == 1 && site.uses.size() == occurrence + 1 && site.uses[occurrence].tensor &&
-          site.uses[occurrence].operand == call->args_[slot]) {
+      if (++tile_ports == 1 && use.tensor && use.operand == call.args_[use.slot]) {
         input = occurrence;
       } else {
         input.reset();

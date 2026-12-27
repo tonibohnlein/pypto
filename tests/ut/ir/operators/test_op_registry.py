@@ -1258,8 +1258,9 @@ class TestArgEffects:
     """
 
     def test_unnamed_argument_defaults_to_read(self):
-        """The tile a store copies *from* is read, not written."""
-        assert ir.get_op_arg_effect("tile.store", 0) == ir.ArgEffect.Read
+        """The store offset has no declared effect and defaults to Read."""
+        assert ir.op_has_declared_arg_effect("tile.store", 1) is False
+        assert ir.get_op_arg_effect("tile.store", 1) == ir.ArgEffect.Read
 
     def test_index_past_the_argument_list_is_read(self):
         assert ir.get_op_arg_effect("tile.store", 99) == ir.ArgEffect.Read
@@ -1287,9 +1288,6 @@ class TestArgEffects:
             # A store overwrites the region it lands on; the untouched remainder
             # is neither loaded nor re-stored, so nothing moves into the kernel.
             ("tile.store", 2, ir.ArgEffect.Write),
-            # Same contract, and the one that was missing: a GM tensor written
-            # only by a scatter used to read as a pure input.
-            ("tile.mscatter", 2, ir.ArgEffect.Write),
             ("tensor.assemble", 0, ir.ArgEffect.Write),
             ("tensor.write", 0, ir.ArgEffect.Write),
             # Cross-rank pushes and pulls land in their destination operand.
@@ -1328,6 +1326,12 @@ class TestArgEffects:
     )
     def test_declared_effects(self, op_name, arg_index, expected):
         assert ir.get_op_arg_effect(op_name, arg_index) == expected
+
+    def test_mscatter_reads_source_and_indices_and_writes_destination(self):
+        assert all(ir.op_has_declared_arg_effect("tile.mscatter", slot) for slot in range(3))
+        assert ir.get_op_arg_effect("tile.mscatter", 0) == ir.ArgEffect.Read
+        assert ir.get_op_arg_effect("tile.mscatter", 1) == ir.ArgEffect.Read
+        assert ir.get_op_arg_effect("tile.mscatter", 2) == ir.ArgEffect.Write
 
     def test_atomic_store_reads_its_destination(self):
         """`out += x` is not an overwrite: the accumulate reads the slot first.
@@ -1412,11 +1416,12 @@ class TestArgEffects:
         assert ir.op_has_declared_arg_effect("tile.store", 0) is True
         assert ir.get_op_arg_effect("tile.store", 0) == ir.ArgEffect.Read
         assert ir.op_has_declared_arg_effect("tile.store", 1) is False
-        # tile.mscatter classifies argument 2 with a fixed effect. Its
-        # argument 0 is covered by `per_arg` (it was resized past it) but was
-        # never named, so no verdict was reached about it.
-        assert ir.op_has_declared_arg_effect("tile.mscatter", 2) is True
-        assert ir.op_has_declared_arg_effect("tile.mscatter", 0) is False
+        # The fixed effect for extract's optional scale extends per_arg
+        # past its row index, which still has no declared effect.
+        assert ir.op_has_declared_arg_effect("tile.extract", 4) is True
+        assert ir.get_op_arg_effect("tile.extract", 4) == ir.ArgEffect.Read
+        assert ir.op_has_declared_arg_effect("tile.extract", 1) is False
+        assert ir.get_op_arg_effect("tile.extract", 1) == ir.ArgEffect.Read
         # `no_arg_writes()` is a verdict about every argument at once.
         assert ir.op_has_declared_arg_effect("pld.system.wait", 0) is True
         assert ir.op_has_declared_arg_effect("pld.system.wait", 7) is True

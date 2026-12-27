@@ -61,7 +61,7 @@ enum class OpIRStage : uint8_t { Functional, Buffer };
 
 /// Logical element access of an operation, independent of its instruction,
 /// physical layout and allocation constraints.
-enum class PointwiseIndexing : uint8_t { Broadcast, ColumnExpand, Identity, RowExpand };
+enum class PointwiseIndexing : uint8_t { Broadcast, ColumnExpand, Identity, RowExpand, RowParameters };
 
 enum class BroadcastDomain : uint8_t { Default, MatrixForSingleRow };
 
@@ -70,6 +70,16 @@ struct PointwiseAccess {
   PointwiseIndexing indexing;
   std::vector<size_t> scalar_args = {};  ///< Scalar values in original argument order.
   BroadcastDomain domain = BroadcastDomain::Default;
+  // Zero requires the full registered arity. Optional arguments occupy their
+  // original trailing slots. For checked domains the operator's deducer owns
+  // keyword, type and coupled-operand compatibility.
+  size_t min_arity = 0;
+  bool check_deduction = false;
+
+  static PointwiseAccess Checked(PointwiseIndexing indexing, std::vector<size_t> scalars = {},
+                                 size_t min_arity = 0) {
+    return {std::nullopt, indexing, std::move(scalars), BroadcastDomain::Default, min_arity, true};
+  }
 };
 
 struct TransferAccess {
@@ -92,12 +102,20 @@ struct LoadAccess {};  ///< Rectangular GM window materialized at the authored r
 struct ReductionAccess {
   size_t input;
   size_t axis;
-  size_t scratch;
+  std::optional<size_t> scratch;
+  bool optional_scratch = false;
 };
+
 struct ContractionAccess {
   size_t left;
   size_t right;
+  // The axes address the trailing matrix dimensions for a batched form.
   std::array<size_t, 2> axes;
+  std::optional<size_t> accumulator = std::nullopt;
+  std::optional<size_t> bias = std::nullopt;
+  std::optional<std::array<size_t, 2>> scales = std::nullopt;
+  std::optional<size_t> init_condition = std::nullopt;
+  bool batched = false;
 };
 
 using LogicalAccess = std::variant<PointwiseAccess, TransferAccess, AxisSwapAccess, StoreAccess, LoadAccess,
@@ -172,6 +190,19 @@ enum class ExecutionMemoryAccessEvidence : uint8_t {
   NoAccess,
 };
 
+/// The result aliases a destination whose origin receives the source's valid rectangle.
+struct TileOriginWrite {
+  size_t destination;
+  size_t source;
+};
+
+/// Initialization of a single Tile result after its required inputs are ready.
+enum class TileResultCoverage : uint8_t {
+  Unspecified,
+  ValidRegion,
+  CheckedDomain,  ///< The registered operation guarantees coverage of its checked domain.
+};
+
 /**
  * @brief What executing an operation does to the buffer one argument names.
  *
@@ -200,6 +231,9 @@ enum class ArgEffect : uint8_t {
   Write = 1,      ///< Overwritten without being read first (a destination operand).
   ReadWrite = 2,  ///< Read *and* written — accumulate, atomic update, partial in-place rewrite.
 };
+
+/// Operand evidence available only for a specific, typed call.
+enum class CallOperandRole { Read, Scratch };
 
 /// Merge two independent observations of one argument's effect. Each is a lower
 /// bound on the accesses, so the merge is a union along Read < {Write} < ReadWrite.
@@ -885,6 +919,94 @@ class OpRegistryEntry {
     return execution_memory_access_evidence_;
   }
 
+  inline OpRegistryEntry& allocates_tile_result() {
+    allocates_tile_result_ = true;
+    return *this;
+  }
+
+  [[nodiscard]] bool AllocatesTileResult() const { return allocates_tile_result_; }
+
+  inline OpRegistryEntry& set_tile_result_coverage(TileResultCoverage coverage,
+                                                    std::optional<size_t> arity = std::nullopt) {
+    tile_result_coverage_ = coverage;
+    tile_result_coverage_arity_ = arity;
+    return *this;
+  }
+
+  [[nodiscard]] TileResultCoverage GetTileResultCoverage(const Call& call) const {
+    return !tile_result_coverage_arity_ || *tile_result_coverage_arity_ == call.args_.size()
+               ? tile_result_coverage_
+               : TileResultCoverage::Unspecified;
+  }
+
+  inline OpRegistryEntry& set_tile_origin_write(
+      std::function<std::optional<TileOriginWrite>(const Call&)> resolve) {
+    tile_origin_write_ = std::move(resolve);
+    return *this;
+  }
+
+  [[nodiscard]] std::optional<TileOriginWrite> ResolveTileOriginWrite(const Call& call) const {
+    return tile_origin_write_ ? tile_origin_write_(call) : std::nullopt;
+  }
+
+  /// A Tile argument that supplies a descriptor and does not read its payload.
+  inline OpRegistryEntry& set_descriptor_arg(size_t slot) {
+    descriptor_args_.insert(slot);
+    return *this;
+  }
+
+  [[nodiscard]] bool IsDescriptorArg(size_t slot) const { return descriptor_args_.count(slot) != 0; }
+
+  /// Classify operands whose payload effects depend on the actual call form.
+  /// This evidence is separate from static argument effects and lane splitting.
+  inline OpRegistryEntry& set_call_operand_role(
+      std::function<std::optional<CallOperandRole>(const Call&, size_t)> resolve) {
+    call_operand_role_ = std::move(resolve);
+    return *this;
+  }
+
+  /// A legacy temporary. Unmatched operands keep their other declarations.
+  inline OpRegistryEntry& set_call_scratch(std::function<bool(const Call&, size_t)> scratch) {
+    return set_call_operand_role(
+        [scratch = std::move(scratch)](const Call& call, size_t slot) -> std::optional<CallOperandRole> {
+          return scratch(call, slot) ? std::optional{CallOperandRole::Scratch} : std::nullopt;
+        });
+  }
+
+  /// Flat positional forms with a trailing legacy workspace.
+  inline OpRegistryEntry& set_call_workspace(size_t slot, std::vector<size_t> reads,
+                                              bool optional = false) {
+    return set_call_operand_role(
+        [slot, reads = std::move(reads), optional](const Call& call, size_t arg) -> std::optional<CallOperandRole> {
+          if (call.args_.size() != slot + 1 && (!optional || call.args_.size() != slot)) {
+            return std::nullopt;
+          }
+          if (arg == slot) return CallOperandRole::Scratch;
+          return std::find(reads.begin(), reads.end(), arg) != reads.end()
+                     ? std::optional{CallOperandRole::Read} : std::nullopt;
+        });
+  }
+
+  [[nodiscard]] std::optional<CallOperandRole> ResolveCallOperandRole(const Call& call, size_t slot) const {
+    if (!call_operand_role_ || slot >= call.args_.size() || !call.args_[slot]) return std::nullopt;
+    return call_operand_role_(call, slot);
+  }
+
+  [[nodiscard]] bool HasCompleteCallOperandRoles(const Call& call) const {
+    if (!call_operand_role_ || call.args_.empty()) return false;
+    for (size_t slot = 0; slot < call.args_.size(); ++slot) {
+      if (!ResolveCallOperandRole(call, slot) &&
+          (!call.args_[slot] || call.args_[slot]->GetType()->GetKind() != ObjectKind::ScalarType)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  [[nodiscard]] bool IsCallScratch(const Call& call, size_t slot) const {
+    return ResolveCallOperandRole(call, slot) == CallOperandRole::Scratch;
+  }
+
   /// Mark input argument `arg_index` as one whose buffer must NOT be reused as
   /// this op's output buffer. Unlike not_inplace_safe() (which forbids the
   /// output aliasing ANY still-live input), this targets a *specific* operand
@@ -1153,7 +1275,13 @@ class OpRegistryEntry {
   [[nodiscard]] bool HasDeclaredArgEffect(size_t arg_index) const {
     if (!arg_effects_.has_value()) return false;
     if (arg_effects_->declared_no_writes) return true;
-    return arg_effects_->declared_args.count(arg_index) > 0;
+    return HasExplicitArgEffect(arg_index);
+  }
+
+  /// True for an explicitly named payload effect. A no-writes declaration
+  /// alone leaves whether an operand's payload is read unspecified.
+  [[nodiscard]] bool HasExplicitArgEffect(size_t arg_index) const {
+    return arg_effects_.has_value() && arg_effects_->declared_args.count(arg_index) > 0;
   }
 
   /// The effect on positional argument `arg_index` for a call carrying `kwargs`.
@@ -1316,6 +1444,12 @@ class OpRegistryEntry {
   bool no_duplicate_{false};   ///< True when the op must not run on a second core (set_no_duplicate)
   bool internal_only_{false};  ///< True for compiler-created ops only.
   size_t output_arity_{1};     ///< Values produced; > 1 means a TupleType result
+  bool allocates_tile_result_ = false;
+  TileResultCoverage tile_result_coverage_{TileResultCoverage::Unspecified};
+  std::optional<size_t> tile_result_coverage_arity_;
+  std::function<std::optional<CallOperandRole>(const Call&, size_t)> call_operand_role_;
+  std::set<size_t> descriptor_args_;
+  std::function<std::optional<TileOriginWrite>(const Call&)> tile_origin_write_;
   OpIRStage ir_stage_{OpIRStage::Functional};
   bool output_arity_declared_{false};
   std::map<size_t, BufferArgEffect> buffer_arg_effects_;

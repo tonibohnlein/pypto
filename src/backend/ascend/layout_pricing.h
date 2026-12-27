@@ -13,6 +13,7 @@
 #define PYPTO_SRC_BACKEND_ASCEND_LAYOUT_PRICING_H_
 
 #include <cstdint>
+#include <limits>
 #include <optional>
 
 #include "pypto/backend/common/layout_implementation.h"
@@ -25,7 +26,18 @@ struct A5PointwiseTraversal {
   uint64_t full_chunks;
   uint64_t tail_columns;
   uint64_t chunk_columns = 0;
+
+  [[nodiscard]] bool FitsNativeIssueBounds() const {
+    constexpr auto limit = std::numeric_limits<uint16_t>::max();
+    return rows <= limit && full_chunks + (tail_columns != 0) <= limit;
+  }
 };
+
+[[nodiscard]] inline bool A5CastReadWithinTile(const A5PointwiseTraversal& traversal, bool widening) {
+  // Multirow narrowing reads a pair of FP32 registers per issue.
+  return traversal.tail_columns == 0 &&
+         (widening || traversal.rows == 1 || traversal.full_chunks % 2 == 0);
+}
 
 [[nodiscard]] A5PointwiseTraversal MakeA5PointwiseTraversal(const VecNzGeometry& geometry,
                                                             uint64_t lanes = 0);

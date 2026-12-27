@@ -154,19 +154,8 @@ std::vector<ExprPtr> ValidShape(const TileType& type) {
   return tile_view_semantics::GetEffectiveTileView(type).valid_shape;
 }
 
-bool Functional(const OpRegistryEntry* entry) {
-  return entry && entry->GetExecutionMemoryAccessEvidence() == ExecutionMemoryAccessEvidence::Functional;
-}
-
 bool NoDataAccess(const OpRegistryEntry* entry) {
   return entry && entry->GetExecutionMemoryAccessEvidence() == ExecutionMemoryAccessEvidence::NoAccess;
-}
-
-bool MayWriteArgument(const OpRegistryEntry& entry, const Call& call, size_t slot, bool proved_read = false) {
-  const bool declared = entry.HasDeclaredArgEffect(slot);
-  return entry.IsWorkspaceArg(slot) ||
-         (declared && ArgEffectWrites(entry.GetArgEffect(slot, call.kwargs_))) ||
-         (!declared && !proved_read && !Functional(&entry) && !NoDataAccess(&entry));
 }
 
 bool HasOpaqueEffects(const LayoutSite& site, const CallPtr& call, const OpRegistryEntry* entry) {
@@ -176,15 +165,27 @@ bool HasOpaqueEffects(const LayoutSite& site, const CallPtr& call, const OpRegis
          (entry && (entry->GetIRStage() != OpIRStage::Functional || entry->GetCrossCoreRole()));
 }
 
-bool HasUnknownArgumentEffects(const OpRegistryEntry* entry) {
-  return entry && !Functional(entry) && !NoDataAccess(entry) && !entry->HasDeclaredArgEffects();
-}
-
 bool IsFlatVecView(const TileType& type) {
   const auto view = tile_view_semantics::GetEffectiveTileView(type);
   return type.memory_space_ == MemorySpace::Vec && view.blayout == TileLayout::row_major &&
          view.slayout == TileLayout::none_box && view.compact == CompactMode::null && view.stride.empty() &&
          (!view.start_offset || IsConstValue(view.start_offset, 0));
+}
+
+std::optional<uint64_t> FlatPayloadBytes(const TileType& type) {
+  if (!IsFlatVecView(type) || type.dtype_.IsPackedFp4() || type.dtype_.GetBit() % 8 != 0) {
+    return std::nullopt;
+  }
+  uint64_t bytes = type.dtype_.GetByte();
+  if (bytes == 0) return std::nullopt;
+  for (const auto& dim : type.shape_) {
+    const auto extent = transform_utils::EvalConstInt(dim);
+    if (!extent || *extent <= 0 || static_cast<uint64_t>(*extent) > UINT64_MAX / bytes) {
+      return std::nullopt;
+    }
+    bytes *= static_cast<uint64_t>(*extent);
+  }
+  return bytes;
 }
 
 bool DefinesFullPadding(const CallPtr& call, const TileType& result) {
@@ -207,6 +208,28 @@ bool SameBinding(const MemRefPtr& requested, const MemRefPtr& inherited) {
   if (!requested->is_pinned_ && !inherited->is_pinned_) return true;
   if (requested->slot_count_ != inherited->slot_count_) return false;
   return AreExprsEqual(requested->slot_index_.value_or(nullptr), inherited->slot_index_.value_or(nullptr));
+}
+
+// The storage summary represents only rectangles at the view origin.
+std::vector<ExprPtr> InitializedOriginPatch(const LayoutAnalysis& graph, const LayoutSite& site,
+                                            TensorId destination, const TileType& result) {
+  if (!site.origin_write || !IsFlatVecView(result)) return {};
+  const auto [target_slot, source_slot] = *site.origin_write;
+  const auto target = std::find_if(site.uses.begin(), site.uses.end(), [&](const auto& use) {
+    return use.slot == target_slot && use.MayWriteData() && use.tensor == destination;
+  });
+  const auto source = std::find_if(site.uses.begin(), site.uses.end(), [&](const auto& use) {
+    return use.slot == source_slot && use.ReadsData() && use.tensor && use.initialized;
+  });
+  if (target == site.uses.end() || source == site.uses.end()) return {};
+  const auto& input = graph.tensors[*source->tensor];
+  const auto& output = graph.tensors[destination];
+  if (!IsFlatVecView(*input.descriptor) || input.descriptor->dtype_ != result.dtype_ ||
+      !output.storage.fresh || input.storage.root == output.storage.root || input.storage.window) {
+    return {};
+  }
+  const auto valid = ValidShape(*input.descriptor);
+  return Covers(result.shape_, valid) ? valid : std::vector<ExprPtr>{};
 }
 
 bool SliceIsInitialized(const TileStorage& window, const TileStorage& parent,
@@ -275,16 +298,11 @@ class StorageAnalysis {
       const auto& use = site.uses[user.occurrence];
       const auto call = As<Call>(site.invocation);
       const auto* entry = call ? LookupOpEntry(call->op_) : nullptr;
-      const bool proved_read = site.access && ReadsDataArgument(*site.access, use.slot);
-      if (!entry || (!proved_read && !Functional(entry) && !entry->HasDeclaredArgEffect(use.slot)) ||
-          entry->GetIRStage() != OpIRStage::Functional || entry->GetCrossCoreRole() ||
-          site.opaque_execution || site.region != region || use.kind != UseKind::Argument || use.workspace ||
-          !use.initialized || use.slot >= call->args_.size() || use.operand != call->args_[use.slot] ||
-          op_predicates::IsBufferAliasingViewOp(call->op_->name_) ||
-          entry->GetOutputReusesInputArg() == use.slot) {
-        return false;
-      }
-      return entry->GetArgEffect(use.slot, call->kwargs_) == ArgEffect::Read;
+      return entry && use.effect == OperandEffect::Read && entry->GetIRStage() == OpIRStage::Functional &&
+             !entry->GetCrossCoreRole() && !site.opaque_execution && site.region == region &&
+             use.kind == UseKind::Argument && use.initialized && use.operand == call->args_[use.slot] &&
+             !op_predicates::IsBufferAliasingViewOp(call->op_->name_) &&
+             entry->GetOutputReusesInputArg() != use.slot;
     });
   }
 
@@ -354,7 +372,7 @@ class StorageAnalysis {
       const bool opaque_control = site.boundary == Boundary::ControlFlow && !structured_headers_[id] &&
                                   (As<LoopStmt>(site.statement) || As<IfStmt>(site.statement));
       if (opaque_control || HasOpaqueEffects(site, call, entry) ||
-          (!site.access && HasUnknownArgumentEffects(entry))) {
+          site.unknown_effects) {
         gm_changes_[site.region] = true;
         retained_gm_hazards_.insert(fn.get());
       }
@@ -366,7 +384,7 @@ class StorageAnalysis {
       }
       for (const auto& use : site.uses) {
         if (use.kind != UseKind::Argument || !AsTensorTypeLike(use.operand->GetType()) ||
-            !MayWriteArgument(*entry, *call, use.slot)) {
+            !use.MayWriteData()) {
           continue;
         }
         gm_changes_[site.region] = true;
@@ -375,9 +393,9 @@ class StorageAnalysis {
         // known output handle so mutation of an imported handle or an
         // unsupported GM effect does not become a new proof.
         const auto root = lookup_output(use.operand);
-        if (!root || !IsOp(call, "tile.store") || call->args_.size() < 3 || use.slot != 2 ||
-            use.operand != call->args_[2] ||
-            entry->GetArgEffect(use.slot, call->kwargs_) != ArgEffect::Write) {
+        const auto& store = site.store_operands;
+        if (!root || !store || use.slot != store->destination_slot || use.operand != store->destination ||
+            use.effect != OperandEffect::Write || call->args_.size() != 3) {
           retained_gm_hazards_.insert(fn.get());
         } else if (assign) {
           outputs.emplace(assign->var_.get(), root);
@@ -450,12 +468,11 @@ class StorageAnalysis {
           storage.memref = original.memref;
           // Without an explicit sub-window MemRef the enclosing byte range
           // remains the conservative interference window.
-        } else if (!alias && tensor.field.empty() && site.results.size() == 1 &&
-                   (Functional(entry) || site.access || (call && IsOp(call, "tile.create"))) &&
-                   entry->GetIRStage() == OpIRStage::Functional && !entry->GetCrossCoreRole() &&
+        } else if (!alias && tensor.field.empty() && site.results.size() == 1 && site.result_allocation &&
+                   entry && !entry->GetCrossCoreRole() &&
                    !op_predicates::OutputInheritsSourceBuffer(call->op_->name_)) {
-          // The functional result writes a new Tile and no registered
-          // storage constraint binds it to an input allocation.
+          // The registration grants a new Tile allocation and no storage
+          // constraint binds it to an input allocation.
           storage.root = tensor.definition;
           storage.fresh = true;
         }
@@ -501,10 +518,10 @@ class StorageAnalysis {
       return;
     }
     if (!entry) return;
-    if (!site.access && HasUnknownArgumentEffects(entry)) Opaque(id, site.region);
+    if (site.unknown_effects) Opaque(id, site.region);
     for (const auto& use : site.uses) {
       if (use.kind != UseKind::Argument) continue;
-      if (NoDataAccess(entry) && entry->GetOutputReusesInputArg() == use.slot) {
+      if (use.effect == OperandEffect::DescriptorWrite) {
         // A discarded result can still change the input descriptor.
         if (use.tensor) {
           Write(*use.tensor, id, true);
@@ -512,8 +529,7 @@ class StorageAnalysis {
           Opaque(id, site.region);
         }
       }
-      const bool proved_read = site.access && ReadsDataArgument(*site.access, use.slot);
-      if (use.workspace || MayWriteArgument(*entry, *call, use.slot, proved_read)) {
+      if (use.MayWriteData()) {
         if (use.tensor) {
           Write(*use.tensor, id, false);
         } else if (As<TileType>(use.operand->GetType())) {
@@ -529,7 +545,10 @@ class StorageAnalysis {
       // Classified operand effects say nothing about a result's coverage.
       // Account for the possible write to a result's declared backing even
       // when the execution contract cannot prove any initialized bytes.
-      if (!NoDataAccess(entry)) Write(tensor, id, false);
+      const auto& result = graph_.tensors[tensor];
+      const bool unbound_tuple_allocation =
+          site.result_allocation && !root_ids_[tensor] && !result.field.empty() && !result.declared_alias;
+      if (site.result_may_write && !unbound_tuple_allocation) Write(tensor, id, false);
     }
   }
 
@@ -568,49 +587,49 @@ class StorageAnalysis {
     // Check incoming payload and descriptor versions before propagating
     // initialization. A write at this site can forbid a cached copy, but
     // the original operation reads its own inputs before that write.
-    const auto* load = site.access ? std::get_if<LoadSiteAccess>(&*site.access) : nullptr;
-    bool inputs_initialized = true;
-    std::vector<bool> initialized_args(site.access && call ? call->args_.size() : 0);
-    for (size_t slot = 0; slot < initialized_args.size(); ++slot) {
-      initialized_args[slot] = !ReadsDataArgument(*site.access, slot);
-    }
+    const auto& load = site.load;
+    bool reads_initialized = true;
+    bool effects_and_scratch_proved = !site.opaque_execution && !site.unknown_effects;
     std::unordered_set<const Var*> workspace_roots;
     for (auto& use : site.uses) {
-      if (use.workspace && site.access) {
-        const auto& workspace = graph_.tensors[*use.tensor].storage;
-        // A logical result is only proved across a scratch write when the
-        // workspace is a separate fresh allocation with an explicit alias guard.
-        inputs_initialized &= workspace.fresh && workspace.root && use.forbids_output_alias;
-        if (workspace.root) inputs_initialized &= workspace_roots.insert(workspace.root.get()).second;
+      if (use.workspace) {
+        // A result is proved across a scratch write only for a distinct local
+        // allocation with an alias guard. Ordinary lowering checks required extents.
+        if (!use.tensor) {
+          effects_and_scratch_proved = false;
+          continue;
+        }
+        const auto& workspace = graph_.tensors[*use.tensor];
+        const auto& definition = graph_.sites[workspace.defined_at];
+        const auto& storage = workspace.storage;
+        effects_and_scratch_proved &= storage.fresh && storage.root && use.forbids_output_alias &&
+                                      definition.region == site.region && workspace.defined_at < id;
+        if (storage.root) effects_and_scratch_proved &= workspace_roots.insert(storage.root.get()).second;
         continue;
       }
+      effects_and_scratch_proved &=
+          use.effect != OperandEffect::Unknown && use.effect != OperandEffect::ReadOnly;
       if (!use.tensor) {
-        if (use.kind == UseKind::Argument && As<TileType>(use.operand->GetType())) inputs_initialized = false;
+        if (use.ReadsData() && As<TileType>(use.operand->GetType())) reads_initialized = false;
+        if (use.ReadsData() && AsTensorTypeLike(use.operand->GetType()) && !load) reads_initialized = false;
         continue;
       }
       const auto& source = graph_.tensors[*use.tensor];
       const auto before = Versions(*use.tensor, site.region);
-      const auto& expected = source.storage.versions;
-      const bool current = graph_.sites[source.defined_at].region == site.region && expected.Covers(before);
+      const bool current =
+          graph_.sites[source.defined_at].region == site.region && source.storage.versions.Covers(before);
       if (current) current_at_[*use.tensor] = id;
-      use.initialized =
-          !use.workspace && current && Covers(source.storage.initialized, ValidShape(*source.descriptor));
-      if (use.kind == UseKind::Argument && !use.workspace) {
-        inputs_initialized &= use.initialized;
-        if (use.slot < initialized_args.size() && ReadsDataArgument(*site.access, use.slot) &&
-            use.operand == call->args_[use.slot]) {
-          initialized_args[use.slot] = use.initialized;
-        }
-      }
+      use.initialized = current && Covers(source.storage.initialized, ValidShape(*source.descriptor));
+      if (use.ReadsData()) reads_initialized &= use.initialized;
     }
     for (const auto& use : site.uses) {
       if (workspace_roots.empty()) break;
-      if (use.tensor && !use.workspace) {
-        inputs_initialized &= !workspace_roots.count(graph_.tensors[*use.tensor].storage.root.get());
+      if (use.tensor && !use.workspace && (use.ReadsData() || use.MayWriteData())) {
+        effects_and_scratch_proved &= !workspace_roots.count(graph_.tensors[*use.tensor].storage.root.get());
       }
     }
-    inputs_initialized &=
-        std::all_of(initialized_args.begin(), initialized_args.end(), [](bool b) { return b; });
+    site.effects_and_scratch_proved = effects_and_scratch_proved;
+    const bool inputs_initialized = reads_initialized && effects_and_scratch_proved;
     ApplyEffects(id, site, call, entry);
     for (auto& use : site.uses) {
       if (use.tensor) use.observed = Versions(*use.tensor, site.region);
@@ -630,18 +649,26 @@ class StorageAnalysis {
         const auto& alias_of = graph_.tensors[*aliases_[tensor]];
         const auto& original = alias_of.storage;
         if (!writeback) storage.versions.data = original.versions.data;
-        storage.versions.opaque = original.versions.opaque;
+        const bool writes_alias = site.result_may_write;
+        if (!writes_alias) storage.versions.opaque = original.versions.opaque;
         if (!result.declared_alias || !NoDataAccess(entry)) {
           storage.versions.descriptor = original.versions.descriptor;
         }
         // An in-place partial write preserves known initialized bytes. It
         // cannot promote an uninitialized window to a fully defined one.
-        if (current_at_[*aliases_[tensor]] == id &&
-            result.descriptor->dtype_ == alias_of.descriptor->dtype_) {
+        if (writeback && inputs_initialized && site.result_defines_valid) {
+          storage.initialized = ValidShape(*result.descriptor);
+        } else if (current_at_[*aliases_[tensor]] == id &&
+                   result.descriptor->dtype_ == alias_of.descriptor->dtype_) {
+          auto original_view = tile_view_semantics::GetEffectiveTileView(*alias_of.descriptor);
+          const auto result_view = tile_view_semantics::GetEffectiveTileView(*result.descriptor);
+          original_view.valid_shape = result_view.valid_shape;
+          if (writeback && site.result_defines_valid) original_view.pad = result_view.pad;
           if (storage.offsets == original.offsets && storage.row_bytes == original.row_bytes &&
+              original_view == result_view &&
               ValidExtentsEqual(result.descriptor->shape_, alias_of.descriptor->shape_) &&
               (result.declared_alias || !site.invocation || writeback) &&
-              (!writeback || inputs_initialized)) {
+              (!writes_alias || (writeback && inputs_initialized))) {
             storage.initialized = original.initialized;
             if (original.full_padding && IsOp(call, "tile.set_validshape") && !writeback) {
               auto before = tile_view_semantics::GetEffectiveTileView(*alias_of.descriptor);
@@ -650,7 +677,7 @@ class StorageAnalysis {
               storage.full_padding = before == after && IsFlatVecView(*result.descriptor) &&
                                      ValidExtentsEqual(after.valid_shape, result.descriptor->shape_);
             }
-          } else if (!writeback) {
+          } else if (!writes_alias) {
             const auto valid = ValidShape(*result.descriptor);
             // A flat transpose dual permutes indices over the same storage.
             // Carry the initialized rectangle through this checked view.
@@ -663,9 +690,21 @@ class StorageAnalysis {
             }
           }
         }
+        if (!writes_alias && storage.initialized.empty() && current_at_[*aliases_[tensor]] == id &&
+            !storage.window && !original.window && Covers(original.initialized, alias_of.descriptor->shape_) &&
+            NoDataAccess(entry)) {
+          const auto bytes = FlatPayloadBytes(*alias_of.descriptor);
+          if (bytes && bytes == FlatPayloadBytes(*result.descriptor)) {
+            storage.initialized = result.descriptor->shape_;
+          }
+        }
+        if (writeback && storage.initialized.empty() && effects_and_scratch_proved &&
+            current_at_[*aliases_[tensor]] == id && !storage.window) {
+          storage.initialized = InitializedOriginPatch(graph_, site, *aliases_[tensor], *result.descriptor);
+        }
       } else if ((site.boundary == Boundary::Entry && !region.enclosing_site &&
                   region.function->param_directions_[result.result_slot] != ParamDirection::Out) ||
-                 (site.access && !load && inputs_initialized)) {
+                 (site.result_defines_valid && inputs_initialized && root)) {
         storage.initialized = ValidShape(*result.descriptor);
         storage.versions.data = id;
       } else if (storage.fresh && inputs_initialized && DefinesFullPadding(call, *result.descriptor)) {

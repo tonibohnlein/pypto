@@ -62,7 +62,7 @@ class PinnedTranspose:
         tile = pl.tile.load(src, [0, 0], [32, 64], target_memory=pl.Mem.Vec)
         first = pl.tile.transpose(tile, axis1=0, axis2=1)
         second = pl.tile.transpose(first, axis1=0, axis2=1)
-        root = pl.tile.log(second)
+        root = pl.tile.log(second, high_precision=True)
         return pl.tile.store(root, [0, 0], out)
 
 
@@ -339,7 +339,8 @@ def test_multiple_storage_owners_keep_ordinary_layout(
     assert len(_vec_repacks(_pto_source(tmp_path, "mm"))) == repacks
 
 
-def test_fixed_unproved_transfer_keeps_its_private_pack(tmp_path: Path) -> None:
+@pytest.mark.parametrize("proved", [True, False])
+def test_fixed_transfer_keeps_the_private_pack_only_when_required(tmp_path: Path, proved: bool) -> None:
     @pl.program
     class AdjacentTransfers:
         @pl.function(type=pl.FunctionType.InCore)
@@ -349,6 +350,8 @@ def test_fixed_unproved_transfer_keeps_its_private_pack(tmp_path: Path) -> None:
             a = pl.tile.load(x, [0, 0], [16, 16], target_memory=pl.Mem.Vec)
             c = pl.tile.cast(a, target_type=pl.FP32, mode="rint")
             b = pl.tile.full([16, 16], pl.FP32, 2.0)
+            if not proved:
+                b = pl.tile.set_validshape(b, 16, 16)
             prod = pl.tile.matmul(c, c)
             d = pl.tile.adds(b, 1.0)
             z = pl.tile.matmul_acc(prod, d, c)
@@ -357,7 +360,7 @@ def test_fixed_unproved_transfer_keeps_its_private_pack(tmp_path: Path) -> None:
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=True):
         for strategy, expected in (
             (ir.OptimizationStrategy.Default, 3),
-            (ir.OptimizationStrategy.AutoLayout, 1),
+            (ir.OptimizationStrategy.AutoLayout, 0 if proved else 1),
         ):
             output = tmp_path / strategy.name
             ir.compile(
@@ -371,10 +374,11 @@ def test_fixed_unproved_transfer_keeps_its_private_pack(tmp_path: Path) -> None:
             source = _pto_source(output, "diag")
             repacks = _vec_repacks(source)
             assert len(repacks) == expected
-    # The surviving private pack reads the result of the unchanged adds.
-    (adds,) = [line for line in source.splitlines() if "pto.tadds " in line]
-    adds_result = adds.split(" outs(", 1)[1].split(" : ", 1)[0]
-    assert f"pto.tmov ins({adds_result} :" in repacks[0]
+    if not proved:
+        # The surviving private pack reads the result of the unchanged adds.
+        (adds,) = [line for line in source.splitlines() if "pto.tadds " in line]
+        adds_result = adds.split(" outs(", 1)[1].split(" : ", 1)[0]
+        assert f"pto.tmov ins({adds_result} :" in repacks[0]
 
 
 @pytest.mark.parametrize("strategy", [ir.OptimizationStrategy.Default, ir.OptimizationStrategy.AutoLayout])

@@ -47,6 +47,8 @@ enum class Boundary {
 };
 enum class UseKind { Argument, Dependency, Value, Yield, Metadata };
 
+enum class OperandEffect { None, Unknown, ReadOnly, Read, Write, ReadWrite, DescriptorWrite };
+
 struct StorageVersions {
   std::optional<SiteId> data;
   std::optional<SiteId> descriptor;
@@ -107,6 +109,16 @@ struct LayoutUse {
   StorageVersions observed;
   bool initialized = false;  ///< The declared valid elements are current before this site's effects.
   bool workspace = false;
+  OperandEffect effect = OperandEffect::None;
+
+  [[nodiscard]] bool ReadsData() const {
+    return effect == OperandEffect::Read || effect == OperandEffect::ReadWrite;
+  }
+
+  [[nodiscard]] bool MayWriteData() const {
+    return effect == OperandEffect::Unknown || effect == OperandEffect::Write ||
+           effect == OperandEffect::ReadWrite;
+  }
 
   [[nodiscard]] bool HasCurrentInitialization(const StorageVersions& definition) const {
     return initialized && definition.Covers(observed);
@@ -177,6 +189,14 @@ struct LayoutSite {
   bool blocked_suffix = false;  ///< A preceding control may not return to this site.
   SiteId interval_start = 0;    ///< First site with the same execution predicate in this region.
   std::optional<StoreOperands> store_operands = std::nullopt;
+  std::optional<LoadSiteAccess> load = std::nullopt;
+  // The original offset-free window source and destination, by argument slot.
+  std::optional<std::array<size_t, 2>> origin_write = std::nullopt;
+  bool result_allocation = false;
+  bool result_defines_valid = false;
+  bool result_may_write = false;
+  bool effects_and_scratch_proved = false;
+  bool unknown_effects = false;
 };
 
 struct LayoutAnalysis {

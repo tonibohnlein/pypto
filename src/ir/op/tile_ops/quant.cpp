@@ -102,6 +102,7 @@ TypePtr DeduceQuantType(const std::vector<ExprPtr>& args) {
 
 REGISTER_OP("tile.quant")
     .set_op_category("TileOp")
+    .set_logical_access(PointwiseAccess::Checked(PointwiseIndexing::RowParameters, {}, 2))
     .set_description("A5 row-wise FP32 to 8-bit quantization with optional asymmetric offset")
     .add_argument("src", "FP32 data tile")
     .add_argument("scale", "FP32 per-row scale column tile")

@@ -1660,6 +1660,7 @@ REGISTER_OP("tile.get_block_num")
 
 REGISTER_OP("tile.read")
     .set_op_category("TileOp")
+    .set_arg_effect(0, ArgEffect::Read)
     .set_description("Read a scalar value from a tile at given indices")
     .add_argument("tile", "Input tile (TileType)")
     .add_argument("indices", "Index dimensions (TupleType of ScalarType)")
@@ -1671,6 +1672,7 @@ REGISTER_OP("tile.read")
 
 REGISTER_OP("tile.create")
     .set_op_category("TileOp")
+    .allocates_tile_result()
     .set_description("Create a tile")
     .set_core_affinity(core_affinity::CoreAffinity::SHARED)
     .add_argument("shape", "Shape dimensions (TupleType of ScalarType(INT64))")
@@ -1690,6 +1692,7 @@ REGISTER_OP("tile.create")
 
 REGISTER_OP("tile.load")
     .set_op_category("TileOp")
+    .set_arg_effect(0, ArgEffect::Read)
     .set_logical_access(LoadAccess{})
     .functional_execution_memory_access()
     .set_description("Copy data from tensor to unified buffer (tile)")
@@ -1717,6 +1720,8 @@ REGISTER_OP("tile.load")
 
 REGISTER_OP("tile.store")
     .set_op_category("TileOp")
+    .set_arg_effect(3, ArgEffect::Read)
+    .set_arg_effect(4, ArgEffect::Read)
     .set_description("Copy data from an on-chip tile to a tensor")
     .set_logical_access(StoreAccess{})
     .add_argument("tile", "Source tile (TileType)")
@@ -1819,6 +1824,8 @@ TypePtr DeduceTileMscatterType(const std::vector<ExprPtr>& args,
 
 REGISTER_OP("tile.mscatter")
     .set_op_category("TileOp")
+    .set_arg_effect(0, ArgEffect::Read)
+    .set_arg_effect(1, ArgEffect::Read)
     .set_description(
         "Scatter-store elements from src tile to tensor at per-element indices "
         "(maps to pto.mscatter)")
@@ -2043,6 +2050,15 @@ TypePtr DeduceTileMgatherType(const std::vector<ExprPtr>& args,
 
 REGISTER_OP("tile.mgather")
     .set_op_category("TileOp")
+    .allocates_tile_result()
+    .set_call_scratch([](const Call& call, size_t slot) {
+      return slot == 2 && call.args_.size() > slot &&
+             GetMemorySpaceKwarg(call.kwargs_, "target_memory", MemorySpace::Vec) == MemorySpace::Mat &&
+             GetIntKwarg(call.kwargs_, "coalesce", static_cast<int>(MgatherCoalesceMode::kRow)) ==
+                 static_cast<int>(MgatherCoalesceMode::kElem);
+    })
+    .set_arg_effect(0, ArgEffect::Read)
+    .set_arg_effect(1, ArgEffect::Read)
     .set_description(
         "Gather-load rows or elements from a GM tensor into a fresh Vec or Mat tile "
         "(maps to pto.mgather)")
@@ -2077,6 +2093,7 @@ REGISTER_OP("tile.mgather")
 
 REGISTER_OP("tile.move")
     .set_op_category("TileOp")
+    .set_tile_result_coverage(TileResultCoverage::CheckedDomain)
     .functional_execution_memory_access()
     .set_logical_access(TransferAccess{
         [](const Call& call) {
@@ -2161,6 +2178,7 @@ REGISTER_OP("tile.alloc")
 
 REGISTER_OP("tile.full")
     .set_op_category("TileOp")
+    .set_tile_result_coverage(TileResultCoverage::ValidRegion)
     .functional_execution_memory_access()
     .set_description("Create a tile of specified shape and filling value in UB")
     .add_argument("shape", "Shape dimensions (TupleType of ScalarType(INT64))")
@@ -2174,6 +2192,8 @@ REGISTER_OP("tile.full")
 
 REGISTER_OP("tile.ci")
     .set_op_category("TileOp")
+    .set_tile_result_coverage(TileResultCoverage::ValidRegion, 2)
+    .set_call_scratch([](const Call& call, size_t slot) { return call.args_.size() == 3 && slot == 2; })
     .functional_execution_memory_access()
     .set_description("Generate a contiguous integer sequence into a destination tile (pto.tci)")
     .add_argument("start", "Starting integer scalar (must match dst dtype)")
@@ -2199,6 +2219,9 @@ REGISTER_OP("tile.ci")
 
 REGISTER_OP("tile.tri")
     .set_op_category("TileOp")
+    .no_arg_writes()
+    .allocates_tile_result()
+    .set_tile_result_coverage(TileResultCoverage::ValidRegion)
     .set_description("Generate a lower/upper triangular mask tile (pto.ttri)")
     .add_argument("diagonal", "Diagonal offset scalar (INT32)")
     .add_argument("shape", "Destination shape (2D TupleType of ConstInt)")
@@ -2213,6 +2236,7 @@ REGISTER_OP("tile.tri")
 
 REGISTER_OP("tile.random")
     .set_op_category("TileOp")
+    .set_tile_result_coverage(TileResultCoverage::ValidRegion)
     .functional_execution_memory_access()
     .set_description("Generate counter-based pseudo-random values into a destination tile (pto.trandom)")
     .add_argument("key0", "First key word (INT32 scalar)")

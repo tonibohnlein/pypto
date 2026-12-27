@@ -19,6 +19,7 @@
 
 #include "pypto/backend/common/backend.h"
 #include "pypto/ir/kind_traits.h"
+#include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "src/backend/ascend/ordinary_pointwise.h"
 
 namespace pypto::backend {
@@ -49,26 +50,31 @@ ir::CallPtr BindA5PointwiseLayouts(const ir::CallPtr& call, const ir::TileTypePt
 
 std::optional<layout::OperationDescription> DescribeA5Pointwise(
     const Backend& backend, const ir::CallPtr& call, const ir::TileTypePtr& result,
-    const layout::OperationFacts& facts, const A5LayoutPricing& pricing, bool defines_valid_result) {
-  if (!facts.access || !facts.output || !facts.output->fresh) {
+    const layout::OperationFacts& facts, const A5LayoutPricing& pricing, bool defines_valid_result,
+    std::optional<A5VectorCounts> bounded_native_work) {
+  const auto* access = facts.access ? std::get_if<ir::PointwiseSiteAccess>(&*facts.access) : nullptr;
+  if (!access || !facts.output || !facts.output->fresh || facts.inputs.size() != call->args_.size()) {
     return std::nullopt;
   }
-  const auto analyzed = AnalyzePointwise(backend, call, result);
-  if (!analyzed || !analyzed->ordinary_legal || facts.inputs.size() != call->args_.size())
-    return std::nullopt;
-  const auto& pointwise = *analyzed;
-  const auto& geometry = pointwise.writer.geometry;
-  const auto& native = pointwise.native_work;
-  const bool expands = pointwise.ordered_broadcast;
+  const bool external = std::any_of(facts.inputs.begin(), facts.inputs.end(),
+                                    [](const auto& input) { return input.ordinary_external_read; });
+  // A proven external operand can only use its original native binding.
+  // Its estimate does not require any configured writer or NZ geometry.
+  const auto analyzed = external ? std::nullopt : AnalyzePointwise(backend, call, result);
+  if (external ? !bounded_native_work : !analyzed || !analyzed->ordinary_legal) return std::nullopt;
 
-  const layout::ResultStorage storage{geometry.logical_bytes, false};
+  const auto bytes = external ? ir::utils::StaticPhysicalAllocationBytes(result, ir::MemorySpace::Vec, backend)
+                              : std::optional{analyzed->writer.geometry.logical_bytes};
+  if (!bytes) return std::nullopt;
+  const bool expands = analyzed && analyzed->ordered_broadcast;
+  const layout::ResultStorage storage{bytes, false};
   layout::OperationDescription description{
       {storage, expands ? layout::FixedSiteMemory{} : layout::kNoExtraWorkspace, defines_valid_result}, {}};
 
   std::vector<layout::InputPort> ports;
   std::vector<size_t> disjoint_slots;
-  for (size_t slot = 0; slot < pointwise.writer.projections.size(); ++slot) {
-    if (!pointwise.writer.projections[slot]) continue;
+  for (size_t slot = 0; slot < access->inputs.size(); ++slot) {
+    if (!access->inputs[slot]) continue;
     const auto& input = facts.inputs[slot];
     if (!input.tensor || !input.tensor->fresh ||
         input.initialization != layout::OperandInitialization::Defined) {
@@ -80,24 +86,23 @@ std::optional<layout::OperationDescription> DescribeA5Pointwise(
 
   std::optional<layout::Estimate> ordinary_price;
   std::vector<layout::Temporary> ordinary_temps;
-  if (expands) {
-    ordinary_temps.push_back({ir::MemorySpace::Vec, geometry.logical_bytes, 0, 0, std::nullopt});
-  }
-  if (native) {
+  if (expands) ordinary_temps.push_back({ir::MemorySpace::Vec, *bytes, 0, 0, std::nullopt});
+  const auto native = analyzed ? analyzed->native_work : std::nullopt;
+  if (external) {
+    ordinary_price = PriceA5Vector(*bounded_native_work, pricing.vector);
+  } else if (native) {
     ordinary_price = expands ? PriceA5OrderedColumn(*native->expansion, native->arithmetic, pricing.vector)
                              : PriceA5Vector(native->arithmetic, pricing.vector);
   }
   layout::Work original{layout::WorkKind::Pointwise, {}, {}, layout::Lowering::KeepOriginal, ordinary_price};
-  description.offers.push_back(
-      {ports,
-       facts.output->declared,
-       {{original}, storage, std::move(ordinary_temps), native && native->bounded_loads},
-       true,
-       {}});
-  if (!ordinary_price || std::any_of(facts.inputs.begin(), facts.inputs.end(),
-                                     [](const auto& input) { return input.ordinary_external_read; })) {
-    return description;
-  }
+  description.offers.push_back({ports,
+                                facts.output->declared,
+                                {{original}, storage, std::move(ordinary_temps),
+                                 external || (native && native->bounded_loads)},
+                                true,
+                                {}});
+  if (!ordinary_price || external) return description;
+  const auto& pointwise = *analyzed;
 
   constexpr ir::Projection kMatrix{ir::Index::Row, ir::Index::Column};
   using CandidateInputs = std::vector<std::pair<size_t, layout::Representation>>;
@@ -110,9 +115,7 @@ std::optional<layout::OperationDescription> DescribeA5Pointwise(
       const auto operand = ir::AsVarLike(call->args_[slot]);
       const auto input = operand ? ir::As<ir::TileType>(operand->GetType()) : nullptr;
       const auto geometry = GetVecNzGeometry(MakeVecNzTile(input, pitch));
-      const auto& available = facts.inputs[slot].owned_source_layouts;
-      if (!input || input->memref_ || !geometry ||
-          std::find(available.begin(), available.end(), geometry->representation) == available.end()) {
+      if (!input || input->memref_ || !geometry) {
         continue;
       }
       uniform.emplace_back(slot, geometry->representation);
@@ -120,7 +123,8 @@ std::optional<layout::OperationDescription> DescribeA5Pointwise(
     // Vary one distinct matrix source at a time, preserving repeated
     // occurrences as separate slots that request the same representation.
     // A binary writer also supports reading both sources at a uniform
-    // pitch. Output pitch is independent. Fixed flat sources add no rows.
+    // pitch. Output pitch is independent. These tuples declare reader
+    // requirements. The instance checks which source can supply each use.
     if (uniform.size() == 2 && call->args_[uniform[0].first] != call->args_[uniform[1].first]) {
       for (const auto& source : uniform) tuples.push_back({source});
     }

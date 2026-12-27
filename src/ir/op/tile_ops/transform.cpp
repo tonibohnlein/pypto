@@ -595,6 +595,9 @@ REGISTER_OP("tile.reinterpret_view")
 
 REGISTER_OP("tile.transpose")
     .set_op_category("TileOp")
+    .allocates_tile_result()
+    .set_tile_result_coverage(TileResultCoverage::CheckedDomain)
+    .set_call_workspace(3, {0}, true)
     .set_description("Transpose tile by swapping two axes")
     .add_argument("input", "Input tile (TileType)")
     .add_argument("axis1", "First axis to swap (ConstInt)")
@@ -790,6 +793,18 @@ TypePtr DeduceTileAssembleType(const std::vector<ExprPtr>& args,
 
 REGISTER_OP("tile.assemble")
     .set_op_category("TileOp")
+    .set_arg_effect(1, ArgEffect::Read)
+    .set_arg_effect(3, ArgEffect::Read)
+    .set_tile_origin_write([](const Call& call) -> std::optional<TileOriginWrite> {
+      if (call.args_.size() != 3 || !call.kwargs_.empty() || !call.attrs_.empty()) return std::nullopt;
+      const auto offsets = As<MakeTuple>(call.args_[2]);
+      if (!offsets || offsets->elements_.size() != 2 ||
+          !std::all_of(offsets->elements_.begin(), offsets->elements_.end(),
+                       [](const auto& offset) { return IsConstValue(offset, 0); })) {
+        return std::nullopt;
+      }
+      return TileOriginWrite{0, 1};
+    })
     .set_description("Write source tile data into target tile at specified offset")
     .add_argument("target", "Target tile (TileType)")
     .add_argument("source", "Source tile to write (TileType)")
@@ -1025,6 +1040,10 @@ TypePtr DeduceTileExtractType(const std::vector<ExprPtr>& args,
 
 REGISTER_OP("tile.extract")
     .set_op_category("TileOp")
+    .allocates_tile_result()
+    .set_arg_effect(0, ArgEffect::Read)
+    .set_arg_effect(4, ArgEffect::Read)
+    .set_tile_result_coverage(TileResultCoverage::ValidRegion)
     .set_description("Extract a sub-tile from src at (index_row, index_col) — ISA TEXTRACT Variant 1")
     .add_argument("src", "Source tile (TileType, 2D; typically Mat or Acc memory)")
     .add_argument("index_row", "Starting row offset (ScalarType INT64/UINT64/INDEX)")
@@ -1112,6 +1131,7 @@ TypePtr DeduceTileExtractIntoType(const std::vector<ExprPtr>& args,
 // the existing address-bound MX scale case.
 REGISTER_OP("tile.extract_into")
     .set_op_category("TileOp")
+    .set_tile_result_coverage(TileResultCoverage::ValidRegion)
     .set_description("Extract a Mat window into an existing L0 data or MX scale tile")
     .add_argument("dst", "Existing L0A/L0B data or bound MX scale tile")
     .add_argument("src", "Source tile in L1 (Mat)")
@@ -1219,6 +1239,8 @@ TypePtr DeduceTileScatterUpdateType(const std::vector<ExprPtr>& args,
 
 REGISTER_OP("tile.scatter_update")
     .set_op_category("TileOp")
+    .set_arg_effect(1, ArgEffect::Read)
+    .set_arg_effect(2, ArgEffect::Read)
     .set_description(
         "Update input tile rows at positions given by 2D index tile with values from src. "
         "Supports 2D input [rows, d] with 2D src [b*s, d], and 4D input [blockNum, blockSize, 1, d] "
@@ -1279,6 +1301,7 @@ TypePtr DeduceTileConcatType(const std::vector<ExprPtr>& args,
 
 REGISTER_OP("tile.concat")
     .set_op_category("TileOp")
+    .set_tile_result_coverage(TileResultCoverage::ValidRegion)
     .functional_execution_memory_access()
     .set_description("Concatenate two tiles along column dimension")
     .add_argument("src0", "First source tile (TileType)")

@@ -30,6 +30,7 @@
 #include "pypto/backend/ascend/910/backend_910.h"
 #include "pypto/backend/ascend/950/backend_950.h"
 #include "pypto/backend/ascend/ascend_cross_core_plan.h"
+#include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/backend/common/lowering_options.h"
 #include "pypto/codegen/pto/pto_codegen.h"
@@ -2651,8 +2652,15 @@ void TestAscendShortPointwiseResults() {
     const auto ordinary = al::MaterializeLayout(instance, instance.Resolve(*instance.Baseline()), target);
     assert(ordinary && *ordinary == program);
     const bool full = test == Case::Add || test == Case::Cast;
-    assert(instance.Copies().size() == (full ? 2 : 0));
-    if (!full) continue;
+    const auto copies_of_result = std::count_if(instance.Copies().begin(), instance.Copies().end(),
+                                                [&](const auto& copy) {
+                                                  return copy.conversion.value == tensor;
+                                                });
+    assert(copies_of_result == (full ? 2 : 0));
+    if (!full) {
+      assert(instance.Copies().empty());
+      continue;
+    }
     const auto bytes_per_element = test == Case::Cast ? 4 : 2;
     const bool tail = columns * bytes_per_element % 256 != 0;
     for (size_t op_index = 0; op_index < instance.Sites().size(); ++op_index) {
@@ -2664,7 +2672,11 @@ void TestAscendShortPointwiseResults() {
     }
     for (const auto& binding : instance.Copies()) {
       const auto& conversion = binding.conversion;
-      assert(conversion.value == tensor && binding.placement.after == value.defined_at);
+      if (conversion.value != tensor) {
+        assert(conversion.value == FindValue(graph, input));
+        continue;
+      }
+      assert(binding.placement.after == value.defined_at);
       const auto& action = binding.recipe.recipe.actions.front();
       assert(action.call_template && (action.lowering == bl::Lowering::Configured) == tail);
       auto forced = *instance.Baseline();
@@ -2728,7 +2740,7 @@ void TestDefaultUnaryOffersRequireBackendEvidence() {
     assert(none.SiteEvidence()[site].offered == 0 && none.SiteEvidence()[site].scratch_unknown);
     const auto supported = al::BuildLayoutInstance(graph, target, true);
     assert(supported.SiteEvidence()[site].ordinary && supported.SiteEvidence()[site].readable_result &&
-           supported.SiteEvidence()[site].offered == 3);
+           supported.SiteEvidence()[site].offered == 7);
     if (operation == "tile.sqrt") {
       // The native and register default contracts are insufficient for a
       // precision-bearing invocation, even when logical access is identical.
@@ -3788,6 +3800,177 @@ void TestRegisteredPointwiseBaselinePrice() {
   context.ExitContext();
 }
 
+void TestFixedLoadPointwiseComposition() {
+  const auto& target = backend::Backend950::Instance();
+  const auto& registry = ir::OpRegistry::GetInstance();
+  const auto vec = ir::MemorySpace::Vec;
+  ir::PassContext context({}, ir::VerificationLevel::Basic, ir::DiagnosticPhase::PrePipeline, {},
+                          ir::MemoryPlanner::PyPTO, false, ir::kDefaultRuntimeKind, false);
+  context.EnterContext();
+  bool constrained_optimum = false;
+  for (const int64_t rows : {16, 32}) {
+    const auto pair = [](int64_t a, int64_t b) {
+      return std::make_shared<ir::MakeTuple>(
+          std::vector<ir::ExprPtr>{ir::MakeIndexConst(a, kSpan), ir::MakeIndexConst(b, kSpan)}, kSpan);
+    };
+    const auto gm = Var("gm", std::make_shared<ir::TensorType>(std::vector<int64_t>{rows, 128},
+                                                               DataType::FP16, std::nullopt));
+    const auto build = [&](size_t chain, bool repeat, bool fanout) {
+      std::vector<ir::StmtPtr> body;
+      const auto bind = [&](const ir::CallPtr& call) {
+        const auto value = Var("tile" + std::to_string(body.size()), call->GetType());
+        body.push_back(std::make_shared<ir::AssignStmt>(value, call, kSpan));
+        return value;
+      };
+      const auto x = bind(registry.Create("tile.load", {gm, pair(0, 0), pair(rows, 128), pair(rows, 128)},
+                                          {{"target_memory", vec}}, kSpan));
+      auto value = x;
+      for (size_t i = 0; i < chain; ++i) {
+        const auto input = fanout ? x : value;
+        value = bind(repeat ? registry.Create("tile.add", {input, input}, kSpan)
+                            : registry.Create("tile.abs", {input}, kSpan));
+      }
+      if (chain == 1) {
+        for (const auto& source : {x, value}) {
+          const auto move = registry.Create("tile.move", {source}, {{"target_memory", ir::MemorySpace::Mat}},
+                                             kSpan);
+          bind(move);
+        }
+      }
+      const auto fn = std::make_shared<ir::Function>(
+          "fixed_load", std::vector{gm}, std::vector{ir::ParamDirection::In}, std::vector<ir::TypePtr>{},
+          std::make_shared<ir::SeqStmts>(std::move(body), kSpan), kSpan, ir::FunctionType::InCore);
+      return std::make_tuple(std::make_shared<ir::Program>(std::vector<ir::FunctionPtr>{fn}, "fixed_load", kSpan),
+                             x, value);
+    };
+
+    const auto [program, input, result] = build(1, false, false);
+    const auto graph = al::AnalyzeLayout(program);
+    const auto x = FindValue(graph, input);
+    const auto absolute = FindValue(graph, result);
+    const auto region = graph.sites[graph.tensors[x].defined_at].region;
+    for (const auto& [load, block] :
+         {std::pair{4.0, std::optional<double>{1.0}}, std::pair{1.0, std::optional<double>{4.0}},
+          std::pair{1.0, std::optional<double>{}}}) {
+      backend::A5LayoutPricing rates;
+      rates.vector.load = load;
+      rates.vector.block_load = block;
+      const auto instance = al::BuildLayoutInstance(graph, backend::MakeAscendLayoutImplementation(target, rates), true);
+      assert(instance.Baseline() && instance.SiteEvidence()[graph.tensors[x].defined_at].readable_result);
+      const auto& ops = instance.Numeric().operations;
+      assert(ops.size() == 3 && ops[0].output == absolute && ops[0].choices.size() == (block ? 7 : 3));
+      double best = std::numeric_limits<double>::infinity();
+      struct Feasible {
+        al::Assignment choices;
+        uint64_t peak;
+        double cycles;
+      };
+      std::vector<Feasible> candidates;
+      const auto baseline = instance.Resolve(*instance.Baseline());
+      const auto baseline_peak = Capacity(baseline, region, vec, 1 << 20).peak;
+      uint64_t smallest_peak = baseline_peak;
+      for (uint16_t a = 0; a < ops[0].choices.size(); ++a) {
+        for (uint16_t b = 0; b < ops[1].choices.size(); ++b) {
+          for (uint16_t c = 0; c < ops[2].choices.size(); ++c) {
+            const auto plan = instance.Resolve({a, b, c});
+            if (plan.error != al::SolveError::None) continue;
+            double cycles = 0;
+            for (const auto& event : plan.events) cycles += event.cycles.value();
+            best = std::min(best, cycles);
+            const auto capacity = Capacity(plan, region, vec, 1 << 20);
+            assert(capacity.error == al::SolveError::None);
+            smallest_peak = std::min(smallest_peak, capacity.peak);
+            candidates.push_back({{a, b, c}, capacity.peak, cycles});
+          }
+        }
+      }
+      assert(candidates.size() == (block ? 27 : 15));
+      const auto winner = al::SolveLayout(instance, target);
+      assert(winner.Feasible() && winner.score.cycles == best);
+      const auto plan = instance.Resolve(winner.choices);
+      const auto& abs_choice = ops[0].choices[winner.choices.front()];
+      assert((abs_choice.inputs.front().layout != 0) == (load == 4.0));
+      if (load == 4.0) {
+        assert(plan.copies.size() == 1 && plan.copies.front().users.size() == 2 && abs_choice.output_layout != 0);
+        const auto& copy = plan.copies.front();
+        const auto& binding = instance.Copies()[copy.binding];
+        assert(binding.conversion.value == x && binding.placement.after == graph.tensors[x].defined_at);
+        const auto& allocation = plan.storage[copy.backing];
+        for (const auto& read : plan.reads) {
+          if (read.backing == copy.backing) {
+            assert(allocation.first < plan.events[read.event].time && allocation.last >= plan.events[read.event].time);
+          }
+        }
+        assert(std::count_if(plan.events.begin(), plan.events.end(), [](const auto& event) {
+                 return event.work == bl::WorkKind::Transfer;
+               }) == 2);
+      }
+      const auto tight = smallest_peak;
+      const auto winner_capacity = Capacity(plan, region, vec, tight);
+      constrained_optimum |= winner_capacity.error == al::SolveError::Capacity;
+      const auto memory = [&](const al::Assignment& assignment) {
+        return instance.Resolve(assignment).MemoryRegions({{region, vec, tight}});
+      };
+      double bounded = std::numeric_limits<double>::infinity();
+      const Feasible* seed = nullptr;
+      for (const auto& candidate : candidates) {
+        if (candidate.peak > tight) continue;
+        if (!seed) seed = &candidate;
+        bounded = std::min(bounded, candidate.cycles);
+      }
+      assert(seed);
+      const auto limited = al::SolveWithCapacity(instance.Numeric(), memory, {}, al::Algorithm::Treewidth,
+                                                  std::nullopt, seed->choices);
+      assert(limited.Feasible());
+      // Capacity retries pin allocations with the reported conflict and may
+      // retain the feasible seed. The ample-capacity comparison is exact.
+      assert(limited.score.cycles >= bounded && limited.score.cycles <= seed->cycles);
+      assert(al::CheckCapacity(memory(limited.choices).front()).error == al::SolveError::None);
+    }
+
+    for (const bool fanout : {false, true}) {
+      size_t prior_operations = 0;
+      size_t prior_copies = 0;
+      for (const size_t count : {16, 32}) {
+        const auto [network, src, dst] = build(count, fanout, fanout);
+        (void)src;
+        (void)dst;
+        const auto network_graph = al::AnalyzeLayout(network);
+        auto provider = backend::MakeAscendLayoutImplementation(target);
+        size_t operations = 0;
+        size_t copies = 0;
+        provider.DescribeOperation = [&, describe = provider.DescribeOperation](const auto&... args) {
+          ++operations;
+          return describe(args...);
+        };
+        provider.DescribeConversion = [&, describe = provider.DescribeConversion](const auto&... args) {
+          ++copies;
+          return describe(args...);
+        };
+        const auto instance = al::BuildLayoutInstance(network_graph, provider);
+        assert(instance.Baseline() && instance.Sites().size() == count && operations == count + 1);
+        assert(copies > 0 && copies <= 2 * count);
+        if (prior_operations) {
+          assert(operations - 1 == 2 * (prior_operations - 1));
+          assert(copies == (fanout ? prior_copies : 2 * prior_copies));
+        }
+        prior_operations = operations;
+        prior_copies = copies;
+        if (fanout) {
+          for (const auto& op : instance.Numeric().operations) {
+            for (const auto& choice : op.choices) {
+              assert(choice.inputs.size() == 2 && choice.inputs[0].value == choice.inputs[1].value &&
+                     choice.inputs[0].layout == choice.inputs[1].layout);
+            }
+          }
+        }
+      }
+    }
+  }
+  assert(constrained_optimum);
+  context.ExitContext();
+}
+
 void TestAscendSharedPacks() {
   const auto& target = backend::Backend950::Instance();
   auto unpriced_gap = backend::A5LayoutPricing{};
@@ -4065,7 +4248,12 @@ void TestAscendDirectWriter() {
         result = var;
         facts = site;
         for (const auto& offer : description.offers) {
-          if (offer.recipe.actions.back().configured_result) direct.push_back(offer);
+          if (offer.recipe.actions.back().configured_result &&
+              std::all_of(offer.inputs.begin(), offer.inputs.end(), [](const auto& port) {
+                return port.layout.scatter == ir::TileLayout::none_box;
+              })) {
+            direct.push_back(offer);
+          }
         }
       }
       return description;
@@ -4103,10 +4291,11 @@ void TestAscendDirectWriter() {
       auto prospective = facts;
       prospective.context.buffer_may_select = true;
       const auto retained = provider.DescribeOperation(original, result, prospective);
-      assert(retained.offers.size() == direct.size() + 1);
       assert(std::count_if(retained.offers.begin(), retained.offers.end(), [](const auto& offer) {
-               return offer.recipe.actions.back().configured_result != nullptr;
-             }) == static_cast<ptrdiff_t>(direct.size()));
+               return std::all_of(offer.inputs.begin(), offer.inputs.end(), [](const auto& port) {
+                 return port.layout.scatter == ir::TileLayout::none_box;
+               });
+             }) == static_cast<ptrdiff_t>(direct.size() + 1));
     }
     if (width == 128) {
       const auto excludes_vf = [](const al::LayoutInstance& candidate) {
@@ -4195,7 +4384,10 @@ void TestAscendDirectWriter() {
       const auto& choices = instance.Sites()[producer].choices;
       const auto selected = std::find_if(choices.begin(), choices.end(), [&](const auto& choice) {
         const auto& configured = choice.recipe.actions.back().configured_result;
-        return configured && la::HasLayout(configured, offer.output);
+        const auto i = static_cast<size_t>(&choice - choices.data());
+        const auto& inputs = instance.Numeric().operations[producer].choices[i].inputs;
+        return configured && la::HasLayout(configured, offer.output) &&
+               std::all_of(inputs.begin(), inputs.end(), [](const auto& port) { return port.layout == 0; });
       });
       assert(selected != choices.end());
       forced[producer] = static_cast<uint16_t>(selected - choices.begin());
@@ -4938,7 +5130,7 @@ void TestCheckedStoreBoundary() {
   load_facts.ordinary_only = true;
   assert(evidence.Publish(load_site, *loaded, load_facts,
                           target.DescribeOperation(load, source, load_facts).ordinary,
-                          la::LayoutOperationEvidence::InputsDefined(load_facts)));
+                          evidence.InputsDefined(load_site, load_facts)));
   const auto fixed = la::CollectFixedInputs(graph, target, evidence);
   const auto& store_entry = registry.GetEntry("tile.store");
   const std::array<ir::VarPtr, 2> destinations{output, assigned};
@@ -5060,6 +5252,88 @@ void TestCheckedStoreBoundary() {
   assert(unsafe.Baseline() && unsafe.OrdinaryPlan().copies.empty());
 }
 
+void TestRowReductionBackendEvidence() {
+  using Init = bl::OperandInitialization;
+  using ir::MemorySpace;
+  const auto& ascend = backend::Backend950::Instance();
+  class Override final : public backend::Backend {
+   public:
+    explicit Override(const backend::Backend& original) : Backend(original.GetSoC()) {
+      RegisterExtension(original.GetExtension<backend::AscendCrossCoreSpec>());
+      RegisterExtension(&backend::GetAscend950TargetSpec());
+    }
+    std::string GetTypeName() const override { return "fixed-row-test"; }
+    std::string GetArchFamily() const override { return "ascend"; }
+  };
+  const auto& registry = ir::OpRegistry::GetInstance();
+  for (const char* name : {"tile.row_sum", "tile.row_max", "tile.row_min"}) {
+    const auto input = Var("src", Tile({16, 128}, {16, 128}));
+    const auto scratch = Var("scratch", input->GetType());
+    const auto call = registry.Create(name, {input, scratch}, kSpan);
+    const bl::Representation flat{MemorySpace::Vec, ir::TileLayout::row_major, ir::TileLayout::none_box, 512};
+    auto column = flat;
+    column.block = ir::TileLayout::col_major;
+    const bl::TensorFacts source{flat, DataType::FP16, {16, 128}, {16, 128}, true};
+    const bl::TensorFacts result{column, DataType::FP16, {16, 1}, {16, 1}, true};
+    const bl::OperationFacts facts{ir::ReductionSiteAccess{0, 1, 1}, result,
+                                   {{source, nullptr, Init::Defined}, {source}},
+                                   {ir::FunctionType::InCore, {}, false, true, true}};
+    const auto describe = [&](const backend::Backend& target, const auto& candidate, const auto& evidence) {
+      const auto extension = backend::MakeAscendLayoutImplementation(target);
+      const auto assigned = Var("column", candidate->GetType());
+      const auto description = extension.DescribeOperation(candidate, assigned, evidence);
+      assert(description.offers.empty());
+      return description.ordinary.defines_valid_result;
+    };
+    assert(describe(ascend, call, facts));
+
+    for (const auto spec : {std::any{}, std::any{17}}) {
+      Override target(ascend);
+      {
+        auto entry = target.RegisterOp(name);
+        entry.f_codegen([](const auto&, auto&) { return std::string{}; });
+        if (spec.has_value()) entry.set_lowering_spec(spec);
+      }
+      assert(target.CheckOpSupport(call).status == backend::OpSupportStatus::Supported);
+      assert(!describe(target, call, facts));
+    }
+    auto wrong_slot = facts;
+    wrong_slot.access = ir::ReductionSiteAccess{1, 1, 0};
+    assert(!describe(ascend, call, wrong_slot));
+    auto missing = facts;
+    missing.inputs[1].tensor.reset();
+    assert(!describe(ascend, call, missing));
+    auto aliased = ir::MutableCopy(call);
+    aliased->args_[1] = aliased->args_[0];
+    assert(!describe(ascend, aliased, facts));
+    auto stale = facts;
+    stale.inputs[0].initialization = Init::Unproved;
+    assert(!describe(ascend, call, stale));
+    auto partial = facts;
+    partial.inputs[0].tensor->valid[1] = 96;
+    assert(!describe(ascend, call, partial));
+    auto wrong_dtype = facts;
+    wrong_dtype.inputs[0].tensor->dtype = DataType::INT16;
+    wrong_dtype.inputs[1].tensor->dtype = DataType::INT16;
+    wrong_dtype.output->dtype = DataType::INT16;
+    const auto integer_type = std::make_shared<ir::TileType>(std::vector<int64_t>{16, 128},
+                                                               DataType::INT16, std::nullopt, std::nullopt,
+                                                               MemorySpace::Vec);
+    const auto integer = registry.Create(
+        name, {Var("integer_source", integer_type), Var("integer_scratch", integer_type)}, kSpan);
+    assert(!describe(ascend, integer, wrong_dtype));
+
+    bool rejected = false;
+    try {
+      const auto undersized = Var("small_scratch", Tile({16, 64}, {16, 64}));
+      (void)registry.Create(name, {input, undersized}, kSpan);
+    } catch (const pypto::ValueError&) {
+      rejected = true;
+    }
+    assert(rejected);
+  }
+}
+
 void TestReceiptReadersCompose() {
   const auto& registry = ir::OpRegistry::GetInstance();
   const auto& ascend = backend::Backend950::Instance();
@@ -5068,8 +5342,18 @@ void TestReceiptReadersCompose() {
     return std::make_shared<ir::MakeTuple>(
         std::vector<ir::ExprPtr>{ir::MakeIndexConst(a, kSpan), ir::MakeIndexConst(b, kSpan)}, kSpan);
   };
-  enum class Reader { NdStore, Pointwise, DnStore };
-  enum class Acc { Fresh, Phase, MismatchedK, Scale, Accumulate, Alias };
+  enum class Reader { NdStore, Abs, Log, Cast, MaxLeft, MaxRight, StalePeer, ReplacedPeer, DnStore };
+  const auto pointwise = [](Reader reader) { return reader != Reader::NdStore && reader != Reader::DnStore; };
+  enum class Acc { Fresh, Phase, MismatchedK, Scale, Accumulate, Alias, StaleRightWithBias };
+  const auto overwrite = ir::OpRegistry::GetInstance()
+                             .Register("test.oc4_overwrite_right")
+                             .set_op_category("TileOp")
+                             .set_description("Change the Right backing without defining a new tile")
+                             .functional_execution_memory_access()
+                             .add_argument("right", "Right storage updated before the retained read")
+                             .set_arg_effect(0, ir::ArgEffect::Write)
+                             .f_deduce_type([](const auto&, const auto&) { return ir::GetUnknownType(); })
+                             .GetOp();
   ir::PassContext context({}, ir::VerificationLevel::Basic, ir::DiagnosticPhase::PrePipeline, {},
                           ir::MemoryPlanner::PyPTO, false, ir::kDefaultRuntimeKind, false);
   context.EnterContext();
@@ -5095,7 +5379,19 @@ void TestReceiptReadersCompose() {
                                                                    DataType::FP16, std::nullopt));
       const auto left = load(lhs, pair(rows, 64), ir::MemorySpace::Left, "lhs_mat");
       const auto right = load(rhs, pair(64, cols), ir::MemorySpace::Right, "rhs_mat");
+      const auto bias_input = Var(
+          "bias_input", std::make_shared<ir::TensorType>(std::vector<int64_t>{1, cols},
+                                                        DataType::FP32, std::nullopt));
       auto matmul = ir::MutableCopy(registry.Create("tile.matmul", {left, right}, {}, kSpan));
+      if (control == Acc::StaleRightWithBias) {
+        const auto bias_shape = pair(1, cols);
+        const auto bias = bind("bias", registry.Create("tile.load", {bias_input, pair(0, 0), bias_shape, bias_shape},
+                                                       {{"target_memory", ir::MemorySpace::Bias}}, kSpan));
+        const auto update = std::make_shared<ir::Call>(overwrite, std::vector<ir::ExprPtr>{right},
+                                                       ir::GetUnknownType(), kSpan);
+        body.push_back(std::make_shared<ir::EvalStmt>(update, kSpan));
+        matmul = ir::MutableCopy(registry.Create("tile.matmul_bias", {left, right, bias}, kSpan));
+      }
       if (control == Acc::Phase)
         matmul->kwargs_.emplace_back("acc_phase", static_cast<int>(ir::AccPhase::kFinal));
       if (control == Acc::Scale) matmul->args_.push_back(ir::MakeIndexConst(0, kSpan));
@@ -5114,20 +5410,50 @@ void TestReceiptReadersCompose() {
                                                   kSpan));
       move->attrs_.emplace_back(ir::kCompilerNormalizedAccToVecLayoutAttr, true);
       const auto receipt = bind("receipt", move);
-      const auto data = reader == Reader::Pointwise
-                            ? bind("magnitude", registry.Create("tile.abs", {receipt}, {}, kSpan))
-                            : receipt;
+      auto data = receipt;
+      const auto peer_input = Var(
+          "peer_input", std::make_shared<ir::TensorType>(std::vector<int64_t>{rows, cols},
+                                                        DataType::FP32, std::nullopt));
+      if (reader == Reader::Abs || reader == Reader::Log) {
+        data = bind("unary", registry.Create(reader == Reader::Abs ? "tile.abs" : "tile.log",
+                                             {receipt}, {}, kSpan));
+      } else if (reader == Reader::Cast) {
+        const auto converted =
+            registry.Create("tile.cast", {receipt}, {{"target_type", DataType::FP16}, {"mode", 1}}, kSpan);
+        data = bind("converted", converted);
+      } else if (pointwise(reader)) {
+        const auto shape = pair(rows, cols);
+        auto peer = bind("peer", registry.Create("tile.load", {peer_input, pair(0, 0), shape, shape},
+                                                 {{"target_memory", vec}}, kSpan));
+        if (reader == Reader::StalePeer) {
+          const auto zero = std::make_shared<ir::ConstFloat>(0.0, DataType::FP32, kSpan);
+          const auto write = registry.Create("tile.write", {peer, pair(0, 0), zero}, {}, kSpan);
+          body.push_back(std::make_shared<ir::EvalStmt>(write, kSpan));
+        }
+        if (reader == Reader::ReplacedPeer) {
+          peer = bind("replacement",
+                      registry.Create("tile.create", {shape}, {{"dtype", DataType::FP32},
+                                                               {"target_memory", vec}}, kSpan));
+        }
+        const std::vector<ir::ExprPtr> args =
+            reader == Reader::MaxRight ? std::vector<ir::ExprPtr>{peer, receipt}
+                                       : std::vector<ir::ExprPtr>{receipt, peer};
+        data = bind("maximum", registry.Create("tile.maximum", args, {}, kSpan));
+      }
       const auto window =
           reader == Reader::DnStore
               ? std::optional{ir::TensorView(std::vector<int64_t>{1, rows}, ir::TensorLayout::DN)}
               : std::nullopt;
-      const auto out = Var("out", std::make_shared<ir::TensorType>(std::vector<int64_t>{rows, cols},
-                                                                   DataType::FP32, std::nullopt, window));
+      const auto out = Var(
+          "out", std::make_shared<ir::TensorType>(std::vector<int64_t>{rows, cols},
+                                                   reader == Reader::Cast ? DataType::FP16 : DataType::FP32,
+                                                   std::nullopt, window));
       const auto store = registry.Create("tile.store", {data, pair(0, 0), out}, {}, kSpan);
       body.push_back(std::make_shared<ir::EvalStmt>(store, kSpan));
       const auto function = std::make_shared<ir::Function>(
-          "reader", std::vector{lhs, rhs, out},
-          std::vector{ir::ParamDirection::In, ir::ParamDirection::In, ir::ParamDirection::Out},
+          "reader", std::vector{lhs, rhs, bias_input, peer_input, out},
+          std::vector{ir::ParamDirection::In, ir::ParamDirection::In, ir::ParamDirection::In,
+                      ir::ParamDirection::In, ir::ParamDirection::Out},
           std::vector<ir::TypePtr>{}, std::make_shared<ir::SeqStmts>(std::move(body), kSpan), kSpan,
           ir::FunctionType::InCore);
       auto program = std::make_shared<ir::Program>(std::vector<ir::FunctionPtr>{function}, "readers", kSpan);
@@ -5135,7 +5461,8 @@ void TestReceiptReadersCompose() {
     };
 
     std::vector<bl::Offer> reference;
-    for (const auto reader : {Reader::NdStore, Reader::Pointwise, Reader::DnStore}) {
+    for (const auto reader : {Reader::NdStore, Reader::Abs, Reader::Log, Reader::MaxLeft, Reader::MaxRight,
+                              Reader::DnStore}) {
       const auto [program, receipt] = make(reader);
       auto implementation = ascend.RequireExtension<backend::LayoutImplementation>();
       std::vector<bl::Offer> offers;
@@ -5179,7 +5506,7 @@ void TestReceiptReadersCompose() {
       assert(!la::ProvesExternalRead(graph, value, acc_use, original));
       assert(!backend::CheckA5ReceiptRead(ascend, graph, value, acc_use));
       const auto check = backend::CheckA5ReceiptRead(ascend, graph, value, release);
-      assert(check == (reader == Reader::Pointwise ? backend::A5ReceiptReader::Pointwise
+      assert(check == (pointwise(reader) ? backend::A5ReceiptReader::Pointwise
                                                    : backend::A5ReceiptReader::Store));
       auto early = *original;
       early.release_after = move_site.statement;
@@ -5206,13 +5533,19 @@ void TestReceiptReadersCompose() {
         assert(!rebound.CheckReboundRead(implementation, *domain, *original, receipt, move_site.statement));
       }
 
-      if (reader == Reader::Pointwise) {
+      if (pointwise(reader)) {
         const auto modeled = std::find_if(instance.Sites().begin(), instance.Sites().end(),
                                           [&](const auto& binding) { return binding.site == release.site; });
-        assert(modeled != instance.Sites().end() && modeled->ports == tensor.users);
+        assert(modeled != instance.Sites().end());
+        const size_t slot = reader == Reader::MaxRight ? 1 : 0;
+        assert(modeled->ports.at(slot) == release);
         const auto index = static_cast<size_t>(modeled - instance.Sites().begin());
-        const auto& demand = instance.Numeric().operations[index].choices.front().inputs.front();
-        assert(demand.value == value && demand.layout == 0 && demand.native);
+        const auto& choices = instance.Numeric().operations[index].choices;
+        assert(choices.size() == 1);
+        const auto& demands = choices.front().inputs;
+        assert(demands.size() == (reader == Reader::MaxLeft || reader == Reader::MaxRight ? 2 : 1));
+        assert(demands[slot].value == value);
+        for (const auto& demand : demands) assert(demand.layout == 0 && demand.native);
       }
       const auto winner = al::SolveLayout(instance, backend);
       assert(winner.Feasible());
@@ -5228,7 +5561,7 @@ void TestReceiptReadersCompose() {
       alternative[producer_index] = 1 - alternative[producer_index];
       const auto routed = instance.Resolve(alternative);
       assert((routed.error == al::SolveError::None) == (reader == Reader::DnStore));
-      if (reader != Reader::Pointwise) {
+      if (!pointwise(reader)) {
         const auto fixed = std::find_if(instance.Boundaries().begin(), instance.Boundaries().end(),
                                         [&](const auto& boundary) { return boundary.use == release; });
         assert(fixed != instance.Boundaries().end() && fixed->demand.value == value);
@@ -5236,9 +5569,38 @@ void TestReceiptReadersCompose() {
       }
     }
 
-    for (const auto invalid : {Acc::Phase, Acc::MismatchedK, Acc::Scale, Acc::Accumulate, Acc::Alias}) {
+    const auto [cast_program, cast_receipt] = make(Reader::Cast);
+    const auto cast_graph = la::AnalyzeLayout(cast_program);
+    const auto cast_value = FindValue(cast_graph, cast_receipt);
+    const auto& cast_uses = cast_graph.tensors[cast_value].users;
+    assert(cast_uses.size() == 1);
+    // A multirow FP32 narrowing cast reads a pair of registers per issue.
+    assert(backend::CheckA5ReceiptRead(ascend, cast_graph, cast_value, cast_uses.front()).has_value() ==
+           (cols == 128));
+
+    for (const auto reader : {Reader::StalePeer, Reader::ReplacedPeer}) {
+      const auto [program, receipt] = make(reader);
+      const auto graph = la::AnalyzeLayout(program);
+      const auto value = FindValue(graph, receipt);
+      const auto& users = graph.tensors[value].users;
+      assert(users.size() == 1 && !backend::CheckA5ReceiptRead(ascend, graph, value, users.front()));
+      la::ExternalStorageIndex external(graph);
+      assert(!external.OrdinaryInput(ascend.RequireExtension<backend::LayoutImplementation>(), value));
+    }
+
+    for (const auto invalid : {Acc::Phase, Acc::MismatchedK, Acc::Scale, Acc::Accumulate, Acc::Alias,
+                               Acc::StaleRightWithBias}) {
       const auto [program, receipt] = make(Reader::DnStore, invalid);
       const auto graph = la::AnalyzeLayout(program);
+      if (invalid == Acc::StaleRightWithBias) {
+        const auto site = std::find_if(graph.sites.begin(), graph.sites.end(), [](const auto& item) {
+          return ir::IsOp(ir::As<ir::Call>(item.invocation), "tile.matmul_bias");
+        });
+        assert(site != graph.sites.end() && site->access);
+        const auto& roles = std::get<ir::ContractionSiteAccess>(*site->access);
+        assert(roles.right == 1 && roles.bias == 2);
+        assert(!site->uses[1].initialized && site->uses[2].initialized);
+      }
       const auto& implementation = ascend.RequireExtension<backend::LayoutImplementation>();
       la::ExternalStorageIndex external(graph);
       assert(!external.OrdinaryInput(implementation, FindValue(graph, receipt)));
@@ -6102,6 +6464,7 @@ void TestMixedOperandEqualCostChoices() {
       registry.Register("test.layout_mixed_operands")
           .set_op_category("TileOp")
           .set_description("Test pointwise operation with scalar, workspace and tile operands")
+          .set_tile_result_coverage(ir::TileResultCoverage::CheckedDomain)
           .functional_execution_memory_access()
           .add_argument("scalar", "Scalar operand")
           .add_argument("workspace", "Workspace tile")
@@ -7592,6 +7955,7 @@ int main(int argc, char** argv) {
   TestFixedCrossingMemory();
   TestAscendRecipePricing();
   TestRegisteredPointwiseBaselinePrice();
+  TestFixedLoadPointwiseComposition();
   TestAscendSharedPacks();
   TestExecutableRecipeAdmission();
   TestAscendDirectWriter();
@@ -7601,6 +7965,7 @@ int main(int argc, char** argv) {
   TestIndependentLayoutBackend();
   TestCheckedStoreBoundary();
   TestNativeDnStoreWithoutTranspose();
+  TestRowReductionBackendEvidence();
   TestReceiptReadersCompose();
   TestStoreRepairRecovery();
   TestExternalDescriptorReservation();

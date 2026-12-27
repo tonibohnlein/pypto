@@ -42,7 +42,7 @@ class DNInput:
 """)
 
 
-def _reduction(rows: int) -> ir.Program:
+def _reduction(rows: int, reduction: str) -> ir.Program:
     return pl.parse_program(f"""
 @pl.program
 class RowReduction:
@@ -51,8 +51,8 @@ class RowReduction:
                y: pl.Out[pl.Tensor[[{rows}, 64], pl.FP32]]) -> pl.Tensor[[{rows}, 64], pl.FP32]:
         a = pl.tile.load(x, [16, 0], [{rows}, 128], target_memory=pl.Mem.Vec)
         tmp = pl.tile.create([{rows}, 128], dtype=pl.FP16, target_memory=pl.Mem.Vec)
-        sums = pl.tile.row_sum(a, tmp)
-        product = pl.tile.row_expand_mul(a, sums)
+        coefficient = pl.tile.row_{reduction}(a, tmp)
+        product = pl.tile.row_expand_mul(a, coefficient)
         rhs = pl.tile.load(b, [0, 0], [128, 64], target_memory=pl.Mem.Mat)
         return pl.tile.store(pl.tile.matmul(product, rhs), [0, 0], y)
 """)
@@ -61,10 +61,11 @@ class RowReduction:
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
 @pytest.mark.parametrize("rows", [16, 32])
 @pytest.mark.parametrize("buffer", [True, False])
-def test_window_and_row_sum_feed_selected_writer(
-    ascend_backend: BackendType, tmp_path: Path, rows: int, buffer: bool
+@pytest.mark.parametrize("operation", ["sum", "max", "min"])
+def test_window_and_row_reduction_feed_selected_writer(
+    ascend_backend: BackendType, tmp_path: Path, rows: int, buffer: bool, operation: str
 ) -> None:
-    program = _reduction(rows)
+    program = _reduction(rows, operation)
     source = tmp_path / "input.msgpack"
     probe = probe_path()
     mode = "buffer" if buffer else "tile"
@@ -102,6 +103,7 @@ def test_window_and_row_sum_feed_selected_writer(
     workspace = {w["site"]: int(w["bytes"]) for w in records["ordinary_workspace"]}
     assert workspace[reduction["site"]] == 0
     (reader,) = [s for s in sites.values() if s["op"] == "tile.row_expand_mul"]
+    assert reader["offered"] == reader["priced"] == "3"
     (choice,) = [c["id"] for c in records["capacity_choice"] if c["site"] == reader["id"]]
     matrix, coefficient = [
         p for p in records["pointwise_input"] if p["site"] == reader["id"] and p["choice"] == choice
@@ -113,13 +115,49 @@ def test_window_and_row_sum_feed_selected_writer(
     assert ordinary_peak == rows * (2 * 128 * 2 + 2)
     peaks = {p["plan"]: int(p["peak_bytes"]) for p in records["capacity"] if p["memory"] == "Vec"}
     assert peaks["declared"] == ordinary_peak and peaks["probe_selected"] == peak
-    assert ordinary.caller_source.count("pto.trowsum ") == bundle.caller_source.count("pto.trowsum ") == 1
+    native = f"pto.trow{operation} "
+    assert ordinary.caller_source.count(native) == bundle.caller_source.count(native) == 1
     assert "pto.trowexpandmul " in ordinary.caller_source and "pto.trowexpandmul " not in bundle.caller_source
     (helper,) = bundle.helpers
     assert "pto.vmi.vbrc " in helper.source and "pto.vmi.vmul " in helper.source
     assert "pto.tpush_to_aic(" in bundle.caller_source and "pto.tmatmul " in bundle.caller_source
     if find_ptoas_binary() is not None:
         compile_vf_bundle(bundle, tmp_path)
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize(("op", "scratch"), [("max", False), ("sum", False), ("sum", True)])
+def test_column_reduction_retains_its_authored_workspace(
+    ascend_backend: BackendType, tmp_path: Path, op: str, scratch: bool
+) -> None:
+    workspace = "        tmp = pl.tile.create([16, 128], pl.FP16, target_memory=pl.Mem.Vec)\n"
+    program = pl.parse_program(f"""
+@pl.program
+class ColumnReduction:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, x: pl.Tensor[[16, 128], pl.FP16],
+               y: pl.Out[pl.Tensor[[1, 128], pl.FP16]]) -> pl.Tensor[[1, 128], pl.FP16]:
+        x_tile = pl.tile.load(x, [0, 0], [16, 128], target_memory=pl.Mem.Vec)
+{workspace if scratch else ""}        reduction = pl.tile.col_{op}(x_tile{", tmp" if scratch else ""})
+        return pl.tile.store(reduction, [0, 0], y)
+""")
+    manager = PassManager.get_strategy(OptimizationStrategy.AutoLayout)
+    boundary = manager.pass_names.index("AutoLayout")
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=False):
+        snapshot = pipeline(manager.passes[:boundary]).run(program)
+        path = tmp_path / "column.msgpack"
+        ir.serialize_to_file(snapshot, str(path))
+        records = coverage(probe_path(), path, "Ascend950")
+        selected = manager.passes[boundary](snapshot)
+        ir.assert_structural_equal(snapshot, selected)
+        bundle, _ = emit(selected, pipeline(manager.passes[boundary + 1 :]))
+    (access,) = records["reduction"]
+    assert access["input"] == "0" and access["axis"] == "0" and access["scratch"] == ("1" if scratch else "")
+    (site,) = [site for site in records["site"] if site["id"] == access["site"]]
+    assert site["offered"] == site["priced"] == site["choices"] == "0"
+    writes = [use for use in records["use"] if use["site"] == access["site"] and use["workspace"] == "1"]
+    assert [use["slot"] for use in writes] == (["1"] if scratch else [])
+    assert bundle.caller_source.count(f"pto.tcol{op} ") == 1
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
@@ -245,10 +283,11 @@ class SharedLoad:
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("operation", ["sum", "max", "min"])
 def test_unproved_reduction_keeps_independent_transposes_eligible(
-    ascend_backend: BackendType, tmp_path: Path
+    ascend_backend: BackendType, tmp_path: Path, operation: str
 ) -> None:
-    program = pl.parse_program("""
+    program = pl.parse_program(f"""
 @pl.program
 class Independent:
     @pl.function(type=pl.FunctionType.InCore)
@@ -256,8 +295,8 @@ class Independent:
     ) -> pl.Tensor[[16, 1], pl.FP16]:
         a = pl.tile.load(x, [0, 0], [16, 32], target_memory=pl.Mem.Vec)
         tmp = pl.tile.create([16, 32], dtype=pl.FP16, target_memory=pl.Mem.Vec)
-        sums = pl.tile.row_sum(a, tmp)
-        return pl.tile.store(sums, [0, 0], y)
+        reduced = pl.tile.row_{operation}(a, tmp)
+        return pl.tile.store(reduced, [0, 0], y)
 
     @pl.function(type=pl.FunctionType.InCore)
     def eligible(self, x: pl.Tensor[[32, 64], pl.FP32], y: pl.Out[pl.Tensor[[32, 64], pl.FP32]]
@@ -279,12 +318,56 @@ class Independent:
         assert original is not None and retained is not None
         ir.assert_structural_equal(original, retained)
         bundle, _ = emit(selected, pipeline(manager.passes[boundary + 1 :]))
-    (reduction,) = [s for s in records["site"] if s["op"] == "tile.row_sum"]
+    (reduction,) = [s for s in records["site"] if s["op"] == f"tile.row_{operation}"]
     assert reduction["access"] == "reduction" and reduction["readable_result"] == "0"
     assert reduction["scratch_unknown"] == "1"
     assert any(b["site"] == reduction["id"] and b["evidence"] == "scratch" for b in records["memory_blocker"])
     assert records["capacity_solve"][0]["feasible"] == "1"
-    assert bundle.caller_source.count("pto.trowsum ") == 1 and "pto.ttrans " not in bundle.caller_source
+    assert bundle.caller_source.count(f"pto.trow{operation} ") == 1
+    assert "pto.ttrans " not in bundle.caller_source
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("rows", [16, 32])
+def test_constant_writer_feeds_selected_neighbor(
+    ascend_backend: BackendType, rows: int, tmp_path: Path
+) -> None:
+    program = pl.parse_program(f"""
+@pl.program
+class ConstantProducer:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, b: pl.Tensor[[128, 64], pl.FP16],
+               y: pl.Out[pl.Tensor[[{rows}, 64], pl.FP32]]) -> pl.Tensor[[{rows}, 64], pl.FP32]:
+        a = pl.tile.full([{rows}, 128], dtype=pl.FP16, value=-2.0)
+        product = pl.tile.abs(a)
+        rhs = pl.tile.load(b, [0, 0], [128, 64], target_memory=pl.Mem.Mat)
+        return pl.tile.store(pl.tile.matmul(product, rhs), [0, 0], y)
+""")
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=False):
+        manager = PassManager.get_strategy(OptimizationStrategy.AutoLayout)
+        boundary = manager.pass_names.index("AutoLayout")
+        snapshot = pipeline(manager.passes[:boundary]).run(program)
+        source = tmp_path / "constant.msgpack"
+        ir.serialize_to_file(snapshot, str(source))
+        records = coverage(probe_path(), source, "Ascend950", mode="tile")
+        chosen, _ = materialize(
+            probe_path(), source, tmp_path / "constant-selected.msgpack", "Ascend950", "solver", mode="tile"
+        )
+        ir.assert_structural_equal(manager.passes[boundary](snapshot), chosen)
+        selected, peak = emit(snapshot, pipeline(manager.passes[boundary:]))
+        bound, bound_peak = emit(chosen, pipeline(manager.passes[boundary + 1 :]))
+        assert bound.caller_source == selected.caller_source
+        assert [helper.source for helper in bound.helpers] == [helper.source for helper in selected.helpers]
+        assert bound_peak == peak
+        ordinary, ordinary_peak = emit(
+            PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program)
+        )
+    (full,) = [site for site in records["site"] if site["op"] == "tile.full"]
+    assert full["readable_result"] == "1" and full["choices"] == "0"
+    assert selected.caller_source.count("pto.texpands ") == ordinary.caller_source.count("pto.texpands ") == 1
+    assert "pto.tabs " in ordinary.caller_source and "pto.tabs " not in selected.caller_source
+    assert any("pto.vmi.vabs " in helper.source for helper in selected.helpers)
+    assert peak == ordinary_peak + 256
 
 
 if __name__ == "__main__":

@@ -17,6 +17,9 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/common/backend.h"
+#include "pypto/backend/common/backend_config.h"
+#include "pypto/backend/common/layout_implementation.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/core.h"
 #include "pypto/ir/expr.h"
@@ -27,6 +30,7 @@
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/transforms/base/visitor.h"
+#include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/type_inference.h"
@@ -180,6 +184,16 @@ CallPtr CarryPhysicalResultLayout(const CallPtr& original, const CallPtr& rebuil
       authored.stride != inferred.stride || authored.start_offset != inferred.start_offset ||
       authored.pad != inferred.pad) {
     return rebuilt;
+  }
+  if (pointwise) {
+    const auto* context = PassContext::Current();
+    const auto* target = context ? context->TryGetBackend() : nullptr;
+    if (!target && backend::BackendConfig::IsConfigured()) target = PassContext::CurrentBackend();
+    const auto* implementation = target ? target->GetExtension<backend::LayoutImplementation>() : nullptr;
+    if (!implementation || !implementation->HasAuthoredResultBinding ||
+        !implementation->HasAuthoredResultBinding(original)) {
+      return rebuilt;
+    }
   }
   if (transfer) {
     const auto source = As<TileType>(rebuilt->args_.front()->GetType());

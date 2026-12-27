@@ -171,6 +171,7 @@ static TypePtr DeduceTileGatherRowType(const std::vector<ExprPtr>& args,
 
 REGISTER_OP("tile.gather_row")
     .set_op_category("TileOp")
+    .set_arg_effect(1, ArgEffect::Read)
     .set_description(
         "Load a GM window directly into a sub-region of an on-chip tile (Mat/L1 or Vec/UB) via "
         "pto.subview + pto.tload (GM->on-chip, no pto.tmov). DPS: writes into dst in place. Used as "

@@ -1531,6 +1531,41 @@ def test_legacy_scratch_isolation_is_scoped_to_lowered_pipelines(software, reduc
     assert refs["dead"].same_as(refs["scratch"]) is not software
 
 
+@pytest.mark.parametrize(
+    "operation", ["row_sum", "row_max", "row_min", "rem", "prelu", "merge2", "merge3", "merge4"]
+)
+def test_call_only_workspace_does_not_enable_software_scheduling(operation):
+    reduction = operation.startswith("row_")
+    columns = 1 if reduction else 64
+    if operation.startswith("merge"):
+        runs = int(operation[-1])
+        args = ", ".join(["loaded"] * runs + ["tmp=tmp"])
+        operator = "mrgsort"
+    else:
+        args = "loaded, tmp" if reduction else "loaded, loaded, tmp"
+        operator = operation
+    before = parse(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.InCore)
+    def main(self, src: pl.Tensor[[128, 64], pl.FP32],
+             dst: pl.Out[pl.Tensor[[128, {columns}], pl.FP32]]) -> pl.Tensor[[128, {columns}], pl.FP32]:
+        tmp = pl.tile.create([16, 64], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+        for i in pl.pipeline(8, stage=3):
+            loaded = pl.tile.load(src, [i * 16, 0], [16, 64], target_memory=pl.Mem.Vec)
+            result = pl.tile.{operator}({args})
+            dst = pl.tile.store(result, [i * 16, 0], dst)
+        return dst
+""")
+    after = _run_to_slots(before, passes.MemoryPlanner.PYPTO, software=True)
+    if operation == "row_sum":
+        assert not _pipeline_loops(after)
+        assert _slotted_memrefs(after)
+    else:
+        assert _pipeline_loops(after)
+        assert not _slotted_memrefs(after)
+
+
 def test_static_pipeline_marks_steady_loop_and_isolates_scratch():
     """The static builder must retain the same workspace isolation as dynamic loops."""
 

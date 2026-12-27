@@ -506,6 +506,11 @@ class SoftwarePipelineMutator : public IRMutator {
       const bool scratch =
           (entry.IsWorkspaceArg(i) && ArgEffectWrites(effect)) ||
           (!entry.HasDeclaredArgEffect(i) && entry.GetLaneInvariantArgKind(i) == LaneInvariantArg::Scratch);
+      if (entry.IsCallScratch(*call, i) && !scratch) {
+        // Call-specific scratch describes memory effects. Software scheduling
+        // still requires a static workspace or legacy lane scratch contract.
+        return Decline(reason, "compute uses call-specific workspace without a scheduling contract");
+      }
       if (effect != ArgEffect::Read && !scratch) {
         return Decline(reason, "compute mutates non-workspace input data");
       }

@@ -19,6 +19,7 @@
 #include <memory>
 #include <optional>
 #include <tuple>
+#include <unordered_set>
 
 #include "pypto/core/dtype.h"
 #include "pypto/core/error.h"
@@ -109,8 +110,11 @@ bool SameLogicalAccess(const SiteAccess& original, const SiteAccess& rebound) {
   }
   if (const auto* contraction = std::get_if<ContractionSiteAccess>(&original)) {
     const auto& other = std::get<ContractionSiteAccess>(rebound);
-    return contraction->left == other.left && contraction->right == other.right &&
-           contraction->axes == other.axes && ProvedEqual(contraction->extent, other.extent);
+    return std::tie(contraction->left, contraction->right, contraction->axes, contraction->accumulator,
+                    contraction->bias, contraction->scales, contraction->init_condition, contraction->batched) ==
+               std::tie(other.left, other.right, other.axes, other.accumulator, other.bias, other.scales,
+                        other.init_condition, other.batched) &&
+           ProvedEqual(contraction->extent, other.extent);
   }
   // Resolved transfers have one source at slot zero with identity indexing.
   return std::holds_alternative<TransferSiteAccess>(original);
@@ -233,7 +237,7 @@ static bool SameLoadDescriptor(const TileType& expected, const TileType& actual)
              tile_view_semantics::GetEffectiveTileView(actual);
 }
 
-static std::optional<LoadSiteAccess> ResolveLoadAccess(const Call& call, const OpRegistryEntry& entry,
+std::optional<LoadSiteAccess> ResolveLoadAccess(const Call& call, const OpRegistryEntry& entry,
                                                        const TileTypePtr& result) {
   if (!result || call.args_.size() != 4 ||
       entry.GetExecutionMemoryAccessEvidence() != ExecutionMemoryAccessEvidence::Functional ||
@@ -339,24 +343,38 @@ static std::optional<ReductionSiteAccess> ResolveReductionAccess(const Reduction
                                                                  const OpRegistryEntry& entry,
                                                                  const Call& call,
                                                                  const TileTypePtr& result) {
-  // Legacy reductions declare their temporary through the scratch role.
-  // AccessTemporary marks the write for layout analysis without changing the
-  // allocator's separate lifetime policy for explicit workspace operands.
-  if (call.args_.size() != 2 || access.input >= 2 || access.scratch >= 2 || access.input == access.scratch ||
-      access.axis >= 2 || !call.args_[access.input] || !call.args_[access.scratch] || !call.kwargs_.empty() ||
-      !call.attrs_.empty() || entry.GetOutputReusesInputArg() || entry.IsInplaceSafe() ||
-      entry.GetLaneInvariantArgKind(access.scratch) != LaneInvariantArg::Scratch ||
+  if (access.axis >= 2 || access.input >= call.args_.size() || !call.kwargs_.empty() ||
+      !call.attrs_.empty() || entry.GetOutputReusesInputArg() ||
       entry.GetArgEffect(access.input, call.kwargs_) != ArgEffect::Read ||
-      (entry.HasDeclaredArgEffect(access.scratch) &&
-       entry.GetArgEffect(access.scratch, call.kwargs_) != ArgEffect::Write) ||
-      !HasMatchingElementDomain(As<TileType>(call.GetType()), result)) {
+      !HasMatchingElementDomain(As<TileType>(call.GetType()), result) ||
+      std::any_of(call.args_.begin(), call.args_.end(), [](const auto& arg) { return !arg; })) {
+    return {};
+  }
+  const auto scratch = access.scratch && *access.scratch < call.args_.size() ? access.scratch : std::nullopt;
+  if ((!scratch && access.scratch && !access.optional_scratch) ||
+      call.args_.size() != (scratch ? 2 : 1)) {
     return {};
   }
   const auto input = As<TileType>(call.args_[access.input]->GetType());
-  const auto scratch = As<TileType>(call.args_[access.scratch]->GetType());
-  if (!IsElementTile(input) || !IsElementTile(scratch) || input->dtype_ != result->dtype_ ||
-      scratch->dtype_ != input->dtype_) {
+  if (!IsElementTile(input) || input->memory_space_ != MemorySpace::Vec ||
+      result->memory_space_ != MemorySpace::Vec) {
     return {};
+  }
+  if (scratch) {
+    const auto workspace = As<TileType>(call.args_[*scratch]->GetType());
+    if (*scratch == access.input || call.args_[access.input] == call.args_[*scratch] ||
+        !entry.IsCallScratch(call, *scratch) || !IsElementTile(workspace) ||
+        workspace->memory_space_ != MemorySpace::Vec || workspace->dtype_ != input->dtype_) {
+      return {};
+    }
+    // Row scratch covers the whole source. For column reductions the
+    // registered type rule distinguishes the tree sum and exact-size indices.
+    if (access.axis == 1) {
+      for (size_t axis = 0; axis < 2; ++axis) {
+        if (ProveValidExtentLessEqual(input->shape_[axis], workspace->shape_[axis]) != ProofResult::kTrue)
+          return {};
+      }
+    }
   }
   auto shape = input->shape_;
   auto valid = GetValidShape(input);
@@ -364,54 +382,81 @@ static std::optional<ReductionSiteAccess> ResolveReductionAccess(const Reduction
   if (ProveValidExtentLessEqual(one, valid[access.axis]) != ProofResult::kTrue) return {};
   shape[access.axis] = one;
   valid[access.axis] = one;
-  if (!ValidExtentsEqual(result->shape_, shape) || !ValidExtentsEqual(GetValidShape(result), valid))
-    return {};
-  for (size_t axis = 0; axis < 2; ++axis) {
-    if (ProveValidExtentLessEqual(input->shape_[axis], scratch->shape_[axis]) != ProofResult::kTrue)
+  if (!ValidExtentsEqual(result->shape_, shape) || !ValidExtentsEqual(GetValidShape(result), valid)) return {};
+  try {
+    if (!HasMatchingElementDomain(As<TileType>(entry.GetDeduceType()(call.args_, call.kwargs_)), result))
       return {};
+  } catch (const ValueError&) {
+    return {};
+  } catch (const TypeError&) {
+    return {};
   }
-  return ReductionSiteAccess{access.input, access.axis, access.scratch};
+  return ReductionSiteAccess{access.input, access.axis, scratch};
 }
 
 static std::optional<ContractionSiteAccess> ResolveContractionAccess(const ContractionAccess& access,
                                                                      const OpRegistryEntry& entry,
                                                                      const Call& call,
                                                                      const TileTypePtr& result) {
-  // Phase-qualified, scaled and accumulating contractions need a separate
-  // result-definition contract. Keep this to the ordinary independent write.
-  if (call.args_.size() != 2 || access.left >= 2 || access.right >= 2 || access.left == access.right ||
-      access.axes[0] >= 2 || access.axes[1] >= 2 || !call.args_[access.left] || !call.args_[access.right] ||
-      !call.kwargs_.empty() || !call.attrs_.empty() || entry.GetOutputReusesInputArg() ||
-      entry.GetArgEffect(access.left, call.kwargs_) != ArgEffect::Read ||
-      entry.GetArgEffect(access.right, call.kwargs_) != ArgEffect::Read ||
-      !HasMatchingElementDomain(As<TileType>(call.GetType()), result)) {
+  if (!call.kwargs_.empty() || !call.attrs_.empty() || entry.GetOutputReusesInputArg() != access.accumulator ||
+      access.axes[0] >= 2 || access.axes[1] >= 2 ||
+      !result || result->memory_space_ != MemorySpace::Acc) {
     return {};
   }
-  const auto left = As<TileType>(call.args_[access.left]->GetType());
-  const auto right = As<TileType>(call.args_[access.right]->GetType());
-  if (!IsElementTile(left) || !IsElementTile(right) || left->memory_space_ != MemorySpace::Left ||
-      right->memory_space_ != MemorySpace::Right || result->memory_space_ != MemorySpace::Acc) {
+  auto binding = access;
+  if (binding.init_condition && *binding.init_condition >= call.args_.size()) binding.init_condition.reset();
+  std::vector<bool> seen(call.args_.size());
+  const auto mark = [&](size_t slot) {
+    if (slot >= call.args_.size() || seen[slot] || !call.args_[slot]) return false;
+    seen[slot] = true;
+    return true;
+  };
+  const auto operand = [&](size_t slot, MemorySpace memory, ArgEffect effect = ArgEffect::Read) {
+    if (!mark(slot) || entry.GetArgEffect(slot, call.kwargs_) != effect) return TileTypePtr{};
+    const auto tile = As<TileType>(call.args_[slot]->GetType());
+    return tile && tile->memory_space_ == memory ? tile : TileTypePtr{};
+  };
+  const auto left = operand(access.left, MemorySpace::Left);
+  const auto right = operand(access.right, MemorySpace::Right);
+  if (!left || !right || left->shape_.size() < 2 || right->shape_.size() < 2 ||
+      (!access.batched && (left->shape_.size() != 2 || right->shape_.size() != 2)) ||
+      (access.accumulator && !operand(*access.accumulator, MemorySpace::Acc, ArgEffect::ReadWrite)) ||
+      (access.bias && !operand(*access.bias, MemorySpace::Bias)) ||
+      (access.scales && (!operand((*access.scales)[0], MemorySpace::LeftScale) ||
+                         !operand((*access.scales)[1], MemorySpace::RightScale))) ||
+      (binding.init_condition && !mark(*binding.init_condition)) ||
+      std::find(seen.begin(), seen.end(), false) != seen.end()) {
     return {};
   }
-  const auto lv = GetValidShape(left);
-  const auto rv = GetValidShape(right);
-  const auto [lk, rk] = access.axes;
+  const auto lhs_shape = access.scales ? GetMatmulLogicalShape(left) : left->shape_;
+  const auto rhs_shape = access.scales ? GetMatmulLogicalShape(right) : right->shape_;
+  const auto lv = access.scales ? GetMatmulLogicalShape(left, true) : GetValidShape(left);
+  const auto rv = access.scales ? GetMatmulLogicalShape(right, true) : GetValidShape(right);
+  if (lv.size() != lhs_shape.size() || rv.size() != rhs_shape.size()) return {};
+  const auto lk = lhs_shape.size() - 2 + access.axes[0];
+  const auto rk = rhs_shape.size() - 2 + access.axes[1];
   const auto one = MakeIndexConst(1, call.span_);
-  if (!ProvedEqual(left->shape_[lk], right->shape_[rk]) || !ProvedEqual(lv[lk], rv[rk]) ||
-      ProveValidExtentLessEqual(one, lv[lk]) != ProofResult::kTrue ||
-      !ValidExtentsEqual(result->shape_, {left->shape_[1 - lk], right->shape_[1 - rk]}) ||
-      !ValidExtentsEqual(GetValidShape(result), {lv[1 - lk], rv[1 - rk]})) {
+  if (!ProvedEqual(lhs_shape[lk], rhs_shape[rk]) || !ProvedEqual(lv[lk], rv[rk]) ||
+      ProveValidExtentLessEqual(one, lv[lk]) != ProofResult::kTrue) {
     return {};
   }
+  // The registered deducer checks batch broadcasting, bias and scale
+  // extents, packed K, and the type and valid domain of the accumulator.
+  const auto matches = [&](const TileTypePtr& type) {
+    return type && type->dtype_ == result->dtype_ &&
+           (!type->memory_space_ || type->memory_space_ == result->memory_space_) &&
+           ValidExtentsEqual(type->shape_, result->shape_) &&
+           ValidExtentsEqual(GetValidShape(type), GetValidShape(result));
+  };
   try {
-    const auto expected = As<TileType>(entry.GetDeduceType()(call.args_, call.kwargs_));
-    if (!HasMatchingElementDomain(expected, result)) return {};
+    if (!matches(As<TileType>(call.GetType())) ||
+        !matches(As<TileType>(entry.GetDeduceType()(call.args_, call.kwargs_)))) return {};
   } catch (const ValueError&) {
     return {};
   } catch (const TypeError&) {
     return {};
   }
-  return ContractionSiteAccess{access.left, access.right, access.axes, lv[lk]};
+  return ContractionSiteAccess{binding, lv[lk]};
 }
 
 std::optional<SiteAccess> ResolveSiteAccess(const OpRegistryEntry& entry, const Call& call,
@@ -446,10 +491,8 @@ std::optional<SiteAccess> ResolveSiteAccess(const OpRegistryEntry& entry, const 
     return std::nullopt;
   }
   const auto* pointwise = std::get_if<PointwiseAccess>(&*semantics);
-  const bool two_operand_row =
-      pointwise && pointwise->indexing == PointwiseIndexing::RowExpand && call.args_.size() == 2;
   if (entry.GetExecutionMemoryAccessEvidence() != ExecutionMemoryAccessEvidence::Functional &&
-      !two_operand_row && !std::holds_alternative<AxisSwapAccess>(*semantics)) {
+      !pointwise && !std::holds_alternative<AxisSwapAccess>(*semantics)) {
     failure = AccessFailure::Effects;
     return std::nullopt;
   }
@@ -474,6 +517,15 @@ std::optional<SiteAccess> ResolveSiteAccess(const OpRegistryEntry& entry, const 
         (call.args_.size() == 4 &&
          (!call.args_[3] || !IsElementTile(As<TileType>(call.args_[3]->GetType()))))) {
       return std::nullopt;
+    }
+    if (call.args_.size() == 4) {
+      const auto scratch = As<TileType>(call.args_[3]->GetType());
+      if (scratch->dtype_ != source->dtype_) return std::nullopt;
+      for (size_t axis = 0; axis < source->shape_.size(); ++axis) {
+        if (ProveValidExtentLessEqual(source->shape_[axis], scratch->shape_[axis]) != ProofResult::kTrue) {
+          return std::nullopt;
+        }
+      }
     }
     const auto temporary = call.args_.size() == 4 ? std::optional<size_t>{3} : std::nullopt;
     const bool generated = call.attrs_.size() == 1 && op_predicates::HasCompilerTransposeTemporary(call);
@@ -513,18 +565,32 @@ std::optional<PointwiseSiteAccess> ResolvePointwiseAccess(const PointwiseAccess&
       std::all_of(call.kwargs_.begin(), call.kwargs_.end(), [](const auto& kwarg) {
         return kwarg.first == "target_type" || kwarg.first == "mode" || kwarg.first == "saturation_mode";
       });
-  // The two-input coefficient form is independent of the optional
-  // row_expand_add workspace and the packed carrier's block projection.
   const bool row_expand = access.indexing == PointwiseIndexing::RowExpand;
+  const auto min_arity = access.min_arity ? access.min_arity : entry ? entry->GetArgumentCount() : 0;
+  const auto arity = call.args_.size();
+  const bool checked = access.check_deduction;
   if (!entry || !IsElementTile(result) || !IsElementTile(declared) ||
       (cast ? !ordinary_cast
-            : call.args_.size() != (row_expand ? 2 : entry->GetArgumentCount()) || !call.kwargs_.empty()) ||
+            : arity < min_arity || arity > entry->GetArgumentCount() || (!checked && !call.kwargs_.empty())) ||
       !call.attrs_.empty() || declared->dtype_ != result->dtype_ ||
       (cast && call.GetKwarg<DataType>("target_type", declared->dtype_) != declared->dtype_) ||
       (declared->memory_space_ && declared->memory_space_ != result->memory_space_) ||
       !ValidExtentsEqual(declared->shape_, result->shape_) ||
       !ValidExtentsEqual(GetValidShape(declared), GetValidShape(result))) {
     return std::nullopt;
+  }
+  if (checked) {
+    if (std::any_of(call.args_.begin(), call.args_.end(), [](const auto& arg) { return !arg; })) {
+      return std::nullopt;
+    }
+    try {
+      const auto expected = As<TileType>(entry->GetDeduceType()(call.args_, call.kwargs_));
+      if (!HasMatchingElementDomain(expected, result)) return std::nullopt;
+    } catch (const ValueError&) {
+      return std::nullopt;
+    } catch (const TypeError&) {
+      return std::nullopt;
+    }
   }
 
   PointwiseSiteAccess resolved{access.scalar_op, {}};
@@ -536,7 +602,7 @@ std::optional<PointwiseSiteAccess> ResolvePointwiseAccess(const PointwiseAccess&
     const auto& type = arg->GetType();
     const bool scalar =
         std::find(access.scalar_args.begin(), access.scalar_args.end(), slot) != access.scalar_args.end();
-    const bool workspace = entry->IsWorkspaceArg(slot);
+    const bool workspace = entry->IsWorkspaceArg(slot) || entry->IsCallScratch(call, slot);
     if (workspace && !scalar && As<TileType>(type)) {
       resolved.workspace.push_back(slot);
       continue;
@@ -544,47 +610,87 @@ std::optional<PointwiseSiteAccess> ResolvePointwiseAccess(const PointwiseAccess&
     if (workspace || ArgEffectWrites(entry->GetArgEffect(slot, call.kwargs_))) return std::nullopt;
     if (scalar) {
       if (!As<ScalarType>(type)) return std::nullopt;
+    } else if (entry->IsDescriptorArg(slot)) {
+      if (!As<TileType>(type)) return std::nullopt;
     } else {
       if (!IsElementTile(As<TileType>(type))) return std::nullopt;
       resolved.inputs[slot] = kIdentity;
       data.push_back(slot);
     }
   }
+  if (!resolved.workspace.empty()) {
+    std::unordered_set<const Expr*> operands;
+    for (const auto slot : data) operands.insert(call.args_[slot].get());
+    for (const auto slot : resolved.workspace) {
+      if (!operands.insert(call.args_[slot].get()).second) return std::nullopt;
+    }
+  }
   if (std::any_of(access.scalar_args.begin(), access.scalar_args.end(),
-                  [&](size_t slot) { return slot >= call.args_.size(); }) ||
-      (!entry->GetWorkspaceArgs().empty() && *entry->GetWorkspaceArgs().rbegin() >= call.args_.size())) {
+                  [&](size_t slot) { return slot >= call.args_.size(); })) {
     return std::nullopt;
   }
-  if (access.indexing == PointwiseIndexing::Identity) {
-    if (data.size() != 1) return std::nullopt;
-    const auto input = As<TileType>(call.args_[data.front()]->GetType());
-    if ((!cast && input->dtype_ != result->dtype_) || !ValidExtentsEqual(input->shape_, result->shape_) ||
-        !ValidExtentsEqual(GetValidShape(input), GetValidShape(result))) {
+  const auto output_valid = GetValidShape(result);
+  const auto zero = MakeIndexConst(0, call.span_);
+  for (size_t axis = 0; axis < kIdentity.size(); ++axis) {
+    if (ProveValidExtentLessEqual(zero, output_valid[axis]) != ProofResult::kTrue ||
+        ProveValidExtentLessEqual(output_valid[axis], result->shape_[axis]) != ProofResult::kTrue) {
       return std::nullopt;
     }
-    const auto zero = MakeIndexConst(0, call.span_);
-    const auto valid = GetValidShape(result);
-    for (size_t axis = 0; axis < kIdentity.size(); ++axis) {
-      if (ProveValidExtentLessEqual(zero, valid[axis]) != ProofResult::kTrue ||
-          ProveValidExtentLessEqual(valid[axis], result->shape_[axis]) != ProofResult::kTrue) {
+  }
+  if (access.indexing == PointwiseIndexing::Identity) {
+    if (data.empty()) return std::nullopt;
+    for (const auto slot : data) {
+      const auto input = As<TileType>(call.args_[slot]->GetType());
+      if ((!checked && !cast && input->dtype_ != result->dtype_) ||
+          !ValidExtentsEqual(input->shape_, result->shape_) ||
+          !ValidExtentsEqual(GetValidShape(input), output_valid)) {
         return std::nullopt;
       }
     }
+    return resolved;
+  }
+  const auto one = MakeIndexConst(1, call.span_);
+  if (access.indexing == PointwiseIndexing::RowParameters) {
+    if (!checked || data.size() < 2) return std::nullopt;
+    const auto matrix = As<TileType>(call.args_[data.front()]->GetType());
+    if (!ValidExtentsEqual(matrix->shape_, result->shape_) ||
+        !ValidExtentsEqual(GetValidShape(matrix), output_valid)) return std::nullopt;
+    for (size_t index = 1; index < data.size(); ++index) {
+      const auto coefficient = As<TileType>(call.args_[data[index]]->GetType());
+      const auto valid = GetValidShape(coefficient);
+      if (ProveValidExtentLessEqual(output_valid[0], valid[0]) != ProofResult::kTrue ||
+          ProveValidExtentLessEqual(one, valid[1]) != ProofResult::kTrue) {
+        return std::nullopt;
+      }
+      resolved.inputs[data[index]] = kRowCoefficient;
+    }
+    return resolved;
+  }
+  if (data.size() == 1 && (row_expand || access.indexing == PointwiseIndexing::ColumnExpand)) {
+    const auto coefficient = As<TileType>(call.args_[data.front()]->GetType());
+    const auto valid = GetValidShape(coefficient);
+    const size_t repeated = row_expand ? 1 : 0;
+    const size_t source = 1 - repeated;
+    if (!checked || !ProvedEqual(coefficient->shape_[repeated], one) ||
+        !ProvedEqual(valid[repeated], one) ||
+        ProveValidExtentLessEqual(output_valid[source], valid[source]) != ProofResult::kTrue) {
+      return std::nullopt;
+    }
+    resolved.inputs[data.front()] = row_expand ? kRowCoefficient : kColumnExpansion;
     return resolved;
   }
 
   if (data.size() != 2) return std::nullopt;
   const std::array inputs{As<TileType>(call.args_[data[0]]->GetType()),
                           As<TileType>(call.args_[data[1]]->GetType())};
-  if (PromoteDataTypes(inputs[0]->dtype_, inputs[1]->dtype_) != result->dtype_) return std::nullopt;
+  if (!checked && PromoteDataTypes(inputs[0]->dtype_, inputs[1]->dtype_) != result->dtype_) {
+    return std::nullopt;
+  }
 
-  const auto one = std::make_shared<ConstInt>(1, DataType::INDEX, call.span_);
   const std::array valid{GetValidShape(inputs[0]), GetValidShape(inputs[1])};
-  const auto output_valid = GetValidShape(result);
   if (row_expand) {
     const auto view = tile_view_semantics::GetEffectiveTileView(*inputs[1]);
-    const auto zero = MakeIndexConst(0, call.span_);
-    if (view.blayout != TileLayout::col_major || view.slayout != TileLayout::none_box ||
+    if ((!checked && (view.blayout != TileLayout::col_major || view.slayout != TileLayout::none_box)) ||
         !ValidExtentsEqual(inputs[0]->shape_, result->shape_) || !ValidExtentsEqual(valid[0], output_valid) ||
         !ProvedEqual(inputs[1]->shape_[1], one) || !ProvedEqual(valid[1][1], one) ||
         !ProvedEqual(valid[1][0], output_valid[0]) ||

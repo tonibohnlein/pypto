@@ -92,10 +92,8 @@ std::vector<bool> ConfiguredReaderUses(const LayoutAnalysis& graph, SiteId id,
         entry->GetOutputReusesInputArg() == use.slot || entry->IsWorkspaceArg(use.slot)) {
       continue;
     }
-    const bool data_read =
-        site.access ? ReadsDataArgument(*site.access, use.slot) : entry->HasDeclaredArgEffect(use.slot);
     const auto& source = graph.tensors[*use.tensor];
-    accepted[occurrence] = data_read && entry->GetArgEffect(use.slot, call->kwargs_) == ArgEffect::Read &&
+    accepted[occurrence] = use.effect == OperandEffect::Read &&
                            source.field.empty() && source.definition == use.operand &&
                            source.storage.root == source.definition && source.storage.fresh &&
                            !source.storage.memref && !source.storage.alias_of && !source.storage.window &&
@@ -168,7 +166,7 @@ OperationFacts LayoutOperationEvidence::ForCall(SiteId id, const CallPtr& call,
   if (site.results.size() == 1 && graph.tensors[site.results.front()].field.empty()) {
     output = site.results.front();
     facts.output = facts_[*output];
-    const bool loaded = site.access && std::holds_alternative<LoadSiteAccess>(*site.access) &&
+    const bool loaded = site.load &&
                         !graph.tensors[*output].storage.initialized.empty();
     facts.load_initialized = loaded && !site.retained_load;
     facts.retained_load_initialized = loaded && site.retained_load;
@@ -216,15 +214,19 @@ std::vector<bool> LayoutOperationEvidence::InspectConfiguredReader(
   return ConfiguredReaderUses(graph_, id, reader.ordinary.direct_configured_inputs);
 }
 
-bool LayoutOperationEvidence::InputsDefined(const OperationFacts& facts) {
-  bool inputs_defined = true;
-  if (facts.access) {
-    for (size_t slot = 0; slot < facts.inputs.size(); ++slot) {
-      inputs_defined &= !ReadsDataArgument(*facts.access, slot) ||
-                        facts.inputs[slot].initialization == OperandInitialization::Defined;
+bool LayoutOperationEvidence::InputsDefined(SiteId id, const OperationFacts& facts) const {
+  const auto& site = graph_.sites[id];
+  if (!site.effects_and_scratch_proved) return false;
+  for (const auto& use : site.uses) {
+    if (!use.ReadsData()) continue;
+    if (use.tensor || As<TileType>(use.operand->GetType())) {
+      if (use.slot >= facts.inputs.size() ||
+          facts.inputs[use.slot].initialization != OperandInitialization::Defined) return false;
+    } else if (AsTensorTypeLike(use.operand->GetType()) && !site.load) {
+      return false;
     }
   }
-  return inputs_defined;
+  return true;
 }
 
 bool LayoutOperationEvidence::CanPublish(SiteId id, TensorId output, const OperationFacts& facts,
@@ -232,11 +234,12 @@ bool LayoutOperationEvidence::CanPublish(SiteId id, TensorId output, const Opera
                                          bool preserves_borrowed_backing) const {
   const bool proved_load = facts.load_initialized || facts.retained_load_initialized;
   if (!ordinary.defines_valid_result || !FullCoverage(output, proved_load) || !inputs_defined ||
+      !graph_.sites[id].effects_and_scratch_proved ||
       ordinary.output.alias_argument ||
       (ordinary.output.borrowed ? !preserves_borrowed_backing : !OwnsWriteDestination(output))) {
     return false;
   }
-  return graph_.sites[id].access || proved_load || graph_.tensors[output].storage.full_padding;
+  return graph_.sites[id].result_defines_valid || proved_load || graph_.tensors[output].storage.full_padding;
 }
 
 bool LayoutOperationEvidence::Publish(SiteId id, TensorId output, const OperationFacts& facts,

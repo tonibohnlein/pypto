@@ -274,6 +274,7 @@ TypePtr DeduceTileBatchMatMulAccType(const std::vector<ExprPtr>& args,
 
 REGISTER_OP("tile.batch_matmul")
     .set_op_category("TileOp")
+    .set_logical_access(ContractionAccess{0, 1, {1, 0}, std::nullopt, std::nullopt, std::nullopt, std::nullopt, true})
     .functional_execution_memory_access()
     .set_description("Batch matrix multiplication of two tiles with broadcasting")
     .add_argument("lhs", "Left-hand side tile (TileType, at least 2D)")
@@ -288,6 +289,7 @@ REGISTER_OP("tile.batch_matmul")
 
 REGISTER_OP("tile.batch_matmul_acc")
     .set_op_category("TileOp")
+    .set_logical_access(ContractionAccess{1, 2, {1, 0}, 0, std::nullopt, std::nullopt, 3, true})
     .functional_execution_memory_access()
     .set_description(
         "Batch matrix multiplication with accumulation: acc = acc + lhs @ rhs (with batch broadcast)")

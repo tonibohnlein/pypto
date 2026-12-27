@@ -184,6 +184,8 @@ static TypePtr DeduceTileScatterType(const std::vector<ExprPtr>& args,
 
 REGISTER_OP("tile.scatter")
     .set_op_category("TileOp")
+    .set_arg_effect(1, ArgEffect::Read)
+    .set_arg_effect(2, ArgEffect::Read)
     .set_description(
         "Scatter src elements into dst at flattened destination indices "
         "(maps to pto.tscatter index form; DPS: dst is in/out)")
@@ -287,6 +289,7 @@ static TypePtr DeduceTileScatterMaskType(const std::vector<ExprPtr>& args,
 
 REGISTER_OP("tile.scatter_mask")
     .set_op_category("TileOp")
+    .set_arg_effect(1, ArgEffect::Read)
     .set_description(
         "Scatter src rows into dst columns selected by a mask pattern (DPS: dst "
         "is in/out). PyPTO codegen-level form lowered to a pto.tscatter mask "

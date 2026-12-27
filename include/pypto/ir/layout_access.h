@@ -21,12 +21,11 @@
 
 #include "pypto/ir/core.h"
 #include "pypto/ir/expr.h"
+#include "pypto/ir/op_registry.h"
 #include "pypto/ir/type.h"
 
 namespace pypto::ir {
 
-struct PointwiseAccess;
-class OpRegistryEntry;
 enum class ProofResult;
 
 enum class AccessFailure { None, Undeclared, NonElementResult, Effects, IncompatibleCall };
@@ -75,13 +74,10 @@ struct LoadSiteAccess {
 struct ReductionSiteAccess {
   size_t input;
   size_t axis;
-  size_t scratch;
+  std::optional<size_t> scratch;
 };
 
-struct ContractionSiteAccess {
-  size_t left;
-  size_t right;
-  std::array<size_t, 2> axes;
+struct ContractionSiteAccess : ContractionAccess {
   ExprPtr extent;
 };
 
@@ -95,7 +91,9 @@ inline bool ReadsDataArgument(const SiteAccess& access, size_t slot) {
   if (std::holds_alternative<LoadSiteAccess>(access)) return false;  // The GM handle is not a Tile port.
   if (const auto* reduction = std::get_if<ReductionSiteAccess>(&access)) return slot == reduction->input;
   if (const auto* contraction = std::get_if<ContractionSiteAccess>(&access)) {
-    return slot == contraction->left || slot == contraction->right;
+    return slot == contraction->left || slot == contraction->right ||
+           slot == contraction->accumulator || slot == contraction->bias ||
+           (contraction->scales && (slot == (*contraction->scales)[0] || slot == (*contraction->scales)[1]));
   }
   return slot == 0;
 }
@@ -117,6 +115,9 @@ struct ColumnBroadcastDomain {
 
 /// A rank-2 [M, N] / [1, N] domain and whether its row covers the matrix validity.
 std::optional<ColumnBroadcastDomain> GetColumnBroadcastDomain(const TileTypePtr& lhs, const TileTypePtr& rhs);
+
+std::optional<LoadSiteAccess> ResolveLoadAccess(const Call& call, const OpRegistryEntry& entry,
+                                                const TileTypePtr& result);
 
 std::optional<SiteAccess> ResolveSiteAccess(const OpRegistryEntry& entry, const Call& call,
                                             const TileTypePtr& result, AccessFailure& failure);

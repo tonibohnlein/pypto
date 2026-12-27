@@ -385,10 +385,7 @@ CallPtr WithResult(const CallPtr& call, const TypePtr& result) {
 std::optional<NativePointwiseWork> DescribeNativeWork(const MatchedPointwiseWriter& writer, bool coefficient,
                                                       bool broadcast, bool ordered) {
   const auto& traversal = writer.traversal;
-  constexpr auto max_count = std::numeric_limits<uint16_t>::max();
-  if (traversal.rows > max_count || traversal.full_chunks + (traversal.tail_columns != 0) > max_count) {
-    return std::nullopt;
-  }
+  if (!traversal.FitsNativeIssueBounds()) return std::nullopt;
   A5VectorCounts counts;
   if (writer.cast) {
     counts = CountA5CastArithmetic(traversal, writer.widening);
@@ -401,9 +398,9 @@ std::optional<NativePointwiseWork> DescribeNativeWork(const MatchedPointwiseWrit
   }
   counts.scalar_operations = writer.negate_operand && writer.runtime_scalar;
   const auto row_group = coefficient ? GetA5PackedRowGroupSize(writer.geometry) : 0;
-  const bool bounded = writer.cast && !writer.widening && traversal.rows > 1
-                           ? writer.geometry.columns % (2 * traversal.chunk_columns) == 0
-                           : traversal.tail_columns == 0 || (row_group && traversal.rows % row_group == 0);
+  const bool bounded = writer.cast ? A5CastReadWithinTile(traversal, writer.widening)
+                                   : traversal.tail_columns == 0 ||
+                                         (row_group && traversal.rows % row_group == 0);
   return NativePointwiseWork{
       counts, ordered ? std::optional{CountA5OrderedColumnExpansion(traversal)} : std::nullopt, bounded};
 }
@@ -417,7 +414,10 @@ std::optional<PointwiseModel> AnalyzePointwise(const Backend& backend, const Cal
                              ? std::get_if<ir::PointwiseAccess>(&*entry->GetLogicalAccess())
                              : nullptr;
   const auto* binding = FindPointwiseRegisterBinding(backend, call->op_);
-  if (!indexing || !binding || binding->instruction.empty() || !FullDenseVec(result)) return std::nullopt;
+  if (!indexing || !binding || binding->instruction.empty() || !FullDenseVec(result) ||
+      !binding->SupportsConfiguredDtype(result->dtype_)) {
+    return std::nullopt;
+  }
   auto access = ResolvePointwiseAccess(*indexing, *call, result);
   if (!access) return std::nullopt;
   const bool exact_cast = binding->native == PointwiseInstruction::kCast;
@@ -559,16 +559,24 @@ std::optional<PointwiseModel> AnalyzePointwise(const Backend& backend, const Cal
   return PointwiseModel{std::move(writer), std::move(work), ordinary_legal, ordered};
 }
 
-bool MayHaveConfiguredPointwise(const CallPtr& call) {
-  const auto tile = As<TileType>(call->GetType());
+bool HasAuthoredPointwiseBinding(const Backend& backend, const CallPtr& call) {
+  const auto result = As<TileType>(call->GetType());
   const auto* entry = LookupOpEntry(call->op_);
-  if (!tile || tile->memory_space_ != ir::MemorySpace::Vec || !entry || !entry->GetLogicalAccess())
-    return false;
-  const auto& access = *entry->GetLogicalAccess();
-  const bool pointwise = std::holds_alternative<ir::PointwiseAccess>(access);
-  if (!pointwise && !ir::IsOp(call, "tile.move")) return false;
-  // Native FP4 -> FP8 cast requests keep their own layout contract.
-  if (ir::IsOp(call, "tile.cast") && call->HasKwarg("layout")) return false;
+  const auto* binding = FindPointwiseRegisterBinding(backend, call->op_);
+  const auto* access = entry && entry->GetLogicalAccess()
+                           ? std::get_if<ir::PointwiseAccess>(&*entry->GetLogicalAccess())
+                           : nullptr;
+  // Keep authored addressing for families with an established flat-result
+  // repair. The typed ordinary call may use a different dtype or a scratch
+  // form that the direct register writer cannot emit.
+  return result && access && binding && !binding->instruction.empty() &&
+         (binding->native != PointwiseInstruction::kCast || !call->HasKwarg("layout"));
+}
+
+bool MayHaveConfiguredPointwise(const Backend& backend, const CallPtr& call) {
+  const auto tile = As<TileType>(call->GetType());
+  if (!tile || tile->memory_space_ != ir::MemorySpace::Vec ||
+      (!ir::IsOp(call, "tile.move") && !HasAuthoredPointwiseBinding(backend, call))) return false;
   const auto view = ir::tile_view_semantics::GetEffectiveTileView(*tile);
   return view.blayout == ir::TileLayout::col_major && view.slayout == ir::TileLayout::row_major;
 }
@@ -588,7 +596,7 @@ bool CanEmitConfiguredPointwise(const Backend& backend, const layout::ExecutionC
 std::optional<MatchedPointwiseWriter> MatchConfiguredPointwise(const Backend& backend, const CallPtr& call,
                                                                const layout::ExecutionContext& execution,
                                                                const PointwiseModel* analyzed) {
-  if (!CanEmitConfiguredPointwise(backend, execution) || !MayHaveConfiguredPointwise(call)) {
+  if (!CanEmitConfiguredPointwise(backend, execution) || !MayHaveConfiguredPointwise(backend, call)) {
     return std::nullopt;
   }
   const auto result = As<TileType>(call->GetType());
@@ -641,13 +649,16 @@ bool MayHaveDnVecLoad(const CallPtr& call) {
 
 class ConfiguredPointwiseDetector : public ir::IRVisitor {
  public:
+  explicit ConfiguredPointwiseDetector(const Backend& backend) : backend_(backend) {}
   bool found = false;
 
  private:
   void VisitStmt_(const ir::AssignStmtPtr& assign) override {
     const auto call = As<ir::Call>(assign->value_);
-    found |= call && (MayHaveConfiguredPointwise(call) || MayHaveDnVecLoad(call));
+    found |= call && (MayHaveConfiguredPointwise(backend_, call) || MayHaveDnVecLoad(call));
   }
+
+  const Backend& backend_;
 };
 
 using Matches = std::unordered_map<const ir::AssignStmt*, MatchedPointwiseWriter>;
@@ -941,8 +952,8 @@ bool UsesOrdinaryLayoutRepair(const Backend& backend, const la::LayoutAnalysis& 
   }
 }
 
-void CheckNativePointwiseOperands(const CallPtr& original, const CallPtr& routed, bool ordinary_repair) {
-  CHECK_SPAN(!MayHaveConfiguredPointwise(original) || ir::IsOp(original, "tile.move") ||
+void CheckNativePointwiseOperands(const Backend& backend, const CallPtr& original, const CallPtr& routed, bool ordinary_repair) {
+  CHECK_SPAN(!MayHaveConfiguredPointwise(backend, original) || ir::IsOp(original, "tile.move") ||
                  std::none_of(routed->args_.begin(), routed->args_.end(), IsNzVecOperand) ||
                  (ordinary_repair && original->args_ == routed->args_),
              routed->span_)
@@ -1184,7 +1195,7 @@ FallbackPlan PlanFallbacks(const Backend& backend, const la::LayoutAnalysis& gra
       for (const auto id : arguments) fixed[id] = true;
       continue;
     }
-    const bool pointwise = output && MayHaveConfiguredPointwise(call) && !ir::IsOp(call, "tile.move") &&
+    const bool pointwise = output && MayHaveConfiguredPointwise(backend, call) && !ir::IsOp(call, "tile.move") &&
                            !matches.count(assign.get()) && !entry->GetOutputReusesInputArg();
     const auto named = pointwise ? DeferredNzDestination(graph.tensors[*output].descriptor) : nullptr;
     const bool candidate = pointwise && (graph.tensors[*output].storage.fresh || named);
@@ -1258,7 +1269,7 @@ FallbackPlan PlanFallbacks(const Backend& backend, const la::LayoutAnalysis& gra
   for (const auto& site : graph.sites) {
     const auto assign = As<ir::AssignStmt>(site.statement);
     const auto call = As<ir::Call>(site.invocation);
-    if (assign && call && !matches.count(assign.get()) && MayHaveConfiguredPointwise(call) &&
+    if (assign && call && !matches.count(assign.get()) && MayHaveConfiguredPointwise(backend, call) &&
         std::any_of(call->args_.begin(), call->args_.end(), IsNzVecOperand) &&
         UsesOrdinaryLayoutRepair(backend, graph, site, call)) {
       plan.ordinary_nz_repairs.insert(assign.get());
@@ -1371,13 +1382,13 @@ class ConfiguredPointwiseLowering final : public ir::IRMutator {
     const auto original = As<ir::Call>(assign->value_);
     const bool ordinary_repair = fallback_.ordinary_nz_repairs.count(assign.get()) != 0;
     if (remapped->var_->GetType() != assign->var_->GetType()) {
-      if (original) CheckNativePointwiseOperands(original, call, ordinary_repair);
+      if (original) CheckNativePointwiseOperands(backend_, original, call, ordinary_repair);
       auto updated = ir::MutableCopy(remapped);
       updated->value_ = WithResult(call, remapped->var_->GetType());
       return updated;
     }
     if (const auto restore = fallback_.restore.find(assign->var_.get()); restore != fallback_.restore.end()) {
-      if (original) CheckNativePointwiseOperands(original, call, ordinary_repair);
+      if (original) CheckNativePointwiseOperands(backend_, original, call, ordinary_repair);
       const auto name =
           ir::auto_name::ReserveUniqueName(assign->var_->name_hint_ + "_flat", locals_, &suffixes_);
       const auto flat = std::make_shared<ir::Var>(name, restore->second, call->span_);
@@ -1397,9 +1408,9 @@ class ConfiguredPointwiseLowering final : public ir::IRMutator {
       return std::make_shared<ir::SeqStmts>(std::vector<StmtPtr>{arithmetic, write}, assign->span_);
     }
     const auto found = matches_.find(assign.get());
-    if (found == matches_.end() && original) CheckNativePointwiseOperands(original, call, ordinary_repair);
+    if (found == matches_.end() && original) CheckNativePointwiseOperands(backend_, original, call, ordinary_repair);
     const auto destination = As<TileType>(remapped->var_->GetType());
-    if (found == matches_.end() && destination && destination->memref_ && MayHaveConfiguredPointwise(call) &&
+    if (found == matches_.end() && destination && destination->memref_ && MayHaveConfiguredPointwise(backend_, call) &&
         !ir::IsOp(call, "tile.move")) {
       const auto& memory = **destination->memref_;
       const auto bytes =
@@ -1534,7 +1545,7 @@ ConfiguredEligibility AnalyzeConfiguredPointwise(const Backend& backend, const l
   std::vector<bool> check_reader(graph.sites.size());
   for (const auto& tensor : graph.tensors) {
     const auto writer = As<ir::Call>(graph.sites[tensor.defined_at].invocation);
-    if (!writer || !MayHaveConfiguredPointwise(writer)) continue;
+    if (!writer || !MayHaveConfiguredPointwise(backend, writer)) continue;
     for (const auto& reader : tensor.users) check_reader[reader.site] = true;
   }
   // Inspect reader structure without relying on any configured producer's
@@ -1557,7 +1568,7 @@ ConfiguredEligibility AnalyzeConfiguredPointwise(const Backend& backend, const l
     auto facts = evidence.ForCall(id, call, output);
     if (!output) continue;
     facts.ordinary_only = true;
-    const bool inputs_defined = la::LayoutOperationEvidence::InputsDefined(facts);
+    const bool inputs_defined = evidence.InputsDefined(id, facts);
     auto match =
         facts.output && facts.output->fresh && ir::structural_equal(assign->var_->GetType(), call->GetType())
             ? MatchConfiguredPointwise(backend, call, facts.context)
@@ -1663,9 +1674,9 @@ std::optional<std::vector<bool>> CheckConfiguredPointwiseResults(const Backend& 
 
 std::vector<std::optional<layout::ConfiguredOrdinaryEvidence>> AnalyzeConfiguredPointwiseOrdinary(
     const Backend& backend, const la::LayoutAnalysis& graph) {
-  const bool has_configurations = std::any_of(graph.sites.begin(), graph.sites.end(), [](const auto& site) {
+  const bool has_configurations = std::any_of(graph.sites.begin(), graph.sites.end(), [&](const auto& site) {
     const auto call = As<ir::Call>(site.invocation);
-    return call && (MayHaveConfiguredPointwise(call) || MayHaveDnVecLoad(call));
+    return call && (MayHaveConfiguredPointwise(backend, call) || MayHaveDnVecLoad(call));
   });
   if (!has_configurations) return {};
 
@@ -1715,7 +1726,7 @@ std::vector<std::optional<layout::ConfiguredOrdinaryEvidence>> AnalyzeConfigured
     });
     if (restore == fallback.restore.end() && flat_output == fallback.flat_types.end() &&
         flat_arguments == fallback.flat_arguments.end() && !retyped_input) {
-      if (MayHaveConfiguredPointwise(call) && !ir::IsOp(call, "tile.move")) {
+      if (MayHaveConfiguredPointwise(backend, call) && !ir::IsOp(call, "tile.move")) {
         ordinary[id] = layout::ConfiguredOrdinaryEvidence{};
       }
       continue;
@@ -1778,7 +1789,7 @@ ir::Pass LowerConfiguredPointwise(const Backend& backend) {
         std::shared_ptr<ir::Program> prepared;
         for (const auto& [symbol, function] : program->functions_) {
           if (!ir::IsInCoreType(function->func_type_) || !function->body_) continue;
-          ConfiguredPointwiseDetector detector;
+          ConfiguredPointwiseDetector detector(backend);
           detector.VisitStmt(function->body_);
           if (!detector.found) continue;
           found = true;

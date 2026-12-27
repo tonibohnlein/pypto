@@ -35,6 +35,7 @@
 #include "pypto/ir/transforms/utils/return_lineage_utils.h"
 #include "pypto/ir/transforms/utils/simplify.h"
 #include "pypto/ir/type.h"
+#include "pypto/ir/type_inference.h"
 
 namespace pypto::ir {
 
@@ -64,10 +65,30 @@ inline RegScopeStmtPtr BindVFRegion(const FunctionPtr& function, const CallPtr& 
     }
   }
   CHECK_SPAN(scope, function->span_) << "VF helper requires a register scope";
+  const auto is_nz_capture = [](const TileTypePtr& tile) {
+    if (!tile || tile->GetMemorySpace() != MemorySpace::Vec) return false;
+    const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
+    return view.blayout == TileLayout::col_major && view.slayout == TileLayout::row_major;
+  };
   std::unordered_map<const Var*, ExprPtr> substitutions;
   for (size_t i = 0; i < function->params_.size(); ++i) {
     ExprPtr argument = call->args_[i];
-    if (auto tile = As<TileType>(argument->GetType())) {
+    const auto tile = As<TileType>(argument->GetType());
+    const auto formal = As<TileType>(function->params_[i]->GetType());
+    if (is_nz_capture(formal) || is_nz_capture(tile)) {
+      // Raw register offsets and block strides were authored for the
+      // formal's panel geometry. The actual caller binding owns the storage
+      // but must provide the same addressing, even at equal byte size.
+      CHECK_SPAN(is_nz_capture(formal) && is_nz_capture(tile) && formal->dtype_ == tile->dtype_ &&
+                     ValidExtentsEqual(formal->shape_, tile->shape_),
+                 call->span_)
+          << "VF NZ capture requires the caller Tile to match its physical layout";
+      const auto expected = tile_view_semantics::GetEffectiveTileView(*formal);
+      const auto actual = tile_view_semantics::GetEffectiveTileView(*tile);
+      CHECK_SPAN(expected.fractal == actual.fractal && expected.compact == actual.compact, call->span_)
+          << "VF NZ capture requires the caller Tile to match its physical layout";
+    }
+    if (tile) {
       // Canonical caller types may omit default views. Materialize their
       // existing semantics for the register emitter's explicit-view contract;
       // preserve the actual physical storage, never the formal's MemRef.

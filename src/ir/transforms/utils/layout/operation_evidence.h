@@ -49,7 +49,7 @@ class LayoutOperationEvidence {
                const backend::layout::OrdinaryEvidence& ordinary, bool inputs_defined,
                bool preserves_borrowed_backing = false);
   bool PublishPadding(TensorId output);
-  static bool InputsDefined(const backend::layout::OperationFacts& facts);
+  bool InputsDefined(SiteId id, const backend::layout::OperationFacts& facts) const;
 
  private:
   backend::layout::OperandInitialization Initialization(const LayoutUse& use) const;

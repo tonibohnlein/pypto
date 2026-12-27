@@ -212,9 +212,6 @@ struct OperandFacts {
   bool full_padding = false;           ///< The unchanged view refers to the current full pad definition.
   bool aliases_owned_tile = false;     ///< An unbound non-window alias of a fresh allocation.
   bool independent_full_load = false;  ///< Current full coverage from the original GM window.
-  // Priced representations already offered by this occurrence's producer.
-  // They bound tuple enumeration. They do not certify a selected producer.
-  std::vector<Representation> owned_source_layouts = {};
   // The external proof grants this occurrence's ordinary read on the original
   // backing and release. It cannot establish a new configured reader.
   bool ordinary_external_read = false;
@@ -355,6 +352,10 @@ struct LayoutImplementation {
   std::function<std::vector<std::optional<layout::ExternalResultProof>>(
       const ir::layout_analysis::LayoutAnalysis&)>
       DescribeOrdinaryExternalInputs = {};
+
+  // Structural binding query for preserving an authored configured result
+  // while rebuilding a call. Execution and storage checks happen later.
+  std::function<bool(const ir::CallPtr&)> HasAuthoredResultBinding = {};
 
   [[nodiscard]] bool SupportsConfiguredLowering() const {
     return CanLowerConfiguredOperation && CheckConfiguredResults;

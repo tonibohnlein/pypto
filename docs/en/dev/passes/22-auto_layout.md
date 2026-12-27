@@ -27,11 +27,24 @@ ordinary broadcast binding. A partial chunk gathers valid lanes and writes
 only the occupied panels. An overridden backend op uses the capability
 supplied with its own binding.
 
-On A5, `tile.maximum` can write either NZ pitch through the same pointwise
-writer for two full, equally shaped FP16 matrices with initialized dense Vec
-storage. Repeated inputs still occupy two ordered argument slots. The writer
-uses the registered VMAX instruction, and ordinary tile emission uses TMAX.
-Broadcast, partial validity and other dtypes retain the ordinary binding.
+On A5, `tile.maximum` and `tile.minimum` can write either NZ pitch through
+the same pointwise writer for two full, equally shaped FP16 matrices with
+initialized dense Vec storage. Repeated inputs still occupy two ordered
+argument slots. The registered VMAX and VMIN instructions implement the
+operations emitted as TMAX and TMIN on the ordinary Tile path. Broadcast,
+partial validity and other dtypes retain the ordinary binding.
+
+The pointwise declaration records the data projection for each ordered argument.
+Shape-only operands supply the result domain, and scalar and scratch operands
+have no data projection. Quantization and dequantization share the logical
+row parameter projection. Their coupled parameter types and physical layouts
+remain subject to the operator and target contracts. A packed predicate or
+unequal partial domains retain their fixed interpretation.
+
+Native result evidence is checked independently of the configured register
+writer. Default-precision FP16 and FP32 `log` can establish an ordinary
+result for a downstream reader. A configured writer needs a register
+implementation. A new read of borrowed storage needs its own bounds proof.
 
 AutoLayout binds the exact plain or padded NZ result on the original logical
 call. Ordinary Ascend lowering checks the current operands, backing and each
@@ -41,8 +54,13 @@ unavailable, ordinary lowering computes the result in its inferred flat
 layout. It can propagate the flat descriptor through aliases and through a
 branch result or loop carry when all values at that position agree. Raw
 register accesses, unproved tuple fields, and other physical readers retain
-their original descriptor. In those cases the producer restores the exact
-NZ layout once, using a bounded register copy for short rows when required.
+their original descriptor. A producer with a registered repair restores the
+exact NZ layout once, using a bounded register copy for short rows when
+required. Ordinary restoration also covers typed calls outside the direct
+writer's domain, such as FP32 extrema and row expansion with packed
+coefficients or explicit workspace. An outlined raw VF reader checks the
+caller's NZ descriptor against the capture declaration before using its
+authored register offsets.
 An ND store or a backend operand that requires flat addressing may read
 the producer's temporary at its original argument position. The producer
 and reader must be in the same execution region, with proof of the same
@@ -55,8 +73,9 @@ A5 NZ allocations with the same descriptor, Ascend copies the valid payload
 of each panel using views at the original physical addresses. The views
 retain the pitch and leave inter-panel padding untouched.
 
-Type re-deduction carries the requested Vec NZ addressing through compatible
-rewrites, including the final hop of an INT32-to-FP32-to-FP16 cast. The
+Type re-deduction carries requested Vec NZ addressing through compatible
+rewrites when the backend supplies the authored result binding. This includes
+the final hop of an INT32-to-FP32-to-FP16 cast. The
 destination's defining assignment retains its allocation binding. For an
 unsized single-slot named allocation, ordinary lowering can compute in a
 separate flat temporary and restore into the named slot. The allocator sizes
@@ -249,16 +268,29 @@ Three fixed producer families illustrate how those checks compose.
   and destination descriptor. The GM handle is separate from Tile input ports.
   The original load must read a current GM version. A retained dynamic window
   can establish validity at its original use without authorizing a new GM read.
-- `tile.row_sum` reads slot 0 along axis 1. Slot 1 is a separate writable
-  scratch Tile. Its allocation stays live through the reduction and is counted
-  once. A5 can publish a fully valid column for complete native FP16 or FP32
-  rows with adequate scratch. A reader such as `tile.row_expand_mul` can
-  change layout without changing the reduction order.
+- `tile.row_sum`, `tile.row_max` and `tile.row_min` read slot 0 along axis 1.
+  Slot 1 is a separate writable scratch Tile. Its allocation stays live
+  through the reduction and is counted once. The native A5 binding can publish
+  a fully valid column for complete FP16 rows with adequate scratch. Sum also
+  has an FP32 proof. A reader such as `tile.row_expand_mul` can change layout
+  while the original reduction stays fixed. Other reduction forms record the
+  axis, the result type and their actual workspace. In particular, the two
+  forms of `tile.col_sum` retain their distinct reduction orders.
 - A plain `tile.matmul` reads Left and Right in that order and contracts axes
   1 and 0. Physical and valid contraction extents must agree. The fresh Acc
-  result requires current inputs and a checked native layout. Accumulation
-  reuses its accumulator. Phased, scaled and accumulating calls do not inherit
-  the fresh-result guarantee.
+  result requires both current inputs and a checked native layout. Accumulation
+  pins the existing accumulator backing. Bias, MX scale operands and batch
+  coordinates have separate roles. Phased, scaled and accumulating calls do
+  not inherit the ordinary two-input result guarantee.
+
+Compaction and MX quantization keep their paired outputs and explicit
+workspaces together in ordinary lowering. Public axis-zero MX quantization
+changes logical orientation. The raw operation retains the source orientation,
+and the exponent repack has its own workspace. Layout analysis preserves
+unproved result fields and their uses. Sorting preserves key/index records
+and input list order. The registry resolves the trailing workspace of a
+multiway merge from its actual arity. Call-specific effects support layout
+analysis. Software pipelining requires its own established workspace contract.
 
 An A5 load directly from DN GM to Mat uses the native ZN descriptor. Loading
 through Vec has a different storage contract. For a full, aligned, dense FP16
@@ -289,18 +321,24 @@ produces the proposed descriptor. This configuration requires a fresh owned
 result and proved zero scratch. Alternatives that change borrowed backing or
 aliasing require their own storage proof.
 
-A5 enumerates pointwise input tuples from the owned layouts that earlier
-producers can offer. A tuple can keep flat operands, change one distinct matrix
-source to a supported NZ pitch, or read both matrix sources at a common NZ
-pitch. Repeated occurrences of one source request the same representation and
-keep their separate ordered arguments. The result pitch varies independently.
-Each tuple is priced using the ordinary register matcher. A native port needs
-the matching producer layout. A convertible port can instead use a checked,
-priced flat-to-NZ copy. A flat-only side reader can pin the producer to flat
-while a compatible consumer reads such a copy. Every NZ read requires an
-agreed descriptor, exact owned footprint and current initialization at its
-original occurrence. Selection checks the rebound operands and their readers
-again before allocation.
+A5 enumerates executable pointwise input tuples from the addressing modes
+supported by its register matcher. A tuple can keep flat operands, change
+one distinct matrix source to a supported NZ pitch, or read both matrix
+sources at a common NZ pitch. Repeated occurrences of one source request the
+same representation and keep their ordered arguments. The result pitch
+varies independently. The backend prices each tuple without needing an
+upstream offer for that layout.
+
+The instance matches each demand against layouts available from its producer.
+A native port needs an exact producer layout. A convertible port can also use
+a checked, priced flat-to-NZ copy. A compatible pointwise reader and a Mat
+transfer can share a copy of the same live SSA value, even when its original
+load is fixed in flat storage. A copy stays live through its last reader
+and consumes capacity over that interval. Each transfer has its own cost.
+The instance removes choices whose inputs cannot be supplied before search.
+Every NZ read needs an agreed descriptor, an exact owned footprint and
+current initialization at its original occurrence. Selection checks rebound
+operands and their readers again before allocation.
 
 A configured writer
 or bounded copy requires both a local binding check and a batch check of the
@@ -361,6 +399,23 @@ propagate. Preflight emits no pass callbacks, dumps, reports, or diagnostics.
 Calling `passes.auto_layout()` as a standalone pass runs only layout selection
 and materialization.
 
+## Effects and initialized regions
+
+Analysis resolves effects for the original argument occurrences, including fixed
+calls, discarded results and tuple-producing operations. Data reads need current
+initialized bytes. Descriptor operands keep their SSA dependencies. Scratch
+operands need a separate live allocation that can hold the operation's temporary.
+The operator's result coverage contract and the target's ordinary implementation
+evidence are both required before a fixed writer can support a new reader.
+
+Allocation alone leaves the tile contents unproved. A write changes the storage
+version, even if the written rectangle cannot be proved. An initialized patch at
+the origin of an otherwise empty flat tile can establish that rectangle. A slice
+must fit inside the rectangle to inherit the proof. Descriptor changes and byte
+aliases keep the original backing. A tuple field without an explicit allocation
+or alias proof stays fixed, and workspace writes are associated with the original
+invocation.
+
 ## Effectful store input
 
 A checked A5 Vec store into a dense DN GM window supplies a fixed DN input
@@ -403,9 +458,14 @@ readers in the same execution interval. Multiple direct ND stores can share
 the ordinary receipt. With one bounded native pointwise reader, normalization
 also re-deduces its inferred result descriptor and rechecks the reader on the
 rebuilt graph. The pointwise result must own its storage and feed direct ND
-stores. The pass preserves explicit move layout fields and result descriptors
-or backings pinned in the input IR. Aliases, raw accesses and unproved pipe
-configurations retain their existing form.
+stores. The backend proves that the ordinary instruction can read full
+registers within the receipt. For matrix maximum, the other operand in
+either slot must come from a bounded load whose current payload has disjoint
+storage. A matching shape alone does not establish that proof. The same
+operand and release checks govern normalization and layout selection. The pass
+preserves explicit move layout fields and result descriptors or backings
+pinned in the input IR. Aliases, raw accesses and unproved pipe configurations
+retain their existing form.
 
 A checked DN GM store can use a native DN receipt directly. For an ND receipt,
 the existing transpose and transpose-view expansion can read the borrowed slot
@@ -437,10 +497,13 @@ charges one invocation, one contiguous transfer and its payload blocks for
 each mode. The backend offers the same endpoints for a direct ND store,
 a modeled ND pointwise reader, or a DN store. Each reader contributes its
 own demand. A DN store can use the DN receipt directly or request the checked
-conversion. A native ND read keeps the ND receipt. Its borrowed payload proof
-authorizes that occurrence on the original backing through the exact release,
-including when an unrelated choice rebuilds the kernel. Both initializers
-must agree on the selected slot geometry and epilogue.
+conversion. A native ND read keeps the ND receipt and uses the native
+instruction estimate for its fixed reader work. Configured writers require
+owned backing. The borrowed payload proof authorizes that occurrence on the
+original backing through the exact release, including when an unrelated choice
+rebuilds the kernel. Both initializers must agree on the selected slot geometry
+and epilogue. Explicit protocol operations retain their original payload,
+address dependencies, reservations and synchronization in ordinary lowering.
 
 ## Design principles
 

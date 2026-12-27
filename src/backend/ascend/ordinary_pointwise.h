@@ -50,6 +50,8 @@ struct NativePointwiseWork {
   bool bounded_loads;
 };
 
+// Priced arithmetic and configured writer model. Native correctness for an
+// unchanged, potentially unpriced call uses CheckNativePointwiseBinding.
 struct PointwiseModel {
   MatchedPointwiseWriter writer;
   std::optional<NativePointwiseWork> native_work;
@@ -66,7 +68,8 @@ std::optional<MatchedPointwiseWriter> MatchConfiguredPointwise(const Backend& ba
                                                                const PointwiseModel* analyzed = nullptr);
 /// The target can prove ordinary addressed helper execution for this site.
 bool CanEmitConfiguredPointwise(const Backend& backend, const layout::ExecutionContext& execution);
-bool MayHaveConfiguredPointwise(const ir::CallPtr& call);
+bool HasAuthoredPointwiseBinding(const Backend& backend, const ir::CallPtr& call);
+bool MayHaveConfiguredPointwise(const Backend& backend, const ir::CallPtr& call);
 std::optional<std::vector<bool>> CheckConfiguredPointwiseResults(const Backend& backend,
                                                                  const ir::ProgramPtr& program,
                                                                  const std::vector<ir::VarPtr>& results);

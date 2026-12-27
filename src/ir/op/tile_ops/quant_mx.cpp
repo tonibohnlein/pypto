@@ -501,6 +501,7 @@ TypePtr DeduceTileTMovX2ZzType(const std::vector<ExprPtr>& args,
 
 REGISTER_OP("tile.tquant_mx")
     .set_op_category("TileOp")
+    .allocates_tile_result()
     .set_description(
         "MX block-32 dynamic quantization: TupleType{quantized data, e8m0_scale FP8E8M0}. "
         "LowerCompositeOps rewrites this into tile.tquant_mx_raw + tile.tmov_x2zz (value-returning), "
@@ -517,7 +518,7 @@ REGISTER_OP("tile.tquant_mx")
     // Two results (dst, scale), carried by the deduced TupleType; the single
     // argument is a pure read.
     .set_output_arity(2)
-    .no_arg_writes()
+    .set_arg_effect(0, ArgEffect::Read)
     .not_inplace_safe()
     .f_deduce_type([](const std::vector<ExprPtr>& args,
                       const std::vector<std::pair<std::string, std::any>>& kwargs) {
@@ -574,7 +575,9 @@ REGISTER_OP("tile.tmov_x2zz")
     .set_input_memory(0, MemorySpace::Vec)
     .set_input_memory(1, MemorySpace::Vec)
     .set_output_memory(MemorySpace::Vec)
+    .set_arg_effect(0, ArgEffect::Read)
     .set_arg_effect(1, ArgEffect::Write)
+    .set_call_scratch([](const Call& call, size_t slot) { return call.args_.size() == 2 && slot == 1; })
     .not_inplace_safe()
     .functional_execution_memory_access()
     .set_lane_invariant_arg(1)

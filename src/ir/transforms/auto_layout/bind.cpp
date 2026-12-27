@@ -146,8 +146,13 @@ CallPtr BindConfiguredCall(const CallPtr& call, const VarPtr& original_result,
     // semantics. Kwarg-dependent effects still need a verdict for each slot.
     for (size_t slot = 0; slot < selected_args.size(); ++slot) {
       const auto effect = entry->GetArgEffect(slot, call->kwargs_);
-      if (effect != ArgEffect::Read || effect != entry->GetArgEffect(slot, typed->kwargs_) ||
-          entry->IsWorkspaceArg(slot)) {
+      const auto role = entry->ResolveCallOperandRole(*call, slot);
+      const auto rebound_role = entry->ResolveCallOperandRole(*typed, slot);
+      const bool read_proved = !ReadsDataArgument(access, slot) || entry->HasExplicitArgEffect(slot) ||
+                               role == CallOperandRole::Read ||
+                               entry->GetExecutionMemoryAccessEvidence() == ExecutionMemoryAccessEvidence::Functional;
+      if (!read_proved || effect != ArgEffect::Read || effect != entry->GetArgEffect(slot, typed->kwargs_) ||
+          entry->IsWorkspaceArg(slot) || role == CallOperandRole::Scratch || role != rebound_role) {
         return nullptr;
       }
     }

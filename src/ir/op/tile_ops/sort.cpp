@@ -121,6 +121,9 @@ TypePtr DeduceTileSort32Type(const std::vector<ExprPtr>& args,
 
 REGISTER_OP("tile.sort32")
     .set_op_category("TileOp")
+    .set_arg_effect(0, ArgEffect::Read)
+    .set_arg_effect(1, ArgEffect::Read)
+    .set_call_scratch([](const Call& call, size_t slot) { return call.args_.size() == 3 && slot == 2; })
     .functional_execution_memory_access()
     .set_description("Sort fixed 32-element blocks (maps to pto.tsort32)")
     .add_argument("src", "Input value tile (TileType, f16 or f32)")
@@ -196,6 +199,12 @@ TypePtr DeduceTileMrgSortType(const std::vector<ExprPtr>& args,
 
 REGISTER_OP("tile.mrgsort_format2")
     .set_op_category("TileOp")
+    .set_call_operand_role([](const Call& call, size_t slot) -> std::optional<CallOperandRole> {
+      if (call.args_.size() < 3 || call.args_.size() > 5 || !As<TileType>(call.args_[slot]->GetType())) {
+        return std::nullopt;
+      }
+      return slot + 1 == call.args_.size() ? CallOperandRole::Scratch : CallOperandRole::Read;
+    })
     .set_description(
         "Merge sort 2-4 sorted lists, format2 (maps to pto.tmrgsort). "
         "Args: (src0, src1[, src2[, src3]], tmp). "
@@ -268,6 +277,7 @@ TypePtr DeduceTileMrgSort1Type(const std::vector<ExprPtr>& args,
 
 REGISTER_OP("tile.mrgsort_format1")
     .set_op_category("TileOp")
+    .set_arg_effect(0, ArgEffect::Read)
     .functional_execution_memory_access()
     .set_description("Single-list merge sort, format1 (maps to pto.tmrgsort format1)")
     .add_argument("src", "Input tile containing pre-sorted runs (FP16 or FP32)")

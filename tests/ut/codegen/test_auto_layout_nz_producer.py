@@ -272,6 +272,7 @@ def test_authored_and_selected_mul_use_ordinary_lowering(
             if row[0] == producer
             and row[2] == "0"
             and int(row[6]) == physical_bytes
+            and row[1] in _flat_input_choices(rows, producer)
             and any(demand[0] == reader and demand[3] == row[4] for demand in rows["demand"])
         ]
         [(reader_choice,)] = [(row[1],) for row in rows["demand"] if row[0] == reader and row[3] == layout]
@@ -405,16 +406,16 @@ def test_authored_mul_retains_flat_reader(
 @pytest.mark.parametrize(
     "reader",
     [
-        "final = pl.tile.log(scaled)",
-        "final = pl.tile.log(pl.tile.sqrt(scaled))",
-        "final = pl.tile.log(pl.tile.relu(scaled))",
+        "final = pl.tile.log(scaled, high_precision=True)",
+        "final = pl.tile.log(pl.tile.sqrt(scaled), high_precision=True)",
+        "final = pl.tile.log(pl.tile.relu(scaled), high_precision=True)",
         "final = pl.tile.set_validshape(scaled, 16, 128)",
-        "final = pl.tile.log(pl.tile.log(scaled))",
+        "final = pl.tile.log(pl.tile.log(scaled, high_precision=True), high_precision=True)",
         "final = scaled",
         "for i, (carry,) in pl.range(4, init_values=(scaled,)):\n"
-        "            final = pl.yield_(pl.tile.log(carry))",
+        "            final = pl.yield_(pl.tile.log(carry, high_precision=True))",
         "if width != 0:\n"
-        "            final = pl.yield_(pl.tile.log(scaled))\n"
+        "            final = pl.yield_(pl.tile.log(scaled, high_precision=True))\n"
         "        else:\n"
         "            final = pl.yield_(scaled)",
     ],
@@ -1078,6 +1079,39 @@ class CastFanout:
         return pl.tile.store(acc, [0, 0], out)
 
 
+def _flat_input_choices(ledger: dict[str, list[list[str]]], site: str) -> set[str]:
+    ordered = {}
+    for row in ledger["pointwise_input"]:
+        if row[0] == site:
+            ordered.setdefault(row[1], []).append(row)
+    return {choice for choice, inputs in ordered.items() if all(row[9] == "none_box" for row in inputs)}
+
+
+def _assert_matrix_input_variants(
+    ledger: dict[str, list[list[str]]], site: str, masks: set[tuple[int, ...]]
+) -> None:
+    outputs = [row for row in ledger["pointwise_output"] if row[0] == site and row[9] == "row_major"]
+    expected = {
+        (slots, pitch, output)
+        for slots in masks
+        for pitch in ("null", "row_plus_one")
+        for output in ("null", "row_plus_one")
+    }
+    expected.update(((), "", output) for output in ("null", "row_plus_one"))
+    actual = set()
+    for output in outputs:
+        rows = [row for row in ledger["pointwise_input"] if row[:2] == output[:2]]
+        blocked = [row for row in rows if row[9] == "row_major"]
+        slots = tuple(int(row[2]) for row in blocked)
+        if blocked:
+            assert len({row[12] for row in blocked}) == 1
+            assert any(row[:2] == output[:2] and float(row[4]) > 0 for row in ledger["action_estimate"])
+        variant = (slots, blocked[0][12] if blocked else "", output[12])
+        assert variant not in actual
+        actual.add(variant)
+    assert actual == expected
+
+
 def _producer_and_readers(
     rows: dict[str, list[list[str]]], op: str = "tile.col_expand_mul", reader_count: int = 2
 ) -> tuple[str, list[str]]:
@@ -1261,8 +1295,10 @@ def test_cast_direct_writer(
                 assert not bundle.helpers and "pto.tcvt " in bundle.caller_source
             return
         pitches = set()
+        flat = _flat_input_choices(rows, cast)
+        assert len(flat) == 3
         for site, choice, _, _, layout, modeled_cycles, footprint, *_ in rows["choice"]:
-            if site != cast or choice not in configured_choices:
+            if site != cast or choice not in configured_choices & flat:
                 continue
             pitch = int(footprint) // (width * dst_bytes)
             pitches.add(pitch)
@@ -1466,7 +1502,14 @@ def test_bf16_binary_writer_choices(
             for row in rows["action"]
             if row[0] == producer and row[4] == "configured" and row[6] == "1"
         }
-        assert len(writer_choices) == 2
+        flat = _flat_input_choices(rows, producer)
+        assert len(writer_choices & flat) == 2
+        # Full equal-shape matrices admit independent slot and uniform tuples.
+        masks = {(0, 1)} if repeated else {(0,), (1,), (0, 1)}
+        if operation.startswith("col_expand") or second_rows != 16 or width % 128:
+            masks = set()
+        _assert_matrix_input_variants(rows, producer, masks)
+        writer_choices &= flat
         pitches = set()
         for site, choice, _, _, layout, _, footprint, *_ in rows["choice"]:
             if site != producer or choice not in writer_choices:
@@ -1681,9 +1724,11 @@ def test_unary_writer_choices(
         assert f"pto.t{operation} " in ordinary_bundle.caller_source
         producer, (reader,) = _producer_and_readers(rows, f"tile.{operation}", reader_count=1)
         configured_choices = {row[1] for row in rows["action"] if row[0] == producer and row[6] == "1"}
+        if configured_choices:
+            _assert_matrix_input_variants(rows, producer, {(0,)} if width % lanes == 0 else set())
         pitches = set()
         for site, choice, _, _, layout, _, footprint, *_ in rows["choice"]:
-            if site != producer or choice not in configured_choices:
+            if site != producer or choice not in configured_choices & _flat_input_choices(rows, producer):
                 continue
             pitch = int(footprint) // (width * element_bytes)
             pitches.add(pitch)
@@ -1782,7 +1827,10 @@ def test_authored_scalar_subtraction_matches_selection(
         [(choice, layout)] = [
             (row[1], row[4])
             for row in rows["choice"]
-            if row[0] == producer and row[2] == "0" and int(row[6]) == 17 * width * 4
+            if row[0] == producer
+            and row[2] == "0"
+            and int(row[6]) == 17 * width * 4
+            and row[1] in _flat_input_choices(rows, producer)
         ]
         [reader_choice] = [row[1] for row in rows["demand"] if row[0] == reader and row[3] == layout]
         selected, ledger = materialize(
@@ -1833,19 +1881,20 @@ def test_pointwise_keeps_ordinary_writer(
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
 @pytest.mark.parametrize(("rows", "repeated"), [(16, True), (32, False)], ids=["16x128-repeat", "32x128"])
-def test_maximum_joins_registered_pointwise_choices(
-    ascend_backend: BackendType, tmp_path: Path, rows: int, repeated: bool
+@pytest.mark.parametrize(("operation", "isa"), [("maximum", "max"), ("minimum", "min")])
+def test_extrema_join_registered_pointwise_choices(
+    ascend_backend: BackendType, tmp_path: Path, rows: int, repeated: bool, operation: str, isa: str
 ) -> None:
     probe = probe_path()
-    source = tmp_path / "maximum.msgpack"
-    program = maximum_matmul(rows, repeated=repeated)
+    source = tmp_path / f"{operation}.msgpack"
+    program = maximum_matmul(rows, repeated=repeated, operation=operation, reverse=not repeated)
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=False):
         default = PassManager.get_strategy()
         split = default.pass_names.index("NormalizeCubeToVecReceipts") + 1
         ir.serialize_to_file(pipeline(default.passes[:split]).run(program), str(source))
         suffix = pipeline(default.passes[split:])
         declared, ledger = materialize(probe, source, tmp_path / "declared.msgpack", "Ascend950", "declared")
-        producer, (consumer,) = _producer_and_readers(ledger, "tile.maximum", reader_count=1)
+        producer, (consumer,) = _producer_and_readers(ledger, f"tile.{operation}", reader_count=1)
         [declared_choice] = [row[1] for row in ledger["choice"] if row[0] == producer and row[2] == "1"]
         assert any(
             row[:2] == [producer, declared_choice] and float(row[4]) > 0 for row in ledger["action_estimate"]
@@ -1856,10 +1905,16 @@ def test_maximum_joins_registered_pointwise_choices(
         ordinary, _ = emit(declared, suffix)
         default_bundle, _ = emit(default.run_passes(program))
         assert ordinary.caller_source == default_bundle.caller_source
-        assert not ordinary.helpers and "pto.tmax " in ordinary.caller_source
+        assert not ordinary.helpers and f"pto.t{isa} " in ordinary.caller_source
 
         configured = {row[1] for row in ledger["action"] if row[0] == producer and row[6] == "1"}
-        outputs = [row for row in ledger["pointwise_output"] if row[0] == producer and row[1] in configured]
+        masks = {(0, 1)} if repeated else {(0,), (1,), (0, 1)}
+        _assert_matrix_input_variants(ledger, producer, masks)
+        outputs = [
+            row
+            for row in ledger["pointwise_output"]
+            if row[0] == producer and row[1] in configured & _flat_input_choices(ledger, producer)
+        ]
         assert len(outputs) == 2
         by_pitch = {}
         for record in outputs:
@@ -1880,13 +1935,17 @@ def test_maximum_joins_registered_pointwise_choices(
             assert len(bundle.helpers) == selected_writer_count(forced) == 1
             (helper,) = bundle.helpers
             assert helper.source.count("pto.vmi.vload ") == 2
-            assert helper.source.count("pto.vmi.vmax ") == helper.source.count("pto.vmi.vstore ") == 1
+            assert helper.source.count(f"pto.vmi.v{isa} ") == helper.source.count("pto.vmi.vstore ") == 1
             pitch = "row_plus_one" if compact == "row_plus_one" else "null"
             stride = rows + int(pitch == "row_plus_one")
             assert f"arith.constant {stride} : i16" in helper.source
-            assert "pto.tmax " not in bundle.caller_source
+            assert f"pto.t{isa} " not in bundle.caller_source
             _assert_authored_lowering_matches(
-                maximum_matmul(rows, repeated=repeated, pitch=pitch), bundle, vec
+                maximum_matmul(
+                    rows, repeated=repeated, pitch=pitch, operation=operation, reverse=not repeated
+                ),
+                bundle,
+                vec,
             )
             if find_ptoas_binary() is not None:
                 ptoas_dir = tmp_path / pitch
@@ -1909,22 +1968,47 @@ def test_maximum_joins_registered_pointwise_choices(
 @pytest.mark.parametrize(
     ("dtype", "broadcast"), [("FP16", True), ("FP32", False)], ids=["broadcast-row", "unproved-dtype"]
 )
-def test_maximum_retains_ordinary_binding_outside_proved_signature(
-    ascend_backend: BackendType, tmp_path: Path, dtype: str, broadcast: bool
+@pytest.mark.parametrize(("operation", "isa"), [("maximum", "max"), ("minimum", "min")])
+def test_extrema_retain_ordinary_binding_outside_proved_signature(
+    ascend_backend: BackendType, tmp_path: Path, dtype: str, broadcast: bool, operation: str, isa: str
 ) -> None:
-    program = maximum_matmul(16, dtype=dtype, broadcast=broadcast)
+    program = maximum_matmul(16, dtype=dtype, broadcast=broadcast, operation=operation)
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=False):
         default = PassManager.get_strategy()
         split = default.pass_names.index("NormalizeCubeToVecReceipts") + 1
-        source = tmp_path / "maximum.msgpack"
+        source = tmp_path / f"{operation}.msgpack"
         ir.serialize_to_file(pipeline(default.passes[:split]).run(program), str(source))
         trace = coverage(probe_path(), source, "Ascend950", mode="tile")
-        [maximum] = [row for row in trace["site"] if row["op"] == "tile.maximum"]
-        assert maximum["offered"] == maximum["priced"] == "0"
+        [extrema] = [row for row in trace["site"] if row["op"] == f"tile.{operation}"]
+        assert extrema["offered"] == extrema["priced"] == "0"
         ordinary, _ = emit(default.run_passes(program))
         auto, _ = emit(PassManager.get_strategy(OptimizationStrategy.AutoLayout).run_passes(program))
         assert not ordinary.helpers and not auto.helpers
-        assert "pto.tmax " in ordinary.caller_source and "pto.tmax " in auto.caller_source
+        assert f"pto.t{isa} " in ordinary.caller_source and f"pto.t{isa} " in auto.caller_source
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("operation, isa", [("maximum", "max"), ("minimum", "min")])
+def test_extrema_keep_flat_store_binding(
+    ascend_backend: BackendType, tmp_path: Path, operation: str, isa: str
+) -> None:
+    program = pl.parse_program(
+        _BINARY_MATMUL_HEADER + _binary_matmul_kernel(16, dtype="FP16", operation=operation, side_reader=True)
+    )
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=False):
+        manager = PassManager.get_strategy(OptimizationStrategy.AutoLayout)
+        boundary = manager.pass_names.index("AutoLayout")
+        snapshot = pipeline(manager.passes[:boundary]).run(program)
+        source = tmp_path / "flat-user.msgpack"
+        ir.serialize_to_file(snapshot, str(source))
+        trace = coverage(probe_path(), source, "Ascend950", mode="tile")
+        (producer,) = [site for site in trace["site"] if site["op"] == f"tile.{operation}"]
+        assert int(producer["offered"]) >= 3
+        auto, _ = emit(snapshot, pipeline(manager.passes[boundary:]))
+    assert auto.caller_source.count(f"pto.t{isa} ") == 1
+    assert auto.caller_source.count("pto.tstore ") == 2
+    assert auto.caller_source.count("pto.tpush_to_aic(") == 1
+    assert all(f"pto.vmi.v{isa} " not in helper.source for helper in auto.helpers)
 
 
 @pytest.mark.parametrize(
@@ -2095,6 +2179,90 @@ def test_authored_nz_backing_reaches_raw_reader(
                 sdk_dir = tmp_path / strategy.name
                 sdk_dir.mkdir()
                 compile_vf_bundle(bundle, sdk_dir)
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize(
+    ("operation", "coefficient_width", "scratch"),
+    [
+        ("maximum", 0, False),
+        ("minimum", 0, False),
+        ("row_expand_add", 1, True),
+        ("row_expand_add", 8, False),
+        ("row_expand_add", 8, True),
+        ("log", 0, False),
+    ],
+    ids=["maximum", "minimum", "row-column-scratch", "row-packed", "row-packed-scratch", "log"],
+)
+@pytest.mark.parametrize("named", [False, True], ids=["free", "named"])
+@pytest.mark.parametrize(("padded", "trips"), [(True, 16), (False, 2)], ids=["padded", "plain-short"])
+def test_authored_nz_capture_requires_restore_or_diagnostic(
+    ascend_backend: BackendType,
+    operation: str,
+    coefficient_width: int,
+    scratch: bool,
+    named: bool,
+    padded: bool,
+    trips: int,
+) -> None:
+    binding = 'pl.MemRef("known"), ' if named else ""
+    compact = ", compact=pl.CompactMode.row_plus_one" if padded else ""
+    coefficient = f", rv: pl.Tensor[[16, {coefficient_width}], pl.FP32]" if coefficient_width else ""
+    prelude = ""
+    args = "source" if operation == "log" else "source, source"
+    if coefficient_width:
+        prelude = (
+            f"        coeff = pl.tile.load(rv, [0, 0], [16, {coefficient_width}], target_memory=pl.Mem.Vec)\n"
+        )
+        args = "source, coeff"
+    if scratch:
+        prelude += "        tmp = pl.tile.create([16, 64], pl.FP32, target_memory=pl.Mem.Vec)\n"
+        args += ", tmp"
+    pitch = 16 + int(padded)
+    program = pl.parse_program(f"""
+@pl.program
+class AuthoredCapture:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, inp: pl.Tensor[[16, 64], pl.FP32]{coefficient},
+               out: pl.Out[pl.Tensor[[16, 64], pl.FP32]]) -> pl.Tensor[[16, 64], pl.FP32]:
+        source = pl.tile.load(inp, [0, 0], [16, 64], target_memory=pl.Mem.Vec)
+{prelude}        product: pl.Tile[
+            [16, 64], pl.FP32, {binding}pl.Mem.Vec,
+            pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major,
+                        fractal=512{compact}),
+        ] = pl.tile.{operation}({args})
+        result = pl.tile.create([16, 64], pl.FP32, target_memory=pl.Mem.Vec)
+        with pl.reg_scope():
+            for row in pl.hardware_loop({trips}):
+                lanes = pl.reg.load(product, row * 8, lanes=64, block_stride={pitch})
+                written = pl.reg.store(result, row * 64, lanes)
+        return pl.tile.store(result, [0, 0], out)
+""")
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=False):
+        for strategy in (OptimizationStrategy.Default, OptimizationStrategy.AutoLayout):
+            manager = PassManager.get_strategy(strategy)
+            if operation == "log":
+                with pytest.raises(ValueError, match="VF NZ capture requires.*physical layout"):
+                    emit(manager.run_passes(program))
+                continue
+
+            lowered = manager.run_passes(program)
+            printed = ir.python_print(lowered, format=False)
+            (reader,) = [line for line in printed.splitlines() if "pl.reg.load(product" in line]
+            assert f"block_stride={pitch}" in reader
+            capture = re.search(r"pl\.reg\.load\((\w+),", reader)
+            assert capture
+            (tile,) = [line for line in printed.splitlines() if line.lstrip().startswith(capture[1] + ":")]
+            assert f", {pitch * 64 * 4})" in tile
+            assert "blayout=pl.TileLayout.col_major" in tile and "slayout=pl.TileLayout.row_major" in tile
+            assert ("compact=pl.CompactMode.row_plus_one" in tile) == padded
+            if named:
+                assert "pl.MemRef(known," in tile
+            bundle, _ = emit(lowered)
+            native = {"maximum": "max", "minimum": "min", "row_expand_add": "rowexpandadd"}[operation]
+            assert f"pto.t{native} " in bundle.caller_source and "pto.tmov " in bundle.caller_source
+            (helper,) = bundle.helpers
+            assert f"arith.constant {pitch} : i16" in helper.source
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
@@ -2357,10 +2525,15 @@ def test_pointwise_nz_choices_agree_with_authored_lowering(
         producers = {
             row[12]: row[1]
             for row in ledger["pointwise_output"]
-            if row[0] == producer and row[9] == "row_major"
+            if row[0] == producer
+            and row[9] == "row_major"
+            and row[1] in _flat_input_choices(ledger, producer)
         }
         assert set(producers) == {"null", "row_plus_one"}
-        assert len([row for row in ledger["choice"] if row[0] == producer]) == 3
+        assert len([row for row in ledger["choice"] if row[0] == producer]) == 7
+        _assert_matrix_input_variants(ledger, producer, {(0, 1)})
+        masks = {"abs": {(0,)}, "repeat": {(0, 1)}, "mixed": {(0,), (1,), (0, 1)}}[operation]
+        _assert_matrix_input_variants(ledger, consumer, masks)
         by_choice = {}
         for site, choice, slot, value, _, _, _, _, _, scatter, _, _, pitch in ledger["pointwise_input"]:
             if site == consumer:
@@ -2374,8 +2547,7 @@ def test_pointwise_nz_choices_agree_with_authored_lowering(
             assert [slot for slot, *_ in operands] == list(map(str, range(input_count)))
             assert len({value for _, value, _, _ in operands}) == (2 if operation == "mixed" else 1)
             blocked = [(slot, pitch) for slot, _, scatter, pitch in operands if scatter == "row_major"]
-            if blocked:
-                assert [slot for slot, _ in blocked] == list(map(str, range(nz_count)))
+            if [slot for slot, _ in blocked] == list(map(str, range(nz_count))):
                 assert len({pitch for _, pitch in blocked}) == 1
                 tuples[blocked[0][1], row[12]] = choice
         assert set(tuples) == {(left, right) for left in producers for right in producers}
@@ -2468,7 +2640,8 @@ def test_pointwise_flat_side_reader_keeps_convertible_nz_tuple(
     assert f"pto.vmi.v{opcode} " in bundle.helpers[0].source
 
 
-def _pointwise_mat_fanout(rows: int) -> ir.Program:
+def _pointwise_mat_fanout(rows: int, operation: str) -> ir.Program:
+    arguments = "product" if operation == "abs" else "product, product"
     return pl.parse_program(f"""
 @pl.program
 class NzPointwiseFanout:
@@ -2485,7 +2658,7 @@ class NzPointwiseFanout:
         y = pl.tile.load(b, [0, 0], [{rows}, 128], target_memory=pl.Mem.Vec)
         rhs = pl.tile.load(weight, [0, 0], [128, 128], target_memory=pl.Mem.Mat)
         product = pl.tile.mul(x, y)
-        result = pl.tile.abs(product)
+        result = pl.tile.{operation}({arguments})
         mat0 = pl.tile.move(result, target_memory=pl.Mem.Mat)
         mat1 = pl.tile.move(result, target_memory=pl.Mem.Mat)
         acc0 = pl.tile.matmul(mat0, rhs)
@@ -2530,10 +2703,11 @@ def _enumerate_fanout_prices(
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
 @pytest.mark.parametrize("rows", [16, 32])
+@pytest.mark.parametrize("operation", ["abs", "minimum"])
 def test_pointwise_mat_fanout_copies_match_exhaustive_prices(
-    ascend_backend: BackendType, tmp_path: Path, rows: int
+    ascend_backend: BackendType, tmp_path: Path, rows: int, operation: str
 ) -> None:
-    program = _pointwise_mat_fanout(rows)
+    program = _pointwise_mat_fanout(rows, operation)
     source = tmp_path / "fanout.msgpack"
     target = "Ascend950"
     probe = probe_path()
@@ -2546,7 +2720,7 @@ def test_pointwise_mat_fanout_copies_match_exhaustive_prices(
         declared, ledger = materialize(probe, source, tmp_path / "declared.msgpack", target, "declared")
         ir.assert_structural_equal(snapshot, declared, enable_auto_mapping=True)
         (mul,) = [row[0] for row in ledger["site"] if row[4] == "tile.mul"]
-        absolute, readers = _producer_and_readers(ledger, "tile.abs")
+        absolute, readers = _producer_and_readers(ledger, f"tile.{operation}")
         sites = (mul, absolute, *readers)
         assert {row[0] for row in ledger["choice"]} == set(sites)
         oracle = _enumerate_fanout_prices(ledger, sites)
@@ -2650,6 +2824,218 @@ def test_pointwise_mat_fanout_copies_match_exhaustive_prices(
         assert ordinary.caller_source == bundles["private"].caller_source
         assert auto.caller_source == optimized.caller_source
         assert [helper.source for helper in auto.helpers] == [helper.source for helper in optimized.helpers]
+
+
+def _fixed_load_pointwise_fanout(
+    rows: int,
+    *,
+    share: bool = True,
+    authored: tuple[bool, bool] | None = None,
+    width: int = 128,
+    blocked: str = "",
+) -> ir.Program:
+    result_type = f"pl.Tensor[[{rows}, 128], pl.FP32]"
+    first_arg = f"out0: pl.Out[{result_type}], " if share else ""
+    returned = f"tuple[{result_type}, {result_type}]" if share else result_type
+    lhs = "x"
+    annotation = ""
+    prepare = ""
+    if authored is not None:
+        input_pad, output_pad = authored
+        input_compact = ", compact=pl.CompactMode.row_plus_one" if input_pad else ""
+        output_compact = ", compact=pl.CompactMode.row_plus_one" if output_pad else ""
+        prepare = (
+            f"        packed: pl.Tile[[{rows}, {width}], pl.FP16, pl.Mem.Vec, "
+            "pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, "
+            f"fractal=512{input_compact})] = pl.tile.move(x, pl.Mem.Vec, "
+            "blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major)\n"
+        )
+        lhs = "packed"
+        annotation = (
+            f": pl.Tile[[{rows}, {width}], pl.FP16, pl.Mem.Vec, "
+            "pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, "
+            f"fractal=512{output_compact})]"
+        )
+    first = (
+        f"        mat0 = pl.tile.move({lhs}, target_memory=pl.Mem.Mat)\n"
+        "        acc0 = pl.tile.matmul(mat0, rhs)\n"
+        "        pl.tile.store(acc0, [0, 0], out0)\n"
+        if share
+        else ""
+    )
+    flag = ""
+    if blocked == "write":
+        first = "        pl.tile.write(x, [0, 0], pl.const(1.0, pl.FP16))\n" + first
+    if blocked == "branch":
+        flag = "enabled: pl.Scalar[pl.BOOL], "
+        first = "        if enabled:\n" + "".join(f"    {line}" for line in first.splitlines(keepends=True))
+    return pl.parse_program(f"""
+@pl.program
+class FixedLoadPointwiseFanout:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, source: pl.Tensor[[{rows}, {width}], pl.FP16],
+               weight: pl.Tensor[[{width}, 128], pl.FP16],
+               {flag}{first_arg}out1: pl.Out[{result_type}]) -> {returned}:
+        x = pl.tile.load(source, [0, 0], [{rows}, {width}], target_memory=pl.Mem.Vec)
+{prepare}        result{annotation} = pl.tile.abs({lhs})
+        rhs = pl.tile.load(weight, [0, 0], [{width}, 128], target_memory=pl.Mem.Mat)
+{first}        mat1 = pl.tile.move(result, target_memory=pl.Mem.Mat)
+        acc1 = pl.tile.matmul(mat1, rhs)
+        out1 = pl.tile.store(acc1, [0, 0], out1)
+        return {"out0, out1" if share else "out1"}
+""")
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("rows", [16, 32])
+def test_fixed_load_pack_shares_with_pointwise_and_cube(
+    ascend_backend: BackendType, tmp_path: Path, rows: int
+) -> None:
+    default = PassManager.get_strategy(OptimizationStrategy.Default)
+    split = default.pass_names.index("NormalizeCubeToVecReceipts") + 1
+    suffix = pipeline(default.passes[split:])
+    source = tmp_path / "source.msgpack"
+    probe = probe_path()
+    program = _fixed_load_pointwise_fanout(rows)
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=False):
+        snapshot = pipeline(default.passes[:split]).run(program)
+        ir.serialize_to_file(snapshot, str(source))
+        for load, block_load in (("4", "1"), ("1", "4"), ("1", "1")):
+            selected, plan = materialize(
+                probe,
+                source,
+                tmp_path / f"layout-{load}-{block_load}.msgpack",
+                "Ascend950",
+                "pointwise",
+                load,
+                block_load,
+            )
+            (absolute,) = [row[0] for row in plan["site"] if row[4] == "tile.abs"]
+            (x,) = [row[3] for row in plan["pointwise_input"] if row[:3] == [absolute, "0", "0"]]
+            (load_site,) = [row[1] for row in plan["tensor"] if row[0] == x]
+            assert all(row[0] != load_site for row in plan["choice"])
+            assert any(row[0] == x for row in plan["copy_cost"])
+            sites = tuple(dict.fromkeys(row[0] for row in plan["choice"]))
+            oracle = _enumerate_fanout_prices(plan, sites)
+            chosen = tuple(
+                next(row[1] for row in plan["choice"] if row[0] == site and row[3] == "1") for site in sites
+            )
+            assert float(plan["selection"][0][2]) == pytest.approx(min(oracle.values()))
+            assert oracle[chosen] == pytest.approx(min(oracle.values()))
+            flat = {row[1] for row in plan["pointwise_input"] if row[0] == absolute and row[9] == "none_box"}
+            assert len(flat) == 3
+            assert sum(row[0] == absolute for row in plan["choice"]) == 7
+            absolute_choice = chosen[sites.index(absolute)]
+            chosen_bundle, peak = emit(selected, suffix)
+            assert chosen_bundle.caller_source.count("pto.tpush_to_aic(") == 2
+            assert chosen_bundle.caller_source.count("pto.tmatmul ") == 2
+            assert peak <= _vec_budget(plan)
+            if load == block_load:
+                continue
+            if int(load) < int(block_load):
+                assert absolute_choice in flat
+                continue
+            assert absolute_choice not in flat
+            (vec_capacity,) = [row for row in plan["capacity"] if row[2] == "Vec"]
+            assert peak == int(vec_capacity[4])
+            (conversion,) = plan["selected_copy"]
+            binding, _, users = conversion
+            assert users == "2"
+            (placement,) = plan["selected_copy_storage"]
+            (_, first, last) = placement
+            reads = [row for row in plan["selected_copy_read"] if row[0] == binding]
+            assert {row[1] for row in reads} == {absolute, sites[1]}
+            assert int(first) < min(int(row[3]) for row in reads)
+            assert int(last) == max(int(row[3]) for row in reads)
+            assert len(chosen_bundle.helpers) == 1
+            assert chosen_bundle.helpers[0].source.count("pto.vmi.vabs ") == 1
+            assert (
+                sum(
+                    "pto.tmov " in line and line.count("loc=vec") == 2
+                    for line in chosen_bundle.caller_source.splitlines()
+                )
+                == 1
+            )
+            input_pitch = next(
+                row[12] for row in plan["pointwise_input"] if row[:2] == [absolute, absolute_choice]
+            )
+            output_pitch = next(
+                row[12] for row in plan["pointwise_output"] if row[:2] == [absolute, absolute_choice]
+            )
+            authored = _fixed_load_pointwise_fanout(
+                rows, authored=(input_pitch == "row_plus_one", output_pitch == "row_plus_one")
+            )
+            for strategy in (OptimizationStrategy.Default, OptimizationStrategy.AutoLayout):
+                authored_bundle, authored_peak = emit(PassManager.get_strategy(strategy).run_passes(authored))
+                assert authored_peak == peak
+                # Match the authored allocation's SSA name with the shared copy.
+                assert authored_bundle.caller_source == chosen_bundle.caller_source.replace(
+                    "%auto_layout_copy_0", "%packed__ssa_v0"
+                )
+                assert [helper.source for helper in authored_bundle.helpers] == [
+                    helper.source for helper in chosen_bundle.helpers
+                ]
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize(("width", "rate", "choices"), [(128, "1", 7), (128, "none", 3), (112, "1", 3)])
+def test_unshared_pointwise_nz_demand_requires_a_bounded_priced_reader(
+    ascend_backend: BackendType, tmp_path: Path, width: int, rate: str, choices: int
+) -> None:
+    default = PassManager.get_strategy(OptimizationStrategy.Default)
+    cut = default.pass_names.index("NormalizeCubeToVecReceipts") + 1
+    source = tmp_path / "source.msgpack"
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=False):
+        snapshot = pipeline(default.passes[:cut]).run(
+            _fixed_load_pointwise_fanout(16, share=False, width=width)
+        )
+        ir.serialize_to_file(snapshot, str(source))
+        _, plan = materialize(
+            probe_path(), source, tmp_path / "selected.msgpack", "Ascend950", "pointwise", "4", rate
+        )
+    (absolute,) = [row[0] for row in plan["site"] if row[4] == "tile.abs"]
+    assert sum(row[0] == absolute for row in plan["choice"]) == choices
+    assert all(row[2] == "1" for row in plan["selected_copy"])
+    flat = {row[1] for row in plan["pointwise_input"] if row[0] == absolute and row[9] == "none_box"}
+    assert len(flat) == 3
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("blocked", ["write", "branch"])
+def test_fixed_load_pack_stops_at_changed_version_or_branch(
+    ascend_backend: BackendType, tmp_path: Path, blocked: str
+) -> None:
+    source = tmp_path / "source.msgpack"
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=False):
+        default = PassManager.get_strategy(OptimizationStrategy.Default)
+        cut = default.pass_names.index("NormalizeCubeToVecReceipts") + 1
+        program = _fixed_load_pointwise_fanout(16, blocked=blocked)
+        snapshot = pipeline(default.passes[:cut]).run(program)
+        ir.serialize_to_file(snapshot, str(source))
+        report = coverage(probe_path(), source, "Ascend950", mode="tile")
+        (absolute,) = [site["id"] for site in report["site"] if site["op"] == "tile.abs"]
+        (input_use,) = [use for use in report["use"] if use["site"] == absolute and use["slot"] == "0"]
+        assert input_use["initialized"] == "1"
+        moves = {site["id"] for site in report["site"] if site["op"] == "tile.move"}
+        (second_use,) = [
+            use for use in report["use"] if use["site"] in moves and use["tensor"] == input_use["tensor"]
+        ]
+        assert second_use["initialized"] == "0"
+        (mat0,) = [site for site in report["site"] if site["id"] == second_use["site"]]
+        assert mat0["choices"] == "0"
+        if blocked == "write":
+            with pytest.raises(AssertionError, match="No feasible solver assignment: unknown_lifetime"):
+                materialize(
+                    probe_path(), source, tmp_path / "selected.msgpack", "Ascend950", "pointwise", "4", "1"
+                )
+            ordinary, _ = emit(default.run_passes(program))
+            retained, _ = emit(PassManager.get_strategy(OptimizationStrategy.AutoLayout).run_passes(program))
+            assert retained.caller_source == ordinary.caller_source
+        else:
+            _, plan = materialize(
+                probe_path(), source, tmp_path / "selected.msgpack", "Ascend950", "pointwise", "4", "1"
+            )
+            assert all(row[2] == "1" for row in plan["selected_copy"])
 
 
 def _vec_budget(ledger: dict[str, list[list[str]]]) -> int:

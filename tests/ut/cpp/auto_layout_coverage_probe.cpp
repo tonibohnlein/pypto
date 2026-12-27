@@ -175,10 +175,14 @@ void ReportFixedAccess(al::SiteId id, const ir::SiteAccess& access) {
            Shape(load->offsets), Shape(load->shape), Shape(load->valid), Number(load->cache), load->clamp,
            load->independently_bounded);
   } else if (const auto* reduction = std::get_if<ir::ReductionSiteAccess>(&access)) {
-    Record("reduction", id, reduction->input, reduction->axis, reduction->scratch);
+    Record("reduction", id, reduction->input, reduction->axis, Number(reduction->scratch));
   } else if (const auto* contraction = std::get_if<ir::ContractionSiteAccess>(&access)) {
     Record("contraction", id, contraction->left, contraction->right, contraction->axes[0],
-           contraction->axes[1], ir::PythonPrint(contraction->extent, "pl", true));
+           contraction->axes[1], ir::PythonPrint(contraction->extent, "pl", true),
+           Number(contraction->accumulator), Number(contraction->bias),
+           contraction->scales ? std::to_string((*contraction->scales)[0]) : "",
+           contraction->scales ? std::to_string((*contraction->scales)[1]) : "",
+           Number(contraction->init_condition), contraction->batched);
   }
 }
 
@@ -761,7 +765,7 @@ void Materialize(const al::LayoutInstance& instance, const b::Backend& target, c
                                                : constraints.Numeric(instance);
   auto choices = baseline;
   if (selection == "solver" || selection == "delivery" || selection == "unpriced" ||
-      selection == "unpriced-fallback") {
+      selection == "unpriced-fallback" || selection == "pointwise") {
     const auto winner = al::SolveLayout(instance, problem, constraints);
     if (!winner.Feasible()) {
       throw std::runtime_error("No feasible solver assignment: " + std::string(Error(winner.error)));
@@ -830,7 +834,8 @@ int RunAutoLayoutCoverage(int argc, char** argv) {
           "PyPTO|PtoAS|DsaRP buffer|tile OUTPUT.msgpack declared|solver|forced [SITE=CHOICE ...]\n"
           "       Test selections: delivery ND_CYCLES DN_CYCLES COPY_CYCLES VEC_BYTES (0 uses target "
           "capacity), "
-          "retry FUNCTION, unpriced, unpriced-ordinary, or unpriced-fallback FUNCTION");
+          "retry FUNCTION, unpriced, unpriced-ordinary, unpriced-fallback FUNCTION, or "
+          "pointwise LOAD BLOCK_LOAD (use 'none' for a missing BLOCK_LOAD estimate)");
     }
     const std::string_view target_name = argv[2];
     const std::string_view planner_name = argc >= 5 ? argv[4] : "PyPTO";
@@ -843,7 +848,8 @@ int RunAutoLayoutCoverage(int argc, char** argv) {
     const bool unpriced = target_name == "Ascend950" &&
                           (((selection == "unpriced" || selection == "unpriced-ordinary") && argc == 8) ||
                            (selection == "unpriced-fallback" && argc == 9));
-    if (materialize && !forced && !unforced && !delivery && !retry && !unpriced) {
+    const bool pointwise = target_name == "Ascend950" && selection == "pointwise" && argc == 10;
+    if (materialize && !forced && !unforced && !delivery && !retry && !unpriced && !pointwise) {
       throw std::invalid_argument("Invalid materialization selection or arguments");
     }
     if (target_name != "Ascend910" && target_name != "Ascend950")
@@ -883,6 +889,21 @@ int RunAutoLayoutCoverage(int argc, char** argv) {
       const auto instance = al::BuildLayoutInstance(al::AnalyzeLayout(program), without_estimate, true);
       ReportSites(instance, target);
       Materialize(instance, without_estimate, argv[6], selection, argc - 8, argv + 8);
+      return 0;
+    }
+    if (pointwise) {
+      b::A5LayoutPricing rates;
+      rates.vector.load = std::stod(argv[8]);
+      if (std::string_view(argv[9]) == "none") {
+        rates.vector.block_load.reset();
+      } else {
+        rates.vector.block_load = std::stod(argv[9]);
+      }
+      const auto implementation = b::MakeAscendLayoutImplementation(target, rates);
+      const auto instance = al::BuildLayoutInstance(al::AnalyzeLayout(program), implementation, true);
+      std::cout << std::setprecision(std::numeric_limits<double>::max_digits10);
+      ReportSites(instance, target);
+      Materialize(instance, target, argv[6], selection, argc - 8, argv + 8);
       return 0;
     }
     const auto instance = al::BuildLayoutInstance(al::AnalyzeLayout(program), target, true);

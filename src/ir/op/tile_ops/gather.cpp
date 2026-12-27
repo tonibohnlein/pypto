@@ -102,6 +102,9 @@ static TypePtr DeduceTileGatherType(const std::vector<ExprPtr>& args,
 
 REGISTER_OP("tile.gather")
     .set_op_category("TileOp")
+    .allocates_tile_result()
+    .set_arg_effect(0, ArgEffect::Read)
+    .set_arg_effect(1, ArgEffect::Read)
     .set_description("Gather elements by index (maps to pto.tgather)")
     .add_argument("src", "Source tile (FP16, FP32, INT16, or INT32)")
     .add_argument("indices", "Index tile (INT32 any src, or INT16 with a 16-bit src)")
@@ -227,6 +230,9 @@ static TypePtr DeduceTileGatherbType(const std::vector<ExprPtr>& args,
 
 REGISTER_OP("tile.gatherb")
     .set_op_category("TileOp")
+    .allocates_tile_result()
+    .set_arg_effect(0, ArgEffect::Read)
+    .set_arg_effect(1, ArgEffect::Read)
     .set_description("Gather 32-byte source blocks by UINT32 byte offset (maps to pto.tgatherb)")
     .add_argument("src", "Source tile (8/16/32-bit int/uint or FP16/BF16/FP32)")
     .add_argument("offset", "One UINT32 byte offset per 32-byte destination block")
@@ -332,6 +338,8 @@ static TypePtr DeduceTileGatherMaskType(const std::vector<ExprPtr>& args,
 
 REGISTER_OP("tile.gather_mask")
     .set_op_category("TileOp")
+    .allocates_tile_result()
+    .set_arg_effect(0, ArgEffect::Read)
     .set_description("Gather elements by mask pattern (maps to pto.tgather with maskPattern)")
     .add_argument("src", "Source tile (FP16, FP32, INT16, or INT32)")
     .set_attr<int>("mask_pattern")
@@ -490,6 +498,7 @@ static TypePtr DeduceTileGatherCompareType(const std::vector<ExprPtr>& args,
 
 REGISTER_OP("tile.gather_compare")
     .set_op_category("TileOp")
+    .allocates_tile_result()
     .set_description(
         "Compare-form gather: scan src per-row against kvalue, produce gathered indices "
         "tile (dst) and per-row match count tile (cdst). Maps to pto.tgather compare-form. "

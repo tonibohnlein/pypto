@@ -319,7 +319,7 @@ class BackendLayoutRepairMutator : public IRMutator {
       if (!output) continue;
       facts.ordinary_only = true;
       const auto ordinary = target.DescribeOperation(call, result->var_, facts).ordinary;
-      const auto defined = layout_analysis::LayoutOperationEvidence::InputsDefined(facts);
+      const auto defined = evidence.InputsDefined(id, facts);
       evidence.Publish(id, *output, facts, ordinary, defined);
       evidence.PublishPadding(*output);
     }

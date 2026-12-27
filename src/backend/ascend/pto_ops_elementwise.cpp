@@ -236,6 +236,11 @@ bool PointwiseRegisterBinding::AllowsColumnBroadcast() const {
          IsColumnBinaryInstruction(native);
 }
 
+bool PointwiseRegisterBinding::SupportsConfiguredDtype(DataType dtype) const {
+  const auto& types = configured_dtypes.empty() ? matrix_dtypes : configured_dtypes;
+  return types.empty() || std::find(types.begin(), types.end(), dtype) != types.end();
+}
+
 static bool IsScalarInstruction(PointwiseInstruction instruction) {
   return instruction == PointwiseInstruction::kMulScalar || instruction == PointwiseInstruction::kAddScalar ||
          instruction == PointwiseInstruction::kSubScalar;
@@ -1309,6 +1314,8 @@ struct SimpleOpEntry {
   bool proof_only = false;
   const char* register_arithmetic = nullptr;
   std::vector<DataType> matrix_dtypes = {};
+  std::vector<DataType> configured_dtypes = {};
+  std::optional<RowReductionBinding> row_reduction = std::nullopt;
 };
 
 static const auto& SimpleOps() {
@@ -1332,8 +1339,8 @@ static const auto& SimpleOps() {
     {"tile.shl",             "pto.tshl",             2},
     {"tile.shr",             "pto.tshr",             2},
     // Tile x Tile comparison/selection operations
-    {"tile.maximum",         nullptr,                  2, std::nullopt, PointwiseInstruction::kMatrixBinary, true, "reg.maximum", {DataType::FP16}},
-    {"tile.minimum",         nullptr,                  2},
+    {"tile.maximum",         nullptr,                  2, std::nullopt, PointwiseInstruction::kMatrixBinary, true, "reg.maximum", {DataType::FP16, DataType::FP32}, {DataType::FP16}},
+    {"tile.minimum",         nullptr,                  2, std::nullopt, PointwiseInstruction::kMatrixBinary, true, "reg.minimum", {DataType::FP16}},
     // Unary operations
     {"tile.abs",             nullptr,                  1, std::nullopt, PointwiseInstruction::kAbs, false, "reg.abs"},
     {"tile.exp",             nullptr,                  1, std::nullopt, PointwiseInstruction::kFloatUnary, true, "reg.exp"},
@@ -1363,9 +1370,9 @@ static const auto& SimpleOps() {
     {"tile.subsc",           "pto.tsubsc",           3},
     {"tile.selc",            "pto.tselc",            3},
     // Axis reduction/expansion operations
-    {"tile.row_sum",        nullptr,                2},
-    {"tile.row_max",        nullptr,                2},
-    {"tile.row_min",        nullptr,                2},
+    {"tile.row_sum",        nullptr,                2, std::nullopt, PointwiseInstruction::kNone, false, nullptr, {}, {}, RowReductionBinding::Sum},
+    {"tile.row_max",        nullptr,                2, std::nullopt, PointwiseInstruction::kNone, false, nullptr, {}, {}, RowReductionBinding::Extrema},
+    {"tile.row_min",        nullptr,                2, std::nullopt, PointwiseInstruction::kNone, false, nullptr, {}, {}, RowReductionBinding::Extrema},
     {"tile.row_prod",       nullptr,                2},
     {"tile.col_max",         nullptr,                1},
     {"tile.col_min",         nullptr,                1},
@@ -1453,11 +1460,50 @@ static bool HasDensePointwiseDomain(const ir::TileTypePtr& type, const layout::T
   return FitsA2ColumnBroadcastRepeat(static_cast<int64_t>(rows), pitch, pitch, type->dtype_);
 }
 
-std::optional<SimplePointwiseBinding> DescribeSimplePointwiseBinding(
+// Only native same-coordinate operations with full-width matrix accesses
+// participate. Projected coefficients, narrowing casts and partial tails
+// carry different physical read bounds.
+static std::optional<A5VectorCounts> ProveFullRegisterWork(
+    PointwiseInstruction instruction, const CallPtr& call, const ir::PointwiseSiteAccess& access,
+    const layout::OperationFacts& facts) {
+  if (instruction == PointwiseInstruction::kCast || instruction == PointwiseInstruction::kRowExpand ||
+      !access.workspace.empty() || !facts.output || facts.output->shape != facts.output->valid) {
+    return std::nullopt;
+  }
+
+  constexpr ir::Projection matrix{ir::Index::Row, ir::Index::Column};
+  const auto& output = *facts.output;
+  const auto [rows, columns] = output.shape;
+  const auto bytes = output.dtype.GetByte();
+  if (!bytes || kA5VectorRegisterBytes % bytes) return std::nullopt;
+  const auto lanes = kA5VectorRegisterBytes / bytes;
+  if (!rows || !columns || columns % lanes) return std::nullopt;
+  size_t matrices = 0;
+  for (size_t slot = 0; slot < access.inputs.size(); ++slot) {
+    if (!access.inputs[slot]) continue;
+    const auto& data = facts.inputs[slot].tensor;
+    if (access.inputs[slot] != matrix || !data || data->shape != output.shape || data->shape != data->valid ||
+        data->dtype != output.dtype) {
+      return std::nullopt;
+    }
+    ++matrices;
+  }
+  if (matrices != 1 && matrices != 2) return std::nullopt;
+  const A5PointwiseTraversal traversal{rows, columns / lanes, 0, lanes};
+  if (!traversal.FitsNativeIssueBounds()) return std::nullopt;
+  auto work = matrices == 1 ? CountA5UnaryArithmetic(traversal) : CountA5BinaryArithmetic(traversal);
+  if (instruction == PointwiseInstruction::kSubScalar && ir::AsVarLike(call->args_[1])) {
+    work.scalar_operations = 1;
+  }
+  return work;
+}
+
+std::optional<NativePointwiseBinding> CheckNativePointwiseBinding(
     const Backend& backend, AscendPtoTarget target, const ir::CallPtr& call, const ir::TileTypePtr& result,
     const ir::PointwiseSiteAccess& access, const layout::OperationFacts& facts) {
   const auto* binding = FindPointwiseRegisterBinding(backend, call->op_);
   if (!binding) return std::nullopt;
+  const auto* implementation = backend.GetOpInfo(call->op_->name_);
   const auto native = binding->native;
   if (native == PointwiseInstruction::kRowExpand) {
     // The A5 two-operand DN form does not allocate scratch. The A2/A3
@@ -1479,9 +1525,12 @@ std::optional<SimplePointwiseBinding> DescribeSimplePointwiseBinding(
         !HasDensePointwiseDomain(result, *facts.output, target)) {
       return std::nullopt;
     }
-    return SimplePointwiseBinding{true};
+    return NativePointwiseBinding{true};
   }
-  if (!facts.output || access.inputs.size() != facts.inputs.size()) return std::nullopt;
+  if (!facts.output || access.inputs.size() != facts.inputs.size() || !implementation->check_support_func ||
+      (*implementation->check_support_func)(call).status == OpSupportStatus::Unsupported) {
+    return std::nullopt;
+  }
   const bool supported =
       native == PointwiseInstruction::kMatrixBinary
           ? ProvesNativeMatrixBinary(backend, call, result, *binding)
@@ -1500,12 +1549,16 @@ std::optional<SimplePointwiseBinding> DescribeSimplePointwiseBinding(
     const auto type = As<ir::TileType>(call->args_[slot]->GetType());
     defines_result &= operand.tensor && HasDensePointwiseDomain(type, *operand.tensor, target);
   }
-  return SimplePointwiseBinding{defines_result};
+  return NativePointwiseBinding{
+      defines_result, defines_result && target == AscendPtoTarget::kA5
+                          ? ProveFullRegisterWork(native, call, access, facts)
+                          : std::nullopt};
 }
 
-void RegisterSimplePointwiseOp(Backend& backend, AscendPtoTarget target, const char* name, std::string pto_op,
+void RegisterSimplePtoOp(Backend& backend, AscendPtoTarget target, const char* name, std::string pto_op,
                                const PointwiseRegisterBinding& binding, bool proof_only, bool row_major,
-                               std::optional<size_t> i32_operand_idx) {
+                               std::optional<size_t> i32_operand_idx,
+                               std::optional<RowReductionBinding> row_reduction) {
   auto reg_entry = backend.RegisterOp(name);
   const auto check = [target, binding, proof_only](const CallPtr& op, const ir::TileTypePtr& result,
                                                    bool allow_column_lowering,
@@ -1533,6 +1586,7 @@ void RegisterSimplePointwiseOp(Backend& backend, AscendPtoTarget target, const c
   if (binding.native != PointwiseInstruction::kNone) {
     reg_entry.set_lowering_spec(binding);
   }
+  if (row_reduction) reg_entry.set_lowering_spec(*row_reduction);
   if (check_native) {
     reg_entry.f_check_support(
         [check](const CallPtr& op) { return check(op, As<ir::TileType>(op->GetType()), true); });
@@ -1563,10 +1617,11 @@ void RegisterElementwiseOps(Backend& backend, AscendPtoTarget pto_target,
   for (const auto& entry : SimpleOps()) {
     if (!ShouldRegister(exclude_ops, entry.op_name)) continue;
     std::string pto_op = entry.pto_op_name ? entry.pto_op_name : GetPtoNativeOpSpec(entry.op_name).native_op;
-    RegisterSimplePointwiseOp(backend, pto_target, entry.op_name, std::move(pto_op),
+    RegisterSimplePtoOp(backend, pto_target, entry.op_name, std::move(pto_op),
                               {entry.arity, entry.register_arithmetic ? entry.register_arithmetic : "",
-                               entry.checked, entry.matrix_dtypes},
-                              entry.proof_only, RequiresRowMajorLayout(entry.op_name), entry.i32_operand_idx);
+                               entry.checked, entry.matrix_dtypes, entry.configured_dtypes},
+                              entry.proof_only, RequiresRowMajorLayout(entry.op_name), entry.i32_operand_idx,
+                              entry.row_reduction);
   }
 
   struct RemainderOpEntry {
@@ -1664,6 +1719,17 @@ void RegisterElementwiseOps(Backend& backend, AscendPtoTarget pto_target,
     reg_entry.f_codegen([spec, arity](const CallPtr& op, codegen::CodegenBase& codegen) {
       return MakePrecisionCodegenPTO(spec.native_op, arity, spec.precision_attribute, op, codegen);
     });
+    if (std::string_view(op_name) == "tile.log") {
+      reg_entry.set_lowering_spec(PointwiseRegisterBinding{1, {}, PointwiseInstruction::kFloatUnary});
+      reg_entry.f_check_support([pto_target](const CallPtr& call) {
+        auto support = CheckPointwiseCall(call, PointwiseInstruction::kFloatUnary, pto_target,
+                                          As<ir::TileType>(call->GetType()), false);
+        // Keep the existing precision-aware emitter for signatures outside
+        // the subset that proves ordinary result coverage.
+        if (support.status == OpSupportStatus::Unsupported) support.status = OpSupportStatus::Unknown;
+        return support;
+      });
+    }
     for (size_t i = 0; i < arity; ++i) {
       reg_entry.set_input_layout(i, ir::TileLayout::row_major);
     }
@@ -2057,18 +2123,21 @@ void RegisterElementwiseOps(Backend& backend, AscendPtoTarget pto_target,
     };
   };
 
-  auto reg_matrix = [&](const char* name, CubeOpFamily family, size_t lhs, BackendCodegenFunc emit) {
+  auto reg_matrix = [&](const char* name, CubeOpFamily family, size_t lhs, BackendCodegenFunc emit,
+                        std::optional<FreshMatmulBinding> fresh = std::nullopt) {
     if (!ShouldRegister(exclude_ops, name)) return;
-    backend.RegisterOp(name)
+    auto entry = backend.RegisterOp(name);
+    entry
         .f_check_support([&backend, family, lhs](const CallPtr& call) {
           return CheckAscendMatmulSupport(backend, family, call, lhs, lhs + 1);
         })
         .f_codegen(std::move(emit));
+    if (fresh) entry.set_lowering_spec(*fresh);
   };
   reg_matrix("tile.matmul", CubeOpFamily::kMatmul, 0,
              [pto_target](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
                return MakePhasedMatmulCodegenPTO(pto_target, "pto.tmatmul", 2, op, codegen);
-             });
+             }, FreshMatmulBinding{});
   reg_matrix("tile.matmul_acc", CubeOpFamily::kMatmul, 1, make_acc_codegen("pto.tmatmul.acc", "pto.tmatmul"));
   reg_matrix("tile.matmul_bias", CubeOpFamily::kMatmul, 0,
              [pto_target](const ir::CallPtr& op, codegen::CodegenBase& codegen) {

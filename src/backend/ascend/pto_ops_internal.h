@@ -41,6 +41,7 @@
 #include "pypto/ir/expr.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/type.h"
+#include "src/backend/ascend/layout_pricing.h"
 
 namespace pypto {
 namespace backend {
@@ -84,10 +85,12 @@ struct PointwiseRegisterBinding {
   // Empty when the binding only certifies native pointwise execution.
   std::string instruction;
   PointwiseInstruction native;
-  // Matrix-only capabilities enumerate the equivalently supported dtypes.
+  // Native matrix dtypes and, when narrower, the checked register writer subset.
   std::vector<DataType> matrix_dtypes = {};
+  std::vector<DataType> configured_dtypes = {};
 
   [[nodiscard]] bool AllowsColumnBroadcast() const;
+  [[nodiscard]] bool SupportsConfiguredDtype(DataType dtype) const;
 };
 
 /// The actual backend binding, including the operator's native family.
@@ -99,17 +102,28 @@ struct PointwiseRegisterBinding {
                                             const ir::TileTypePtr& result,
                                             const PointwiseRegisterBinding& binding);
 
+// Positive evidence for the retained native row reduction. The sum also has
+// an established FP32 path. Other reduction instructions require separate bounds.
+enum class RowReductionBinding { Sum, Extrema };
+
+// The native two-tile matmul computes an independent Acc result.
+struct FreshMatmulBinding {};
+
 /// Register the native and configured implementations of a simple N-ary op.
-void RegisterSimplePointwiseOp(Backend& backend, AscendPtoTarget target, const char* name, std::string pto_op,
+void RegisterSimplePtoOp(Backend& backend, AscendPtoTarget target, const char* name, std::string pto_op,
                                const PointwiseRegisterBinding& binding, bool proof_only, bool row_major,
-                               std::optional<size_t> i32_operand_idx = std::nullopt);
+                               std::optional<size_t> i32_operand_idx = std::nullopt,
+                               std::optional<RowReductionBinding> row_reduction = std::nullopt);
 
 /// The checked native instruction's ordinary binding and valid-domain proof.
-struct SimplePointwiseBinding {
+struct NativePointwiseBinding {
   bool defines_valid_result;
+  // Presence proves that every projected input read is bounded by its full
+  // dense tile, with the counted arithmetic and no extra workspace.
+  std::optional<A5VectorCounts> full_register_work = std::nullopt;
 };
 
-[[nodiscard]] std::optional<SimplePointwiseBinding> DescribeSimplePointwiseBinding(
+[[nodiscard]] std::optional<NativePointwiseBinding> CheckNativePointwiseBinding(
     const Backend& backend, AscendPtoTarget target, const ir::CallPtr& call, const ir::TileTypePtr& result,
     const ir::PointwiseSiteAccess& access, const layout::OperationFacts& facts);
 void RegisterMemoryOps(Backend& backend, AscendPtoTarget target,
