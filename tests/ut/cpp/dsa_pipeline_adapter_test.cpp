@@ -15,7 +15,6 @@
 #include <set>
 #include <string>
 #include <utility>
-#include <vector>
 
 #include "pypto/core/error.h"
 #include "pypto/ir/transforms/dsa/dsa_reuse_penalty_solver.h"
@@ -43,6 +42,18 @@ adapter::PreparedProblem MakeProblem() {
   return prepared;
 }
 
+void TestStrictFitKeepsPipelineSeparation() {
+  adapter::PreparedProblem prepared{dsa::DsaProblem::Create(4).value(), {}, {{0, 1}}, {}, {0}};
+  auto& strict = prepared.strict_problem;
+  assert(strict.AddBuffer({0, 2, 2, {0, 1}}));
+  assert(strict.AddBuffer({1, 2, 2, {1, 2}}));
+  assert(strict.AddSeparation({0, 1}));
+  const auto result = adapter::SolveWithPipelineIntent(prepared);
+  assert(result.strict_status == dsa::SolveStatus::kFeasible);
+  assert(!result.relaxed_problem);
+  assert(result.result.solution && dsa::ValidateSolution(strict, *result.result.solution).empty());
+}
+
 void TestPipelineWeight() {
   const auto prepared = MakeProblem();
   const auto result = adapter::SolveWithPipelineIntent(prepared);
@@ -60,7 +71,9 @@ void TestPipelineWeight() {
   // The shared pair adds 10 to its ordinary unit penalty once. The window
   // on 2/3 still costs one and the disjoint pair 0/2 costs zero.
   assert(relaxed.ReusePenalties().at(1).windows.size() == 1);
-  assert(dsa::EvaluateReusePenaltyContributions(relaxed, solution) == std::vector<uint64_t>({11, 1, 0}));
+  assert(relaxed.ReusePenalties().size() == 3);
+  assert(relaxed.ReusePenalties().front().weight == 11);
+  assert(dsa::EvaluateReuseCost(relaxed, solution) == 12);
   assert(result.result.reuse_cost == 12);
   assert(adapter::SolveWithPipelineIntent(prepared, 7).result.reuse_cost == 9);
 }
@@ -98,9 +111,6 @@ void RequireTerminalMiss(const adapter::PipelineSolveResult& result) {
   assert(result.strict_status == dsa::SolveStatus::kHeuristicMiss);
   assert(result.result.status == dsa::SolveStatus::kHeuristicMiss);
   assert(!result.result.solution && !result.result.capacity_conflict);
-  assert(result.result.statistics.attempts_evaluated > 0);
-  assert(result.result.diagnostics.size() == 1);
-  assert(result.result.diagnostics.front().find("unresolved") != std::string::npos);
 }
 
 void TestTerminalMiss() {
@@ -133,6 +143,19 @@ void TestTerminalMiss() {
   }
 }
 
+void TestStrictWitnessDoesNotSurviveRelaxation() {
+  auto prepared = MakeFiveCycle();
+  // The pipeline edge creates a triangle requiring three bytes. Releasing
+  // it leaves the original cycle, for which the capacity check proves nothing.
+  assert(prepared.strict_problem.AddSeparation({0, 2}));
+  prepared.pipeline_pairs.push_back({0, 2});
+  const auto result = adapter::SolveWithPipelineIntent(prepared);
+  assert(result.strict_status == dsa::SolveStatus::kNoFit);
+  assert(result.relaxed_problem);
+  assert(result.result.status == dsa::SolveStatus::kHeuristicMiss);
+  assert(!result.result.capacity_conflict);
+}
+
 void TestWeightOverflow() {
   const auto prepared = MakeProblem();
   // The first conversion fits exactly. The second would overflow the total
@@ -153,8 +176,10 @@ void TestWeightOverflow() {
 }  // namespace
 
 int main() {
+  TestStrictFitKeepsPipelineSeparation();
   TestPipelineWeight();
   TestStrictHeuristicMiss();
   TestTerminalMiss();
+  TestStrictWitnessDoesNotSurviveRelaxation();
   TestWeightOverflow();
 }

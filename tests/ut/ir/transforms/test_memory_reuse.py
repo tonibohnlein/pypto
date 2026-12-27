@@ -8456,7 +8456,7 @@ class Repeating:
         assert f"relaxed pipeline groups {'4, 9' if nested else '4'})." in text
 
     @pytest.mark.parametrize("mandatory", [False, True])
-    def test_dsa_rp_pipeline_fallback_and_mandatory_conflict(self, tmp_path, mandatory):
+    def test_dsa_rp_pipeline_relaxation_and_mandatory_conflict(self, tmp_path, mandatory):
         """All four 48 KiB pairs need to share storage. A co-live pair is never released."""
         backend.reset_for_testing()
         backend.set_backend_type(BackendType.Ascend910)
@@ -8501,8 +8501,15 @@ class Repeating:
         ):
             before = passes.init_mem_ref()(pl.parse_program("\n".join(source)))
             if mandatory:
-                with pytest.raises(ValueError, match=r"within the Right capacity.*mutually disjoint buffers"):
+                reason = r"within the Right capacity.*mutually disjoint buffers"
+                with pytest.raises(ValueError, match=reason) as exc:
                     passes.allocate_memory_addr()(before)
+                message = str(exc.value)
+                assert "final attempt relaxed 3 eligible pipeline pairs" in message
+                assert "Capacity conflict witness" in message
+                assert "#0 'r0' (49152 bytes)" in message
+                assert "#1 'r1' (49152 bytes)" in message
+                assert "at least 98304 bytes (32768 bytes over capacity)" in message
                 return
             after = passes.allocate_memory_addr()(before)
 

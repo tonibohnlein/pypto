@@ -58,8 +58,6 @@ void TestFeasiblePackingAndTemporalConflict() {
   Require(OffsetOf(RequireSolution(result, "expected solution"), 0) !=
               OffsetOf(RequireSolution(result, "expected solution"), 1),
           "lifetime-overlapping buffers must be disjoint");
-  Require(dsa::PeakUsage(problem, RequireSolution(result, "expected solution")) <= 128,
-          "feasible placement must respect capacity");
   Require(dsa::ValidateSolution(problem, RequireSolution(result, "expected solution")).empty(),
           "solver result must pass independent validation");
 }
@@ -81,45 +79,36 @@ void TestAlignmentFirstFit() {
     for (dsa::BufferId i = 0; i < expected.size(); ++i) {
       Require(OffsetOf(solution, i) == prefix + expected[i], "alignment order must break size ties by ID");
     }
-    Require(!result.statistics.first_fit_seed_feasible && !result.statistics.selected_first_fit_seed &&
-                dsa::ValidateSolution(problem, solution).empty(),
-            "a later first-fit order must not count as the size seed");
+    Require(dsa::ValidateSolution(problem, solution).empty(), "alignment placement must be legal");
   }
 }
 
-void TestBestFitPreservesAlignedGap() {
-  // First fit at 0 blocks the only aligned slot. The trailing 20-byte gap
-  // fits buffer 0 exactly. All three original orders equal the size seed.
-  const auto problem = MakeProblem(60, {{0, 20, 1, {0, 2}}, {1, 16, 32, {0, 2}}}, {{32, 40}});
-  const auto result = dsa::CanonicalGreedySolver().Solve(problem);
-  const auto& solution = RequireSolution(result, "best fit must leave room for the aligned buffer");
-  Require(OffsetOf(solution, 0) == 40 && OffsetOf(solution, 1) == 0 &&
-              result.statistics.attempts_evaluated == 2 && !result.statistics.first_fit_seed_feasible,
-          "only best fit should run after the failed seed, before zero-cost termination");
-}
-
-// A lifetime-only case missed by the expanded portfolio with no shuffles.
-dsa::DsaProblem GreedyMissProblem() {
-  return MakeProblem(14, {{0, 5, 1, {11, 17}},
-                          {1, 2, 1, {9, 14}},
-                          {2, 2, 1, {14, 15}},
-                          {3, 1, 4, {14, 19}},
-                          {4, 8, 2, {15, 16}},
-                          {5, 7, 4, {8, 10}},
-                          {6, 4, 2, {0, 2}}});
+void TestBestFitPreservesLargerGap() {
+  // Every deterministic order starts with buffer 0. Buffer 3 makes it
+  // the highest-pressure buffer but expires before buffers 1 and 2 start.
+  // Only best fit saves the 32-byte gap for the two 16-byte buffers.
+  const auto problem = MakeProblem(
+      60, {{0, 20, 1, {0, 2}}, {1, 16, 1, {1, 2}}, {2, 16, 1, {1, 2}}, {3, 8, 1, {0, 1}}}, {{32, 40}});
+  const auto result = dsa::CanonicalGreedySolver({0, 0}).Solve(problem);
+  const auto& solution = RequireSolution(result, "best fit must preserve the larger gap");
+  Require(OffsetOf(solution, 0) == 40 && dsa::ValidateSolution(problem, solution).empty(),
+          "the 20-byte buffer must fill the trailing gap");
 }
 
 void RequireHeuristicMiss(const dsa::DsaResult& result) {
   Require(result.status == dsa::SolveStatus::kHeuristicMiss && !result.solution && !result.capacity_conflict,
           "a greedy miss must leave feasibility undecided");
-  Require(!result.statistics.first_fit_seed_feasible && result.statistics.attempts_evaluated > 0 &&
-              result.diagnostics.size() == 1 &&
-              result.diagnostics.front().find("unresolved") != std::string::npos,
-          "a heuristic miss must explain the unresolved outcome");
 }
 
 void TestFeasibleHeuristicMiss() {
-  const auto problem = GreedyMissProblem();
+  // A lifetime-only case missed by the deterministic portfolio.
+  const auto problem = MakeProblem(14, {{0, 5, 1, {11, 17}},
+                                        {1, 2, 1, {9, 14}},
+                                        {2, 2, 1, {14, 15}},
+                                        {3, 1, 4, {14, 19}},
+                                        {4, 8, 2, {15, 16}},
+                                        {5, 7, 4, {8, 10}},
+                                        {6, 4, 2, {0, 2}}});
   dsa::DsaSolution witness;
   witness.offsets = {{0, 1}, {1, 7}, {2, 6}, {3, 0}, {4, 6}, {5, 0}, {6, 0}};
   Require(dsa::ValidateSolution(problem, witness).empty(),
@@ -141,43 +130,6 @@ void TestExplicitHardSeparation() {
           "explicit separation must prevent address reuse");
 }
 
-void TestSameBaseOrDisjointPlacement() {
-  auto problem = MakeProblem(96, {{0, 64, 32, {0, 2}}, {1, 48, 32, {2, 4}}});
-  Require(problem.AddSameBaseOrDisjoint({0, 1}), "valid same base or disjoint");
-
-  const dsa::DsaResult result = dsa::CanonicalGreedySolver().Solve(problem);
-  Require(result.status == dsa::SolveStatus::kFeasible && result.solution.has_value(),
-          "same-base in-place reuse must fit when unequal extents cannot fit disjointly");
-  const dsa::DsaSolution& solution = RequireSolution(result, "expected solution");
-  Require(OffsetOf(solution, 0) == OffsetOf(solution, 1),
-          "same-base-or-disjoint relation must permit unequal extents at one base");
-  Require(dsa::ValidateSolution(problem, solution).empty(),
-          "same-base in-place placement must pass independent validation");
-
-  dsa::DsaSolution corrupted = solution;
-  corrupted.offsets[1] = 32;
-  Require(!dsa::ValidateSolution(problem, corrupted).empty(),
-          "independent validation must reject staggered overlap");
-}
-
-void TestSameBaseHoleInBlockedRange() {
-  // A larger buffer lands at 4. The smaller one can fit only at exactly
-  // that base, even though 2 is aligned and outside the reserved prefix.
-  auto problem = MakeProblem(12, {{0, 8, 4, {0, 1}}, {1, 6, 2, {1, 2}}}, {{0, 2}});
-  Require(problem.AddSameBaseOrDisjoint({0, 1}), "valid same base or disjoint");
-  const dsa::CanonicalGreedySolver solver;
-  const auto shared = solver.Solve(problem);
-  Require(shared.statistics.first_fit_seed_feasible && shared.statistics.selected_first_fit_seed &&
-              shared.statistics.attempts_evaluated == 1,
-          "first fit must preserve the single legal base");
-  const auto& solution = RequireSolution(shared, "expected a shared base");
-  Require(OffsetOf(solution, 0) == 4 && OffsetOf(solution, 1) == 4, "expected equal nonzero bases");
-
-  Require(problem.AddSeparation({1, 0}), "valid separations");
-  Require(solver.Solve(problem).status == dsa::SolveStatus::kNoFit,
-          "a mandatory separation must block even the equal base");
-}
-
 void TestWeightedPenaltyAvoidance() {
   auto problem = MakeProblem(128, {{0, 64, 32, {0, 2}}, {1, 64, 32, {2, 4}}, {2, 64, 32, {4, 6}}});
   Require(problem.AddReusePenalty({0, 1, 10}), "valid reuse penalties");
@@ -186,12 +138,8 @@ void TestWeightedPenaltyAvoidance() {
 
   const dsa::CanonicalGreedySolver solver;
   const auto result = solver.Solve(problem);
-  Require(result.statistics.attempts_evaluated <= 11,
-          "uniform alignment allows at most seven orders plus four shuffles");
   Require(result.status == dsa::SolveStatus::kFeasible && result.solution.has_value(),
           "expected weighted instance to fit");
-  Require(result.statistics.first_fit_seed_feasible && !result.statistics.selected_first_fit_seed,
-          "a cheaper priced placement must beat a feasible first-fit attempt");
   Require(result.reuse_cost == 1, "canonical greedy must avoid the weight-10 overlap");
   Require(OffsetOf(RequireSolution(result, "expected solution"), 0) !=
               OffsetOf(RequireSolution(result, "expected solution"), 1),
@@ -221,7 +169,7 @@ void TestOnlyReuseEdgesRankLayouts() {
           "moving a disjoint pair across a midpoint must not change its cost");
 }
 
-void TestReusePenaltyContributions() {
+void TestMixedPenaltyCosts() {
   auto problem = MakeProblem(64, {{9, 32, 8, {0, 1}}, {3, 32, 8, {1, 2}}, {17, 16, 8, {2, 3}}});
   Require(problem.AddReusePenalty({9, 3, 2}), "valid reuse penalties");
   Require(problem.AddReusePenalty({9, 3, 7, {{{0, 8}, {0, 8}}, {{4, 12}, {4, 12}}}}),
@@ -233,17 +181,15 @@ void TestReusePenaltyContributions() {
   // eleven-weight window stays inactive even though its allocation roots overlap.
   const dsa::DsaSolution shared{{{9, 0}, {3, 0}, {17, 32}}};
   Require(dsa::ValidateSolution(problem, shared).empty(), "the shared-base placement must be valid");
-  Require(dsa::EvaluateReusePenaltyContributions(problem, shared) == std::vector<uint64_t>{2, 7, 0, 0} &&
-              dsa::EvaluateReuseCost(problem, shared) == 9,
-          "per-record contributions must agree with the objective and exclude touching ranges");
+  Require(dsa::EvaluateReuseCost(problem, shared) == 9,
+          "the whole record and both alternatives together cost 2 + 7");
 
   // Shifting buffer 3 turns off both seven-weight alternatives and activates
   // the differently oriented eleven-weight window and the last whole edge.
   const dsa::DsaSolution shifted{{{9, 0}, {3, 16}, {17, 32}}};
   Require(dsa::ValidateSolution(problem, shifted).empty(), "the shifted placement must be valid");
-  Require(dsa::EvaluateReusePenaltyContributions(problem, shifted) == std::vector<uint64_t>{2, 0, 11, 5} &&
-              dsa::EvaluateReuseCost(problem, shifted) == 18,
-          "contributions must preserve record order and paired window orientation");
+  Require(dsa::EvaluateReuseCost(problem, shifted) == 18,
+          "the shifted placement must activate only the records weighted 2, 11 and 5");
 }
 
 void TestPressureFirstFit() {
@@ -262,8 +208,7 @@ void TestPressureFirstFit() {
             "the new preference must leave the baseline placement feasible");
     const auto priced = solver.Solve(problem);
     const auto& solution = RequireSolution(priced, "pressure first fit must recover this layout");
-    Require(dsa::ValidateSolution(problem, solution).empty() && !priced.statistics.first_fit_seed_feasible,
-            "the regular portfolio must improve on the failed seed");
+    Require(dsa::ValidateSolution(problem, solution).empty(), "pressure placement must be legal");
     Require(
         priced.reuse_cost == dsa::EvaluateReuseCost(problem, solution) && priced.reuse_cost == penalty.weight,
         "pressure first fit must still charge the original penalty");
@@ -300,9 +245,7 @@ void TestPricedPressureOrder() {
   const auto result = dsa::CanonicalGreedySolver({0, 0}).Solve(problem);
   const auto& solution = RequireSolution(result, "expected a regular placement");
   Require(dsa::ValidateSolution(problem, solution).empty(), "the selected placement must be feasible");
-  Require(result.reuse_cost == 1 &&
-              dsa::PeakUsage(problem, RequireSolution(result, "expected solution")) == 7 &&
-              dsa::EvaluateReusePenaltyContributions(problem, solution) == std::vector<uint64_t>{1, 0, 0},
+  Require(result.reuse_cost == 1 && dsa::EvaluateReuseCost(problem, solution) == 1,
           "priced pressure must compete under the original weights");
 }
 
@@ -322,10 +265,6 @@ dsa::DsaResult RequireCapacityProof(const dsa::DsaProblem& problem) {
   const auto result = solver.Solve(problem);
   Require(result.status == dsa::SolveStatus::kNoFit && !result.solution && result.capacity_conflict,
           "the capacity bound must prove infeasibility with a witness");
-  Require(result.statistics.attempts_evaluated == 0 && result.statistics.candidate_offsets_evaluated == 0 &&
-              result.diagnostics.size() == 1 &&
-              result.diagnostics.front().find("unreserved capacity") != std::string::npos,
-          "a capacity proof must bypass placement search");
   return result;
 }
 
@@ -336,10 +275,9 @@ void TestCapacityNoFit() {
   Require(*overflow.capacity_conflict == std::vector<dsa::BufferId>{0, 1},
           "the witness includes the vertex that would overflow an unsigned size sum");
 
-  // The reservations consume six bytes in total. Soft and in-place pairs
-  // may still share all four remaining bytes.
   auto fits = MakeProblem(10, {{0, 4, 1, {0, 1}}, {1, 4, 1, {1, 2}}}, {{0, 4}, {2, 6}});
-  Require(fits.AddReusePenalty({0, 1, 1}) && fits.AddSameBaseOrDisjoint({0, 1}), "valid relations");
+  Require(fits.AvailableCapacity() == 4, "overlapping reservations consume six bytes in total");
+  Require(fits.AddReusePenalty({0, 1, 1}), "valid reuse penalty");
   Require(dsa::CanonicalGreedySolver().Solve(fits).status == dsa::SolveStatus::kFeasible,
           "the lower bound must count reserved bytes only once and allow equality");
   RequireCapacityProof(MakeProblem(10, {{0, 5, 1, {0, 1}}}, {{0, 4}, {2, 6}}));
@@ -388,7 +326,11 @@ void TestDeterministicResult() {
   Require(problem.AddReusePenalty({7, 9, 2}), "valid reuse penalties");
   Require(problem.AddReusePenalty({3, 1, 4}), "valid reuse penalties");
   Require(problem.AddReusePenalty({9, 1, 1}), "valid reuse penalties");
-  const dsa::CanonicalGreedyOptions options{17, 5};
+  // Four buffers compete for three slots. Charge every pair so no order
+  // can reach zero cost and skip the seeded shuffles.
+  Require(problem.AddReusePenalty({7, 1, 3}), "valid reuse penalties");
+  Require(problem.AddReusePenalty({3, 9, 2}), "valid reuse penalties");
+  const dsa::CanonicalGreedyOptions options{17, 4};
 
   const dsa::DsaResult first = dsa::CanonicalGreedySolver(options).Solve(problem);
   const dsa::DsaResult second = dsa::CanonicalGreedySolver(options).Solve(problem);
@@ -400,24 +342,12 @@ void TestDeterministicResult() {
               RequireSolution(second, "expected second solution").offsets,
           "same seed and problem must produce identical offsets");
   Require(first.reuse_cost == second.reuse_cost, "same seed and problem must produce identical objective");
-  Require(first.statistics.candidate_offsets_evaluated == second.statistics.candidate_offsets_evaluated,
-          "deterministic solve must evaluate the same number of candidates");
 }
 
-void TestUniformAlignmentAndDuplicateOrders() {
-  // All deterministic orders are identical and one overlap is unavoidable.
-  // The priced sweep and best fit must still compete with the size seed.
-  auto problem = MakeProblem(8, {{0, 8, 8, {0, 1}}, {1, 8, 8, {1, 2}}});
-  Require(problem.AddReusePenalty({0, 1, 1}), "valid penalty");
-  const auto result = dsa::CanonicalGreedySolver({0, 0}).Solve(problem);
-  Require(result.reuse_cost == 1 && result.statistics.selected_first_fit_seed &&
-              result.statistics.attempts_evaluated == 3 && result.statistics.candidate_offsets_evaluated > 0,
-          "deduplicate per address rule and keep the first equal-cost solution");
-
-  const auto empty = dsa::CanonicalGreedySolver().Solve(MakeProblem(1, {}));
-  Require(RequireSolution(empty, "empty instance must fit").offsets.empty() &&
-              empty.statistics.attempts_evaluated == 1,
-          "an empty placement is already optimal");
+void TestEmptyProblem() {
+  const auto result = dsa::CanonicalGreedySolver().Solve(MakeProblem(1, {}));
+  Require(RequireSolution(result, "empty instance must fit").offsets.empty() && result.reuse_cost == 0,
+          "an empty placement is optimal");
 }
 
 void TestEqualCostKeepsFirstFit() {
@@ -426,17 +356,16 @@ void TestEqualCostKeepsFirstFit() {
   auto problem =
       MakeProblem(13, {{0, 5, 1, {2, 8}}, {1, 5, 1, {5, 8}}, {2, 2, 1, {5, 8}}, {3, 6, 1, {3, 5}}});
 
-  const dsa::CanonicalGreedySolver solver({0, 0});
-  const auto result = solver.Solve(problem);
-  Require(result.status == dsa::SolveStatus::kFeasible && result.solution.has_value(), "tie case must fit");
-  Require(result.reuse_cost == 0 && result.statistics.attempts_evaluated == 1 &&
-              result.statistics.candidate_offsets_evaluated == 0,
-          "a zero-cost seed must stop before any other order");
+  // Both 1 and 3 must avoid 0, so they cannot avoid each other. A nonzero
+  // tie exercises the comparison even with zero-cost early termination.
+  Require(problem.AddReusePenalty({1, 3, 1}), "valid unavoidable penalty");
+  const auto result = dsa::CanonicalGreedySolver({0, 0}).Solve(problem);
+  const auto& selected = RequireSolution(result, "tie case must fit");
   const dsa::DsaSolution compact{{{0, 0}, {1, 5}, {2, 10}, {3, 5}}};
-  Require(dsa::ValidateSolution(problem, compact).empty() && dsa::PeakUsage(problem, compact) == 12,
-          "the lower-peak alternative must be feasible");
-  Require(result.statistics.selected_first_fit_seed && dsa::PeakUsage(problem, *result.solution) == 13,
-          "a smaller peak cannot replace first fit on an exact penalty tie");
+  Require(dsa::ValidateSolution(problem, compact).empty() && dsa::EvaluateReuseCost(problem, compact) == 1,
+          "the lower-peak alternative must have the same cost");
+  Require(result.reuse_cost == 1 && OffsetOf(selected, 2) == 11,
+          "the first placement reaching byte 13 must survive the tie");
 }
 
 void TestRejectsPenaltyOnLifetimeConflict() {
@@ -454,13 +383,11 @@ void TestConstructionRejectsInvalidInputs() {
           "zero size or alignment");
   Require(!problem.AddBuffer({2, 8, 4, {-1, 1}}) && !problem.AddBuffer({2, 8, 4, {2, 2}}),
           "negative or empty lifetime");
-  Require(!problem.AddSeparation({0, 0}) && !problem.AddSeparation({0, 2}) &&
-              !problem.AddSameBaseOrDisjoint({0, 0}) && !problem.AddSameBaseOrDisjoint({0, 2}) &&
-              !problem.AddReusePenalty({0, 2, 1}),
-          "unknown or identical endpoints");
+  Require(
+      !problem.AddSeparation({0, 0}) && !problem.AddSeparation({0, 2}) && !problem.AddReusePenalty({0, 2, 1}),
+      "unknown or identical endpoints");
   Require(problem.ReservedRanges().empty() && problem.Buffers().size() == 2 &&
-              problem.Separations().empty() && problem.SameBaseOrDisjointPairs().empty() &&
-              problem.ReusePenalties().empty(),
+              problem.Separations().empty() && problem.ReusePenalties().empty(),
           "rejected insertions must leave no partial records");
   Require(problem.AddBuffer({2, 128, 4, {2, 3}}), "oversized buffers are well formed");
   Require(dsa::CanonicalGreedySolver().Solve(problem).status == dsa::SolveStatus::kNoFit,
@@ -596,8 +523,6 @@ void TestAlignedWindowBoundaryCanAvoidCostInsideAnotherBuffer() {
   Require(dsa::ValidateSolution(problem, solution).empty(), "placement must respect the reservation");
   Require(OffsetOf(solution, 11) == 8 && OffsetOf(solution, 3) == 16 && result.reuse_cost == 0,
           "solver must align the window exit at 15 rather than use the full root end at 40");
-  Require(dsa::PeakUsage(problem, RequireSolution(result, "expected solution")) == 40,
-          "cost avoidance inside the larger allocation must preserve its peak");
 }
 
 void TestWindowAlternativesChargeOnceAndAvoidCounterOverflow() {
@@ -669,14 +594,10 @@ void TestPairedWindowByteOracle() {
   for (uint64_t a = 0; a <= 10; ++a) {
     for (uint64_t b = 0; b <= 12; ++b) {
       const dsa::DsaSolution placement{{{0, a}, {1, b}}};
-      std::vector<uint64_t> expected;
       uint64_t total = 0;
       for (const auto& penalty : problem.ReusePenalties()) {
-        expected.push_back(SharesByte(placement, penalty) ? penalty.weight : 0);
-        total += expected.back();
+        if (SharesByte(placement, penalty)) total += penalty.weight;
       }
-      Require(dsa::EvaluateReusePenaltyContributions(problem, placement) == expected,
-              "paired contributions must match the shared bytes");
       Require(dsa::EvaluateReuseCost(problem, placement) == total,
               "independent records must add exactly once per active record");
     }
@@ -691,9 +612,8 @@ void TestWindowTranslationAtMaximumAddress() {
   const auto& solution = RequireSolution(result, "the aligned candidate past UINT64_MAX is discarded");
   Require(OffsetOf(solution, 0) == max - 63 && OffsetOf(solution, 1) == max - 63,
           "the shared near-maximum base still fits");
-  Require(
-      result.reuse_cost == 1 && dsa::PeakUsage(problem, RequireSolution(result, "expected solution")) == max,
-      "a valid translated endpoint at UINT64_MAX must not be lost to overflow");
+  Require(result.reuse_cost == 1 && dsa::ValidateSolution(problem, solution).empty(),
+          "a valid translated endpoint at UINT64_MAX must not be lost to overflow");
 }
 
 }  // namespace
@@ -702,14 +622,12 @@ int main() {
   try {
     TestFeasiblePackingAndTemporalConflict();
     TestAlignmentFirstFit();
-    TestBestFitPreservesAlignedGap();
+    TestBestFitPreservesLargerGap();
     TestFeasibleHeuristicMiss();
     TestExplicitHardSeparation();
-    TestSameBaseOrDisjointPlacement();
-    TestSameBaseHoleInBlockedRange();
     TestWeightedPenaltyAvoidance();
     TestOnlyReuseEdgesRankLayouts();
-    TestReusePenaltyContributions();
+    TestMixedPenaltyCosts();
     TestCapacityNoFit();
     TestInconclusiveCapacityBound();
     TestPressureFirstFit();
@@ -718,7 +636,7 @@ int main() {
     TestPricedHeuristicMiss();
     TestAlignmentAndReservedRanges();
     TestDeterministicResult();
-    TestUniformAlignmentAndDuplicateOrders();
+    TestEmptyProblem();
     TestEqualCostKeepsFirstFit();
     TestRejectsPenaltyOnLifetimeConflict();
     TestConstructionRejectsInvalidInputs();

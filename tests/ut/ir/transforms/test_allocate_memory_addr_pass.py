@@ -630,8 +630,14 @@ def test_ring_capacity_default_pipeline(ascend_backend, planner, buffer_ir, dept
             return
         if depth == 2 and planner == passes.MemoryPlanner.DSA_RP:
             # The reservation fits. Only the solver can reject the combined placement.
-            with pytest.raises(ValueError, match="within the Vec capacity"):
+            with pytest.raises(ValueError, match="within the Vec capacity") as exc:
                 manager.run_passes(program)
+            message = str(exc.value)
+            assert "188416 bytes total, 131072 bytes reserved, 57344 bytes available" in message
+            assert "Capacity conflict witness" in message
+            assert "one buffer exceeds the unreserved capacity" in message
+            assert "65536 bytes (8192 bytes over capacity)" in message
+            assert "local_slot_num" in message
             return
         # PyPTO reports the entire footprint. DSA-RP rejects the prefix before solving.
         private_tiles = int(with_exp) if planner == passes.MemoryPlanner.PYPTO else 0
@@ -674,8 +680,21 @@ def test_dsa_capacity_diagnostics(ascend_backend, a, b, reason):
         if reason is None:
             assert manager.run_passes(Before) is not None
         else:
-            with pytest.raises(ValueError, match=re.escape(f"for 'main' within the Vec capacity: {reason}")):
+            expected = re.escape(f"for 'main' within the Vec capacity: {reason}")
+            with pytest.raises(ValueError, match=expected) as exc:
                 manager.run_passes(Before)
+            message = str(exc.value)
+            assert "188416 bytes total, 0 bytes reserved, 188416 bytes available" in message
+            assert "final attempt relaxed" not in message
+            if (a + b) * 4 == 188416:
+                assert "No capacity violation was proved" in message
+                assert "Capacity conflict witness" not in message
+            else:
+                assert "Capacity conflict witness" in message
+                assert "#1 'second' (94240 bytes)" in message
+                assert "#0 'first' (94208 bytes)" in message
+                assert re.search(r"94208 bytes\) at .*test_allocate_memory_addr_pass.py:\d+:\d+", message)
+                assert "at least 188448 bytes (32 bytes over capacity)" in message
 
 
 def _reserve_only(core: str, base: int, size: int) -> ir.Program:
