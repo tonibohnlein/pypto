@@ -82,7 +82,8 @@ already exceed capacity.
 
 ## Choosing a placement
 
-The default heuristic search runs up to eight placements.
+The default search tries up to eight deterministic placements and four
+seeded shuffles on each problem. It skips run 6 for uniform alignments.
 
 | Run | Buffer order | Address selection |
 | --- | ------------ | ----------------- |
@@ -90,13 +91,24 @@ The default heuristic search runs up to eight placements.
 | 2 | Largest size first | Lowest incremental penalty |
 | 3 | Earliest lifetime start first | Lowest incremental penalty |
 | 4 | Highest total incident penalty weight first | Lowest incremental penalty |
-| 5–8 | Four successive shuffles with a fixed seed | Lowest incremental penalty |
+| 5 | Largest size first | Best fit |
+| 6 | Strictest alignment first | First fit |
+| 7 | Highest hard-conflict pressure first | First fit |
+| 8 | Highest hard-conflict pressure first | Lowest incremental penalty |
+| 9–12 | Four successive shuffles of order 4 with a fixed seed | Lowest incremental penalty |
 
-Runs 2–8 skip duplicate orders within that set and break address ties by
-choosing the lower offset. Both size-ordered runs use distinct address rules.
-The solver validates every complete placement and keeps the first one with
-the lowest total active cost. A validation failure immediately raises an
-internal compiler error.
+Pressure is the sum of the sizes of distinct hard neighbors, including
+co-live buffers and explicit separations. Recompute it after relaxation.
+Runs 4 and 6–8 break ties by decreasing size, then increasing buffer ID.
+Size order breaks ties by lifetime start, then ID. Best fit chooses the
+earliest aligned base in each legal run of starting addresses and minimizes
+the slack to the last legal base in that run. Address ties favor lower offsets.
+
+Skip duplicate permutations within each address rule. Without effective
+penalties, minimum incremental penalty reduces to first fit. Validate every
+complete placement and score it against the active penalties, including
+first fit and best fit. Keep the first minimum and stop at zero cost.
+Invalid placements raise an internal compiler error.
 
 The C++ argument `relaxed_pipeline_weight` defaults to 10. A released pair
 contributes that weight once on overlap, even with multiple group owners.
