@@ -44,7 +44,8 @@ namespace dsa_adapter {
  */
 struct PreparedProblem {
   dsa::DsaProblem strict_problem;
-  std::unordered_map<const Var*, dsa::BufferId> buffer_id_by_base;
+  // Dense space-local IDs index the representative tiles for diagnostics and writeback.
+  std::vector<VarPtr> variable_by_buffer;
   std::vector<dsa::Separation> pipeline_pairs;
   std::vector<dsa::Separation> pipeline_hazard_pairs;  // Eligible pairs with independent reuse hazards.
   std::set<int32_t> pipeline_groups;  // Owners of all eligible pairs, including disjoint placements.

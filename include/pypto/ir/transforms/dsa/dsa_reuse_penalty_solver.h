@@ -69,18 +69,6 @@ struct Separation {
   BufferId second = 0;
 };
 
-/**
- * @brief Allow two buffers to use the same base address or disjoint ranges.
- *
- * This represents an operation-supported in-place choice. Same-base reuse can
- * have unequal extents, as for a safe narrowing cast. Staggered overlap is
- * forbidden because it can overwrite an unread part of an operand.
- */
-struct SameBaseOrDisjoint {
-  BufferId first = 0;
-  BufferId second = 0;
-};
-
 /// One pair of half-open byte ranges in the two allocation coordinate systems.
 struct PairedReuseWindow {
   AddressRange first;
@@ -105,14 +93,14 @@ class DsaProblem {
   [[nodiscard]] bool Reserve(AddressRange range);
   [[nodiscard]] bool AddBuffer(Buffer buffer);
   [[nodiscard]] bool AddSeparation(Separation pair);
-  [[nodiscard]] bool AddSameBaseOrDisjoint(SameBaseOrDisjoint pair);
   [[nodiscard]] bool AddReusePenalty(const ReusePenalty& penalty);
 
   [[nodiscard]] uint64_t Capacity() const { return capacity_; }
+  /// Bytes outside the union of all reserved ranges.
+  [[nodiscard]] uint64_t AvailableCapacity() const;
   [[nodiscard]] const auto& ReservedRanges() const { return reserved_ranges_; }
   [[nodiscard]] const auto& Buffers() const { return buffers_; }
   [[nodiscard]] const auto& Separations() const { return separations_; }
-  [[nodiscard]] const auto& SameBaseOrDisjointPairs() const { return same_base_or_disjoint_; }
   [[nodiscard]] const auto& ReusePenalties() const { return reuse_penalties_; }
   [[nodiscard]] const Buffer* Find(BufferId id) const;
   /// For endpoints of edges already admitted to this problem.
@@ -131,7 +119,6 @@ class DsaProblem {
   std::vector<Buffer> buffers_;
   std::vector<Separation> separations_;
   std::vector<ReusePenalty> reuse_penalties_;
-  std::vector<SameBaseOrDisjoint> same_base_or_disjoint_;
 };
 
 struct DsaSolution {
@@ -151,21 +138,10 @@ enum class SolveStatus {
   kHeuristicMiss,
 };
 
-struct SolverStatistics {
-  /// Probes made by the incremental penalty sweep.
-  uint64_t candidate_offsets_evaluated = 0;
-  /// Distinct placement attempts, including the initial size-first fit.
-  size_t attempts_evaluated = 0;
-  bool first_fit_seed_feasible = false;
-  bool selected_first_fit_seed = false;
-};
-
 struct DsaResult {
   SolveStatus status = SolveStatus::kHeuristicMiss;
   std::optional<DsaSolution> solution;
   uint64_t reuse_cost = 0;
-  SolverStatistics statistics;
-  std::vector<std::string> diagnostics;
   /// Mutually disjoint buffers exceeding unreserved capacity, in deterministic
   /// clique construction order. Present exactly when status is kNoFit.
   std::optional<std::vector<BufferId>> capacity_conflict;
@@ -210,13 +186,6 @@ class CanonicalGreedySolver {
 
 /// Sum the weights of active reuse edges, charging each record once.
 [[nodiscard]] uint64_t EvaluateReuseCost(const DsaProblem& problem, const DsaSolution& solution);
-
-/// High-water mark in bytes for diagnostics only.
-[[nodiscard]] uint64_t PeakUsage(const DsaProblem& problem, const DsaSolution& solution);
-
-/// Return the weight charged by each reuse penalty, in problem order.
-[[nodiscard]] std::vector<uint64_t> EvaluateReusePenaltyContributions(const DsaProblem& problem,
-                                                                      const DsaSolution& solution);
 
 /**
  * @brief Count selected pairs whose placed byte ranges overlap.

@@ -106,15 +106,12 @@ PreparedProblems BuildProblems(const FunctionPtr& func, const AllocationPlan& al
           << "Too many allocation identities for DSA-RP";
       const auto id = static_cast<dsa::BufferId>(local);
       const auto align = alignment(lifetime);
-      const auto memref = GetDefinedMemRef(As<TileType>(lifetime.variable->GetType()));
       INTERNAL_CHECK_SPAN(
           prepared.strict_problem.AddBuffer({id, lifetime.size, align, ConvertLifetime(lifetime)}),
           lifetime.variable->span_)
           << "Invalid DSA-RP buffer " << id;
       buffer_by_interval[index] = id;
-      const auto inserted = prepared.buffer_id_by_base.emplace(memref->base_.get(), id);
-      INTERNAL_CHECK_SPAN(inserted.second, lifetime.variable->span_)
-          << "DSA-RP produced duplicate allocation identity for base '" << memref->base_->name_hint_ << "'";
+      prepared.variable_by_buffer.push_back(lifetime.variable);
     }
     problems.emplace(space, std::move(prepared));
   }

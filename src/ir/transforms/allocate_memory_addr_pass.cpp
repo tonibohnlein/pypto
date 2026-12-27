@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <memory>
 #include <set>
@@ -45,6 +46,7 @@
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/passes.h"
+#include "pypto/ir/transforms/utils/auto_name_utils.h"
 #include "pypto/ir/transforms/utils/buffer_ir_selection.h"
 #include "pypto/ir/transforms/utils/core_affinity.h"
 #include "pypto/ir/transforms/utils/cross_core_pipe.h"
@@ -366,16 +368,72 @@ AllocationAddresses PlanWithPyPTO(const FunctionPtr& func, const std::vector<Mem
   return addresses;
 }
 
+std::string DsaFailureMessage(const dsa_adapter::PreparedProblem& prepared, const dsa::DsaProblem& problem,
+                              const dsa::DsaResult& result) {
+  const uint64_t available = problem.AvailableCapacity();
+  std::ostringstream message;
+  const bool no_fit = result.status == dsa::SolveStatus::kNoFit;
+  if (no_fit) {
+    INTERNAL_CHECK(result.capacity_conflict && !result.capacity_conflict->empty())
+        << "DSA-RP reported a capacity conflict without a witness";
+    message << (result.capacity_conflict->size() == 1
+                    ? "one buffer exceeds the unreserved capacity"
+                    : "mutually disjoint buffers require more than the unreserved capacity");
+  } else {
+    message << "feasibility remains unresolved after all heuristic attempts";
+  }
+  message << ".\n"
+          << problem.Capacity() << " bytes total, " << problem.Capacity() - available << " bytes reserved, "
+          << available << " bytes available.";
+  const auto count = prepared.pipeline_pairs.size();
+  if (count != 0) {
+    message << " The final attempt relaxed " << count << " eligible pipeline "
+            << (count == 1 ? "pair." : "pairs.");
+  }
+
+  if (!no_fit) {
+    message << "\nNo capacity violation was proved. Check alignment and fragmentation, or try smaller tiles";
+    return message.str();
+  }
+
+  const auto& witness = *result.capacity_conflict;
+  message << "\nCapacity conflict witness";
+  uint64_t remaining = available;
+  for (const auto id : witness) {
+    const auto& variable = prepared.variable_by_buffer.at(id);
+    const auto& buffer = problem.Buffers().at(id);
+    const auto name = auto_name::GetBaseName(variable->name_hint_);
+    message << "\n  #" << id << " '" << (name.empty() ? variable->name_hint_ : name) << "' (" << buffer.size
+            << " bytes)";
+    if (variable->span_.is_valid()) message << " at " << variable->span_.to_string();
+    // Only the last buffer exceeds the remaining capacity. Subtract the
+    // preceding sizes so even an overflowing total has an exact shortfall.
+    if (id != witness.back()) remaining -= buffer.size;
+  }
+  const uint64_t shortfall = problem.Buffers().at(witness.back()).size - remaining;
+  message << "\nRequired storage is ";
+  if (shortfall <= std::numeric_limits<uint64_t>::max() - available) {
+    message << "at least " << available + shortfall;
+  } else {
+    message << "more than " << std::numeric_limits<uint64_t>::max();
+  }
+  message << " bytes (" << shortfall << " bytes over capacity)."
+          << " Try smaller tiles or shorten overlapping lifetimes";
+  return message.str();
+}
+
 // Keep strict search and any pipeline relaxation local to this memory space.
 // A tight Right allocation must never relax affordable Left stage pairs.
 dsa::DsaSolution SolveDsaSpace(const FunctionPtr& func, MemorySpace space,
-                               const dsa_adapter::PreparedProblem& prepared) {
+                               const dsa_adapter::PreparedProblem& prepared,
+                               const ReserveBufferResolution& reserve_resolution) {
   auto [result, relaxed, strict_status] = dsa_adapter::SolveWithPipelineIntent(prepared);
 
+  const auto& solved_problem = relaxed ? *relaxed : prepared.strict_problem;
   CHECK_SPAN(result.status == dsa::SolveStatus::kFeasible, func->span_)
       << "DSA-RP could not find a placement for '" << func->name_ << "' within the "
-      << MemorySpaceToString(space) << " capacity"
-      << (result.diagnostics.empty() ? std::string() : ": " + result.diagnostics.front());
+      << MemorySpaceToString(space) << " capacity: " << DsaFailureMessage(prepared, solved_problem, result)
+      << ReservedBytesNote(reserve_resolution, space, func) << ".";
   INTERNAL_CHECK_SPAN(result.solution.has_value(), func->span_)
       << "DSA-RP reported a feasible result without a placement";
 
@@ -383,7 +441,6 @@ dsa::DsaSolution SolveDsaSpace(const FunctionPtr& func, MemorySpace space,
   // validates its own incumbent. This keeps writeback independent of solver
   // bookkeeping and catches future solver implementations that violate the
   // shared solution contract.
-  const auto& solved_problem = relaxed ? *relaxed : prepared.strict_problem;
   const std::vector<std::string> validation = dsa::ValidateSolution(solved_problem, *result.solution);
   INTERNAL_CHECK_SPAN(validation.empty(), func->span_)
       << "Independent validation rejected DSA-RP placement for '" << func->name_
@@ -418,20 +475,23 @@ dsa::DsaSolution SolveDsaSpace(const FunctionPtr& func, MemorySpace space,
 }
 
 AllocationAddresses PlanWithDsaRP(const FunctionPtr& func, const MemoryAllocatorPolicy& policy,
-                                  const ReservedEndBySpace& reserved_end_by_space) {
+                                  const ReserveBufferResolution& reserve_resolution) {
   const dsa_adapter::AllocationPlan allocation_plan = dsa_adapter::BuildDsaAllocationPlan(func);
   if (allocation_plan.intervals.empty()) return {};
 
   const backend::Backend* active_backend =
       backend::BackendConfig::IsConfigured() ? backend::GetBackend() : nullptr;
-  const auto problems =
-      dsa_adapter::BuildProblems(func, allocation_plan, policy, reserved_end_by_space, active_backend);
+  const auto problems = dsa_adapter::BuildProblems(func, allocation_plan, policy,
+                                                   reserve_resolution.reserved_end_by_space, active_backend);
   AllocationAddresses addresses;
   for (const auto& [space, prepared] : problems) {
-    const auto solution = SolveDsaSpace(func, space, prepared);
+    const auto solution = SolveDsaSpace(func, space, prepared, reserve_resolution);
     // Buffer IDs are local to the space. Translate each validated solution
     // before proceeding to the next space so writeback uses only IR identities.
-    for (const auto& [base, id] : prepared.buffer_id_by_base) {
+    for (const auto& buffer : prepared.strict_problem.Buffers()) {
+      const auto id = buffer.id;
+      const auto& variable = prepared.variable_by_buffer.at(id);
+      const auto* base = GetDefinedMemRef(As<TileType>(variable->GetType()))->base_.get();
       const auto* address = solution.Find(id);
       INTERNAL_CHECK_SPAN(address != nullptr, base->span_)
           << "DSA-RP has no placement for buffer " << id << " in " << MemorySpaceToString(space);
@@ -514,7 +574,7 @@ FunctionPtr TransformAllocateMemoryAddr(const FunctionPtr& func) {
 
   // Step 3: use the selected in-tree allocator. PTOAS never reaches this pass.
   const auto addresses = planner == MemoryPlanner::DsaRP
-                             ? PlanWithDsaRP(func, *policy, reserve_resolution.reserved_end_by_space)
+                             ? PlanWithDsaRP(func, *policy, reserve_resolution)
                              : PlanWithPyPTO(func, memrefs, reserve_resolution, *policy);
   auto replacements = BuildMemRefReplacements(addresses, memrefs, relative_offsets);
   if (replacements.empty() && reserve_resolution.resolved_bases.empty()) {

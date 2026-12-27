@@ -112,11 +112,9 @@ so recognition and solver graph construction are quadratic in the worst case.
 This documented complexity exception is confined to the opt-in `DSA_RP`
 planner; the default planner is unchanged.
 
-The standalone solver also accepts two kinds of input that the current IR
-adapter does not yet produce. A same-base-or-disjoint pair can share a start
-address even if its sizes differ. Any staggered overlap is illegal. Other
-hard constraints still apply. A weighted penalty can specify pairs of byte
-windows relative to the two buffer bases. If any pair overlaps after
+The standalone solver accepts weighted penalties with paired byte windows
+relative to the two buffer bases. The current IR adapter emits only
+whole-buffer penalties. If any pair of windows overlaps after
 placement, the record contributes its weight once. Separate records add.
 An empty window list selects whole-buffer overlap.
 
@@ -139,7 +137,7 @@ Within each solve, the only objective is the sum of active reuse penalties.
 The [placement order](dsa-rp-design.md#choosing-a-placement) starts with
 size-ordered first fit. By default the solver tries up to eight deterministic
 placements and four seeded shuffles. It validates each complete placement,
-keeps the first minimum-cost result and stops at zero. Peak usage is diagnostic only.
+keeps the first minimum-cost result and stops at zero. Peak usage does not break ties.
 
 Each space solves for pipeline intent independently.
 
@@ -152,9 +150,13 @@ Each space solves for pipeline intent independently.
    and their byte windows remain in effect. Co-live buffers and separations
    required by semantics, declared storage or target correctness stay hard.
 3. The retry calls `Solve` once on the relaxed problem. A final failure raises
-   a compiler error naming the function and space. `kNoFit` proves that mutually
-   disjoint buffers exceed unreserved capacity. `kHeuristicMiss` means the
-   attempts found no placement and feasibility remains unresolved.
+   a compiler error with the function, memory space, total, reserved and available
+   bytes, and the number of pipeline pairs relaxed on retry, if any.
+   For `kNoFit`, the capacity conflict witness lists each conflicting buffer's
+   local ID, representative tile name, byte size and source location when known.
+   The error gives a lower bound on required storage and the shortfall.
+   For `kHeuristicMiss`, feasibility remains unresolved. Check alignment and
+   fragmentation or try smaller tiles.
 4. The allocator validates the placement against the selected problem and writes
    addresses only after all spaces succeed. A failed validation raises an internal
    error immediately. When released pairs actually overlap, `PH-DSA-001` reports
@@ -277,7 +279,7 @@ passes.def("allocate_memory_addr", &pass::AllocateMemoryAddr,
   deterministic canonical-greedy placement, and independent validation
 - Tests exact pre-solver recognized-edge sets as well as their final placement geometry
 - Checks per-space pipeline relaxation, group ownership, overlap counts and mandatory separations
-- Checks paired byte costs, equal-base legality, placement attempt counts and
+- Checks paired byte costs, tie-breaking and
   distinct diagnostics for capacity proofs and terminal heuristic misses
 
 ## Allocation Policy

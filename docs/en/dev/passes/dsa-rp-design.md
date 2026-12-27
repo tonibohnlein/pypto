@@ -23,7 +23,8 @@ returns byte offsets keyed by local buffer ID.
 2. `BuildProblems` groups eligible allocations by space, skipping DDR and
    spaces excluded by the allocation policy. It assigns local buffer IDs
    and records each buffer's byte size, alignment and lifetime. The IR adapter
-   keeps the mapping between allocation bases and local IDs for writeback.
+   maps each local ID to a representative tile for diagnostics and uses its
+   allocation base for writeback.
 3. The adapter checks both endpoints of each relation before looking up local
    IDs. Only pairs within the same instance enter its constraints or penalties.
    The hard constraints must ensure correctness even with no penalty pairs.
@@ -70,7 +71,10 @@ every applicable attempt fails, `kHeuristicMiss` leaves feasibility unresolved.
 | `kNoFit` or `kHeuristicMiss` | One or more | Relax all eligible pairs and call `Solve` once more |
 
 The relaxed problem retains ordinary penalties and byte windows. It gets
-a fresh capacity check and its result is final for this space.
+a fresh capacity check and its result is final for this space. The compiler
+reports only the final attempt's witness. A strict proof can depend on
+pipeline separations that the retry removed. If that retry ends in a
+heuristic miss, the compiler reports unresolved feasibility without a witness.
 
 ### Example with 128 KiB available in each space
 
@@ -113,9 +117,8 @@ the slack to the last legal base in that run. Address ties favor lower offsets.
 
 Without effective penalties, minimum incremental penalty reduces to first fit.
 Skip duplicate permutations within each effective address rule. A duplicate
-shuffle still consumes a draw. `attempts_evaluated` counts actual placements
-tried, including run 1. Validate every complete placement and score it
-against the active penalties, including first fit and best fit. Keep the
+shuffle still consumes a draw. Validate every complete placement and score
+it against the active penalties, including first fit and best fit. Keep the
 first minimum and stop at zero cost.
 Invalid placements raise an internal compiler error.
 
