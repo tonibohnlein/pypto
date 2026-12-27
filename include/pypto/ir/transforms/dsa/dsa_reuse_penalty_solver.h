@@ -157,7 +157,9 @@ enum class SolveStatus {
 };
 
 struct SolverStatistics {
+  /// Probes made by the incremental penalty sweep.
   uint64_t candidate_offsets_evaluated = 0;
+  /// Distinct placement attempts after the initial size-first seed, including retries.
   size_t orders_evaluated = 0;
   bool first_fit_seed_feasible = false;
   bool selected_first_fit_seed = false;
@@ -189,17 +191,13 @@ struct CanonicalGreedyOptions {
  * Before placement, a greedy clique of mandatory conflicts gives a lower
  * bound on required bytes. Exceeding unreserved capacity proves infeasibility.
  *
- * For each buffer, the solver tests offset zero, aligned ends of forbidden
- * base ranges and soft overlap boundaries. It rejects candidates
- * that violate hard constraints or capacity, then chooses the minimum
- * incremental reuse cost and lowest offset. It evaluates size-, birth-, and
- * incident-weight orders plus deterministic seeded restarts.
- *
- * Size-ordered first fit is another heuristic attempt. It ignores penalties
- * when choosing addresses, then competes under the same objective as every
- * other attempt. Only a strictly lower reuse cost replaces the incumbent.
- * If first fit and all priced orders fail, Solve retries
- * without soft costs, including orders generated independently of those costs.
+ * The solver combines first fit (size, alignment or hard-neighbor pressure)
+ * and size-ordered best fit with minimum incremental penalty placement
+ * (size, birth, incident weight, hard pressure and seeded shuffles).
+ * Every complete placement competes under the same active objective.
+ * The first wins ties, and zero cost ends the solve immediately.
+ * On a miss, Solve also tries first fit on the remaining permutations,
+ * including orders generated independently of the penalties.
  * If no feasible placement has been found, backtracking
  * explores every aligned address up to a fixed candidate budget. It either
  * returns a witness, proves no fit, or reports search exhaustion explicitly.
@@ -208,7 +206,7 @@ class CanonicalGreedySolver {
  public:
   explicit CanonicalGreedySolver(CanonicalGreedyOptions options = {});
 
-  /// Check the capacity bound and run first fit and the initial priced orders.
+  /// Check the capacity bound and run the regular heuristic portfolio.
   /// A miss leaves feasibility unresolved. Invalid placements raise InternalError.
   [[nodiscard]] DsaResult SolveHeuristics(const DsaProblem& problem) const;
 

@@ -214,47 +214,47 @@ void ForEachActiveReusePenalty(const DsaProblem& problem, const DsaSolution& sol
   return order;
 }
 
-[[nodiscard]] std::vector<std::vector<size_t>> CanonicalOrders(const SearchSpace& search,
-                                                               const CanonicalGreedyOptions& options) {
-  std::vector<std::vector<size_t>> orders;
-  std::vector<size_t> nodes = SizeOrder(search);
-  orders.push_back(nodes);
+using Order = std::vector<size_t>;
 
-  std::sort(nodes.begin(), nodes.end(), [&](size_t first, size_t second) {
-    return std::tie(search.nodes[first].lifetime.begin, search.nodes[first].id) <
-           std::tie(search.nodes[second].lifetime.begin, search.nodes[second].id);
+[[nodiscard]] Order BirthOrder(const SearchSpace& search, Order order) {
+  std::sort(order.begin(), order.end(), [&](size_t i, size_t j) {
+    return std::tie(search.nodes[i].lifetime.begin, search.nodes[i].id) <
+           std::tie(search.nodes[j].lifetime.begin, search.nodes[j].id);
   });
-  orders.push_back(nodes);
+  return order;
+}
 
-  std::vector<uint64_t> incident_weight(nodes.size(), 0);
+// Alignment, hard pressure and incident penalty use identical tie breaks.
+// In particular, equal sizes here are ordered by ID, independent of birth.
+[[nodiscard]] Order PriorityOrder(const SearchSpace& search, Order order,
+                                  const std::vector<uint64_t>& priority) {
+  std::sort(order.begin(), order.end(), [&](size_t i, size_t j) {
+    if (priority[i] != priority[j]) return priority[i] > priority[j];
+    if (search.nodes[i].size != search.nodes[j].size) return search.nodes[i].size > search.nodes[j].size;
+    return search.nodes[i].id < search.nodes[j].id;
+  });
+  return order;
+}
+
+[[nodiscard]] Order IncidentOrder(const SearchSpace& search, const Order& size) {
+  std::vector<uint64_t> weight(size.size(), 0);
   for (const auto& [pair, weights] : search.soft_weights) {
-    incident_weight[pair.first] = SaturatingAdd(incident_weight[pair.first], weights.total);
-    incident_weight[pair.second] = SaturatingAdd(incident_weight[pair.second], weights.total);
+    weight[pair.first] = SaturatingAdd(weight[pair.first], weights.total);
+    weight[pair.second] = SaturatingAdd(weight[pair.second], weights.total);
   }
-  std::sort(nodes.begin(), nodes.end(), [&](size_t first, size_t second) {
-    return std::make_tuple(std::numeric_limits<uint64_t>::max() - incident_weight[first],
-                           std::numeric_limits<uint64_t>::max() - search.nodes[first].size,
-                           search.nodes[first].id) <
-           std::make_tuple(std::numeric_limits<uint64_t>::max() - incident_weight[second],
-                           std::numeric_limits<uint64_t>::max() - search.nodes[second].size,
-                           search.nodes[second].id);
-  });
-  orders.push_back(nodes);
+  return PriorityOrder(search, size, weight);
+}
 
-  std::mt19937_64 random(options.seed);
-  for (size_t restart = 0; restart < options.random_restarts; ++restart) {
-    std::shuffle(nodes.begin(), nodes.end(), random);
-    orders.push_back(nodes);
-  }
-
-  std::vector<std::vector<size_t>> unique_orders;
-  std::set<std::vector<size_t>> seen;
-  for (std::vector<size_t>& order : orders) {
-    if (seen.insert(order).second) {
-      unique_orders.push_back(std::move(order));
+[[nodiscard]] Order PressureOrder(const SearchSpace& search, const Order& size) {
+  // The graph already combines lifetime and explicit conflicts, so each
+  // neighbor contributes once. Same-base reuse does not require disjoint bytes.
+  std::vector<uint64_t> pressure(size.size(), 0);
+  for (size_t i : size) {
+    for (size_t j : search.hard_neighbors[i]) {
+      pressure[i] = SaturatingAdd(pressure[i], search.nodes[j].size);
     }
   }
-  return unique_orders;
+  return PriorityOrder(search, size, pressure);
 }
 
 [[nodiscard]] std::vector<AddressRange> MergeBlockingRanges(std::vector<AddressRange> ranges) {
@@ -416,23 +416,35 @@ void ForEachActiveReusePenalty(const DsaProblem& problem, const DsaSolution& sol
   return solution;
 }
 
-[[nodiscard]] std::optional<DsaSolution> PlaceFirstFit(const DsaProblem& problem, const SearchSpace& search) {
-  const std::vector<size_t> order = SizeOrder(search);
+enum class GapRule { kFirstFit, kBestFit };
+
+// BlockedBases already accounts for the moving buffer's extent. A legal
+// half-open run [lo, hi) therefore has hi - 1 - base bytes of slack.
+[[nodiscard]] std::optional<DsaSolution> PlaceInGaps(const DsaProblem& problem, const SearchSpace& search,
+                                                     const Order& order, GapRule rule) {
   std::vector<bool> placed(search.nodes.size(), false);
   std::vector<uint64_t> offsets(search.nodes.size(), 0);
-
   for (size_t current : order) {
     const Buffer& node = search.nodes[current];
-    uint64_t candidate = 0;
+    if (node.size > problem.Capacity()) return std::nullopt;
+    const uint64_t end = problem.Capacity() - node.size + 1;  // Positive buffer size.
+    uint64_t lo = 0;
+    std::optional<std::pair<uint64_t, uint64_t>> best;
+    const auto consider_gap = [&](uint64_t hi) {
+      if (lo >= hi) return;
+      const auto base = AlignUp(lo, node.alignment);
+      if (!base || *base >= hi) return;
+      const auto score = std::make_pair(hi - 1 - *base, *base);
+      if (!best || score < *best) best = score;
+    };
     for (const auto& range : BlockedBases(problem, search, placed, offsets, current)) {
-      if (candidate < range.begin) break;
-      if (candidate >= range.end) continue;
-      const auto next = AlignUp(range.end, node.alignment);
-      if (!next) return std::nullopt;
-      candidate = *next;
+      consider_gap(std::min(range.begin, end));
+      lo = range.end;
+      if (lo >= end || (best && rule == GapRule::kFirstFit)) break;
     }
-    if (node.size > problem.Capacity() || candidate > problem.Capacity() - node.size) return std::nullopt;
-    offsets[current] = candidate;
+    if (!best || rule == GapRule::kBestFit) consider_gap(end);
+    if (!best) return std::nullopt;
+    offsets[current] = best->second;
     placed[current] = true;
   }
   return BuildSolution(search, offsets);
@@ -807,45 +819,91 @@ DsaResult CanonicalGreedySolver::SolveImpl(const DsaProblem& problem, bool allow
   // All heuristic attempts, including geometry retries, compete under the
   // original reuse penalties. The first placement wins ties.
   const auto consider =
-      [&](std::optional<DsaSolution> placement, bool first_fit) {
+      [&](std::optional<DsaSolution> placement, bool size_seed) {
         if (!placement) return;
         const auto errors = ValidateSolution(problem, *placement);
         INTERNAL_CHECK(errors.empty())
             << "Internal error: DSA-RP heuristic placement failed independent validation: " << errors.front();
-        if (first_fit) result.statistics.first_fit_seed_feasible = true;
+        if (size_seed) result.statistics.first_fit_seed_feasible = true;
         const auto cost = EvaluateReuseCost(problem, *placement);
         if (!result.solution || cost < result.reuse_cost) {
           result.status = SolveStatus::kFeasible;
           result.solution = std::move(placement);
           result.reuse_cost = cost;
-          result.statistics.selected_first_fit_seed = first_fit;
+          result.statistics.selected_first_fit_seed = size_seed;
         }
       };
 
-  consider(PlaceFirstFit(problem, search), /*first_fit=*/true);
-  auto orders = CanonicalOrders(search, options_);
-  const auto run_orders = [&] {
-    for (const auto& order : orders) {
-      ++result.statistics.orders_evaluated;
-      auto placement =
-          PlaceCanonicalOrder(problem, search, order, &result.statistics.candidate_offsets_evaluated);
-      consider(std::move(placement), /*first_fit=*/false);
+  const auto optimal = [&] { return result.solution && result.reuse_cost == 0; };
+  const Order size = SizeOrder(search);
+  consider(PlaceInGaps(problem, search, size, GapRule::kFirstFit), /*size_seed=*/true);
+  if (optimal()) return result;
+
+  // A permutation may give different offsets under different rules. With
+  // no active soft weights the priced sweep reduces to first fit.
+  std::set<Order> first_fit_seen{size};
+  std::set<Order> priced_seen;
+  const auto first_fit = [&](const Order& order) {
+    if (!first_fit_seen.insert(order).second) return;
+    ++result.statistics.orders_evaluated;
+    consider(PlaceInGaps(problem, search, order, GapRule::kFirstFit), false);
+  };
+  const auto priced = [&](const Order& order) {
+    if (search.soft_weights.empty()) return first_fit(order);
+    if (!priced_seen.insert(order).second) return;
+    ++result.statistics.orders_evaluated;
+    consider(PlaceCanonicalOrder(problem, search, order, &result.statistics.candidate_offsets_evaluated),
+             false);
+  };
+  const auto shuffle = [&](Order order, const auto& place) {
+    if (options_.random_restarts == 0) return;
+    std::mt19937_64 random(options_.seed);
+    for (size_t i = 0; i < options_.random_restarts && !optimal(); ++i) {
+      std::shuffle(order.begin(), order.end(), random);
+      place(order);
     }
   };
-  run_orders();
+
+  priced(size);
+  if (optimal()) return result;
+  const Order birth = BirthOrder(search, size);
+  priced(birth);
+  if (optimal()) return result;
+  const Order incident = IncidentOrder(search, size);
+  priced(incident);
+  if (optimal()) return result;
+
+  ++result.statistics.orders_evaluated;
+  consider(PlaceInGaps(problem, search, size, GapRule::kBestFit), false);
+  if (optimal()) return result;
+  if (std::any_of(search.nodes.begin(), search.nodes.end(),
+                  [&](const Buffer& node) { return node.alignment != search.nodes.front().alignment; })) {
+    std::vector<uint64_t> alignment;
+    alignment.reserve(size.size());
+    for (const auto& node : search.nodes) alignment.push_back(node.alignment);
+    first_fit(PriorityOrder(search, size, alignment));
+    if (optimal()) return result;
+  }
+  const Order pressure = PressureOrder(search, size);
+  first_fit(pressure);
+  if (optimal()) return result;
+  priced(pressure);
+  if (optimal()) return result;
+  shuffle(incident, priced);
   if (result.solution || !allow_recovery) return result;
 
   if (!search.soft_weights.empty()) {
-    // Soft weights influence both the chosen offsets and the seeded order
-    // of buffers. Preserve the existing retry orders and also try every
-    // order that a solve without penalties would have used.
-    search.soft_weights.clear();
-    for (auto& neighbors : search.soft_neighbors) neighbors.clear();
-    std::set<std::vector<size_t>> seen(orders.begin(), orders.end());
-    for (auto& order : CanonicalOrders(search, options_)) {
-      if (seen.insert(order).second) orders.push_back(std::move(order));
+    // Replay the original permutations with first fit, then regenerate
+    // incident order and its shuffle stream with all weights set to zero.
+    // Size and pressure already ran with first fit. Score on the original problem.
+    first_fit(birth);
+    if (!optimal()) first_fit(incident);
+    if (!optimal()) shuffle(incident, first_fit);
+    if (!optimal()) {
+      const auto unweighted = PriorityOrder(search, size, std::vector<uint64_t>(size.size(), 0));
+      first_fit(unweighted);
+      if (!optimal()) shuffle(unweighted, first_fit);
     }
-    run_orders();
     if (result.solution) {
       result.diagnostics.emplace_back(
           "canonical greedy fell back to a penalty-free order to stay within capacity");

@@ -64,17 +64,50 @@ void TestFeasiblePackingAndTemporalConflict() {
           "solver result must pass independent validation");
 }
 
-// The deterministic greedy orders miss this placement. Disable shuffled
-// restarts so the standard library cannot bypass exact search.
-dsa::DsaProblem GreedyMissProblem() {
-  auto problem = MakeProblem(16, {{0, 6, 2, {3, 5}},
-                                  {1, 6, 2, {2, 7}},
-                                  {2, 4, 4, {4, 5}},
-                                  {3, 8, 4, {0, 3}},
-                                  {4, 2, 2, {5, 7}},
-                                  {5, 1, 1, {5, 10}}});
+void TestAlignmentFirstFit() {
+  // For equal alignment and size, ID puts buffer 0 before 1. Birth order
+  // would reverse them and fragment the last 16 bytes.
+  for (uint64_t prefix : {0, 65520}) {
+    auto problem = MakeProblem(prefix + 16, {{0, 6, 2, {3, 5}},
+                                             {1, 6, 2, {2, 7}},
+                                             {2, 4, 4, {4, 5}},
+                                             {3, 8, 4, {0, 3}},
+                                             {4, 2, 2, {5, 7}},
+                                             {5, 1, 1, {5, 10}}});
+    if (prefix) Require(problem.Reserve({0, prefix}), "valid prefix");
+    const auto result = dsa::CanonicalGreedySolver({0, 0}).SolveHeuristics(problem);
+    const auto& solution = RequireSolution(result, "alignment first fit must succeed without shuffles");
+    const std::vector<uint64_t> expected{4, 10, 0, 0, 0, 2};
+    for (dsa::BufferId i = 0; i < expected.size(); ++i) {
+      Require(OffsetOf(solution, i) == prefix + expected[i], "alignment order must break size ties by ID");
+    }
+    Require(!result.statistics.first_fit_seed_feasible && !result.statistics.selected_first_fit_seed &&
+                dsa::ValidateSolution(problem, solution).empty(),
+            "a later first-fit order must not count as the size seed");
+  }
+}
 
-  return problem;
+void TestBestFitPreservesAlignedGap() {
+  // First fit at 0 blocks the only aligned slot. The trailing 20-byte gap
+  // fits buffer 0 exactly. All three original orders equal the size seed.
+  const auto problem = MakeProblem(60, {{0, 20, 1, {0, 2}}, {1, 16, 32, {0, 2}}}, {{32, 40}});
+  const auto result = dsa::CanonicalGreedySolver().SolveHeuristics(problem);
+  const auto& solution = RequireSolution(result, "best fit must leave room for the aligned buffer");
+  Require(OffsetOf(solution, 0) == 40 && OffsetOf(solution, 1) == 0 &&
+              result.statistics.orders_evaluated == 1 && !result.statistics.first_fit_seed_feasible,
+          "only best fit should run after the failed seed, before zero-cost termination");
+}
+
+// A lifetime-only case missed by the expanded portfolio with no shuffles.
+// Keep exercising the exact recovery and budget until that path is removed.
+dsa::DsaProblem GreedyMissProblem() {
+  return MakeProblem(14, {{0, 5, 1, {11, 17}},
+                          {1, 2, 1, {9, 14}},
+                          {2, 2, 1, {14, 15}},
+                          {3, 1, 4, {14, 19}},
+                          {4, 8, 2, {15, 16}},
+                          {5, 7, 4, {8, 10}},
+                          {6, 4, 2, {0, 2}}});
 }
 
 void RequireHeuristicMiss(const dsa::DsaResult& result) {
@@ -89,7 +122,7 @@ void RequireHeuristicMiss(const dsa::DsaResult& result) {
 void TestExactFallbackRecoversGreedyMiss() {
   const auto problem = GreedyMissProblem();
   dsa::DsaSolution witness;
-  witness.offsets = {{0, 4}, {1, 10}, {2, 0}, {3, 0}, {4, 0}, {5, 2}};
+  witness.offsets = {{0, 1}, {1, 7}, {2, 6}, {3, 0}, {4, 6}, {5, 0}, {6, 0}};
   Require(dsa::ValidateSolution(problem, witness).empty(),
           "strict witness must prove that the characterization instance fits");
 
@@ -178,9 +211,9 @@ void TestWeightedPenaltyAvoidance() {
   const auto result = solver.Solve(problem);
   Require(initial.status == dsa::SolveStatus::kFeasible && initial.solution &&
               initial.solution->offsets == RequireSolution(result, "expected weighted placement").offsets &&
-              initial.reuse_cost == result.reuse_cost && initial.statistics.orders_evaluated <= 7 &&
+              initial.reuse_cost == result.reuse_cost && initial.statistics.orders_evaluated <= 10 &&
               !initial.statistics.exact_fallback_used,
-          "both entry points must select the same placement from first fit and the initial priced orders");
+          "both entry points must select the same placement from the regular heuristics");
   Require(result.status == dsa::SolveStatus::kFeasible && result.solution.has_value(),
           "expected weighted instance to fit");
   Require(result.statistics.first_fit_seed_feasible && !result.statistics.selected_first_fit_seed,
@@ -239,53 +272,79 @@ void TestReusePenaltyContributions() {
           "contributions must preserve record order and paired window orientation");
 }
 
-void TestPenaltyFreeRetryPreservesGeometryOrders() {
-  // Replaying the priced orders without costs still fails. Regenerating
-  // the incident-weight order with zero weights puts buffer 1 before 2.
+void TestPressureFirstFit() {
+  // The hard-neighbor order avoids the fragmentation caused by soft guidance.
   auto geometry =
       MakeProblem(7, {{0, 2, 1, {4, 8}}, {1, 3, 1, {3, 7}}, {2, 3, 1, {2, 4}}, {3, 2, 1, {6, 9}}});
   const dsa::CanonicalGreedySolver solver({0, 0, 0});
-  const auto baseline = solver.Solve(geometry);
+  const auto baseline = solver.SolveHeuristics(geometry);
   // Full-span windows use a different soft-neighbor representation.
   const dsa::ReusePenalty whole{2, 3, 1};
   const dsa::ReusePenalty windowed{2, 3, 7, {{{0, 3}, {0, 2}}}};
   for (const auto& penalty : {whole, windowed}) {
     auto problem = geometry;
-    Require(problem.AddReusePenalty(penalty), "valid retry edge");
+    Require(problem.AddReusePenalty(penalty), "valid pressure test edge");
     Require(dsa::ValidateSolution(problem, RequireSolution(baseline, "geometry alone must fit")).empty(),
             "the new preference must leave the baseline placement feasible");
-    // A zero exact budget still permits penalty-free recovery in the full solver.
-    const auto initial = solver.SolveHeuristics(problem);
-    RequireHeuristicMiss(initial);
-    const auto priced = solver.Solve(problem);
-    Require(priced.statistics.orders_evaluated > initial.statistics.orders_evaluated,
-            "only the full solver should retry orders without penalty guidance");
-    const auto& solution = RequireSolution(priced, "geometry-only orders must recover feasible placement");
-    Require(!priced.statistics.exact_fallback_used && dsa::ValidateSolution(problem, solution).empty(),
-            "constructive retry must succeed with a valid placement");
+    const auto priced = solver.SolveHeuristics(problem);
+    const auto& solution = RequireSolution(priced, "pressure first fit must recover this layout");
+    Require(dsa::ValidateSolution(problem, solution).empty() && !priced.statistics.first_fit_seed_feasible,
+            "the regular portfolio must improve on the failed seed");
     Require(
         priced.reuse_cost == dsa::EvaluateReuseCost(problem, solution) && priced.reuse_cost == penalty.weight,
-        "retry must still charge the original penalty");
+        "pressure first fit must still charge the original penalty");
   }
 }
 
-void TestPenaltyFreeRetryRanksAllRecoveredPlacements() {
-  // The first feasible retry puts buffers 0 and 4 together, and 1 and 3
-  // together (cost 4). A later retry overlaps only the penalized pair 0,3.
+void TestPressureWithLargeAndRepeatedConflicts() {
+  // The explicit edge to 4 brings buffer 1's pressure to ten units, above
+  // UINT64_MAX. Its neighbors never all coexist. The repeated edge 0/3
+  // already follows from the lifetimes and must count only once.
+  const uint64_t unit = std::numeric_limits<uint64_t>::max() / 7;
+  auto problem = MakeProblem(7 * unit, {{0, 2 * unit, 1, {4, 8}},
+                                        {1, 3 * unit, 1, {3, 7}},
+                                        {2, 3 * unit, 1, {2, 4}},
+                                        {3, 2 * unit, 1, {6, 9}},
+                                        {4, 3 * unit, 1, {10, 11}}});
+  Require(problem.AddSeparation({1, 4}) && problem.AddSeparation({0, 3}) && problem.AddSeparation({0, 3}) &&
+              problem.AddReusePenalty({2, 3, 1}),
+          "valid pressure constraints");
+  const auto result = dsa::CanonicalGreedySolver({0, 0}).SolveHeuristics(problem);
+  const auto& solution = RequireSolution(result, "saturated pressure must keep buffer 1 first");
+  Require(OffsetOf(solution, 1) == 0 && OffsetOf(solution, 0) == 3 * unit && result.reuse_cost == 1 &&
+              dsa::ValidateSolution(problem, solution).empty(),
+          "large hard-neighbor sums must preserve the pressure placement");
+}
+
+void TestPricedPressureOrder() {
+  // Pressure first fit incurs cost 4. Pricing that same order reduces the cost to 1.
   auto problem = MakeProblem(
       7, {{0, 2, 1, {4, 8}}, {1, 2, 1, {3, 6}}, {2, 3, 1, {5, 9}}, {3, 2, 1, {0, 3}}, {4, 2, 1, {0, 4}}});
   Require(problem.AddReusePenalty({0, 3, 1}), "valid reuse penalties");
   Require(problem.AddReusePenalty({0, 4, 2}), "valid reuse penalties");
   Require(problem.AddReusePenalty({1, 3, 2}), "valid reuse penalties");
-  const auto result = dsa::CanonicalGreedySolver({0, 0, 0}).Solve(problem);
-  const auto& solution = RequireSolution(result, "expected a constructive retry");
+  const auto result = dsa::CanonicalGreedySolver({0, 0}).SolveHeuristics(problem);
+  const auto& solution = RequireSolution(result, "expected a regular placement");
   Require(dsa::ValidateSolution(problem, solution).empty() && !result.statistics.exact_fallback_used,
-          "the selected retry must be feasible without exact search");
+          "the selected placement must be feasible without recovery");
   Require(result.reuse_cost == 1 &&
               dsa::PeakUsage(problem, RequireSolution(result, "expected solution")) == 7 &&
               dsa::EvaluateReusePenaltyContributions(problem, solution) == std::vector<uint64_t>{1, 0, 0},
-          "all feasible retries must compete under the original weights");
-  Require(result.diagnostics.size() == 1, "report the retry once even when a later order improves it");
+          "priced pressure must compete under the original weights");
+}
+
+void TestPenaltyFreeRetry() {
+  // In incident order, 1 and 2 must share offset zero to leave five bytes
+  // for 0. Penalty guidance separates them and fragments that space.
+  auto problem = MakeProblem(9, {{0, 5, 2, {0, 4}}, {1, 4, 2, {3, 5}}, {2, 1, 2, {2, 3}}});
+  Require(problem.AddReusePenalty({1, 2, 1}), "valid retry edge");
+  const dsa::CanonicalGreedySolver solver({0, 0, 0});
+  RequireHeuristicMiss(solver.SolveHeuristics(problem));
+  const auto result = solver.Solve(problem);
+  const auto& solution = RequireSolution(result, "penalty-free recovery must still run on a miss");
+  Require(!result.statistics.exact_fallback_used && result.diagnostics.size() == 1 &&
+              result.reuse_cost == 1 && dsa::ValidateSolution(problem, solution).empty(),
+          "a penalty-free retry must count the original penalty");
 }
 
 dsa::DsaResult RequireCapacityProof(const dsa::DsaProblem& problem) {
@@ -388,6 +447,22 @@ void TestDeterministicResult() {
           "deterministic solve must evaluate the same number of candidates");
 }
 
+void TestUniformAlignmentAndDuplicateOrders() {
+  // All deterministic orders are identical and one overlap is unavoidable.
+  // The priced sweep and best fit must still compete with the size seed.
+  auto problem = MakeProblem(8, {{0, 8, 8, {0, 1}}, {1, 8, 8, {1, 2}}});
+  Require(problem.AddReusePenalty({0, 1, 1}), "valid penalty");
+  const auto result = dsa::CanonicalGreedySolver({0, 0}).SolveHeuristics(problem);
+  Require(result.reuse_cost == 1 && result.statistics.selected_first_fit_seed &&
+              result.statistics.orders_evaluated == 2 && result.statistics.candidate_offsets_evaluated > 0,
+          "deduplicate per address rule and keep the first equal-cost solution");
+
+  const auto empty = dsa::CanonicalGreedySolver().SolveHeuristics(MakeProblem(1, {}));
+  Require(RequireSolution(empty, "empty instance must fit").offsets.empty() &&
+              empty.statistics.orders_evaluated == 0,
+          "an empty placement is already optimal");
+}
+
 void TestEqualCostKeepsFirstFit() {
   // Size order peaks at 13. Birth order places buffer 0 before buffer 3
   // and reaches 12 without relying on a shuffled restart.
@@ -400,7 +475,9 @@ void TestEqualCostKeepsFirstFit() {
           "the heuristic entry point must keep first fit on an exact penalty tie");
   const auto result = solver.Solve(problem);
   Require(result.status == dsa::SolveStatus::kFeasible && result.solution.has_value(), "tie case must fit");
-  Require(result.reuse_cost == 0, "instance has no reuse penalties");
+  Require(result.reuse_cost == 0 && result.statistics.orders_evaluated == 0 &&
+              result.statistics.candidate_offsets_evaluated == 0,
+          "a zero-cost seed must stop before any other order");
   const dsa::DsaSolution compact{{{0, 0}, {1, 5}, {2, 10}, {3, 5}}};
   Require(dsa::ValidateSolution(problem, compact).empty() && dsa::PeakUsage(problem, compact) == 12,
           "the lower-peak alternative must be feasible");
@@ -670,6 +747,8 @@ void TestWindowTranslationAtMaximumAddress() {
 int main() {
   try {
     TestFeasiblePackingAndTemporalConflict();
+    TestAlignmentFirstFit();
+    TestBestFitPreservesAlignedGap();
     TestExactFallbackRecoversGreedyMiss();
     TestExactFallbackReportsBudgetExhaustion();
     TestExplicitHardSeparation();
@@ -680,10 +759,13 @@ int main() {
     TestReusePenaltyContributions();
     TestCapacityNoFit();
     TestInconclusiveCapacityBound();
-    TestPenaltyFreeRetryPreservesGeometryOrders();
-    TestPenaltyFreeRetryRanksAllRecoveredPlacements();
+    TestPressureFirstFit();
+    TestPressureWithLargeAndRepeatedConflicts();
+    TestPricedPressureOrder();
+    TestPenaltyFreeRetry();
     TestAlignmentAndReservedRanges();
     TestDeterministicResult();
+    TestUniformAlignmentAndDuplicateOrders();
     TestEqualCostKeepsFirstFit();
     TestRejectsPenaltyOnLifetimeConflict();
     TestConstructionRejectsInvalidInputs();
