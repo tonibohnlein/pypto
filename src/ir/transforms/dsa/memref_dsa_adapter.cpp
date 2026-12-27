@@ -189,12 +189,9 @@ PreparedProblems BuildProblems(const FunctionPtr& func, const AllocationPlan& al
 PipelineSolveResult SolveWithPipelineIntent(const PreparedProblem& prepared,
                                             uint64_t relaxed_pipeline_weight) {
   const dsa::CanonicalGreedySolver solver;
-  // Only the final problem gets penalty-free retries and bounded backtracking.
-  auto strict = prepared.pipeline_pairs.empty() ? solver.Solve(prepared.strict_problem)
-                                                : solver.SolveHeuristics(prepared.strict_problem);
+  auto strict = solver.Solve(prepared.strict_problem);
   const auto strict_status = strict.status;
-  if (prepared.pipeline_pairs.empty() ||
-      (strict_status != dsa::SolveStatus::kNoFit && strict_status != dsa::SolveStatus::kHeuristicMiss)) {
+  if (prepared.pipeline_pairs.empty() || strict_status == dsa::SolveStatus::kFeasible) {
     return {std::move(strict), std::nullopt, strict_status};
   }
 

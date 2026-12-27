@@ -395,19 +395,6 @@ using Order = std::vector<size_t>;
   return candidates;
 }
 
-[[nodiscard]] bool RespectsSameBaseOrDisjoint(const SearchSpace& search, const std::vector<bool>& placed,
-                                              const std::vector<uint64_t>& offsets, size_t current,
-                                              uint64_t offset) {
-  const Buffer& node = search.nodes[current];
-  for (size_t other : search.same_base_or_disjoint_neighbors[current]) {
-    if (!placed[other]) continue;
-    const Buffer& other_node = search.nodes[other];
-    if (!RangesOverlap(offset, node.size, offsets[other], other_node.size)) continue;
-    if (offset != offsets[other]) return false;
-  }
-  return true;
-}
-
 [[nodiscard]] DsaSolution BuildSolution(const SearchSpace& search, const std::vector<uint64_t>& offsets) {
   DsaSolution solution;
   for (size_t index = 0; index < search.nodes.size(); ++index) {
@@ -502,84 +489,6 @@ enum class GapRule { kFirstFit, kBestFit };
     placed[current] = true;
   }
   return BuildSolution(search, offsets);
-}
-
-enum class ExactSearchStatus : uint8_t { kFound, kNoFit, kExhausted };
-
-[[nodiscard]] bool IsExactCandidateFeasible(const DsaProblem& problem, const SearchSpace& search,
-                                            const std::vector<bool>& placed,
-                                            const std::vector<uint64_t>& offsets, size_t current,
-                                            uint64_t offset) {
-  const Buffer& node = search.nodes[current];
-  for (const AddressRange& reserved : problem.ReservedRanges()) {
-    if (RangesOverlap(offset, node.size, reserved.begin, reserved.end - reserved.begin)) return false;
-  }
-  for (size_t other : search.hard_neighbors[current]) {
-    if (placed[other] && RangesOverlap(offset, node.size, offsets[other], search.nodes[other].size)) {
-      return false;
-    }
-  }
-  return RespectsSameBaseOrDisjoint(search, placed, offsets, current, offset);
-}
-
-[[nodiscard]] uint64_t ExactDomainSize(const Buffer& node, const DsaProblem& problem) {
-  if (node.size > problem.Capacity()) return 0;
-  const uint64_t last = problem.Capacity() - node.size;
-  return last / node.alignment + 1;
-}
-
-ExactSearchStatus SearchExact(const DsaProblem& problem, const SearchSpace& search,
-                              const std::vector<size_t>& order, size_t position, uint64_t candidate_budget,
-                              uint64_t* candidates_evaluated, std::vector<bool>* placed,
-                              std::vector<uint64_t>* offsets) {
-  if (position == order.size()) return ExactSearchStatus::kFound;
-
-  const size_t current = order[position];
-  const Buffer& node = search.nodes[current];
-  if (node.size > problem.Capacity()) return ExactSearchStatus::kNoFit;
-  const uint64_t last = problem.Capacity() - node.size;
-  for (uint64_t offset = 0;;) {
-    if (*candidates_evaluated >= candidate_budget) return ExactSearchStatus::kExhausted;
-    ++(*candidates_evaluated);
-    if (IsExactCandidateFeasible(problem, search, *placed, *offsets, current, offset)) {
-      (*offsets)[current] = offset;
-      (*placed)[current] = true;
-      const ExactSearchStatus nested = SearchExact(problem, search, order, position + 1, candidate_budget,
-                                                   candidates_evaluated, placed, offsets);
-      if (nested != ExactSearchStatus::kNoFit) return nested;
-      (*placed)[current] = false;
-    }
-    if (last - offset < node.alignment) break;
-    offset += node.alignment;
-  }
-  return ExactSearchStatus::kNoFit;
-}
-
-[[nodiscard]] ExactSearchStatus ExactFeasibilityFallback(const DsaProblem& problem, const SearchSpace& search,
-                                                         uint64_t candidate_budget,
-                                                         uint64_t* candidates_evaluated,
-                                                         DsaSolution* solution) {
-  std::vector<bool> placed(search.nodes.size(), false);
-  std::vector<uint64_t> offsets(search.nodes.size(), 0);
-
-  std::vector<size_t> order(search.nodes.size());
-  for (size_t index = 0; index < order.size(); ++index) order[index] = index;
-  std::sort(order.begin(), order.end(), [&](size_t first, size_t second) {
-    const Buffer& first_node = search.nodes[first];
-    const Buffer& second_node = search.nodes[second];
-    return std::make_tuple(ExactDomainSize(first_node, problem),
-                           std::numeric_limits<size_t>::max() - search.hard_neighbors[first].size(),
-                           std::numeric_limits<uint64_t>::max() - first_node.size, first_node.id) <
-           std::make_tuple(ExactDomainSize(second_node, problem),
-                           std::numeric_limits<size_t>::max() - search.hard_neighbors[second].size(),
-                           std::numeric_limits<uint64_t>::max() - second_node.size, second_node.id);
-  });
-  const ExactSearchStatus status =
-      SearchExact(problem, search, order, 0, candidate_budget, candidates_evaluated, &placed, &offsets);
-  if (status != ExactSearchStatus::kFound) return status;
-
-  *solution = BuildSolution(search, offsets);
-  return ExactSearchStatus::kFound;
 }
 
 }  // namespace
@@ -798,17 +707,9 @@ size_t CountOverlappingPairs(const DsaProblem& problem, const DsaSolution& solut
 
 CanonicalGreedySolver::CanonicalGreedySolver(CanonicalGreedyOptions options) : options_(options) {}
 
-DsaResult CanonicalGreedySolver::SolveHeuristics(const DsaProblem& problem) const {
-  return SolveImpl(problem, /*allow_recovery=*/false);
-}
-
 DsaResult CanonicalGreedySolver::Solve(const DsaProblem& problem) const {
-  return SolveImpl(problem, /*allow_recovery=*/true);
-}
-
-DsaResult CanonicalGreedySolver::SolveImpl(const DsaProblem& problem, bool allow_recovery) const {
   DsaResult result;
-  SearchSpace search = BuildSearchSpace(problem);
+  const SearchSpace search = BuildSearchSpace(problem);
   result.capacity_conflict = FindCapacityConflict(problem, search);
   if (result.capacity_conflict) {
     result.status = SolveStatus::kNoFit;
@@ -816,10 +717,10 @@ DsaResult CanonicalGreedySolver::SolveImpl(const DsaProblem& problem, bool allow
     return result;
   }
 
-  // All heuristic attempts, including geometry retries, compete under the
-  // original reuse penalties. The first placement wins ties.
+  // Score each complete placement under the active penalties. The first wins ties.
   const auto consider =
       [&](std::optional<DsaSolution> placement, bool size_seed) {
+        ++result.statistics.attempts_evaluated;
         if (!placement) return;
         const auto errors = ValidateSolution(problem, *placement);
         INTERNAL_CHECK(errors.empty())
@@ -845,23 +746,13 @@ DsaResult CanonicalGreedySolver::SolveImpl(const DsaProblem& problem, bool allow
   std::set<Order> priced_seen;
   const auto first_fit = [&](const Order& order) {
     if (!first_fit_seen.insert(order).second) return;
-    ++result.statistics.orders_evaluated;
     consider(PlaceInGaps(problem, search, order, GapRule::kFirstFit), false);
   };
   const auto priced = [&](const Order& order) {
     if (search.soft_weights.empty()) return first_fit(order);
     if (!priced_seen.insert(order).second) return;
-    ++result.statistics.orders_evaluated;
     consider(PlaceCanonicalOrder(problem, search, order, &result.statistics.candidate_offsets_evaluated),
              false);
-  };
-  const auto shuffle = [&](Order order, const auto& place) {
-    if (options_.random_restarts == 0) return;
-    std::mt19937_64 random(options_.seed);
-    for (size_t i = 0; i < options_.random_restarts && !optimal(); ++i) {
-      std::shuffle(order.begin(), order.end(), random);
-      place(order);
-    }
   };
 
   priced(size);
@@ -869,11 +760,10 @@ DsaResult CanonicalGreedySolver::SolveImpl(const DsaProblem& problem, bool allow
   const Order birth = BirthOrder(search, size);
   priced(birth);
   if (optimal()) return result;
-  const Order incident = IncidentOrder(search, size);
+  Order incident = IncidentOrder(search, size);
   priced(incident);
   if (optimal()) return result;
 
-  ++result.statistics.orders_evaluated;
   consider(PlaceInGaps(problem, search, size, GapRule::kBestFit), false);
   if (optimal()) return result;
   if (std::any_of(search.nodes.begin(), search.nodes.end(),
@@ -889,47 +779,16 @@ DsaResult CanonicalGreedySolver::SolveImpl(const DsaProblem& problem, bool allow
   if (optimal()) return result;
   priced(pressure);
   if (optimal()) return result;
-  shuffle(incident, priced);
-  if (result.solution || !allow_recovery) return result;
-
-  if (!search.soft_weights.empty()) {
-    // Replay the original permutations with first fit, then regenerate
-    // incident order and its shuffle stream with all weights set to zero.
-    // Size and pressure already ran with first fit. Score on the original problem.
-    first_fit(birth);
-    if (!optimal()) first_fit(incident);
-    if (!optimal()) shuffle(incident, first_fit);
-    if (!optimal()) {
-      const auto unweighted = PriorityOrder(search, size, std::vector<uint64_t>(size.size(), 0));
-      first_fit(unweighted);
-      if (!optimal()) shuffle(unweighted, first_fit);
-    }
-    if (result.solution) {
-      result.diagnostics.emplace_back(
-          "canonical greedy fell back to a penalty-free order to stay within capacity");
-      return result;
+  if (options_.random_restarts != 0) {
+    std::mt19937_64 random(options_.seed);
+    for (size_t i = 0; i < options_.random_restarts && !optimal(); ++i) {
+      std::shuffle(incident.begin(), incident.end(), random);
+      priced(incident);
     }
   }
-
-  result.statistics.exact_fallback_used = true;
-  DsaSolution exact_solution;
-  const ExactSearchStatus exact_status =
-      ExactFeasibilityFallback(problem, search, options_.exact_search_candidate_budget,
-                               &result.statistics.exact_candidates_evaluated, &exact_solution);
-  result.statistics.exact_search_complete = exact_status != ExactSearchStatus::kExhausted;
-  if (exact_status == ExactSearchStatus::kFound) {
-    const auto errors = ValidateSolution(problem, exact_solution);
-    INTERNAL_CHECK(errors.empty()) << "Internal error: DSA-RP exact fallback failed independent validation: "
-                                   << errors.front();
-    result.status = SolveStatus::kFeasible;
-    result.solution = std::move(exact_solution);
-    result.reuse_cost = EvaluateReuseCost(problem, *result.solution);
-  } else if (exact_status == ExactSearchStatus::kNoFit) {
-    result.status = SolveStatus::kNoFit;
-    result.diagnostics.emplace_back("exact fallback proved that no capacity-fitting placement exists");
-  } else {
-    result.status = SolveStatus::kSearchExhausted;
-    result.diagnostics.emplace_back("exact fallback reached its candidate budget before resolving fit");
+  if (!result.solution) {
+    result.status = SolveStatus::kHeuristicMiss;
+    result.diagnostics.emplace_back("feasibility remains unresolved after all heuristic attempts");
   }
   return result;
 }

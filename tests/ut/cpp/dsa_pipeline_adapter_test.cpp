@@ -65,21 +65,24 @@ void TestPipelineWeight() {
   assert(adapter::SolveWithPipelineIntent(prepared, 7).result.reuse_cost == 9);
 }
 
-void TestStrictHeuristicMiss() {
+adapter::PreparedProblem MakeFiveCycle() {
   adapter::PreparedProblem prepared{dsa::DsaProblem::Create(2).value(), {}, {}, {}, {0}};
   auto& strict = prepared.strict_problem;
   for (dsa::BufferId id = 0; id < 5; ++id) {
     assert(strict.AddBuffer({id, 1, 1, {id, id + 1}}));
   }
   // Every clique of the five-cycle fits in two bytes, but alternating the
-  // two addresses must leave one edge overlapping. Strict backtracking
-  // would prove infeasibility before the adapter could report a miss.
+  // two addresses must leave one edge overlapping.
   for (dsa::BufferId id = 0; id < 5; ++id) {
     const dsa::Separation edge{id, (id + 1) % 5};
     assert(strict.AddSeparation(edge));
-    prepared.pipeline_pairs.push_back(edge);
   }
+  return prepared;
+}
 
+void TestStrictHeuristicMiss() {
+  auto prepared = MakeFiveCycle();
+  prepared.pipeline_pairs = prepared.strict_problem.Separations();
   const auto result = adapter::SolveWithPipelineIntent(prepared);
   assert(result.strict_status == dsa::SolveStatus::kHeuristicMiss);
   assert(result.result.status == dsa::SolveStatus::kFeasible);
@@ -89,6 +92,45 @@ void TestStrictHeuristicMiss() {
   assert(relaxed.Separations().empty());
   assert(dsa::CountOverlappingPairs(relaxed, result.result.solution.value(), prepared.pipeline_pairs) == 1);
   assert(result.result.reuse_cost == 10);
+}
+
+void RequireTerminalMiss(const adapter::PipelineSolveResult& result) {
+  assert(result.strict_status == dsa::SolveStatus::kHeuristicMiss);
+  assert(result.result.status == dsa::SolveStatus::kHeuristicMiss);
+  assert(!result.result.solution && !result.result.capacity_conflict);
+  assert(result.result.statistics.attempts_evaluated > 0);
+  assert(result.result.diagnostics.size() == 1);
+  assert(result.result.diagnostics.front().find("unresolved") != std::string::npos);
+}
+
+void TestTerminalMiss() {
+  auto prepared = MakeFiveCycle();
+  const auto hard_only = adapter::SolveWithPipelineIntent(prepared);
+  RequireTerminalMiss(hard_only);
+  assert(!hard_only.relaxed_problem);
+
+  // Releasing a separate pair cannot make the mandatory cycle fit.
+  auto& strict = prepared.strict_problem;
+  assert(strict.AddBuffer({5, 1, 1, {5, 6}}));
+  assert(strict.AddBuffer({6, 1, 1, {6, 7}}));
+  assert(strict.AddSeparation({5, 6}));
+  prepared.pipeline_pairs.push_back({5, 6});
+  const auto result = adapter::SolveWithPipelineIntent(prepared);
+  RequireTerminalMiss(result);
+  assert(result.relaxed_problem);
+  const auto& relaxed = *result.relaxed_problem;
+  assert(strict.Separations().size() == 6 && strict.ReusePenalties().empty());
+  assert(relaxed.Separations().size() == 5 && relaxed.ReusePenalties().size() == 1);
+  const auto& penalty = relaxed.ReusePenalties().front();
+  assert(penalty.first == 5 && penalty.second == 6 && penalty.weight == 10);
+  const auto& eligible = strict.Separations().back();
+  assert(eligible.first == 5 && eligible.second == 6);
+  for (dsa::BufferId id = 0; id < 5; ++id) {
+    const auto& original = strict.Separations().at(id);
+    const auto& retained = relaxed.Separations().at(id);
+    assert(original.first == id && original.second == (id + 1) % 5);
+    assert(retained.first == original.first && retained.second == original.second);
+  }
 }
 
 void TestWeightOverflow() {
@@ -113,5 +155,6 @@ void TestWeightOverflow() {
 int main() {
   TestPipelineWeight();
   TestStrictHeuristicMiss();
+  TestTerminalMiss();
   TestWeightOverflow();
 }

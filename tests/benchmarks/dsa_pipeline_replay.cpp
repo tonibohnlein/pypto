@@ -102,16 +102,18 @@ void Replay(const char* label, const adapter::PreparedProblem& problem, dsa::Sol
   Require(final_problem.ReusePenalties().size() == released.size(), "expected one penalty per released pair");
   const auto period = static_cast<dsa::BufferId>(strict.Buffers().size());
   const auto& stats = result.result.statistics;
+  const char* strict_label = "feasible";
+  if (result.strict_status == dsa::SolveStatus::kNoFit) strict_label = "capacity-proof";
+  if (result.strict_status == dsa::SolveStatus::kHeuristicMiss) strict_label = "heuristic-miss";
   std::cout << label << " bytes=" << strict.Buffers().front().size << " stages=" << period
-            << " strict=" << (retry ? "no fit" : "feasible");
+            << " strict=" << strict_label;
   std::cout << " released=" << released.size() << '/' << eligible.size();
   PrintEdges(released);
   std::cout << " overlaps=" << overlaps.size();
   PrintEdges(overlaps);
   std::cout << " wrap=" << overlaps.count({0, period - 1}) << " cost=" << result.result.reuse_cost
             << " peak=" << dsa::PeakUsage(final_problem, solution)
-            << " final_orders=" << stats.orders_evaluated << " final_exact=" << stats.exact_fallback_used
-            << " offsets";
+            << " final_attempts=" << stats.attempts_evaluated << " offsets";
   for (const auto& buffer : strict.Buffers()) std::cout << ' ' << solution.offsets.at(buffer.id);
   std::cout << '\n';
 }
