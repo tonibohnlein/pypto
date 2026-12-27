@@ -1588,7 +1588,7 @@ ConfiguredEligibility AnalyzeConfiguredPointwise(const Backend& backend, const l
     }
     const auto ordinary = DescribeAscendOrdinaryOperation(backend, call, assign->var_, facts);
     evidence.Publish(id, *output, facts, ordinary, inputs_defined);
-    if (ir::IsOp(call, "tile.set_validshape")) evidence.PublishPadding(*output);
+    evidence.PublishPadding(*output);
   }
   RejectIncompleteNzChains(graph, direct_uses, eligibility);
   return eligibility;

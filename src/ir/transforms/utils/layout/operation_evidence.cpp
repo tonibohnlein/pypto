@@ -249,7 +249,15 @@ bool LayoutOperationEvidence::Publish(SiteId id, TensorId output, const Operatio
 
 bool LayoutOperationEvidence::PublishPadding(TensorId output) {
   const auto& storage = graph_.tensors[output].storage;
-  if (!storage.full_padding || !storage.alias_of || !readable_[*storage.alias_of] || !FullCoverage(output)) {
+  if (!storage.full_padding || storage.fresh || !storage.root || !storage.alias_of || storage.window ||
+      !readable_[*storage.alias_of] || !FullCoverage(output)) {
+    return false;
+  }
+  const auto& source = graph_.tensors[*storage.alias_of].storage;
+  // Storage analysis grants full padding only to a descriptor-only alias of
+  // the current version. Fresh writers need their own ordinary write proof.
+  if (storage.root != source.root || storage.memref != source.memref ||
+      storage.versions.data != source.versions.data || storage.versions.opaque != source.versions.opaque) {
     return false;
   }
   readable_[output] = true;

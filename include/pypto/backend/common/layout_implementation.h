@@ -93,7 +93,8 @@ struct Work {
   // Explicit actions supply a checked binding or are modeled inside the retained
   // ordinary lowering. KeepOriginal executes the existing call with selected inputs.
   Lowering lowering = Lowering::Explicit;
-  // Unweighted cycle estimate. An absent estimate makes the recipe unusable.
+  // Unweighted cycle estimate. An absent estimate prevents cost comparison.
+  // A checked executable recipe may still be required by ordinary lowering.
   std::optional<Estimate> estimate = std::nullopt;
   // A checked conversion or retained operation can supply a call template
   // with one source operand. Binding preserves the frozen result and attrs.
@@ -214,6 +215,9 @@ struct OperandFacts {
   // Priced representations already offered by this occurrence's producer.
   // They bound tuple enumeration. They do not certify a selected producer.
   std::vector<Representation> owned_source_layouts = {};
+  // The external proof grants this occurrence's ordinary read on the original
+  // backing and release. It cannot establish a new configured reader.
+  bool ordinary_external_read = false;
 };
 
 struct OperationFacts {

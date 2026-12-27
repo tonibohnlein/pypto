@@ -42,9 +42,10 @@
 #include "pypto/ir/transforms/utils/packed_fp4_cast.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
-#include "src/ir/transforms/auto_layout/bind.h"
-#include "src/ir/transforms/auto_layout/instance.h"
 #include "src/ir/transforms/resolve_backend_op_layouts.h"
+#include "src/ir/transforms/utils/layout/copy_binding.h"
+#include "src/ir/transforms/utils/layout/external_storage.h"
+#include "src/ir/transforms/utils/layout/fixed_input.h"
 #include "src/ir/transforms/utils/layout/operation_evidence.h"
 
 namespace pypto {
@@ -196,11 +197,8 @@ class FixedInputProbe : public IRVisitor {
   void VisitExpr_(const CallPtr& call) override {
     if (found) return;
     const auto* entry = LookupOpEntry(call->op_);
-    if (entry && entry->GetLogicalAccess() &&
-        std::holds_alternative<StoreAccess>(*entry->GetLogicalAccess())) {
-      AccessFailure failure;
-      found = ResolveSiteAccess(*entry, *call, nullptr, failure).has_value();
-    }
+    found =
+        entry && entry->GetLogicalAccess() && std::holds_alternative<StoreAccess>(*entry->GetLogicalAccess());
   }
 };
 
@@ -208,20 +206,23 @@ enum class RepairScope { All, BorrowedInputs };
 
 class BackendLayoutRepairMutator : public IRMutator {
  public:
-  BackendLayoutRepairMutator(const FunctionPtr& function, const backend::Backend& backend, RepairScope scope)
-      : backend_(backend), scope_(scope) {
-    const auto* target = backend.GetExtension<backend::LayoutImplementation>();
-    if (!target || !target->DescribeFixedInput || !target->DescribeOperation || !target->DescribeConversion ||
+  BackendLayoutRepairMutator(const FunctionPtr& function, const backend::Backend& backend, RepairScope scope,
+                             bool include_fixed_inputs = true)
+      : backend_(backend), scope_(scope), target_(backend.GetExtension<backend::LayoutImplementation>()) {
+    const auto* target = target_;
+    if (!include_fixed_inputs || !target || !target->DescribeFixedInput || !target->DescribeOperation ||
+        !target->DescribeConversion ||
         (scope_ == RepairScope::BorrowedInputs && !target->DescribeOrdinaryExternalInputs)) {
       return;
     }
     FixedInputProbe probe;
     probe.VisitStmt(function->body_);
     if (!probe.found) return;
-    const auto graph = layout_analysis::AnalyzeLayoutFunction(function);
+    const auto& graph = graph_.emplace(layout_analysis::AnalyzeLayoutFunction(function));
     layout_analysis::LayoutOperationEvidence evidence(graph);
     if (scope_ == RepairScope::All) PublishOrdinaryResults(graph, *target, evidence);
-    const auto inputs = auto_layout::CollectFixedInputs(graph, *target, evidence);
+    layout_analysis::ExternalStorageIndex external(graph);
+    const auto inputs = layout_analysis::CollectFixedInputs(graph, *target, evidence, &external);
     std::unordered_set<const backend::layout::Recipe*> seen;
     for (const auto& input : inputs) {
       if (!input || !input->ordinary_repair ||
@@ -232,9 +233,13 @@ class BackendLayoutRepairMutator : public IRMutator {
       const auto& use = site.uses[input->use.occurrence];
       const auto anchor = graph.tensors[*use.tensor].defined_at;
       if (seen.insert(input->ordinary_repair.get()).second) {
-        copies_[graph.sites[anchor].statement.get()].push_back(input->ordinary_repair);
+        const auto* proof =
+            input->reads_borrowed_storage ? external.OrdinaryInput(*target, *use.tensor) : nullptr;
+        copies_[graph.sites[anchor].statement.get()].push_back(
+            {input->ordinary_repair, evidence.Tensor(*use.tensor)->declared, input->port.layout,
+             proof ? std::optional{*proof} : std::nullopt});
       }
-      readers_.emplace(site.statement.get(), input->ordinary_repair.get());
+      readers_.emplace(site.statement.get(), Reader{input->use, input->ordinary_repair.get()});
     }
   }
 
@@ -244,10 +249,61 @@ class BackendLayoutRepairMutator : public IRMutator {
     if (body == function->body_) return function;
     auto updated = MutableCopy(function);
     updated->body_ = body;
-    return NormalizeStmtStructure(updated);
+    const auto normalized = NormalizeStmtStructure(updated);
+    if (valid_ && CheckRebuiltReaders(normalized)) return normalized;
+    // Preserve ordinary target layout rules if a checked store repair no
+    // longer binds on the rebuilt function.
+    if (scope_ == RepairScope::BorrowedInputs) return function;
+    return BackendLayoutRepairMutator(function, backend_, scope_, /*include_fixed_inputs=*/false)
+        .Run(function);
   }
 
  private:
+  using Recipe = backend::layout::Recipe;
+
+  struct Reader {
+    layout_analysis::UseId use;
+    const Recipe* repair;
+  };
+
+  struct Copy {
+    std::shared_ptr<const Recipe> repair;
+    backend::layout::Representation from;
+    backend::layout::Representation to;
+    std::optional<backend::layout::ExternalResultProof> proof;
+  };
+
+  struct ExternalCopy {
+    const backend::layout::ExternalResultProof* proof;
+    VarPtr source;
+    layout_analysis::BoundExpandedCopy copy;
+  };
+
+  bool CheckRebuiltReaders(const FunctionPtr& function) {
+    if (rebound_.empty()) return true;
+    const auto snapshot = layout_analysis::AnalyzeLayoutFunction(function);
+    layout_analysis::ExternalStorageIndex inventory(snapshot);
+    const auto domain = inventory.Domain(function.get());
+    if (!domain) return false;
+    std::unordered_set<const Var*> external_outputs;
+    for (const auto& check : external_copies_) {
+      if (!inventory.CheckReboundRead(*target_, *domain, *check.proof, check.source,
+                                      check.copy.source_read)) {
+        return false;
+      }
+      external_outputs.insert(check.copy.output.get());
+    }
+    const layout_analysis::LayoutOperationEvidence evidence(snapshot);
+    for (const auto& reader : rebound_) {
+      const auto site = inventory.FindSite(*domain, reader.statement.get());
+      if (!site || !layout_analysis::CheckReboundFixedInput(*graph_, reader, snapshot, *site, *target_,
+                                                            evidence, inventory, external_outputs)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   static void PublishOrdinaryResults(const layout_analysis::LayoutAnalysis& graph,
                                      const backend::LayoutImplementation& target,
                                      layout_analysis::LayoutOperationEvidence& evidence) {
@@ -265,32 +321,50 @@ class BackendLayoutRepairMutator : public IRMutator {
       const auto ordinary = target.DescribeOperation(call, result->var_, facts).ordinary;
       const auto defined = layout_analysis::LayoutOperationEvidence::InputsDefined(facts);
       evidence.Publish(id, *output, facts, ordinary, defined);
+      evidence.PublishPadding(*output);
     }
   }
 
   StmtPtr ApplyFixedInputRepair(const StmtPtr& statement, StmtPtr current) {
-    if (const auto reader = readers_.find(statement.get()); reader != readers_.end()) {
-      const auto& source = results_.at(reader->second);
-      if (const auto assign = As<AssignStmt>(current)) {
+    if (!valid_) return current;
+    if (const auto found = readers_.find(statement.get()); found != readers_.end()) {
+      const auto& reader = found->second;
+      const auto source = results_.find(reader.repair);
+      if (source == results_.end()) {
+        valid_ = false;
+        return current;
+      }
+      const auto& use = graph_->sites[reader.use.site].uses[reader.use.occurrence];
+      const auto assign = As<AssignStmt>(current);
+      const auto eval = As<EvalStmt>(current);
+      const auto visited = assign ? As<Call>(assign->value_) : eval ? As<Call>(eval->expr_) : nullptr;
+      const auto call = layout_analysis::BindFixedStoreInput(*graph_, reader.use, visited,
+                                                             VisitExpr(use.operand), source->second);
+      if (!call) {
+        valid_ = false;
+        return current;
+      }
+      if (assign) {
         auto rebound = MutableCopy(assign);
-        auto call = MutableCopy(As<Call>(rebound->value_));
-        call->args_[0] = source;
-        rebound->value_ = std::move(call);
+        rebound->value_ = call;
         current = std::move(rebound);
       } else {
-        auto rebound = MutableCopy(As<EvalStmt>(current));
-        auto call = MutableCopy(As<Call>(rebound->expr_));
-        call->args_[0] = source;
-        rebound->expr_ = std::move(call);
+        auto rebound = MutableCopy(eval);
+        rebound->expr_ = call;
         current = std::move(rebound);
       }
+      rebound_.push_back({reader.use, current, source->second});
     }
     if (const auto anchor = copies_.find(statement.get()); anchor != copies_.end()) {
       std::vector<StmtPtr> emitted{current};
-      for (const auto& recipe : anchor->second) {
-        const auto& copy = *recipe->expanded_copy;
-        const auto source = VisitExpr(copy.source);
-        auto output = auto_layout::BindExpandedCopy(
+      for (const auto& repair : anchor->second) {
+        const auto& copy = *repair.repair->expanded_copy;
+        const auto source = AsVarLike(VisitExpr(copy.source));
+        if (!layout_analysis::CheckCopyBinding(*repair.repair, source, repair.from, repair.to)) {
+          valid_ = false;
+          return current;
+        }
+        const auto expanded = layout_analysis::BindExpandedCopy(
             copy, source,
             [&] {
               return NextTempName(
@@ -298,7 +372,8 @@ class BackendLayoutRepairMutator : public IRMutator {
                   {scope_ == RepairScope::BorrowedInputs ? "borrowed_layout_copy" : "layout_copy"});
             },
             emitted);
-        results_.emplace(recipe.get(), std::move(output));
+        if (repair.proof) external_copies_.push_back({&*repair.proof, source, expanded});
+        results_.emplace(repair.repair.get(), expanded.output);
       }
       return MakeSeqOrSingle(std::move(emitted), statement->span_);
     }
@@ -475,9 +550,14 @@ class BackendLayoutRepairMutator : public IRMutator {
 
   const backend::Backend& backend_;
   const RepairScope scope_;
-  std::unordered_map<const Stmt*, std::vector<std::shared_ptr<const backend::layout::Recipe>>> copies_;
-  std::unordered_map<const Stmt*, const backend::layout::Recipe*> readers_;
-  std::unordered_map<const backend::layout::Recipe*, VarPtr> results_;
+  const backend::LayoutImplementation* target_;
+  std::optional<layout_analysis::LayoutAnalysis> graph_;
+  std::unordered_map<const Stmt*, std::vector<Copy>> copies_;
+  std::unordered_map<const Stmt*, Reader> readers_;
+  std::unordered_map<const Recipe*, VarPtr> results_;
+  std::vector<layout_analysis::ReboundFixedInput> rebound_;
+  std::vector<ExternalCopy> external_copies_;
+  bool valid_ = true;
   size_t temp_var_id_ = 0;
 };
 
@@ -490,10 +570,14 @@ FunctionPtr RewriteFunction(const FunctionPtr& func) {
   if (!target && backend::BackendConfig::IsConfigured()) target = backend::GetBackend();
   if (!target) return func;
 
-  return BackendLayoutRepairMutator(func, *target, RepairScope::All).Run(func);
+  return ResolveFunctionBackendLayouts(func, *target);
 }
 
 }  // namespace
+
+FunctionPtr ResolveFunctionBackendLayouts(const FunctionPtr& function, const backend::Backend& backend) {
+  return BackendLayoutRepairMutator(function, backend, RepairScope::All).Run(function);
+}
 
 FunctionPtr RepairBorrowedBackendInputs(const FunctionPtr& function, const backend::Backend& backend) {
   return BackendLayoutRepairMutator(function, backend, RepairScope::BorrowedInputs).Run(function);

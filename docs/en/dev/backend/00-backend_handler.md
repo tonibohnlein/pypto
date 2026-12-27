@@ -218,6 +218,9 @@ preserves the input IR and supplies no selection baseline.
   fresh Acc write from reuse of an existing accumulator.
 - `DescribeConversion` receives the value's tile facts, source and destination
   layouts, and placement facts. Returning no recipe rules out that conversion.
+  A legal executable conversion can omit its estimate. Ordinary lowering can
+  still bind it when required. AutoLayout retains that invariant work and its
+  storage in physical plans and excludes its cost from comparison.
 - `DescribeFixedInput` specifies the layout for a checked effectful reader whose
   work and scratch are invariant with that input. A conversion recipe can
   provide a typed expansion with a distinct backing, explicit scratch, and
@@ -240,7 +243,9 @@ preserves the input IR and supplies no selection baseline.
   domain, space, reserved and covered extents, readable bytes, protocol and
   release point. The target validates access and release semantics against each
   snapshot. Use `preserved_external_result` when the authored descriptor and
-  external storage contract are preserved.
+  external storage contract are preserved. A borrowed payload proof can
+  authorize a modeled native read of the original backing through its exact
+  release. It does not authorize a configured replacement reader.
 
 Register an immutable `LayoutImplementation` with `RegisterExtension` in the
 backend constructor. Implement the required queries `DescribeOperation` and
@@ -248,8 +253,8 @@ backend constructor. Implement the required queries `DescribeOperation` and
 The other hooks are optional. The builder validates the answers and weights each
 action's setup and recurring cycles once. Solving and plan resolution use the
 stored evidence. An explicit zero differential cost is appropriate for an
-invariant action with no alternatives. An absent estimate makes a recipe
-unusable, and unknown scratch prevents capacity certification.
+invariant action with no alternatives. An absent estimate prevents cost
+comparison, and unknown scratch prevents capacity certification.
 
 Ascend registers a simple operator's native instruction family and optional
 register instruction together in its ordinary binding. The shared registrar

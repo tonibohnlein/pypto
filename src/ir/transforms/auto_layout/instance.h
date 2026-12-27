@@ -14,10 +14,8 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <map>
 #include <memory>
 #include <optional>
-#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -27,10 +25,6 @@
 #include "src/ir/transforms/auto_layout/capacity.h"
 #include "src/ir/transforms/auto_layout/problem.h"
 #include "src/ir/transforms/utils/layout/analysis.h"
-
-namespace pypto::ir::layout_analysis {
-class LayoutOperationEvidence;
-}
 
 namespace pypto::backend {
 class Backend;
@@ -63,43 +57,6 @@ using layout_analysis::TensorId;
 using layout_analysis::UseId;
 using layout_analysis::UseKind;
 
-// Index the complete site inventory of one immutable program snapshot.
-// Targets see ordinary, changed, and opaque sites in allocation-domain order.
-class ExternalStorageIndex {
- public:
-  explicit ExternalStorageIndex(const LayoutAnalysis& graph);
-
-  [[nodiscard]] const std::vector<RegionId>& Roots() const { return roots_; }
-  [[nodiscard]] std::optional<RegionId> Domain(const Function* function) const;
-  [[nodiscard]] std::optional<TensorId> FindResult(RegionId domain, const Var* result) const;
-  [[nodiscard]] std::optional<SiteId> FindSite(RegionId domain, const Stmt* statement) const;
-  [[nodiscard]] const backend::layout::ExternalStorageReservation& Reservation(
-      const backend::LayoutImplementation& target, RegionId domain, MemorySpace space);
-  [[nodiscard]] bool CoversReservation(const backend::LayoutImplementation& target, RegionId domain,
-                                       MemorySpace space, std::optional<uint64_t> bytes,
-                                       const std::vector<VarPtr>& backings);
-  [[nodiscard]] const ExternalResultProof* OrdinaryInput(const backend::LayoutImplementation& target,
-                                                         TensorId value);
-  [[nodiscard]] bool CheckChangedResult(const backend::LayoutImplementation& target,
-                                        const backend::layout::ExternalResultProof& proof,
-                                        const CallPtr& configured);
-
- private:
-  struct IndexedReservation {
-    backend::layout::ExternalStorageReservation evidence;
-    std::unordered_set<const Var*> covered;
-  };
-
-  const LayoutAnalysis& graph_;
-  std::vector<RegionId> roots_;
-  std::unordered_map<const Function*, RegionId> domains_;
-  std::vector<std::vector<backend::layout::ExternalStorageSite>> sites_;
-  std::map<std::pair<RegionId, const Var*>, std::optional<TensorId>> results_;
-  std::map<std::pair<RegionId, const Stmt*>, std::optional<SiteId>> statements_;
-  std::map<std::pair<RegionId, MemorySpace>, IndexedReservation> reservations_;
-  std::optional<std::vector<std::optional<ExternalResultProof>>> ordinary_inputs_;
-};
-
 struct Placement {
   SiteId after;
   std::optional<uint64_t> executions;  ///< Absolute execution count, when proved.
@@ -128,13 +85,26 @@ inline bool RetainsExternalResult(const Recipe& ordinary, const Recipe& candidat
   return preserves_result(ordinary) && preserves_result(candidate) && ordinary.output == candidate.output;
 }
 
-struct CopyBinding {
+struct CopyPlacement {
   Conversion conversion;
   Placement placement;
-  PricedRecipe recipe;
   std::optional<ResultStorage> source_storage = std::nullopt;
   std::optional<backend::layout::ExecutionContext> execution = std::nullopt;
   std::optional<ExternalResultProof> external_source = std::nullopt;
+};
+
+struct CopyBinding : CopyPlacement {
+  PricedRecipe recipe;
+};
+
+struct RetainedCopy : CopyPlacement {
+  std::shared_ptr<const Recipe> recipe;
+  std::vector<UseId> readers;
+};
+
+struct OrdinaryExternalRead {
+  UseId use;
+  ExternalResultProof proof;
 };
 
 struct BoundaryBinding {
@@ -142,22 +112,6 @@ struct BoundaryBinding {
   Demand demand;
   bool rebind = false;
 };
-
-struct FixedInputBinding {
-  UseId use;
-  InputPort port;
-  std::shared_ptr<const Recipe> ordinary_repair;
-  bool reads_borrowed_storage = false;
-};
-
-[[nodiscard]] std::vector<std::optional<FixedInputBinding>> CollectFixedInputs(
-    const LayoutAnalysis& graph, const backend::LayoutImplementation& target,
-    const layout_analysis::LayoutOperationEvidence& evidence, ExternalStorageIndex* external = nullptr);
-
-/// Check the backing and the exact original read released by an external
-/// proof. Other occurrences still require independent initialization.
-[[nodiscard]] bool ProvesExternalRead(const LayoutAnalysis& graph, TensorId value, UseId reader,
-                                      const ExternalResultProof* proof);
 
 using BufferId = size_t;
 using EventId = size_t;
@@ -169,7 +123,7 @@ struct PlanEvent {
   std::optional<Exclusion> owner;
   size_t step;  ///< Position within the selected recipe, if any.
   std::optional<WorkKind> work;
-  double cycles;
+  std::optional<double> cycles;  ///< Fixed executable work may have no comparable estimate.
   std::vector<BufferId> reads;
   std::optional<BufferId> write;
   std::vector<BufferId> workspace;
@@ -182,6 +136,7 @@ struct PlanRead {
 };
 
 struct PlanCopy {
+  // Physical binding indices place priced copies first, then retained copies.
   size_t binding;
   BufferId backing;
   std::vector<UseId> users;
@@ -309,7 +264,21 @@ class LayoutInstance {
   }
   [[nodiscard]] const std::vector<SiteBinding>& Sites() const { return sites_; }
   [[nodiscard]] const std::vector<CopyBinding>& Copies() const { return copies_; }
+  [[nodiscard]] const std::vector<RetainedCopy>& RetainedCopies() const { return retained_copies_; }
+  [[nodiscard]] size_t PhysicalCopyCount() const { return copies_.size() + retained_copies_.size(); }
+  [[nodiscard]] bool IsRetainedCopy(size_t binding) const { return binding >= copies_.size(); }
+  [[nodiscard]] const CopyPlacement& CopyPlacementFor(size_t binding) const {
+    if (IsRetainedCopy(binding)) return retained_copies_.at(binding - copies_.size());
+    return copies_.at(binding);
+  }
+  [[nodiscard]] const Recipe& CopyRecipeFor(size_t binding) const {
+    if (IsRetainedCopy(binding)) return *retained_copies_.at(binding - copies_.size()).recipe;
+    return copies_.at(binding).recipe.recipe;
+  }
   [[nodiscard]] const std::vector<BoundaryBinding>& Boundaries() const { return boundaries_; }
+  [[nodiscard]] const std::vector<OrdinaryExternalRead>& OrdinaryExternalReads() const {
+    return ordinary_external_reads_;
+  }
   [[nodiscard]] const std::vector<BuildDiagnostic>& Diagnostics() const { return diagnostics_; }
   [[nodiscard]] const std::vector<SiteBuildEvidence>& SiteEvidence() const { return site_evidence_; }
   [[nodiscard]] const std::vector<SiteId>& AuthoredConfiguredSites() const {
@@ -332,7 +301,9 @@ class LayoutInstance {
   std::vector<std::vector<std::optional<Representation>>> layouts_;
   std::vector<SiteBinding> sites_;
   std::vector<CopyBinding> copies_;
+  std::vector<RetainedCopy> retained_copies_;
   std::vector<BoundaryBinding> boundaries_;
+  std::vector<OrdinaryExternalRead> ordinary_external_reads_;
   std::vector<BuildDiagnostic> diagnostics_;
   std::vector<ResultStorage> fixed_storage_;
   std::vector<backend::layout::FixedSiteMemory> fixed_memory_;

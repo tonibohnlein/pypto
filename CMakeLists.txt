@@ -252,6 +252,9 @@ set(PYPTO_SOURCES
     src/ir/transforms/auto_layout/auto_layout_pass.cpp
     src/ir/transforms/auto_layout/bind.cpp
     src/ir/transforms/auto_layout/instance.cpp
+    src/ir/transforms/utils/layout/copy_binding.cpp
+    src/ir/transforms/utils/layout/external_storage.cpp
+    src/ir/transforms/utils/layout/fixed_input.cpp
     src/ir/transforms/utils/layout/operation_evidence.cpp
     src/ir/transforms/auto_layout/materialize.cpp
     src/ir/transforms/auto_layout/resolve.cpp

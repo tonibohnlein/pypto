@@ -182,6 +182,9 @@ backend supplies the transport hint in a typed template of the original move.
 Binding requires the original SSA source and preserves the move's other
 attributes and destination type. Ascend validates the added hint both when offering
 the move and on the rewritten snapshot.
+Storage analysis proves when a descriptor-only alias exposes the current
+version of an already initialized full pad. Only such an alias inherits
+readability. Fresh writers use their own ordinary result evidence.
 
 On A5, a checked native FP16/FP32 cast can define its valid result with
 the authored rounding and saturation. Eligible dense casts can write NZ
@@ -363,13 +366,14 @@ and materialization.
 A checked A5 Vec store into a dense DN GM window supplies a fixed DN input
 demand. The source Tile must be fully valid and the static rank-two window,
 destination strides, element type and byte alignment must be proved. A store
-can cover a subrectangle at an aligned nonzero offset. The binder changes only
-the Tile at argument zero and retains the original offsets, destination alias,
-attributes and write position. Rank changes, atomic updates, scales, partial
+can cover a subrectangle at an aligned nonzero offset. The binder replaces the
+unique Tile read resolved by analysis and retains the original offsets,
+destination alias, attributes and write position. Rank changes, atomic updates, scales, partial
 tiles, unproved data and unmatched destination handles retain ordinary lowering.
 
-A native DN value satisfies the demand on its existing backing. For a proved
-owned ND value, Ascend implements the conversion with a physical transpose into
+A native DN value satisfies the demand on its existing backing whenever the
+store's own alignment and window constraints hold. Only the ND-to-DN repair
+requires supported transpose geometry. For a proved owned ND value, Ascend implements the conversion with a physical transpose into
 a new allocation and a transpose view that restores the logical axes over that
 allocation. The transpose requires an explicit scratch Tile. Capacity counts
 the source, scratch and new backing at the transpose, then keeps the backing
@@ -383,7 +387,11 @@ resolver leaves a store with a checked DN input in place. An allocation domain
 that falls back can retain the identical ordinary conversion with the same
 source, placement and reader occurrences. Its work and storage stay in the
 resolved plan, and ordinary layout resolution emits it when that domain stays
-unchanged during materialization.
+unchanged during materialization. When the required conversion has no
+comparable estimate, AutoLayout pins its producer to the ordinary configuration
+and retains the same reader occurrences in the physical plan. The invariant
+copy is outside the cost comparison, but its copy backing, scratch and reader
+lifetimes still count toward capacity. Independent choices remain eligible.
 
 ## Ordinary Cube to Vec delivery
 
@@ -391,15 +399,21 @@ Both Ascend strategies run `NormalizeCubeToVecReceipts` after memory inference.
 For an unsplit A5 kernel with one automatic FP32 Acc-to-Vec receipt, the pass
 rebuilds an inferred move with a typed ND result. It requires compiler provenance
 from an unannotated DSL assignment, a complete pipe inventory, and direct
-logical store uses in the same execution interval. ND and DN GM destinations use
-the same ordinary receipt. Explicit layout fields and explicit Tile views remain
-binding. Aliases, raw accesses, and unproved pipe configurations retain their
-existing form.
+readers in the same execution interval. Multiple direct ND stores can share
+the ordinary receipt. With one bounded native pointwise reader, normalization
+also re-deduces its inferred result descriptor and rechecks the reader on the
+rebuilt graph. The pointwise result must own its storage and feed direct ND
+stores. The pass preserves explicit move layout fields and result descriptors
+or backings pinned in the input IR. Aliases, raw accesses and unproved pipe
+configurations retain their existing form.
 
 A checked DN GM store can use a native DN receipt directly. For an ND receipt,
 the existing transpose and transpose-view expansion can read the borrowed slot
 when the backend proves its initialized full FP32 payload from an ordinary FP16
-matmul, exact Vec ring coverage, and a single current store use. The pipe
+contraction, exact Vec ring coverage, and a single current store use. The
+contraction uses the same ordered operand and fresh-result checks as ordinary
+lowering. The move's Acc read and the receipt's release are different
+occurrences, each proved against its own backing and storage version. The pipe
 reservation covers the receipt. The transpose and its scratch each have a
 separate owned allocation. Default and AutoLayout use the same repair proof.
 When ordinary pointwise lowering can generate a vector helper in the same
@@ -407,9 +421,9 @@ kernel, it binds the proved borrowed-input repair first, while the original
 pipe inventory is visible. Arbitrary call targets remain opaque to that
 inventory check.
 
-The AutoLayout ordinary assignment prices that repair once. Its capacity
-check counts the slot ring once, the owned output through its store, and the
-scratch at the transpose. The external read proof is scoped to the exact SSA
+AutoLayout prices that repair once when an estimate is available. Its capacity
+check always counts the slot ring once, the owned output through its store,
+and the scratch at the transpose. The external read proof is scoped to the exact SSA
 backing and its final read. When another choice changes the kernel, the pass
 revalidates the rebuilt copy and reservation before allocator preflight. The
 copy is then the receipt's last reader. A pinned DN receipt with a direct DN
@@ -420,11 +434,13 @@ The original Acc producer and operand version stay fixed. ND and DN require
 the same local ring and deliver the same full FP32 payload. One native Fixpipe
 delivery performs either layout conversion, so the analytical estimate
 charges one invocation, one contiguous transfer and its payload blocks for
-each mode. A DN reader can use the DN receipt directly or request the checked
-conversion from ND. An ND reader without a legal reverse conversion keeps
-the ND receipt. Both initializers must agree on the selected slot geometry
-and epilogue. Ascend rechecks the current backing, producer and last reader
-after the SSA result and its uses are rebound.
+each mode. The backend offers the same endpoints for a direct ND store,
+a modeled ND pointwise reader, or a DN store. Each reader contributes its
+own demand. A DN store can use the DN receipt directly or request the checked
+conversion. A native ND read keeps the ND receipt. Its borrowed payload proof
+authorizes that occurrence on the original backing through the exact release,
+including when an unrelated choice rebuilds the kernel. Both initializers
+must agree on the selected slot geometry and epilogue.
 
 ## Design principles
 

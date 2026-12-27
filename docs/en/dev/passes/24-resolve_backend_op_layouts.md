@@ -240,8 +240,14 @@ as [AutoLayout](22-auto_layout.md#effectful-store-input). For an owned ND source
 the pass inserts a typed transpose with explicit scratch and exposes the
 transposed backing through a DN view. It can share that view among assignment
 and evaluation stores of the same initialized version, preserving each write
-and the original destination operand. A store that already reads the required
-DN layout needs no repair.
+and the original destination operand. A legal conversion is emitted without a
+cost estimate. A store that already reads a legal native DN layout needs no
+repair, even when the same geometry cannot use the transpose conversion.
+
+The ordinary resolver also uses the shared readability evidence for a
+descriptor-only alias of an initialized padded tile. The alias must still
+refer to the current storage version. A fresh producer establishes its own
+readability through ordinary write evidence.
 
 ## Pass Properties
 

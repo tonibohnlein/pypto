@@ -48,6 +48,7 @@
 #include "src/backend/ascend/pto_ops_internal.h"
 #include "src/backend/ascend/vec_nz_geometry.h"
 #include "src/ir/transforms/utils/layout/analysis.h"
+#include "src/ir/transforms/utils/layout/operation_evidence.h"
 
 namespace pypto::backend {
 namespace {
@@ -859,43 +860,58 @@ bool FitsA5Transpose(uint64_t rows, uint64_t cols, uint64_t bytes) {
   return rows * cols - 1 <= index_limit;
 }
 
+bool FitsA5FlatTranspose(uint64_t rows, uint64_t cols, uint64_t bytes) {
+  // The wide input path uses scatter and needs whole vector registers.
+  return FitsA5Transpose(rows, cols, bytes) && (rows >= cols || cols % (256 / bytes) == 0);
+}
+
+bool SupportsA5FlatVecLayoutWork(const Backend& backend, const layout::TensorFacts& tile,
+                                 const layout::ExecutionContext& context) {
+  const auto* target = backend.GetExtension<AscendTargetSpec>();
+  return target && target->target == AscendPtoTarget::kA5 &&
+         context.function_type == ir::FunctionType::InCore && !context.split_axis && !context.has_split_aiv &&
+         !context.buffer_selected && tile.shape == tile.valid &&
+         (tile.dtype == DataType::FP16 || tile.dtype == DataType::FP32);
+}
+
 bool CanTransposeFlatVec(const Backend& backend, const layout::TensorFacts& tile,
                          const layout::ExecutionContext& context) {
-  const auto* target = backend.GetExtension<AscendTargetSpec>();
-  if (!target || target->target != AscendPtoTarget::kA5 ||
-      context.function_type != ir::FunctionType::InCore || context.split_axis || context.has_split_aiv ||
-      context.buffer_selected || tile.shape != tile.valid ||
-      (tile.dtype != DataType::FP16 && tile.dtype != DataType::FP32)) {
-    return false;
-  }
+  if (!SupportsA5FlatVecLayoutWork(backend, tile, context)) return false;
   const auto [rows, cols] = tile.shape;
   const uint64_t bytes = tile.dtype.GetByte();
-  return FitsA5Transpose(rows, cols, bytes) && (rows >= cols || cols % (256 / bytes) == 0);
+  return FitsA5FlatTranspose(rows, cols, bytes);
+}
+
+bool CanStoreDenseDN(const Backend& backend, const ir::StoreSiteAccess& window,
+                     const layout::TensorFacts& tile, const layout::ExecutionContext& context) {
+  if (!SupportsA5FlatVecLayoutWork(backend, tile, context) || window.layout != ir::TensorLayout::DN ||
+      window.strides != std::array<int64_t, 2>{1, window.destination[0]}) {
+    return false;
+  }
+  const auto& from = tile.declared;
+  const auto bytes = tile.dtype.GetByte();
+  const int64_t align = 32 / bytes;
+  const uint64_t max_pitch = ((uint64_t{1} << 40) - 1) / bytes;
+  // The DN source steps along columns in contiguous, block-aligned rows.
+  // The transpose instruction's indexing geometry is independent of TSTORE.
+  return from.space == MemorySpace::Vec && from.scatter == ir::TileLayout::none_box && !from.pitch_bytes &&
+         from.pad == ir::PadValue::null && from.compact == ir::CompactMode::null &&
+         (from.block == ir::TileLayout::row_major || from.block == ir::TileLayout::col_major) &&
+         tile.shape[0] % align == 0 && window.strides[1] % align == 0 && window.offsets[0] % align == 0 &&
+         static_cast<uint64_t>(window.strides[1]) <= max_pitch &&
+         static_cast<uint64_t>(window.destination[0]) <=
+             INT64_MAX / bytes / static_cast<uint64_t>(window.destination[1]);
 }
 
 std::optional<layout::InputPort> DescribeAscendStoreInput(const Backend& backend, const ir::CallPtr& call,
                                                           const OperationFacts& facts) {
   const auto* window = facts.access ? std::get_if<ir::StoreSiteAccess>(&*facts.access) : nullptr;
-  if (!window || window->layout != ir::TensorLayout::DN ||
-      window->strides != std::array<int64_t, 2>{1, window->destination[0]} || facts.inputs.size() != 3 ||
-      !facts.inputs[0].tensor || !CanTransposeFlatVec(backend, *facts.inputs[0].tensor, facts.context) ||
+  if (!window || facts.inputs.size() != 3 || !facts.inputs[0].tensor ||
+      !CanStoreDenseDN(backend, *window, *facts.inputs[0].tensor, facts.context) ||
       backend.CheckOpSupport(call).status != OpSupportStatus::Supported) {
     return std::nullopt;
   }
-  const auto& tile = *facts.inputs[0].tensor;
-  const auto& from = tile.declared;
-  const auto bytes = tile.dtype.GetByte();
-  const int64_t align = 32 / bytes;
-  const uint64_t max_pitch = ((uint64_t{1} << 40) - 1) / bytes;
-  if (from.space != MemorySpace::Vec || from.scatter != ir::TileLayout::none_box || from.pitch_bytes ||
-      from.pad != ir::PadValue::null || from.compact != ir::CompactMode::null ||
-      (from.block != ir::TileLayout::row_major && from.block != ir::TileLayout::col_major) ||
-      window->strides[1] % align || window->offsets[0] % align ||
-      static_cast<uint64_t>(window->strides[1]) > max_pitch ||
-      static_cast<uint64_t>(window->destination[0]) >
-          INT64_MAX / bytes / static_cast<uint64_t>(window->destination[1])) {
-    return std::nullopt;
-  }
+  const auto& from = facts.inputs[0].tensor->declared;
   auto dn = from;
   dn.block = ir::TileLayout::col_major;
   auto nd = dn;
@@ -903,43 +919,45 @@ std::optional<layout::InputPort> DescribeAscendStoreInput(const Backend& backend
   return layout::InputPort{dn, false, std::vector{nd, dn}};
 }
 
-// The ordinary FP16 matmul writes every valid FP32 accumulator element.
-// Require both complete current operands of that exact writer, so this
-// proof never marks arbitrary Acc values or an in-place accumulator valid.
+// Use the same ordered, independently defining contraction as ordinary
+// lowering. A transport additionally needs the current physical FP32 Acc
+// payload from initialized FP16 operands at the precise move occurrence.
 bool IsInitializedFullAccumulator(const Backend& backend, const la::LayoutAnalysis& graph,
-                                  const la::LayoutTensor& value, la::UseId reader) {
+                                  const la::LayoutOperationEvidence& evidence, la::TensorId id,
+                                  la::UseId reader) {
+  const auto& value = graph.tensors[id];
   const auto& site = graph.sites[value.defined_at];
   const auto call = As<ir::Call>(site.invocation);
   const auto assign = As<ir::AssignStmt>(site.statement);
+  const auto* access = site.access ? std::get_if<ir::ContractionSiteAccess>(&*site.access) : nullptr;
   const auto& result = value.descriptor;
-  if (!IsOp(call, "tile.matmul") || !assign || assign->var_ != value.definition || call->args_.size() != 2 ||
+  if (!call || !access || !assign || assign->value_ != call || assign->var_ != value.definition ||
       !value.storage.fresh || value.storage.root != value.definition || value.storage.memref ||
       value.storage.alias_of || value.storage.window || result->memory_space_ != MemorySpace::Acc ||
-      result->dtype_ != DataType::FP32 || result->shape_.size() != 2 ||
-      view::GetEffectiveTileView(*result) != view::GetImplicitTileView(result->shape_, MemorySpace::Acc) ||
-      backend.CheckOpSupport(call).status != OpSupportStatus::Supported) {
+      result->dtype_ != DataType::FP32) {
     return false;
   }
   const auto& use = graph.sites[reader.site].uses[reader.occurrence];
   if (use.operand != value.definition ||
-      graph.CheckPlacement(*use.tensor, value.defined_at, reader, /*separately_initialized=*/true) !=
+      graph.CheckPlacement(id, value.defined_at, reader, /*separately_initialized=*/true) !=
           la::PlacementFailure::None) {
     return false;
   }
-  const std::array spaces{MemorySpace::Left, MemorySpace::Right};
+  std::optional<la::TensorId> output;
+  const auto facts = evidence.ForCall(value.defined_at, call, output);
+  if (output != id ||
+      !DescribeOrdinaryContraction(backend, call, result, facts, *access).defines_valid_result) {
+    return false;
+  }
   std::array<bool, 2> operands{};
   for (const auto& input : site.uses) {
-    if (input.kind != la::UseKind::Argument || input.slot >= operands.size() || !input.tensor ||
-        input.operand != call->args_[input.slot]) {
+    if (input.kind != la::UseKind::Argument || !input.tensor || input.workspace ||
+        !ir::ReadsDataArgument(*site.access, input.slot) || input.operand != call->args_[input.slot]) {
       continue;
     }
     const auto& tile = graph.tensors[*input.tensor];
-    if (tile.descriptor->dtype_ == DataType::FP16 && tile.descriptor->memory_space_ == spaces[input.slot] &&
-        tile.descriptor->shape_.size() == 2 &&
-        ir::ValidExtentsEqual(ir::GetValidShape(tile.descriptor), tile.descriptor->shape_) &&
-        input.HasCurrentInitialization(tile.storage.versions)) {
-      operands[input.slot] = true;
-    }
+    operands[input.slot == access->left ? 0 : 1] =
+        tile.descriptor->dtype_ == DataType::FP16 && input.HasCurrentInitialization(tile.storage.versions);
   }
   return operands[0] && operands[1];
 }
@@ -948,8 +966,7 @@ bool IsBoundedC2VTransposeRead(const Backend& backend, const la::LayoutSite& rea
                                const ir::TileTypePtr& source) {
   const auto call = As<ir::Call>(reader.invocation);
   const auto* swap = reader.access ? std::get_if<ir::AxisSwapSiteAccess>(&*reader.access) : nullptr;
-  if (!IsOp(call, "tile.transpose") || !swap || swap->temporary != 3 || call->args_.size() != 4 ||
-      source->shape_.size() != 2 ||
+  if (!call || !swap || swap->temporary != 3 || call->args_.size() != 4 || source->shape_.size() != 2 ||
       view::GetEffectiveTileView(*source).blayout != ir::TileLayout::row_major) {
     return false;
   }
@@ -958,49 +975,84 @@ bool IsBoundedC2VTransposeRead(const Backend& backend, const la::LayoutSite& rea
   const auto cols = As<ir::ConstInt>(source->shape_[1]);
   const auto bytes = source->dtype_.GetByte();
   return rows && cols && rows->value_ > 0 && cols->value_ > 0 &&
-         FitsA5Transpose(rows->value_, cols->value_, bytes) &&
-         (rows->value_ >= cols->value_ || cols->value_ % (256 / bytes) == 0) && scratch &&
-         !scratch->memref_ && ir::structural_equal(scratch, source) &&
+         FitsA5FlatTranspose(rows->value_, cols->value_, bytes) && scratch && !scratch->memref_ &&
+         ir::structural_equal(scratch, source) &&
          backend.CheckOpSupport(call).status == OpSupportStatus::Supported;
 }
 
+std::optional<A5ReceiptReader> CheckReceiptRead(const Backend& backend, const la::LayoutAnalysis& graph,
+                                                la::TensorId receipt, la::UseId reader) {
+  const auto& value = graph.tensors[receipt];
+  const auto& site = graph.sites[reader.site];
+  const auto& use = site.uses[reader.occurrence];
+  const auto call = As<ir::Call>(site.invocation);
+  const auto* entry = call ? ir::LookupOpEntry(call->op_) : nullptr;
+  if (!entry || !site.access || site.opaque_execution || graph.IsFixed(reader.site) ||
+      use.kind != la::UseKind::Argument || use.workspace || use.tensor != receipt ||
+      use.operand != value.definition || use.slot >= call->args_.size() ||
+      call->args_[use.slot] != use.operand || !ir::ReadsDataArgument(*site.access, use.slot) ||
+      entry->GetIRStage() != ir::OpIRStage::Functional ||
+      entry->GetArgEffect(use.slot, call->kwargs_) != ir::ArgEffect::Read ||
+      graph.CheckPlacement(receipt, value.defined_at, reader, /*separately_initialized=*/true) !=
+          la::PlacementFailure::None) {
+    return std::nullopt;
+  }
+  if (site.store_operands && site.store_operands->input_occurrence == reader.occurrence) {
+    return A5ReceiptReader::Store;
+  }
+  if (IsBoundedC2VTransposeRead(backend, site, value.descriptor)) return A5ReceiptReader::Transpose;
+  constexpr ir::Projection matrix{ir::Index::Row, ir::Index::Column};
+  const auto* indexing = std::get_if<ir::PointwiseSiteAccess>(&*site.access);
+  if (!indexing || use.slot >= indexing->inputs.size() || indexing->inputs[use.slot] != matrix ||
+      site.results.size() != 1) {
+    return std::nullopt;
+  }
+  const auto& output = graph.tensors[site.results.front()];
+  if (!output.storage.fresh || output.storage.root != output.definition || output.storage.memref ||
+      output.storage.alias_of || output.storage.window) {
+    return std::nullopt;
+  }
+  const auto model = AnalyzePointwise(backend, call, output.descriptor);
+  if (model && model->ordinary_legal && model->native_work && model->native_work->bounded_loads) {
+    return A5ReceiptReader::Pointwise;
+  }
+  return std::nullopt;
+}
+
 std::optional<uint64_t> ProveOrdinaryC2VPayload(const Backend& backend, const la::LayoutAnalysis& graph,
-                                                const la::LayoutTensor& value) {
+                                                const la::LayoutOperationEvidence& evidence,
+                                                la::TensorId id) {
+  const auto& value = graph.tensors[id];
   const auto& site = graph.sites[value.defined_at];
   const auto move = As<ir::Call>(site.invocation);
   if (!IsOp(move, "tile.move") || !site.access ||
       !std::holds_alternative<ir::TransferSiteAccess>(*site.access) || !value.storage.fresh ||
       value.storage.root != value.definition || value.storage.memref || value.storage.alias_of ||
-      value.storage.window || value.users.size() != 1 || value.descriptor->dtype_ != DataType::FP32) {
+      value.storage.window || value.users.size() != 1 || value.descriptor->dtype_ != DataType::FP32 ||
+      !CheckReceiptRead(backend, graph, id, value.users.front())) {
     return std::nullopt;
   }
-  const auto reader = value.users.front();
-  const auto& store = graph.sites[reader.site];
-  const auto& input = store.uses[reader.occurrence];
-  const bool logical_store = store.access && std::holds_alternative<ir::StoreSiteAccess>(*store.access);
-  if ((!logical_store && !IsBoundedC2VTransposeRead(backend, store, value.descriptor)) ||
-      input.kind != la::UseKind::Argument || input.slot != 0 || input.operand != value.definition ||
-      graph.IsFixed(reader.site) ||
-      graph.CheckPlacement(*input.tensor, value.defined_at, reader, /*separately_initialized=*/true) !=
-          la::PlacementFailure::None) {
-    return std::nullopt;
-  }
+  // The move reads Acc. Its separate receipt reader anchors the release.
+  std::optional<la::UseId> acc_read;
   for (size_t occurrence = 0; occurrence < site.uses.size(); ++occurrence) {
     const auto& use = site.uses[occurrence];
-    if (use.kind != la::UseKind::Argument || use.slot != 0 || !use.tensor || use.operand != move->args_[0]) {
+    if (use.kind != la::UseKind::Argument || !use.tensor || use.workspace ||
+        !ir::ReadsDataArgument(*site.access, use.slot) || use.operand != move->args_[use.slot]) {
       continue;
     }
-    const auto& acc = graph.tensors[*use.tensor];
-    if (!ir::cross_core_pipe::IsFullFlatAccToVec(*acc.descriptor, *value.descriptor) ||
-        !IsInitializedFullAccumulator(backend, graph, acc, {value.defined_at, occurrence})) {
-      return std::nullopt;
-    }
-    const auto bytes = ir::cross_core_pipe::TryGetTileSlotSizeBytes(acc.descriptor);
-    const auto payload =
-        ir::utils::StaticPhysicalAllocationBytes(value.descriptor, MemorySpace::Vec, backend);
-    if (bytes && *bytes > 0 && payload && static_cast<uint64_t>(*bytes) == *payload) return payload;
+    if (acc_read) return std::nullopt;
+    acc_read = la::UseId{value.defined_at, occurrence};
   }
-  return std::nullopt;
+  if (!acc_read) return std::nullopt;
+  const auto acc = *site.uses[acc_read->occurrence].tensor;
+  const auto& descriptor = graph.tensors[acc].descriptor;
+  if (!ir::cross_core_pipe::IsFullFlatAccToVec(*descriptor, *value.descriptor) ||
+      !IsInitializedFullAccumulator(backend, graph, evidence, acc, *acc_read)) {
+    return std::nullopt;
+  }
+  const auto bytes = ir::cross_core_pipe::TryGetTileSlotSizeBytes(descriptor);
+  const auto payload = ir::utils::StaticPhysicalAllocationBytes(value.descriptor, MemorySpace::Vec, backend);
+  return bytes && *bytes > 0 && payload && static_cast<uint64_t>(*bytes) == *payload ? payload : std::nullopt;
 }
 
 std::vector<std::optional<layout::ExternalResultProof>> DescribeOrdinaryC2VInputs(
@@ -1011,11 +1063,17 @@ std::vector<std::optional<layout::ExternalResultProof>> DescribeOrdinaryC2VInput
   };
   std::unordered_map<const ir::Function*, Receipt> candidates;
   std::unordered_map<const ir::Function*, std::vector<ir::cross_core_pipe::PipeSite>> sites;
+  std::optional<la::LayoutOperationEvidence> evidence;
   for (la::TensorId id = 0; id < graph.tensors.size(); ++id) {
     const auto& value = graph.tensors[id];
     const auto& function = graph.regions[graph.sites[value.defined_at].region].function;
-    if (function->func_type_ != ir::FunctionType::InCore) continue;
-    if (const auto bytes = ProveOrdinaryC2VPayload(backend, graph, value)) {
+    if (function->func_type_ != ir::FunctionType::InCore ||
+        value.descriptor->memory_space_ != MemorySpace::Vec ||
+        !IsOp(As<ir::Call>(graph.sites[value.defined_at].invocation), "tile.move")) {
+      continue;
+    }
+    if (!evidence) evidence.emplace(graph);
+    if (const auto bytes = ProveOrdinaryC2VPayload(backend, graph, *evidence, id)) {
       candidates.emplace(function.get(), Receipt{id, *bytes});
     }
   }
@@ -1173,7 +1231,7 @@ std::optional<layout::Recipe> DescribeFlatVecTransposeCopy(
                                   ? std::optional<uint64_t>(external->readable_bytes)
                                   : std::nullopt
                             : placement.source_storage->bytes;
-  if (!storage || !readable || *storage > *readable || !price) return std::nullopt;
+  if (!storage || !readable || *storage > *readable) return std::nullopt;
   layout::Work action{layout::WorkKind::Repack, {}, {}, layout::Lowering::Explicit, price};
   layout::Recipe recipe{{std::move(action)},
                         {*storage},
@@ -1377,7 +1435,10 @@ OperationDescription DescribeAscendOperation(const Backend& backend, const Ascen
     const auto binding = DescribeSimplePointwiseBinding(backend, target->target, call, tile, *access, facts);
     if (!binding) return {};
     defines_valid_result = ordinary && binding->defines_valid_result && !prospective_buffer;
-    if (configured_writer && ordinary) {
+    const bool ordinary_external_read =
+        std::any_of(facts.inputs.begin(), facts.inputs.end(),
+                    [](const auto& input) { return input.ordinary_external_read; });
+    if (ordinary && (configured_writer || (!facts.ordinary_only && ordinary_external_read))) {
       if (auto pointwise = DescribeA5Pointwise(backend, call, tile, facts, pricing, defines_valid_result)) {
         return *pointwise;
       }
@@ -1454,6 +1515,11 @@ OperationDescription DescribeAscendOperation(const Backend& backend, const Ascen
 }
 
 }  // namespace
+
+std::optional<A5ReceiptReader> CheckA5ReceiptRead(const Backend& backend, const la::LayoutAnalysis& graph,
+                                                  la::TensorId receipt, la::UseId reader) {
+  return CheckReceiptRead(backend, graph, receipt, reader);
+}
 
 layout::OrdinaryEvidence DescribeAscendOrdinaryOperation(const Backend& backend, const ir::CallPtr& call,
                                                          const ir::VarPtr& result,

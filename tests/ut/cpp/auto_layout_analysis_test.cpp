@@ -43,6 +43,7 @@
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
 #include "src/ir/transforms/utils/layout/analysis.h"
+#include "src/ir/transforms/utils/layout/operation_evidence.h"
 
 namespace {
 
@@ -782,6 +783,56 @@ void TestInitializedRegionsAndVersions() {
   assert(ir::ValidExtentsEqual(updated.initialized, {Extent(2), Extent(8)}));
 }
 
+void TestPaddingAliasPublication() {
+  const auto& registry = ir::OpRegistry::GetInstance();
+  const auto input = Variable("input", TileGeometry({Extent(16), Extent(16)}, {Extent(8), Extent(16)}));
+  const auto pad = registry.Create("tile.fillpad", {input}, {{"pad_value", ir::PadValue::zero}}, kSpan);
+  const auto fresh = Variable("fresh", pad->GetType());
+  const auto write = Assign(fresh, pad);
+  const auto expose = registry.Create("tile.set_validshape", {fresh, Extent(16), Extent(16)}, {}, kSpan);
+  const auto alias = Variable("alias", expose->GetType());
+  const auto expose_full = Assign(alias, expose);
+  const auto observe = Transfer(alias);
+  enum class Control { Defined, MissingProducerEvidence, DescriptorMutation, PartialWrite };
+  for (const auto control : {Control::Defined, Control::MissingProducerEvidence, Control::DescriptorMutation,
+                             Control::PartialWrite}) {
+    std::vector<ir::StmtPtr> body{write};
+    if (control == Control::DescriptorMutation) {
+      const auto mutate = registry.Create("tile.set_validshape", {fresh, Extent(8), Extent(16)}, {}, kSpan);
+      body.push_back(std::make_shared<ir::EvalStmt>(mutate, kSpan));
+    } else if (control == Control::PartialWrite) {
+      const auto offset =
+          std::make_shared<ir::MakeTuple>(std::vector<ir::ExprPtr>{Extent(0), Extent(0)}, kSpan);
+      const auto mutate = registry.Create("tile.assemble", {fresh, input, offset}, {}, kSpan);
+      body.push_back(Assign(Variable("partial", mutate->GetType()), mutate));
+    }
+    body.push_back(expose_full);
+    body.push_back(observe);
+    const auto graph = la::AnalyzeLayout(Program({Function("padding", {input}, {}, body)}));
+    const auto fresh_id = TensorFor(graph, fresh);
+    const auto alias_id = TensorFor(graph, alias);
+    const auto pad_site = SiteFor(graph, write);
+    la::LayoutOperationEvidence evidence(graph);
+    evidence.Begin(0);
+    assert(graph.tensors[fresh_id].storage.full_padding);
+    assert(!evidence.PublishPadding(fresh_id) && !evidence.Readable(fresh_id));
+    if (control != Control::MissingProducerEvidence) {
+      std::optional<la::TensorId> output;
+      const auto facts = evidence.ForCall(pad_site, pad, output);
+      const pypto::backend::layout::OrdinaryEvidence defining{
+          {16 * 16 * 2}, pypto::backend::layout::kNoExtraWorkspace, true};
+      assert(output == fresh_id && evidence.Publish(pad_site, fresh_id, facts, defining, true));
+      assert(!evidence.PublishPadding(fresh_id));
+    }
+    assert(evidence.PublishPadding(alias_id) == (control == Control::Defined));
+    std::optional<la::TensorId> output;
+    const auto consumer = SiteFor(graph, observe);
+    const auto facts = evidence.ForCall(consumer, ir::As<ir::Call>(graph.sites[consumer].invocation), output);
+    assert((facts.inputs.front().initialization == pypto::backend::layout::OperandInitialization::Defined) ==
+           (control == Control::Defined));
+  }
+}
+
 void TestWritesAndConflictingPins() {
   using Failure = la::PlacementFailure;
   const auto tile = Tile();
@@ -1117,6 +1168,7 @@ int main(int argc, char** argv) {
   TestFixedProducerAccesses();
   TestStorageWindows();
   TestInitializedRegionsAndVersions();
+  TestPaddingAliasPublication();
   TestWritesAndConflictingPins();
   TestOpaqueEffectsAreLocal();
   TestUnboundInOutWrite();

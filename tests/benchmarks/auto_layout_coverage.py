@@ -92,6 +92,13 @@ _COLUMNS = {
         "unstaggered_panel_addresses selects lane_rearrangements block_loads"
     ),
     "copy": "tensor source target after executions output_bytes requires_writer",
+    "retained_copy": "tensor source target after readers output_bytes weighted_cycles",
+    "retained_copy_work": "tensor source target work weighted_cycles",
+    "retained_copy_scratch": "tensor source target bytes first_action last_action",
+    "retained_copy_external": (
+        "tensor source target protocol reservation_bytes covered_bytes readable_bytes reader_site "
+        "reader_occurrence release_after weighted_cycles"
+    ),
 }
 
 

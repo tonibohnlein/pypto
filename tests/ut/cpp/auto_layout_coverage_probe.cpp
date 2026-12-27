@@ -44,12 +44,14 @@
 #include "pypto/ir/transforms/printer.h"
 #include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
 #include "pypto/ir/type_inference.h"
+#include "src/backend/ascend/ascend_layout_implementation.h"
 #include "src/backend/ascend/layout_pointwise.h"
 #include "src/backend/ascend/ordinary_pointwise.h"
 #include "src/ir/transforms/auto_layout/auto_layout_pass.h"
 #include "src/ir/transforms/auto_layout/instance.h"
 #include "src/ir/transforms/auto_layout/materialize.h"
 #include "src/ir/transforms/auto_layout/search.h"
+#include "src/ir/transforms/resolve_backend_op_layouts.h"
 #include "src/ir/transforms/scoped_silent_pass_context.h"
 
 namespace {
@@ -67,6 +69,34 @@ class ActiveContext {
 
  private:
   ir::PassContext& context_;
+};
+
+// Leave the TTRANS estimate missing only on expanded store copies. The
+// backend still supplies the executable recipe and real storage proof.
+class UnpricedStoreBackend final : public b::Backend {
+ public:
+  explicit UnpricedStoreBackend(const b::Backend& target)
+      : Backend(target.GetSoC()),
+        target_(target),
+        implementation_(target.RequireExtension<b::LayoutImplementation>()) {
+    b::A5LayoutPricing rates;
+    rates.vector.index_generation.reset();
+    const auto unpriced = b::MakeAscendLayoutImplementation(target, rates).DescribeConversion;
+    implementation_.DescribeConversion = [priced = implementation_.DescribeConversion, unpriced](
+                                             const auto& facts, const auto& from, const auto& to,
+                                             const auto& placement) {
+      auto recipe = priced(facts, from, to, placement);
+      return recipe && recipe->expanded_copy ? unpriced(facts, from, to, placement) : recipe;
+    };
+    RegisterExtension(&implementation_);
+  }
+
+  std::string GetTypeName() const override { return target_.GetTypeName(); }
+  std::string GetArchFamily() const override { return target_.GetArchFamily(); }
+
+ private:
+  const b::Backend& target_;
+  b::LayoutImplementation implementation_;
 };
 
 template <typename Enum, size_t N>
@@ -522,6 +552,29 @@ void ReportChoices(const al::LayoutInstance& instance, const b::Backend& target,
              copy.recipe.weighted_cycles.front(), Number(scratch));
     }
   }
+  for (const auto& copy : instance.RetainedCopies()) {
+    const auto& [value, source, target_layout] = copy.conversion;
+    const auto anchor = copy.placement.after;
+    const std::optional<double> absent_cost;
+    Record("retained_copy", value, source, target_layout, anchor, copy.readers.size(),
+           Number(copy.recipe->output.bytes), Number(absent_cost));
+    for (const auto& action : copy.recipe->actions) {
+      Record("retained_copy_work", value, source, target_layout,
+             Name(action.kind, {"pointwise", "transfer", "repack", "copy", "view"}), Number(absent_cost));
+    }
+    for (const auto& temporary : *copy.recipe->temporaries) {
+      Record("retained_copy_scratch", value, source, target_layout, temporary.bytes, temporary.first_action,
+             temporary.last_action);
+    }
+    if (const auto& proof = copy.external_source) {
+      // The physical copy is now the release. Report the original release
+      // occurrence as well so the retained proof can be audited.
+      const auto original = copy.readers.front();
+      Record("retained_copy_external", value, source, target_layout, proof->protocol,
+             proof->reservation_bytes, proof->covered_bytes, proof->readable_bytes, original.site,
+             original.occurrence, anchor, Number(absent_cost));
+    }
+  }
 }
 
 void ReportPlans(const al::LayoutInstance& instance, const b::Backend& target) {
@@ -692,10 +745,23 @@ void Materialize(const al::LayoutInstance& instance, const b::Backend& target, c
   const auto& baseline = *instance.Baseline();
   auto constraints = al::BuildLayoutMemoryConstraints(instance, target);
   const auto& limits = constraints.limits;
+  if (selection == "unpriced-fallback") {
+    const auto& graph = instance.Analysis();
+    std::vector<bool> restore(graph.regions.size());
+    for (al::RegionId id = 0; id < graph.regions.size(); ++id) {
+      if (!graph.regions[id].enclosing_site && graph.regions[id].function->name_ == overrides[0])
+        restore[id] = true;
+    }
+    if (std::none_of(restore.begin(), restore.end(), [](bool root) { return root; })) {
+      throw std::invalid_argument("Unknown function for ordinary fallback");
+    }
+    constraints.RestrictToOrdinaryRoots(instance, restore);
+  }
   const auto problem = selection == "delivery" ? RepriceCubeDelivery(instance, constraints, overrides)
                                                : constraints.Numeric(instance);
   auto choices = baseline;
-  if (selection == "solver" || selection == "delivery") {
+  if (selection == "solver" || selection == "delivery" || selection == "unpriced" ||
+      selection == "unpriced-fallback") {
     const auto winner = al::SolveLayout(instance, problem, constraints);
     if (!winner.Feasible()) {
       throw std::runtime_error("No feasible solver assignment: " + std::string(Error(winner.error)));
@@ -764,7 +830,7 @@ int RunAutoLayoutCoverage(int argc, char** argv) {
           "PyPTO|PtoAS|DsaRP buffer|tile OUTPUT.msgpack declared|solver|forced [SITE=CHOICE ...]\n"
           "       Test selections: delivery ND_CYCLES DN_CYCLES COPY_CYCLES VEC_BYTES (0 uses target "
           "capacity), "
-          "or retry FUNCTION");
+          "retry FUNCTION, unpriced, unpriced-ordinary, or unpriced-fallback FUNCTION");
     }
     const std::string_view target_name = argv[2];
     const std::string_view planner_name = argc >= 5 ? argv[4] : "PyPTO";
@@ -774,7 +840,10 @@ int RunAutoLayoutCoverage(int argc, char** argv) {
     const bool unforced = (selection == "declared" || selection == "solver") && argc == 8;
     const bool delivery = selection == "delivery" && argc == 12;
     const bool retry = selection == "retry" && argc == 9 && planner_name == "PyPTO";
-    if (materialize && !forced && !unforced && !delivery && !retry) {
+    const bool unpriced = target_name == "Ascend950" &&
+                          (((selection == "unpriced" || selection == "unpriced-ordinary") && argc == 8) ||
+                           (selection == "unpriced-fallback" && argc == 9));
+    if (materialize && !forced && !unforced && !delivery && !retry && !unpriced) {
       throw std::invalid_argument("Invalid materialization selection or arguments");
     }
     if (target_name != "Ascend910" && target_name != "Ascend950")
@@ -798,12 +867,30 @@ int RunAutoLayoutCoverage(int argc, char** argv) {
       RetryCubeDelivery(program, target, mode == "buffer", argv[6], argv[8]);
       return 0;
     }
+    if (unpriced) {
+      const UnpricedStoreBackend without_estimate(target);
+      if (selection == "unpriced-ordinary") {
+        auto functions = program->functions_;
+        for (auto& [symbol, function] : functions) {
+          if (ir::IsInCoreType(function->func_type_)) {
+            function = ir::ResolveFunctionBackendLayouts(function, without_estimate);
+          }
+        }
+        ir::serialization::SerializeToFile(
+            std::make_shared<ir::Program>(std::move(functions), program->name_, program->span_), argv[6]);
+        return 0;
+      }
+      const auto instance = al::BuildLayoutInstance(al::AnalyzeLayout(program), without_estimate, true);
+      ReportSites(instance, target);
+      Materialize(instance, without_estimate, argv[6], selection, argc - 8, argv + 8);
+      return 0;
+    }
     const auto instance = al::BuildLayoutInstance(al::AnalyzeLayout(program), target, true);
 
     std::cout << std::setprecision(std::numeric_limits<double>::max_digits10);
     Record("program", target_name, target.GetTargetName(), planner_name, mode,
            instance.Analysis().sites.size(), instance.Baseline().has_value(), instance.Sites().size(),
-           instance.Copies().size());
+           instance.PhysicalCopyCount());
     ReportSites(instance, target);
     if (materialize) {
       Materialize(instance, target, argv[6], selection, argc - 8, argv + 8);

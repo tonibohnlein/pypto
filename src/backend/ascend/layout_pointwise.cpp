@@ -94,7 +94,10 @@ std::optional<layout::OperationDescription> DescribeA5Pointwise(
        {{original}, storage, std::move(ordinary_temps), native && native->bounded_loads},
        true,
        {}});
-  if (!ordinary_price) return description;
+  if (!ordinary_price || std::any_of(facts.inputs.begin(), facts.inputs.end(),
+                                     [](const auto& input) { return input.ordinary_external_read; })) {
+    return description;
+  }
 
   constexpr ir::Projection kMatrix{ir::Index::Row, ir::Index::Column};
   using CandidateInputs = std::vector<std::pair<size_t, layout::Representation>>;

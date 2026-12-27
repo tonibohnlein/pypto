@@ -207,5 +207,47 @@ def test_rule_c_counts_nested_fstring_expression_once(tmp_path):
     )
 
 
+@pytest.mark.parametrize(
+    ("path", "include"),
+    [
+        ("src/ir/transforms/resolve_backend_op_layouts_pass.cpp", '"auto_layout/bind.h"'),
+        (
+            "src/ir/transforms/resolve_backend_op_layouts_pass.cpp",
+            "<src/ir/transforms/auto_layout/instance.h>",
+        ),
+        ("src/backend/ascend/ascend_lowering_passes.cpp", '"src/ir/transforms/auto_layout/instance.h"'),
+        ("src/backend/ascend/ascend_lowering_passes.cpp", '"../../ir/transforms/auto_layout/instance.h"'),
+        ("src/ir/transforms/utils/layout/helper.cpp", '"../../auto_layout/bind.h"'),
+        ("src/ir/transforms/utils/layout/detail/helper.h", "<src/ir/transforms/auto_layout/solver.h>"),
+    ],
+)
+def test_rule_d_rejects_ordinary_dependencies_on_auto_layout(tmp_path, path, include):
+    _write(tmp_path, path, f"# include {include}\n")
+    result = _run(tmp_path)
+    assert result.returncode == 1
+    assert f"{path}: Rule D: AutoLayout private include" in result.stderr
+
+
+def test_rule_d_allows_shared_layout_helpers_and_pipeline_entry(tmp_path):
+    _write(
+        tmp_path,
+        "src/ir/transforms/resolve_backend_op_layouts_pass.cpp",
+        '#include "src/ir/transforms/utils/layout/copy_binding.h"\n'
+        '#include "utils/layout/fixed_input.h"\n'
+        '// #include "auto_layout/bind.h"\n'
+        'const char* example = R"(\n#include "auto_layout/instance.h"\n)";\n',
+    )
+    _write(
+        tmp_path,
+        "src/backend/ascend/ascend_lowering_passes.cpp",
+        '#include "src/ir/transforms/auto_layout/auto_layout_pass.h"\n'
+        '#include "../../ir/transforms/utils/layout/fixed_input.h"\n',
+    )
+    _write(tmp_path, "src/ir/transforms/utils/layout/fixed_input.cpp", '#include "external_storage.h"\n')
+    _write(tmp_path, "src/ir/transforms/auto_layout/instance.cpp", '#include "bind.h"\n')
+    result = _run(tmp_path)
+    assert result.returncode == 0, result.stderr
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

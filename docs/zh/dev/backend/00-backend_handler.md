@@ -185,7 +185,8 @@ PyPTO 和 DSA-RP 在 `InitMemRef` 中根据返回的规格生成显式临时空�
   Tile 数据端口，仍需证明 GM 窗口覆盖范围。归约的显式临时操作数已计入其存活分配。
   收缩操作必须区分新写入的 Acc 和复用已有累加器的情况。
 - `DescribeConversion` 接收值的 Tile 信息、源布局、目标布局和放置信息。
-  返回空值表示不允许该转换。
+  返回空值表示不允许该转换。合法且可执行的转换可以省略估算。常规降级在需要时仍可
+  绑定该转换。AutoLayout 在物理计划中保留这项固定工作及其存储，其成本不参与比较。
 - `DescribeFixedInput` 为经过验证的有副作用读取方描述输入布局。使用该输入时，读取方的
   工作量及临时空间保持不变。转换方案可以提供带类型的展开，显式声明新分配和临时空间，并将
   新分配的别名作为可见结果。常规解析和 AutoLayout 绑定同一个展开。A5 DN 写回使用物理
@@ -200,7 +201,8 @@ PyPTO 和 DSA-RP 在 `InitMemRef` 中根据返回的规格生成显式临时空�
 - `ValidateExternalResult` 检查现有外部底层存储上的候选描述符。单独的
   `changed_external_result` 证明标明底层存储、域、内存空间、预留范围、覆盖范围、可读
   字节数、协议和释放位置。后端在每个快照中验证访问和释放语义。保留原声明描述符和外部
-  存储契约时使用 `preserved_external_result`。
+  存储契约时使用 `preserved_external_result`。借用数据证明可以授权建模的原生读取使用原底层
+  存储直到精确的释放位置。它不能授权替换为配置化的读取者。
 
 在后端构造函数中通过 `RegisterExtension` 注册不可变的 `LayoutImplementation`。
 必须根据该目标的降级规则和分配大小实现 `DescribeOperation` 和 `DescribeConversion`。

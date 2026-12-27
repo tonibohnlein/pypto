@@ -20,6 +20,7 @@
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -37,174 +38,21 @@
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type_inference.h"
 #include "src/ir/transforms/auto_layout/bind.h"
+#include "src/ir/transforms/utils/layout/copy_binding.h"
+#include "src/ir/transforms/utils/layout/external_storage.h"
+#include "src/ir/transforms/utils/layout/fixed_input.h"
 #include "src/ir/transforms/utils/layout/operation_evidence.h"
 
 namespace pypto::ir::auto_layout {
 
-ExternalStorageIndex::ExternalStorageIndex(const LayoutAnalysis& graph) : graph_(graph) {
-  roots_.reserve(graph.regions.size());
-  sites_.resize(graph.regions.size());
-  for (RegionId region = 0; region < graph.regions.size(); ++region) {
-    const auto& scope = graph.regions[region];
-    roots_.push_back(scope.enclosing_site ? roots_[graph.sites[*scope.enclosing_site].region] : region);
-    if (!scope.enclosing_site) domains_.emplace(scope.function.get(), region);
-  }
-  for (SiteId id = 0; id < graph.sites.size(); ++id) {
-    const auto& site = graph.sites[id];
-    const auto domain = roots_[site.region];
-    sites_[domain].push_back(
-        {site.statement, site.invocation, site.opaque_execution || site.boundary == Boundary::Submit});
-    if (site.statement) {
-      auto [entry, first] = statements_.emplace(std::pair{domain, site.statement.get()}, id);
-      if (!first) entry->second.reset();
-    }
-  }
-  for (TensorId id = 0; id < graph.tensors.size(); ++id) {
-    const auto& tensor = graph.tensors[id];
-    if (!tensor.field.empty()) continue;
-    const auto domain = roots_[graph.sites[tensor.defined_at].region];
-    auto [entry, first] = results_.emplace(std::pair{domain, tensor.definition.get()}, id);
-    if (!first) entry->second.reset();
-  }
-}
-
-std::optional<RegionId> ExternalStorageIndex::Domain(const Function* function) const {
-  const auto found = domains_.find(function);
-  return found == domains_.end() ? std::nullopt : std::optional{found->second};
-}
-
-std::optional<TensorId> ExternalStorageIndex::FindResult(RegionId domain, const Var* result) const {
-  const auto found = results_.find({domain, result});
-  return found == results_.end() ? std::nullopt : found->second;
-}
-
-std::optional<SiteId> ExternalStorageIndex::FindSite(RegionId domain, const Stmt* statement) const {
-  const auto found = statements_.find({domain, statement});
-  return found == statements_.end() ? std::nullopt : found->second;
-}
-
-const backend::layout::ExternalStorageReservation& ExternalStorageIndex::Reservation(
-    const backend::LayoutImplementation& target, RegionId domain, MemorySpace space) {
-  auto [cached, first] = reservations_.try_emplace({domain, space});
-  auto& result = cached->second;
-  if (!first || domain >= roots_.size() || roots_[domain] != domain) return result.evidence;
-  if (!target.DescribeExternalStorage) {
-    result.evidence.bytes = 0;
-    return result.evidence;
-  }
-  result.evidence = target.DescribeExternalStorage(*graph_.regions[domain].function, sites_[domain], space);
-  auto& evidence = result.evidence;
-  if ((evidence.bytes.value_or(0) && !evidence.domain_local) ||
-      (!evidence.covered_backings.empty() && !evidence.bytes.value_or(0))) {
-    evidence = {};
-    return evidence;
-  }
-  for (const auto* backing : evidence.covered_backings) {
-    const auto id = FindResult(domain, backing);
-    if (!id || graph_.tensors[*id].descriptor->memory_space_ != space ||
-        !result.covered.insert(backing).second) {
-      evidence = {};
-      result.covered.clear();
-      break;
-    }
-  }
-  return evidence;
-}
-
-bool ExternalStorageIndex::CoversReservation(const backend::LayoutImplementation& target, RegionId domain,
-                                             MemorySpace space, std::optional<uint64_t> bytes,
-                                             const std::vector<VarPtr>& backings) {
-  const auto& evidence = Reservation(target, domain, space);
-  if (!bytes || evidence.bytes != bytes) return false;
-  const auto& covered = reservations_.at({domain, space}).covered;
-  return std::all_of(backings.begin(), backings.end(),
-                     [&](const VarPtr& backing) { return covered.count(backing.get()) != 0; });
-}
-
-const ExternalResultProof* ExternalStorageIndex::OrdinaryInput(const backend::LayoutImplementation& target,
-                                                               TensorId value) {
-  if (!target.DescribeOrdinaryExternalInputs) return nullptr;
-  if (!ordinary_inputs_) ordinary_inputs_ = target.DescribeOrdinaryExternalInputs(graph_);
-  if (ordinary_inputs_->size() != graph_.tensors.size() || !(*ordinary_inputs_)[value]) return nullptr;
-  const auto& proof = *(*ordinary_inputs_)[value];
-  const auto& tensor = graph_.tensors[value];
-  const auto domain = Domain(proof.domain.get());
-  if (!domain || FindResult(*domain, proof.backing.get()) != value ||
-      graph_.regions[graph_.sites[tensor.defined_at].region].function != proof.domain ||
-      proof.backing != tensor.definition || tensor.storage.root != proof.backing || tensor.storage.memref ||
-      tensor.storage.alias_of || tensor.storage.window || proof.space != tensor.descriptor->memory_space_ ||
-      !proof.release_after || proof.protocol.empty() || !proof.readable_bytes ||
-      proof.readable_bytes > proof.covered_bytes || proof.covered_bytes > proof.reservation_bytes) {
-    return nullptr;
-  }
-  const auto bytes = utils::StaticPhysicalAllocationBytes(tensor.descriptor, proof.space);
-  if (!bytes || *bytes > proof.readable_bytes ||
-      !CoversReservation(target, *domain, proof.space, proof.reservation_bytes, {proof.backing})) {
-    return nullptr;
-  }
-  return &proof;
-}
-
-bool ProvesExternalRead(const LayoutAnalysis& graph, TensorId value, UseId reader,
-                        const ExternalResultProof* proof) {
-  if (!proof) return false;
-  const auto& site = graph.sites[reader.site];
-  const auto& use = site.uses[reader.occurrence];
-  return site.statement == proof->release_after && use.kind == UseKind::Argument && !use.workspace &&
-         use.tensor == value && use.operand == proof->backing &&
-         graph.tensors[value].definition == proof->backing;
-}
-
-bool ExternalStorageIndex::CheckChangedResult(const backend::LayoutImplementation& target,
-                                              const backend::layout::ExternalResultProof& proof,
-                                              const CallPtr& configured) {
-  const auto domain = Domain(proof.domain.get());
-  if (!domain || !configured || !target.DescribeExternalStorage || !target.ValidateExternalResult ||
-      proof.protocol.empty() || !proof.readable_bytes || proof.readable_bytes > proof.covered_bytes ||
-      proof.covered_bytes > proof.reservation_bytes) {
-    return false;
-  }
-  const auto value = FindResult(*domain, proof.backing.get());
-  const auto release = FindSite(*domain, proof.release_after.get());
-  if (!value || !release) return false;
-  const auto& tensor = graph_.tensors[*value];
-  const auto& site = graph_.sites[tensor.defined_at];
-  const auto* ordinary = OrdinaryInput(target, *value);
-  if (target.DescribeOrdinaryExternalInputs &&
-      (!ordinary || !ordinary->SameStorage(proof) || ordinary->release_after != proof.release_after)) {
-    return false;
-  }
-  const auto type = As<TileType>(configured->GetType());
-  if (!type || type->memory_space_ != proof.space) return false;
-  const auto bytes = utils::StaticPhysicalAllocationBytes(type, proof.space);
-  if (!bytes || !*bytes || *bytes > proof.readable_bytes || type->memref_ ||
-      tensor.descriptor->memory_space_ != proof.space || tensor.storage.root != proof.backing ||
-      tensor.storage.memref || tensor.storage.alias_of || tensor.storage.window ||
-      graph_.sites[*release].region != site.region ||
-      graph_.sites[*release].interval_start != site.interval_start || *release < tensor.defined_at) {
-    return false;
-  }
-  const auto& reserve = Reservation(target, *domain, proof.space);
-  if (!reserve.domain_local || reserve.bytes != proof.reservation_bytes ||
-      !reservations_.at({*domain, proof.space}).covered.count(proof.backing.get())) {
-    return false;
-  }
-  for (const auto reader : tensor.users) {
-    const auto& reader_site = graph_.sites[reader.site];
-    const auto& use = reader_site.uses[reader.occurrence];
-    const auto call = As<Call>(reader_site.invocation);
-    const auto* entry = call ? LookupOpEntry(call->op_) : nullptr;
-    if (reader.site > *release || use.kind != UseKind::Argument || use.workspace ||
-        use.operand != proof.backing || !entry || entry->GetIRStage() != OpIRStage::Functional ||
-        entry->GetArgEffect(use.slot, call->kwargs_) != ArgEffect::Read ||
-        graph_.CheckPlacement(*value, tensor.defined_at, reader,
-                              ProvesExternalRead(graph_, *value, reader, ordinary)) !=
-            PlacementFailure::None) {
-      return false;
-    }
-  }
-  return target.ValidateExternalResult(graph_, configured, proof);
-}
+using layout_analysis::AcceptsInputSource;
+using layout_analysis::BindCallTemplate;
+using layout_analysis::BindTypedView;
+using layout_analysis::CheckCopyBinding;
+using layout_analysis::CopyResultType;
+using layout_analysis::ExternalStorageIndex;
+using layout_analysis::FixedInputBinding;
+using layout_analysis::HasLayout;
 
 namespace {
 
@@ -247,12 +95,6 @@ bool EscapesInterval(const LayoutAnalysis& graph, const LayoutTensor& tensor) {
     return reader.region != definition.region || reader.interval_start != definition.interval_start ||
            reader.uses[user.occurrence].kind == UseKind::Yield;
   });
-}
-
-bool Accepts(const InputPort& port, const Representation& source) {
-  if (port.native && !(source == port.layout)) return false;
-  return !port.sources ||
-         std::find(port.sources->begin(), port.sources->end(), source) != port.sources->end();
 }
 
 bool HasProvedExternalInputs(const OperationFacts& facts, const Offer& offer) {
@@ -402,107 +244,6 @@ double Cost(const PricedRecipe& recipe) {
 
 }  // namespace
 
-std::vector<std::optional<FixedInputBinding>> CollectFixedInputs(
-    const LayoutAnalysis& graph, const backend::LayoutImplementation& target,
-    const layout_analysis::LayoutOperationEvidence& evidence, ExternalStorageIndex* external) {
-  if (!target.DescribeFixedInput || !target.DescribeOperation || !target.DescribeConversion) return {};
-  std::vector<std::optional<FixedInputBinding>> inputs(graph.sites.size());
-  std::optional<ExternalStorageIndex> local_external;
-  if (!external && target.DescribeOrdinaryExternalInputs) {
-    local_external.emplace(graph);
-    external = &*local_external;
-  }
-  struct CachedRepair {
-    Representation layout;
-    std::shared_ptr<const Recipe> recipe;
-  };
-  std::vector<std::vector<CachedRepair>> repairs(graph.tensors.size());
-  std::unordered_map<const Function*, std::unordered_set<const Var*>> gm_bases;
-  for (SiteId id = 0; id < graph.sites.size(); ++id) {
-    const auto& site = graph.sites[id];
-    const auto& region = graph.regions[site.region];
-    auto& bases = gm_bases[region.function.get()];
-    if (site.boundary == Boundary::Entry && !region.enclosing_site) {
-      for (const auto& param : region.function->params_) {
-        if (As<TensorType>(param->GetType())) bases.insert(param.get());
-      }
-    }
-    if (!site.access || !std::holds_alternative<ir::StoreSiteAccess>(*site.access) || graph.IsFixed(id) ||
-        site.opaque_execution) {
-      continue;
-    }
-    const auto call = As<Call>(site.invocation);
-    const auto assign = As<AssignStmt>(site.statement);
-    const auto eval = As<EvalStmt>(site.statement);
-    if (!call ||
-        !((assign && assign->value_ == call && structural_equal(assign->var_->GetType(), call->GetType())) ||
-          (eval && eval->expr_ == call))) {
-      continue;
-    }
-    const auto destination = AsVarLike(call->args_[2]);
-    if (!destination || !bases.count(destination.get())) continue;
-    if (assign) bases.insert(assign->var_.get());
-    std::optional<TensorId> output;
-    const auto facts = evidence.ForCall(id, call, output);
-    auto port = target.DescribeFixedInput(call, facts);
-    if (!port || output) continue;
-    for (size_t index = 0; index < site.uses.size(); ++index) {
-      const auto& use = site.uses[index];
-      if (use.kind != UseKind::Argument || !use.tensor || use.workspace || use.slot != 0 ||
-          use.operand != call->args_[0]) {
-        continue;
-      }
-      const UseId reader{id, index};
-      const auto& value = graph.tensors[*use.tensor];
-      const auto anchor = value.defined_at;
-      const auto& type = evidence.Tensor(*use.tensor);
-      const auto* ordinary = external ? external->OrdinaryInput(target, *use.tensor) : nullptr;
-      const auto* external_source =
-          ProvesExternalRead(graph, *use.tensor, reader, ordinary) ? ordinary : nullptr;
-      if (!type || !Accepts(*port, type->declared) || use.operand != value.definition ||
-          graph.CheckPlacement(*use.tensor, anchor, reader, external_source != nullptr) !=
-              PlacementFailure::None) {
-        break;
-      }
-      std::shared_ptr<const Recipe> repair;
-      if (!(type->declared == port->layout)) {
-        if (port->native || (!evidence.Readable(*use.tensor) && !external_source) || !value.storage.fresh ||
-            value.storage.root != value.definition || value.storage.memref || value.storage.alias_of ||
-            value.storage.window || !As<AssignStmt>(graph.sites[anchor].statement)) {
-          break;
-        }
-        auto& cached = repairs[*use.tensor];
-        auto found = std::find_if(cached.begin(), cached.end(),
-                                  [&](const auto& item) { return item.layout == port->layout; });
-        if (found == cached.end()) {
-          if (cached.size() == kLayoutLimit) break;
-          const auto producer = As<Call>(graph.sites[anchor].invocation);
-          if (!producer) break;
-          std::optional<TensorId> produced;
-          auto producer_facts = evidence.ForCall(anchor, producer, produced);
-          producer_facts.ordinary_only = true;
-          const auto storage =
-              target.DescribeOperation(producer, value.definition, producer_facts).ordinary.output;
-          const backend::layout::PlacementFacts placement{value.definition, facts.context, storage,
-                                                          external_source};
-          auto recipe = target.DescribeConversion(*type, type->declared, port->layout, placement);
-          if (recipe && recipe->expanded_copy &&
-              CheckCopyBinding(*recipe, value.definition, type->declared, port->layout)) {
-            repair = std::make_shared<Recipe>(std::move(*recipe));
-          }
-          cached.push_back({port->layout, repair});
-        } else {
-          repair = found->recipe;
-        }
-        if (!repair) break;
-      }
-      inputs[id] = FixedInputBinding{reader, std::move(*port), std::move(repair), external_source != nullptr};
-      break;
-    }
-  }
-  return inputs;
-}
-
 class InstanceBuilder {
  public:
   InstanceBuilder(LayoutAnalysis analysis, const backend::LayoutImplementation& target, bool collect_evidence,
@@ -554,12 +295,41 @@ class InstanceBuilder {
                                          external_storage_ ? &*external_storage_ : nullptr);
       fixed_layouts_.resize(fixed_inputs_.size());
       requires_ordinary_backing_.resize(analysis.tensors.size());
+      retained_sources_.resize(analysis.tensors.size());
+      retained_readers_.resize(fixed_inputs_.size());
+      std::unordered_map<const Recipe*, std::optional<size_t>> retained_by_recipe;
       for (SiteId id = 0; id < fixed_inputs_.size(); ++id) {
         if (!fixed_inputs_[id]) continue;
         const auto& fixed = *fixed_inputs_[id];
-        const auto value = *analysis.sites[id].uses[fixed.use.occurrence].tensor;
+        const auto value = static_cast<ValueId>(*analysis.sites[id].uses[fixed.use.occurrence].tensor);
         fixed_layouts_[id] = Layout(value, fixed.port.layout, id);
-        requires_ordinary_backing_[value] = requires_ordinary_backing_[value] || bool(fixed.ordinary_repair);
+        if (const auto& repair = fixed.ordinary_repair) {
+          requires_ordinary_backing_[value] = true;
+          const auto anchor = analysis.tensors[value].defined_at;
+          const auto region = analysis.sites[anchor].region;
+          const auto& placement = analysis.regions[region];
+          auto [group, first] = retained_by_recipe.try_emplace(repair.get());
+          if (first && !WeightRecipe(*repair, placement)) {
+            const Conversion conversion{value, 0, fixed_layouts_[id]};
+            const auto* proof = fixed.reads_borrowed_storage ? OrdinaryExternal(value, 0) : nullptr;
+            group->second = instance_.retained_copies_.size();
+            instance_.retained_copies_.push_back({{conversion,
+                                                   {anchor, placement.executions},
+                                                   fixed.repair_source_storage,
+                                                   evidence_->Context(region),
+                                                   proof ? std::optional{*proof} : std::nullopt},
+                                                  repair,
+                                                  {}});
+            retained_sources_[value] = true;
+            Note(anchor, BuildIssue::Price, conversion, fixed.use);
+          }
+          if (group->second) {
+            // The shared recipe was checked at this source version and placement.
+            // Keep exactly its ordinary reader occurrences off the numeric graph.
+            instance_.retained_copies_[*group->second].readers.push_back(fixed.use);
+            retained_readers_[id] = true;
+          }
+        }
         instance_.fixed_memory_[id] = backend::layout::kNoExtraWorkspace;
         if (!instance_.site_evidence_.empty()) {
           auto& observed = instance_.site_evidence_[id];
@@ -583,7 +353,7 @@ class InstanceBuilder {
       Note(baseline_failure_.value_or(0), BuildIssue::Baseline);
     } else {
       instance_.ordinary_ = instance_.Resolve(*instance_.baseline_);
-      instance_.ordinary_copies_.resize(instance_.copies_.size());
+      instance_.ordinary_copies_.resize(instance_.PhysicalCopyCount());
       for (size_t i = 0; i < instance_.ordinary_.copies.size(); ++i) {
         instance_.ordinary_copies_[instance_.ordinary_.copies[i].binding] = i;
       }
@@ -670,10 +440,14 @@ class InstanceBuilder {
       if (port.layout.space != input->declared.space) return false;
       const auto& source_site = graph.sites[graph.tensors[*use.tensor].defined_at];
       const bool fixed_port = use.fixed || source_site.interval_start != site.interval_start;
+      if (facts.inputs[use.slot].ordinary_external_read &&
+          (!offer.declared || !port.native || !(port.layout == input->declared))) {
+        return false;
+      }
       if (retains_proved_inputs) {
         // The external payload proof is for the original native call.
         // Keep the exact input version and placement that it certified.
-        if (!port.native || !(port.layout == input->declared) || !Accepts(port, input->declared) ||
+        if (!port.native || !(port.layout == input->declared) || !AcceptsInputSource(port, input->declared) ||
             graph.CheckPlacement(*use.tensor, graph.tensors[*use.tensor].defined_at, pending.ports[i],
                                  /*separately_initialized=*/true) != PlacementFailure::None) {
           return false;
@@ -696,7 +470,7 @@ class InstanceBuilder {
       // The declared recipe prices the authored call. Its private steps,
       // if any, start with the same ordered operands as ordinary lowering.
       if (offer.declared && !cost_model_only &&
-          (!port.native || !(port.layout == input->declared) || !Accepts(port, input->declared))) {
+          (!port.native || !(port.layout == input->declared) || !AcceptsInputSource(port, input->declared))) {
         return false;
       }
     }
@@ -727,7 +501,7 @@ class InstanceBuilder {
       if (offer.inputs.size() != 1) return false;
       const auto slot = site.uses[pending.ports.front().occurrence].slot;
       const auto& port = offer.inputs.front();
-      if (slot != 0 || !port.native || !Accepts(port, facts.inputs[slot].tensor->declared)) {
+      if (slot != 0 || !port.native || !AcceptsInputSource(port, facts.inputs[slot].tensor->declared)) {
         return false;
       }
       if (!cost_model_only &&
@@ -911,8 +685,18 @@ class InstanceBuilder {
     const auto fixed_reason = CollectPorts(call, facts, output, id, ports, rejected);
     facts.ordinary_only = fixed_reason.has_value() || facts.context.buffer_selected;
     if (!facts.ordinary_only) {
+      if (target_.DescribeOrdinaryExternalInputs && !external_storage_) external_storage_.emplace(graph);
       for (const auto port : ports) {
         const auto& use = site.uses[port.occurrence];
+        auto& input = facts.inputs[use.slot];
+        const auto* proof = OrdinaryExternal(*use.tensor, 0);
+        if (ProvesExternalRead(graph, *use.tensor, port, proof) &&
+            graph.CheckPlacement(*use.tensor, graph.tensors[*use.tensor].defined_at, port,
+                                 /*separately_initialized=*/true) == PlacementFailure::None) {
+          input.ordinary_external_read = true;
+          input.initialization = OperandInitialization::Defined;
+          instance_.ordinary_external_reads_.push_back({port, *proof});
+        }
         const auto producer = producers_[*use.tensor];
         if (!producer || use.fixed || facts.inputs[use.slot].initialization != OperandInitialization::Defined)
           continue;
@@ -955,7 +739,7 @@ class InstanceBuilder {
     if (observed) {
       *observed = {description.ordinary, description.offers.size(), 0, !memory.workspace, facts.context};
     }
-    if (output && IsOp(call, "tile.set_validshape") && evidence_->PublishPadding(*output) && observed) {
+    if (output && evidence_->PublishPadding(*output) && observed) {
       observed->readable_result = true;
     }
     if (output) {
@@ -1151,7 +935,23 @@ class InstanceBuilder {
       }
     }
     for (auto& pending : modeled_) {
-      if (!requires_ordinary_backing_.empty() && requires_ordinary_backing_[pending.output]) {
+      if (!retained_sources_.empty() && retained_sources_[pending.output]) {
+        // This repair is mandatory. Pin its producer's original configuration
+        // so its footprint and exact source version are invariant.
+        pending.choices.erase(std::remove_if(pending.choices.begin(), pending.choices.end(),
+                                             [](const auto& choice) { return !choice.declared; }),
+                              pending.choices.end());
+        auto& ordinary = pending.choices.front();
+        for (size_t port = 0; port < pending.ports.size(); ++port) {
+          const auto use = pending.ports[port];
+          const auto& occurrence = graph.sites[use.site].uses[use.occurrence];
+          // The retained call keeps its original operand addressing. Do not
+          // route a new shared copy into a producer pinned to this binding.
+          const auto& declared = evidence_->Tensor(*occurrence.tensor)->declared;
+          if (ordinary.inputs[port].layout == declared) ordinary.inputs[port].native = true;
+        }
+        if (!instance_.site_evidence_.empty()) instance_.site_evidence_[pending.site].priced = 1;
+      } else if (!requires_ordinary_backing_.empty() && requires_ordinary_backing_[pending.output]) {
         // The ordinary repair reads the owned result. A same-layout alias
         // would introduce a different storage contract on that copy's edge.
         const auto declared = std::find_if(pending.choices.begin(), pending.choices.end(),
@@ -1252,6 +1052,9 @@ class InstanceBuilder {
           const auto& fixed = *fixed_inputs_[site];
           const auto layout = fixed_layouts_[site];
           const auto value = static_cast<ValueId>(*occurrence.tensor);
+          // The retained source has only its ordinary producer choice (or
+          // the fixed authored layout). Its readers bypass numeric demand.
+          if (retained_readers_[site]) continue;
           auto& count = values[value].boundary_counts[layout];
           if (count == std::numeric_limits<int>::max()) {
             Note(site, BuildIssue::Limit);
@@ -1365,7 +1168,7 @@ class InstanceBuilder {
           const auto anchor = graph.tensors[value].defined_at;
           const auto accepts = [&](const Request& request) {
             return (!request.required || !request.port->native || from == to) &&
-                   Accepts(*request.port, *layouts[from]);
+                   AcceptsInputSource(*request.port, *layouts[from]);
           };
           if (!std::any_of(wanted.begin(), wanted.end(), accepts) ||
               std::any_of(wanted.begin(), wanted.end(),
@@ -1457,8 +1260,9 @@ class InstanceBuilder {
           numeric.conversion_costs[from * layouts.size() + to] = Cost(*priced);
           copy_indices_[value].push_back(instance_.copies_.size());
           instance_.copies_.push_back(
-              {copy, placement, std::move(*priced), facts.source_storage, facts.context,
-               facts.external_source ? std::optional{*facts.external_source} : std::nullopt});
+              {{copy, placement, facts.source_storage, facts.context,
+                facts.external_source ? std::optional{*facts.external_source} : std::nullopt},
+               std::move(*priced)});
         }
       }
     }
@@ -1471,12 +1275,12 @@ class InstanceBuilder {
     const auto anchor = graph.tensors[demand.value].defined_at;
     const bool native_ok = (sources_[demand.value] & Bit(demand.layout)) &&
                            !(masks[demand.layout] & Bit(demand.layout)) &&
-                           Accepts(port, *layouts[demand.layout]);
+                           AcceptsInputSource(port, *layouts[demand.layout]);
     if (port.native) return native_ok;
     bool possible = false;
     for (uint16_t from = 0; from < layouts.size(); ++from) {
       if (!(sources_[demand.value] & Bit(from)) || (masks[from] & Bit(demand.layout))) continue;
-      const bool accepts = Accepts(port, *layouts[from]);
+      const bool accepts = AcceptsInputSource(port, *layouts[from]);
       const auto placement =
           accepts && from != demand.layout
               ? graph.CheckPlacement(
@@ -1530,7 +1334,7 @@ class InstanceBuilder {
     TileTypePtr agreed;
     for (uint16_t from = 0; from < layouts.size(); ++from) {
       if (!(sources_[demand.value] & Bit(from)) || !Satisfies(demand, from) ||
-          !Accepts(port, *layouts[from])) {
+          !AcceptsInputSource(port, *layouts[from])) {
         continue;
       }
       TileTypePtr type;
@@ -1742,6 +1546,8 @@ class InstanceBuilder {
   std::vector<std::optional<FixedInputBinding>> fixed_inputs_;
   std::vector<uint16_t> fixed_layouts_;
   std::vector<bool> requires_ordinary_backing_;
+  std::vector<bool> retained_sources_;
+  std::vector<bool> retained_readers_;
   Assignment baseline_;
   std::optional<SiteId> baseline_failure_;
   bool limit_ = false;

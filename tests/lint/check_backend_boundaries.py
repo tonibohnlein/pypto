@@ -12,6 +12,7 @@
 import argparse
 import ast
 import io
+import posixpath
 import re
 import sys
 import tokenize
@@ -50,6 +51,13 @@ ARCH_INCLUDE = re.compile(
     r'^\s*#\s*include\s*["<]((?:pypto|src)/backend/(?:ascend|910|950)/[^">\n]+)[">]',
     re.M,
 )
+CPP_INCLUDE = re.compile(r'^[ 	]*#[ 	]*include[ 	]*["<]([^">\n]+)[">]', re.M)
+AUTO_LAYOUT_PREFIX = "src/ir/transforms/auto_layout/"
+ORDINARY_LAYOUT_FILES = {
+    "src/ir/transforms/resolve_backend_op_layouts_pass.cpp",
+    "src/backend/ascend/ascend_lowering_passes.cpp",
+}
+SHARED_LAYOUT_PREFIX = "src/ir/transforms/utils/layout/"
 BACKEND_TYPE = re.compile(r"\bBackendType\s*::\s*Ascend(?:910B?|950)\b")
 
 # Keep architecture literals visible to the comparison matcher and mask other
@@ -122,8 +130,28 @@ def _capability_boundaries(name: str, source: str) -> list[str]:
     return violations
 
 
+def _auto_layout_boundaries(name: str, source: str) -> Iterator[str]:
+    if name not in ORDINARY_LAYOUT_FILES and not name.startswith(SHARED_LAYOUT_PREFIX):
+        return
+    # Check both source-relative and project-root paths. Architecture sources
+    # are normally exempt from identifier checks, so enforce this before that exemption.
+    source = CPP_LITERAL.sub(
+        lambda token: "\n" * token[0].count("\n") if token["delimiter"] is not None else token[0], source
+    )
+    for include in CPP_INCLUDE.findall(source):
+        candidates = (
+            posixpath.normpath(include),
+            posixpath.normpath(posixpath.join(posixpath.dirname(name), include)),
+        )
+        if any(
+            path.startswith(AUTO_LAYOUT_PREFIX) and path != AUTO_LAYOUT_PREFIX + "auto_layout_pass.h"
+            for path in candidates
+        ):
+            yield f"{name}: Rule D: AutoLayout private include {include}"
+
+
 def find_violations(root: Path) -> list[str]:
-    """Return diagnostics for all three rules relative to the supplied source root."""
+    """Return diagnostics for the boundary rules relative to the supplied source root."""
     violations = []
     if (root / HANDLER_HEADER).exists():
         violations.append(f"{HANDLER_HEADER}: Rule A: retired handler header")
@@ -143,6 +171,7 @@ def find_violations(root: Path) -> list[str]:
             source = path.read_text(encoding="utf-8")
             if path.suffix in CPP_SUFFIXES:
                 source = strip_cpp_comments(source)
+                violations.extend(_auto_layout_boundaries(name, source))
                 code = _cpp_code(source)
             else:
                 code = _python_code(source)

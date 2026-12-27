@@ -924,6 +924,7 @@ def _ordinary_acc_delivery(
     accumulate: bool = False,
     neighbor: str = "",
     inline_neighbor: str = "",
+    reader: str = "store",
 ) -> ir.Program:
     kwargs = {
         "implicit": "",
@@ -939,6 +940,30 @@ def _ordinary_acc_delivery(
     extra = "        acc = pl.tile.matmul_acc(acc, a, b)\n" if accumulate else ""
     alias = "        aliased = receipt\n" if aliased else ""
     stored_value = "aliased" if aliased else "receipt"
+    sink = {
+        "store": f"        stored = pl.tile.store({stored_value}, [0, 0], out)",
+        "abs": (
+            f"        magnitude = pl.tile.abs({stored_value})\n"
+            "        stored = pl.tile.store(magnitude, [0, 0], out)"
+        ),
+        "pinned_abs": (
+            f'        magnitude: pl.Tile[[{rows}, {cols}], pl.FP32, pl.MemRef("known"), pl.Mem.Vec,'
+            " pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major)]"
+            f" = pl.tile.abs({stored_value})\n"
+            "        stored = pl.tile.store(magnitude, [0, 0], out)"
+        ),
+        "mixed_pointwise": (
+            "        panel = pl.tile.load(x, [0, 0], [32, 64], target_memory=pl.Mem.Vec)\n"
+            "        boxed = pl.tile.move(panel, pl.Mem.Vec, blayout=pl.TileLayout.col_major,"
+            " slayout=pl.TileLayout.row_major)\n"
+            f"        mixed = pl.tile.add({stored_value}, boxed)\n"
+            "        stored = pl.tile.store(mixed, [0, 0], out)"
+        ),
+        "two_stores": (
+            f"        stored = pl.tile.store({stored_value}, [0, 0], out)\n"
+            f"        pl.tile.store({stored_value}, [0, 0], stored)"
+        ),
+    }[reader]
     out_type = f"pl.Tensor[[{rows}, {cols}], pl.FP32{view}]"
     mirror_type = f"pl.Tensor[[{rows}, 64], pl.FP16]"
     mirror = f", mirror: pl.Out[{mirror_type}]" if inline_neighbor else ""
@@ -977,7 +1002,7 @@ class AccPipe:
         b = pl.tile.load(y, [0, 0], [64, {cols}], target_memory=pl.Mem.Mat)
         acc = pl.tile.matmul(a, b)
 {extra}        receipt = pl.tile.move(acc, pl.Mem.Vec{kwargs})
-{alias}        stored = pl.tile.store({stored_value}, [0, 0], out)
+{alias}{sink}
         return {result_values}
 {neighbor}
 """)
@@ -1185,9 +1210,88 @@ def test_borrowed_cube_receipt_ordinary_budget(
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
-@pytest.mark.parametrize("layout", ["implicit", "nd", "dn"])
-def test_borrowed_cube_receipt_survives_same_kernel_rewrite(ascend_backend: BackendType, layout: str) -> None:
-    program = _ordinary_acc_delivery(64, 128, layout, True, inline_neighbor="transpose")
+@pytest.mark.parametrize("borrowed", [False, True])
+def test_unpriced_store_repair_keeps_physical_work(
+    ascend_backend: BackendType, tmp_path: Path, borrowed: bool
+) -> None:
+    program = (
+        _ordinary_acc_delivery(64, 128, "implicit", True, inline_neighbor="transpose")
+        if borrowed
+        else _dn_store_kernels(mixed=True)
+    )
+    function = "kernel" if borrowed else "eligible"
+    mode = "buffer" if borrowed else "tile"
+    payload = 64 * 128 * 4 if borrowed else 16 * 128 * 2
+    probe = probe_path()
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=borrowed):
+        manager = PassManager.get_strategy(OptimizationStrategy.AutoLayout)
+        boundary = manager.pass_names.index("AutoLayout")
+        snapshot = pipeline(manager.passes[:boundary]).run(program)
+        source = tmp_path / "source.msgpack"
+        ir.serialize_to_file(snapshot, str(source))
+        suffix = pipeline(manager.passes[boundary + 1 :])
+        selected, report = materialize(
+            probe, source, tmp_path / "selected.msgpack", "Ascend950", "unpriced", mode=mode
+        )
+        ordinary, _ = materialize(
+            probe, source, tmp_path / "ordinary.msgpack", "Ascend950", "unpriced-ordinary", mode=mode
+        )
+        fallback, fallback_report = materialize(
+            probe,
+            source,
+            tmp_path / "fallback.msgpack",
+            "Ascend950",
+            "unpriced-fallback",
+            function,
+            mode=mode,
+        )
+        ir.assert_structural_equal(
+            ordinary, passes.resolve_backend_op_layouts()(snapshot), enable_auto_mapping=True
+        )
+        fallback_function, original_function = fallback[function], snapshot[function]
+        assert fallback_function is not None and original_function is not None
+        ir.assert_structural_equal(fallback_function, original_function, enable_auto_mapping=True)
+        selected_bundle, _ = emit(selected, suffix)
+        fallback_bundle, _ = emit(fallback, suffix)
+
+    for physical in (report, fallback_report):
+        (copy,) = physical["retained_copy"]
+        assert copy[-3:] == ["1", str(payload), ""]
+        (work,) = physical["retained_copy_work"]
+        assert work[-2:] == ["repack", ""]
+        (scratch,) = physical["retained_copy_scratch"]
+        assert scratch[-3:] == [str(payload), "0", "0"]
+        assert any(row[1] == "price" and row[0] == copy[3] for row in physical["diagnostic"])
+        assert len(physical["selected_copy"]) == 1
+        if borrowed:
+            (proof,) = physical["retained_copy_external"]
+            assert proof[3:7] == ["a5_automatic_c2v", str(2 * payload), str(payload), str(payload)]
+            assert proof[-2:] == [copy[3], ""]
+            assert [int(row[2]) for row in physical["reserve_c2v"]] == [2 * payload]
+        else:
+            assert not physical["retained_copy_external"]
+
+    selected_pto, fallback_pto = selected_bundle.caller_source, fallback_bundle.caller_source
+    # The ND side reader keeps its original source. Only the DN reader
+    # appears in the retained copy's physical work.
+    assert selected_pto.count("pto.tstore ") == fallback_pto.count("pto.tstore ") == 2
+    assert selected_pto.count("pto.ttrans ") == (1 if borrowed else 2)
+    assert fallback_pto.count("pto.ttrans ") == (3 if borrowed else 2)
+    if borrowed:
+        assert selected_pto.count("pto.tfree_from_aic") == 1
+        assert selected_pto.index("pto.ttrans ") < selected_pto.index("pto.tfree_from_aic")
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize(
+    ("layout", "reader"), [("implicit", "store"), ("nd", "store"), ("dn", "store"), ("implicit", "abs")]
+)
+def test_borrowed_cube_receipt_survives_same_kernel_rewrite(
+    ascend_backend: BackendType, layout: str, reader: str
+) -> None:
+    program = _ordinary_acc_delivery(
+        64, 128, layout, reader == "store", inline_neighbor="transpose", reader=reader
+    )
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=True):
         default = PassManager.get_strategy(OptimizationStrategy.Default)
         auto = PassManager.get_strategy(OptimizationStrategy.AutoLayout)
@@ -1198,11 +1302,70 @@ def test_borrowed_cube_receipt_survives_same_kernel_rewrite(ascend_backend: Back
         optimized, _ = emit(selected, pipeline(auto.passes[boundary + 1 :]))
     # Selecting the two typed views in the same allocation domain retains
     # a single repair for pinned ND and no repair for a direct DN receipt.
-    assert ordinary.caller_source.count("pto.ttrans ") == 2 + int(layout != "dn")
-    assert optimized.caller_source.count("pto.ttrans ") == int(layout == "nd")
+    assert ordinary.caller_source.count("pto.ttrans ") == 2 + int(layout != "dn" and reader == "store")
+    assert optimized.caller_source.count("pto.ttrans ") == int(layout == "nd" and reader == "store")
     assert optimized.caller_source.count("pto.tpush_to_aiv(") == 1
     assert optimized.caller_source.count("pto.tfree_from_aic") == 1
     assert optimized.caller_source.count("pto.tstore ") == 2
+    if reader == "abs":
+        assert optimized.caller_source.index("pto.tabs ") < optimized.caller_source.index(
+            "pto.tfree_from_aic"
+        )
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize(("rows", "cols"), [(32, 64), (64, 128)])
+@pytest.mark.parametrize("reader", ["store", "abs", "two_stores"])
+def test_cube_receipt_native_nd_readers(
+    ascend_backend: BackendType, tmp_path: Path, rows: int, cols: int, reader: str
+) -> None:
+    authored = _ordinary_acc_delivery(rows, cols, "nd", False, reader=reader)
+    inferred = _ordinary_acc_delivery(rows, cols, "implicit", False, reader=reader)
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=False):
+        default = PassManager.get_strategy(OptimizationStrategy.Default)
+        control, _ = emit(default.run_passes(authored))
+        manager = PassManager.get_strategy(OptimizationStrategy.AutoLayout)
+        boundary = manager.pass_names.index("AutoLayout")
+        snapshot = pipeline(manager.passes[:boundary]).run(inferred)
+        source = tmp_path / "receipt.msgpack"
+        ir.serialize_to_file(snapshot, str(source))
+        selected, ledger = materialize(
+            probe_path(), source, tmp_path / "selected.msgpack", "Ascend950", "solver"
+        )
+        inferred_default, _ = emit(default.run_passes(inferred))
+        inferred_auto, _ = emit(selected, pipeline(manager.passes[boundary + 1 :]))
+
+    sites = coverage(probe_path(), source, "Ascend950", mode="tile")["site"]
+    (receipt,) = [site for site in sites if site["ordinary_binding"] == "borrowed"]
+    assert receipt["offered"] == ("0" if reader == "two_stores" else "2")
+    choices = [row for row in ledger["choice"] if row[0] == receipt["id"]]
+    assert [row[4] for row in choices if row[3] == "1"] == ([] if reader == "two_stores" else ["0"])
+    assert not ledger["selected_copy"]
+    if reader == "abs":
+        (magnitude,) = [site for site in sites if site["op"] == "tile.abs"]
+        (nd,) = [row for row in ledger["demand"] if row[0] == magnitude["id"]]
+        assert nd[-2:] == ["0", "1"]
+
+    for bundle in (control, inferred_default, inferred_auto):
+        pto = bundle.caller_source
+        assert pto.count("pto.tpush_to_aiv(") == pto.count("pto.tpop_from_aic") == 1
+        assert pto.count("pto.tfree_from_aic") == 1
+        assert pto.count("pto.tstore ") == (2 if reader == "two_stores" else 1)
+        assert "pto.ttrans " not in pto and "nz2dn" not in pto
+        if reader == "abs":
+            assert pto.count("pto.tabs ") == 1 and pto.index("pto.tabs ") < pto.index("pto.tfree_from_aic")
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("reader", ["pinned_abs", "mixed_pointwise"])
+def test_cube_receipt_keeps_unsupported_reader_unchanged(ascend_backend: BackendType, reader: str) -> None:
+    program = _ordinary_acc_delivery(32, 64, "implicit", False, reader=reader)
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=False):
+        auto = PassManager.get_strategy(OptimizationStrategy.AutoLayout)
+        normalize = auto.pass_names.index("NormalizeCubeToVecReceipts")
+        before = pipeline(auto.passes[:normalize]).run(program)
+        after = auto.passes[normalize](before)
+    ir.assert_structural_equal(before, after, enable_auto_mapping=True)
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)

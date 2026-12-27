@@ -17,6 +17,7 @@
 #include <memory>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -31,6 +32,7 @@
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/base/visitor.h"
+#include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/parent_stmt_analysis.h"
 #include "pypto/ir/transforms/utils/result_alias_utils.h"
@@ -294,6 +296,7 @@ class Analyzer final : public IRVisitor {
     }
     std::vector<SiteId> interval(result_.regions.size());
     std::vector<bool> blocked(result_.regions.size());
+    std::unordered_map<const Function*, std::unordered_set<const Var*>> gm_bases;
     for (SiteId id = 0; id < result_.sites.size(); ++id) {
       auto& site = result_.sites[id];
       auto& region = result_.regions[site.region];
@@ -310,6 +313,26 @@ class Analyzer final : public IRVisitor {
       site.interval_start = interval[site.region];
       if (result_.IsFixed(id)) {
         for (auto& use : site.uses) use.fixed = true;
+      }
+      if (site.boundary == Boundary::Entry && !region.enclosing_site) {
+        auto& bases = gm_bases[region.function.get()];
+        for (const auto& param : region.function->params_) {
+          if (As<TensorType>(param->GetType())) bases.insert(param.get());
+        }
+      } else if (site.store_operands && !site.opaque_execution && !result_.IsFixed(id)) {
+        auto& bases = gm_bases[region.function.get()];
+        // An assignment-form write preserves the destination handle for
+        // subsequent stores, including when its own Tile read is fixed.
+        auto& store = *site.store_operands;
+        const auto assign = As<AssignStmt>(site.statement);
+        const auto eval = As<EvalStmt>(site.statement);
+        const auto& call = site.invocation;
+        const bool assigns_destination =
+            assign && assign->value_ == call && structural_equal(assign->var_->GetType(), call->GetType());
+        if (bases.count(store.destination.get()) && (assigns_destination || (eval && eval->expr_ == call))) {
+          store.gm_write_chain = true;
+          if (assign) bases.insert(assign->var_.get());
+        }
       }
       if (site.boundary == Boundary::ControlFlow || site.boundary == Boundary::Scope ||
           site.boundary == Boundary::Call || site.boundary == Boundary::Submit ||
@@ -355,10 +378,7 @@ class Analyzer final : public IRVisitor {
           RecordOperand(call->args_[slot], UseKind::Metadata, slot);
         }
       } else if (site.access && std::holds_alternative<StoreSiteAccess>(*site.access)) {
-        // Static window offsets are scalar metadata, not a Tile tuple boundary.
-        RecordOperand(call->args_[0], UseKind::Argument, 0);
-        RecordOperand(call->args_[1], UseKind::Metadata, 1);
-        RecordOperand(call->args_[2], UseKind::Argument, 2);
+        RecordStoreOperands(call, *entry);
       } else {
         RecordOperands(call->args_, UseKind::Argument);
       }
@@ -390,6 +410,37 @@ class Analyzer final : public IRVisitor {
         result_.sites[site_].boundary = Boundary::Tuple;
       }
       RecordOperand(value, UseKind::Value, 0);
+    }
+  }
+
+  void RecordStoreOperands(const CallPtr& call, const OpRegistryEntry& entry) {
+    auto& site = result_.sites[site_];
+    const auto destination_slot = entry.GetOutputReusesInputArg();
+    const auto valid_destination = destination_slot && *destination_slot < call->args_.size() &&
+                                   entry.GetArgEffect(*destination_slot, call->kwargs_) == ArgEffect::Write;
+    if (valid_destination) {
+      auto destination = AsVarLike(call->args_[*destination_slot]);
+      if (destination) site.store_operands = StoreOperands{std::nullopt, *destination_slot, destination};
+    }
+    size_t tile_ports = 0;
+    for (size_t slot = 0; slot < call->args_.size(); ++slot) {
+      const bool data = ReadsDataArgument(*site.access, slot);
+      const bool reads_tile =
+          data && entry.GetArgEffect(slot, call->kwargs_) == ArgEffect::Read && !entry.IsWorkspaceArg(slot);
+      const auto occurrence = site.uses.size();
+      // Window offsets are scalar metadata. Only the data and GM handle
+      // slots participate in the store's argument effects.
+      const auto kind = data || slot == destination_slot ? UseKind::Argument : UseKind::Metadata;
+      RecordOperand(call->args_[slot], kind, slot);
+      if (!reads_tile || !site.store_operands) continue;
+      auto& input = site.store_operands->input_occurrence;
+      ++tile_ports;
+      if (tile_ports == 1 && site.uses.size() == occurrence + 1 && site.uses[occurrence].tensor &&
+          site.uses[occurrence].operand == call->args_[slot]) {
+        input = occurrence;
+      } else {
+        input.reset();
+      }
     }
   }
 
@@ -557,6 +608,24 @@ bool LayoutAnalysis::IsFixed(SiteId id) const {
   const auto& region = regions[site.region];
   return site.boundary != Boundary::None || site.blocked_suffix || !region.allows_local_choices ||
          region.split_axis.has_value();
+}
+
+std::optional<UseId> FindFixedStoreInput(const LayoutAnalysis& graph, SiteId id) {
+  if (id >= graph.sites.size()) return std::nullopt;
+  const auto& site = graph.sites[id];
+  const auto& store = site.store_operands;
+  if (!store || !store->gm_write_chain || !store->input_occurrence ||
+      *store->input_occurrence >= site.uses.size()) {
+    return std::nullopt;
+  }
+  const auto& use = site.uses[*store->input_occurrence];
+  const auto call = As<Call>(site.invocation);
+  if (!call || !site.access || use.kind != UseKind::Argument || use.workspace || !use.tensor ||
+      *use.tensor >= graph.tensors.size() || use.slot >= call->args_.size() ||
+      !ReadsDataArgument(*site.access, use.slot) || use.operand != call->args_[use.slot]) {
+    return std::nullopt;
+  }
+  return UseId{id, *store->input_occurrence};
 }
 
 std::optional<TensorId> FindPrivateTemporary(const LayoutAnalysis& graph, SiteId id) {

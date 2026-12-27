@@ -153,6 +153,14 @@ struct LayoutRegion {
   }
 };
 
+struct StoreOperands {
+  // This index belongs to this site's uses in the current snapshot.
+  std::optional<size_t> input_occurrence;
+  size_t destination_slot;
+  VarPtr destination;
+  bool gm_write_chain = false;
+};
+
 struct LayoutSite {
   RegionId region;
   // Null at function and structured body entry. Yield sites use the original body.
@@ -168,6 +176,7 @@ struct LayoutSite {
   bool retained_load = false;   ///< Ordinary result coverage, without a proof for a new GM read.
   bool blocked_suffix = false;  ///< A preceding control may not return to this site.
   SiteId interval_start = 0;    ///< First site with the same execution predicate in this region.
+  std::optional<StoreOperands> store_operands = std::nullopt;
 };
 
 struct LayoutAnalysis {
@@ -190,6 +199,8 @@ struct LayoutAnalysis {
 
 [[nodiscard]] LayoutAnalysis AnalyzeLayout(ProgramPtr program);
 [[nodiscard]] LayoutAnalysis AnalyzeLayoutFunction(const FunctionPtr& function);
+/// The sole Tile read of a checked store to a parameter or its write chain.
+[[nodiscard]] std::optional<UseId> FindFixedStoreInput(const LayoutAnalysis& analysis, SiteId site);
 [[nodiscard]] bool HasCurrentFullPadding(const LayoutAnalysis& analysis, UseId reader);
 [[nodiscard]] CallPtr CurrentIndependentFullLoad(const LayoutAnalysis& analysis, UseId reader);
 /// A pure allocation used only as this site's resolved temporary.

@@ -31,13 +31,16 @@
 #include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/cross_core_pipe.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
+#include "pypto/ir/type_inference.h"
+#include "src/backend/ascend/ascend_layout_implementation.h"
 #include "src/backend/ascend/ordinary_column_broadcast.h"
 #include "src/backend/ascend/ordinary_pointwise.h"
 #include "src/ir/transforms/allocation_capacity_error.h"
 #include "src/ir/transforms/auto_layout/auto_layout_pass.h"
-#include "src/ir/transforms/auto_layout/instance.h"
 #include "src/ir/transforms/scoped_silent_pass_context.h"
 #include "src/ir/transforms/utils/layout/analysis.h"
+#include "src/ir/transforms/utils/layout/external_storage.h"
+#include "src/ir/transforms/utils/layout/fixed_input.h"
 #include "src/ir/transforms/utils/layout/operation_evidence.h"
 
 namespace pypto::backend {
@@ -50,18 +53,20 @@ namespace la = ir::layout_analysis;
 // receive the typed descriptor rather than the old inferred boxing.
 class CubeReceiptRebinder : public ir::IRMutator {
  public:
-  CubeReceiptRebinder(ir::AssignStmtPtr original, ir::AssignStmtPtr ordinary)
-      : original_(std::move(original)), ordinary_(std::move(ordinary)) {}
+  explicit CubeReceiptRebinder(std::vector<std::pair<ir::AssignStmtPtr, ir::AssignStmtPtr>> replacements) {
+    for (auto& [original, ordinary] : replacements)
+      replacements_.emplace(original.get(), std::move(ordinary));
+  }
 
   ir::StmtPtr VisitStmt_(const ir::AssignStmtPtr& statement) override {
-    if (statement != original_) return IRMutator::VisitStmt_(statement);
-    var_remap_.emplace(statement->var_.get(), ordinary_->var_);
-    return ordinary_;
+    const auto found = replacements_.find(statement.get());
+    if (found == replacements_.end()) return IRMutator::VisitStmt_(statement);
+    var_remap_.emplace(statement->var_.get(), found->second->var_);
+    return found->second;
   }
 
  private:
-  ir::AssignStmtPtr original_;
-  ir::AssignStmtPtr ordinary_;
+  std::unordered_map<const ir::AssignStmt*, ir::AssignStmtPtr> replacements_;
 };
 
 bool HasInferredCubeReceiptLayout(const ir::CallPtr& call) {
@@ -91,18 +96,6 @@ ir::AssignStmtPtr TypeOrdinaryReceipt(const la::LayoutAnalysis& graph, const la:
       value.storage.alias_of || value.storage.window || value.users.empty()) {
     return nullptr;
   }
-  // GM layout is independent of the receipt's ordinary layout. Restrict
-  // this change to direct logical sinks without aliases or raw accesses.
-  const bool supported = std::all_of(value.users.begin(), value.users.end(), [&](const auto& reader) {
-    const auto& consumer = graph.sites[reader.site];
-    const auto& use = consumer.uses[reader.occurrence];
-    return consumer.region == site.region && consumer.interval_start == site.interval_start &&
-           !graph.IsFixed(reader.site) && !consumer.opaque_execution && consumer.access &&
-           std::holds_alternative<StoreSiteAccess>(*consumer.access) && use.kind == la::UseKind::Argument &&
-           use.slot == 0 && use.operand == assign->var_;
-  });
-  if (!supported) return nullptr;
-
   const auto& registry = OpRegistry::GetInstance();
   const auto inferred = registry.Create("tile.move", call->args_, call->kwargs_, call->span_);
   if (!structural_equal(inferred->GetType(), call->GetType())) return nullptr;
@@ -126,26 +119,107 @@ ir::AssignStmtPtr TypeOrdinaryReceipt(const la::LayoutAnalysis& graph, const la:
   return replacement;
 }
 
-// The ordinary choice is ND for either logical store order. Before
-// committing it, verify that any DN sink can execute the same checked repair
-// that ResolveBackendOpLayouts will emit on this snapshot.
-bool CubeReceiptStoresAreExecutable(const Backend& backend, const ir::FunctionPtr& candidate,
-                                    const ir::VarPtr& receipt) {
+// A single direct pointwise reader can inherit the receipt's representation.
+// Re-deduce that result alongside the receipt, stopping at the logical stores
+// of the owned result. An authored descriptor or an escape stays pinned.
+std::optional<std::vector<std::pair<ir::AssignStmtPtr, ir::AssignStmtPtr>>> ReceiptReplacements(
+    const la::LayoutAnalysis& graph, la::TensorId id, const ir::AssignStmtPtr& original,
+    const ir::AssignStmtPtr& ordinary) {
+  using namespace ir;
+  std::vector<std::pair<AssignStmtPtr, AssignStmtPtr>> replacements{{original, ordinary}};
+  const auto& receipt = graph.tensors[id];
+  for (const auto reader : receipt.users) {
+    const auto& site = graph.sites[reader.site];
+    if (site.store_operands && site.store_operands->input_occurrence == reader.occurrence) continue;
+    const auto* access = site.access ? std::get_if<PointwiseSiteAccess>(&*site.access) : nullptr;
+    const auto assign = As<AssignStmt>(site.statement);
+    const auto call = As<Call>(site.invocation);
+    if (receipt.users.size() != 1 || !access || !call || !assign || assign->value_ != call ||
+        !call->attrs_.empty() || site.results.size() != 1) {
+      return std::nullopt;
+    }
+    const auto& use = site.uses[reader.occurrence];
+    const auto& output = graph.tensors[site.results.front()];
+    if (use.kind != la::UseKind::Argument || use.workspace || use.operand != receipt.definition ||
+        !ReadsDataArgument(*site.access, use.slot) || output.definition != assign->var_ ||
+        !output.storage.fresh || output.storage.memref || output.storage.alias_of || output.storage.window ||
+        output.users.empty()) {
+      return std::nullopt;
+    }
+    for (const auto sink : output.users) {
+      const auto& consumer = graph.sites[sink.site];
+      const auto* store = consumer.access ? std::get_if<StoreSiteAccess>(&*consumer.access) : nullptr;
+      if (!store || store->layout != TensorLayout::ND || !consumer.store_operands ||
+          consumer.store_operands->input_occurrence != sink.occurrence ||
+          graph.CheckPlacement(site.results.front(), reader.site, sink, /*separately_initialized=*/true) !=
+              la::PlacementFailure::None) {
+        return std::nullopt;
+      }
+    }
+    try {
+      const auto& registry = OpRegistry::GetInstance();
+      const auto inferred = registry.Create(call->op_->name_, call->args_, call->kwargs_, call->span_);
+      if (!structural_equal(inferred->GetType(), assign->var_->GetType()) ||
+          !structural_equal(inferred->GetType(), call->GetType())) {
+        return std::nullopt;
+      }
+      auto args = call->args_;
+      args[use.slot] = ordinary->var_;
+      const auto typed = registry.Create(call->op_->name_, args, call->kwargs_, call->span_);
+      const auto tile = As<TileType>(typed->GetType());
+      AccessFailure failure;
+      const auto checked = ResolveSiteAccess(registry.GetEntry(call->op_->name_), *typed, tile, failure);
+      if (!checked || !SameLogicalAccess(*site.access, *checked) || !tile ||
+          tile->dtype_ != output.descriptor->dtype_ ||
+          tile->memory_space_ != output.descriptor->memory_space_ ||
+          !ValidExtentsEqual(tile->shape_, output.descriptor->shape_) ||
+          !ValidExtentsEqual(GetValidShape(tile), GetValidShape(output.descriptor))) {
+        return std::nullopt;
+      }
+      auto replacement = MutableCopy(assign);
+      replacement->var_ =
+          std::make_shared<Var>(assign->var_->name_hint_, typed->GetType(), assign->var_->span_);
+      replacement->value_ = typed;
+      replacements.emplace_back(assign, std::move(replacement));
+    } catch (const ValueError&) {
+      return std::nullopt;
+    } catch (const TypeError&) {
+      return std::nullopt;
+    }
+  }
+  return replacements;
+}
+
+// Check the proposed typed ND receipt's actual readers. Multiple direct ND
+// stores do not need a selectable payload proof. A private DN repair or a
+// modeled data reader requires the separate, single-release payload contract.
+bool CubeReceiptReadersAreExecutable(const Backend& backend, const ir::FunctionPtr& candidate,
+                                     const ir::VarPtr& receipt) {
   const auto* target = backend.GetExtension<LayoutImplementation>();
   if (!target) return false;
   const auto graph = la::AnalyzeLayoutFunction(candidate);
-  const la::LayoutOperationEvidence evidence(graph);
-  const auto inputs = ir::auto_layout::CollectFixedInputs(graph, *target, evidence);
-  for (la::SiteId id = 0; id < graph.sites.size(); ++id) {
-    const auto& site = graph.sites[id];
-    const auto* window = site.access ? std::get_if<ir::StoreSiteAccess>(&*site.access) : nullptr;
-    const auto call = ir::As<ir::Call>(site.invocation);
-    if (window && window->layout == ir::TensorLayout::DN && call && call->args_[0] == receipt &&
-        (id >= inputs.size() || !inputs[id] || !inputs[id]->ordinary_repair)) {
-      return false;
+  la::ExternalStorageIndex external(graph);
+  const auto domain = external.Domain(candidate.get());
+  const auto tensor = domain ? external.FindResult(*domain, receipt.get()) : std::nullopt;
+  if (!tensor) return false;
+  const auto& readers = graph.tensors[*tensor].users;
+  if (readers.empty()) return false;
+  std::optional<la::UseId> repair;
+  for (const auto reader : readers) {
+    const auto access = CheckA5ReceiptRead(backend, graph, *tensor, reader);
+    if (access == A5ReceiptReader::Pointwise && external.OrdinaryInput(*target, *tensor)) continue;
+    if (access != A5ReceiptReader::Store) return false;
+    const auto& window = std::get<ir::StoreSiteAccess>(*graph.sites[reader.site].access);
+    if (window.layout == ir::TensorLayout::DN) {
+      if (repair) return false;
+      repair = reader;
     }
   }
-  return true;
+  if (!repair) return true;
+  const la::LayoutOperationEvidence evidence(graph);
+  const auto inputs = la::CollectFixedInputs(graph, *target, evidence, &external);
+  return repair->site < inputs.size() && inputs[repair->site] && inputs[repair->site]->use == *repair &&
+         inputs[repair->site]->ordinary_repair;
 }
 
 ir::Pass NormalizeCubeToVecReceipts(const Backend& backend) {
@@ -163,7 +237,7 @@ ir::Pass NormalizeCubeToVecReceipts(const Backend& backend) {
         const auto graph = la::AnalyzeLayoutFunction(function);
         AssignStmtPtr original;
         AssignStmtPtr ordinary;
-        bool has_dn_store = false;
+        std::optional<la::TensorId> receipt;
         std::vector<cross_core_pipe::PipeSite> sites;
         sites.reserve(graph.sites.size());
         for (const auto& site : graph.sites) {
@@ -178,11 +252,7 @@ ir::Pass NormalizeCubeToVecReceipts(const Backend& backend) {
           if (original) return function;
           ordinary = typed;
           original = assign;
-          const auto& value = graph.tensors[site.results.front()];
-          has_dn_store = std::any_of(value.users.begin(), value.users.end(), [&](const auto& reader) {
-            const auto& consumer = graph.sites[reader.site];
-            return std::get<StoreSiteAccess>(*consumer.access).layout == TensorLayout::DN;
-          });
+          receipt = site.results.front();
           sites.push_back({typed, typed->value_, false});
         }
         if (!original) return function;
@@ -190,10 +260,11 @@ ir::Pass NormalizeCubeToVecReceipts(const Backend& backend) {
         const auto reserve = cross_core_pipe::DescribeAutomaticPipeReservation(
             *function, sites, backend, MemorySpace::Vec, /*require_single_c2v=*/true);
         if (!reserve.bytes || reserve.receipts.size() != 1) return function;
+        auto replacements = ReceiptReplacements(graph, *receipt, original, ordinary);
+        if (!replacements) return function;
         auto output = MutableCopy(function);
-        output->body_ = CubeReceiptRebinder(original, ordinary).VisitStmt(function->body_);
-        return !has_dn_store || CubeReceiptStoresAreExecutable(backend, output, ordinary->var_) ? output
-                                                                                                : function;
+        output->body_ = CubeReceiptRebinder(std::move(*replacements)).VisitStmt(function->body_);
+        return CubeReceiptReadersAreExecutable(backend, output, ordinary->var_) ? output : function;
       },
       "NormalizeCubeToVecReceipts", ir::pass::kLowerConfiguredPointwiseProperties);
 }

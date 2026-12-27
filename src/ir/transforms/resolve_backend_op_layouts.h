@@ -20,6 +20,10 @@ class Backend;
 
 namespace pypto::ir {
 
+/// Resolve the target's ordinary layout rules and checked repairs for this function.
+[[nodiscard]] FunctionPtr ResolveFunctionBackendLayouts(const FunctionPtr& function,
+                                                        const backend::Backend& backend);
+
 /// Bind checked ordinary repairs of borrowed inputs while the function's
 /// original execution and external storage inventory is still visible.
 [[nodiscard]] FunctionPtr RepairBorrowedBackendInputs(const FunctionPtr& function,

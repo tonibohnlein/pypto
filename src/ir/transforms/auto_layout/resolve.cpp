@@ -24,6 +24,7 @@
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/transforms/utils/attrs.h"
 #include "src/ir/transforms/auto_layout/instance.h"
+#include "src/ir/transforms/utils/layout/external_storage.h"
 
 namespace pypto::ir::auto_layout {
 namespace {
@@ -79,10 +80,10 @@ class Resolver {
         layouts_(problem_.values.size()),
         demands_(problem_.values.size()),
         copies_at_(graph_.sites.size()),
-        copy_for_binding_(instance_.Copies().size()),
+        copy_for_binding_(instance_.PhysicalCopyCount()),
         site_events_(graph_.sites.size()),
         op_events_(problem_.operations.size()),
-        copy_events_(instance_.Copies().size()),
+        copy_events_(instance_.PhysicalCopyCount()),
         domains_(graph_.regions.size()),
         fixed_anchors_(graph_.regions.size()),
         staged_regions_(graph_.regions.size()),
@@ -156,6 +157,19 @@ class Resolver {
     for (const auto& boundary : instance_.Boundaries()) {
       if (!DemandFor(boundary.use, boundary.demand)) return false;
     }
+    for (size_t i = 0; i < instance_.RetainedCopies().size(); ++i) {
+      const auto copy = instance_.Copies().size() + i;
+      const auto& retained = instance_.RetainedCopies()[i];
+      const auto value = retained.conversion.value;
+      const auto producer = producer_[value];
+      if (layouts_[value] != retained.conversion.source ||
+          (producer && selected[*producer] != (*instance_.Baseline())[*producer])) {
+        return false;
+      }
+      for (const auto use : retained.readers) {
+        if (!RouteThroughCopy(use, copy)) return false;
+      }
+    }
     for (auto& copy : plan_.copies) {
       std::sort(copy.users.begin(), copy.users.end(), [](const UseId& a, const UseId& b) {
         return std::tie(a.site, a.occurrence) < std::tie(b.site, b.occurrence);
@@ -177,49 +191,59 @@ class Resolver {
       return false;
     }
     demands_[demand.value] |= Bit(demand.layout);
-    std::optional<size_t> selected_copy;
-    if (source != demand.layout) {
-      const auto found = copies_.find({demand.value, source, demand.layout});
-      if (found == copies_.end()) return false;
-      const size_t copy = found->second;
-      const auto& binding = instance_.Copies()[copy];
-      const auto producer = producer_[demand.value];
-      if (binding.source_storage &&
-          !(*binding.source_storage ==
-            (producer ? SelectedRecipe(*producer).recipe.output : fixed_storage_[demand.value]))) {
-        return false;
-      }
-      const auto* proof = binding.external_source ? &*binding.external_source : nullptr;
-      const bool covered = ProvesExternalRead(graph_, demand.value, use, proof);
-      if ((proof && !covered) || graph_.CheckPlacement(demand.value, binding.placement.after, use, covered) !=
-                                     PlacementFailure::None) {
-        return false;
-      }
-      if (!copy_for_binding_[copy]) {
-        copy_for_binding_[copy] = plan_.copies.size();
-        copies_at_[binding.placement.after].push_back(copy);
-        plan_.copies.push_back({copy, 0, {}});
-      }
-      selected_copy = copy_for_binding_[copy];
-      plan_.copies[*selected_copy].users.push_back(use);
+    if (source == demand.layout) {
+      routes_[use.site].push_back({use, demand.value, std::nullopt});
+      return true;
     }
-    routes_[use.site].push_back({use, demand.value, selected_copy});
+    const auto found = copies_.find({demand.value, source, demand.layout});
+    return found != copies_.end() && RouteThroughCopy(use, found->second);
+  }
+
+  bool RouteThroughCopy(UseId use, size_t copy) {
+    const auto& binding = instance_.CopyPlacementFor(copy);
+    const auto value = binding.conversion.value;
+    const auto producer = producer_[value];
+    if (binding.source_storage &&
+        !(*binding.source_storage ==
+          (producer ? SelectedRecipe(*producer).recipe.output : fixed_storage_[value]))) {
+      return false;
+    }
+    const auto* proof = binding.external_source ? &*binding.external_source : nullptr;
+    const bool covered = ProvesExternalRead(graph_, value, use, proof);
+    if ((proof && !covered) ||
+        graph_.CheckPlacement(value, binding.placement.after, use, covered) != PlacementFailure::None) {
+      return false;
+    }
+    if (!copy_for_binding_[copy]) {
+      copy_for_binding_[copy] = plan_.copies.size();
+      copies_at_[binding.placement.after].push_back(copy);
+      plan_.copies.push_back({copy, 0, {}});
+    }
+    const auto selected = *copy_for_binding_[copy];
+    plan_.copies[selected].users.push_back(use);
+    routes_[use.site].push_back({use, value, selected});
     return true;
   }
 
+  std::optional<Exclusion> CopyAllocationOwner(size_t copy) const {
+    if (instance_.IsRetainedCopy(copy)) return std::nullopt;
+    return instance_.Copies()[copy].conversion;
+  }
+
   EventId Event(SiteId site, RegionId region, std::optional<Exclusion> owner = std::nullopt, size_t step = 0,
-                std::optional<WorkKind> work = std::nullopt, double cycles = 0) {
+                std::optional<WorkKind> work = std::nullopt, std::optional<double> cycles = 0) {
     const auto id = plan_.events.size();
     plan_.events.push_back(
         {site, region, plan_.region_events[region]++, owner, step, work, cycles, {}, std::nullopt, {}});
     return id;
   }
 
-  std::vector<EventId> Events(SiteId site, RegionId region, const Exclusion& owner,
-                              const PricedRecipe& priced) {
+  std::vector<EventId> Events(SiteId site, RegionId region, const std::optional<Exclusion>& owner,
+                              const Recipe& recipe, const std::vector<double>* weighted) {
     std::vector<EventId> ids;
-    for (size_t i = 0; i < priced.recipe.actions.size(); ++i) {
-      ids.push_back(Event(site, region, owner, i, priced.recipe.actions[i].kind, priced.weighted_cycles[i]));
+    for (size_t i = 0; i < recipe.actions.size(); ++i) {
+      const auto cycles = weighted ? std::optional{weighted->at(i)} : std::nullopt;
+      ids.push_back(Event(site, region, owner, i, recipe.actions[i].kind, cycles));
     }
     return ids;
   }
@@ -254,14 +278,19 @@ class Resolver {
         // read through the enclosing event instead of inventing a new heap.
         site_events_[id] = site_events_[*anchor];
       } else if (const auto op = site_ops_[id]) {
-        op_events_[*op] = Events(id, domain, *op, SelectedRecipe(*op));
+        const auto& priced = SelectedRecipe(*op);
+        op_events_[*op] = Events(id, domain, *op, priced.recipe, &priced.weighted_cycles);
         site_events_[id] = op_events_[*op].back();
       } else {
         site_events_[id] = Event(id, domain);
       }
       for (size_t copy : copies_at_[id]) {
-        const auto& binding = instance_.Copies()[copy];
-        copy_events_[copy] = Events(id, domain, binding.conversion, binding.recipe);
+        const auto* weighted =
+            instance_.IsRetainedCopy(copy) ? nullptr : &instance_.Copies()[copy].recipe.weighted_cycles;
+        // An invariant copy has an exact physical identity and no numeric
+        // allocation owner that capacity repair could exclude.
+        const auto& conversion = instance_.CopyPlacementFor(copy).conversion;
+        copy_events_[copy] = Events(id, domain, conversion, instance_.CopyRecipeFor(copy), weighted);
       }
       if (!site_ops_[id]) {
         const auto& memory = fixed_memory_[id];
@@ -493,8 +522,9 @@ class Resolver {
 
   void ResolveCopies() {
     for (auto& selected : plan_.copies) {
-      const auto& binding = instance_.Copies()[selected.binding];
-      const auto& recipe = binding.recipe.recipe;
+      const auto& binding = instance_.CopyPlacementFor(selected.binding);
+      const auto& recipe = instance_.CopyRecipeFor(selected.binding);
+      const auto owner = CopyAllocationOwner(selected.binding);
       const auto& events = copy_events_[selected.binding];
       const auto [value, source, target] = binding.conversion;
       const auto root = plan_.tensor_backings[value];
@@ -523,13 +553,13 @@ class Resolver {
         storage.external_reservation_bytes = proof->reservation_bytes;
       }
       selected.backing = Allocate(events.front(), events.back(), instance_.Layouts(value)[target]->space,
-                                  recipe.output.bytes, binding.conversion);
+                                  recipe.output.bytes, owner);
       plan_.events[events.front()].reads.push_back(*root);
       plan_.events[events.back()].write = selected.backing;
       // Only the pack reads the original representation. Later readers
       // extend the copied allocation and have no use of the source root.
-      ExtendValue(value, *root, events.back(), binding.conversion);
-      Temporaries(recipe, events, binding.conversion);
+      ExtendValue(value, *root, events.back(), owner);
+      Temporaries(recipe, events, owner);
     }
   }
 
@@ -720,7 +750,8 @@ std::optional<Exclusion> LayoutInstance::UniqueChangedStorageOwner(const Selecte
 
   std::set<CopyKey> ordinary_copies;
   for (const auto& copy : plan.copies) {
-    if (IsOrdinaryCopy(copy)) ordinary_copies.insert(Key(Copies()[copy.binding].conversion));
+    if (!IsRetainedCopy(copy.binding) && IsOrdinaryCopy(copy))
+      ordinary_copies.insert(Key(Copies()[copy.binding].conversion));
   }
   std::optional<Exclusion> changed;
   for (const auto& storage : plan.storage) {
