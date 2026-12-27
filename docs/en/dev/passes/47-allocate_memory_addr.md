@@ -136,28 +136,25 @@ miss conflicts, alignment costs and fragmentation. A relaxed solve recomputes
 the bound with its own hard constraints.
 
 Within each solve, the only objective is the sum of active reuse penalties.
-The solver tries size-ordered first fit first. Canonical greedy then considers aligned boundaries
-of legal base ranges and penalty windows. Within each order it minimizes
-incremental penalty and chooses the lowest address on a tie. Across complete
-placements, only a strictly lower cost replaces the incumbent. Peak usage is
-diagnostic only.
+The [placement order](dsa-rp-design.md#choosing-a-placement) starts with
+size-ordered first fit. By default the solver tries up to eight deterministic
+placements and four seeded shuffles. It validates each complete placement,
+keeps the first minimum-cost result and stops at zero. Peak usage is diagnostic only.
 
 Each space solves for pipeline intent independently.
 
-1. With eligible pipeline pairs, `SolveWithPipelineIntent` calls `SolveHeuristics`
-   on the strict problem. A feasible placement ends the solve. A capacity proof
-   (`kNoFit`) or a miss by all greedy orders (`kHeuristicMiss`) triggers one retry.
+1. `SolveWithPipelineIntent` calls `Solve` on the strict problem. A feasible
+   placement ends the solve. A capacity proof (`kNoFit`) or a heuristic miss
+   (`kHeuristicMiss`) triggers one retry only when eligible pairs exist.
 2. The retry converts **all** eligible pairs in that space into whole-buffer
    penalties. Each pair adds `relaxed_pipeline_weight` once on overlap, regardless
    of its number of owners. The C++ argument defaults to 10. Existing penalties
    and their byte windows remain in effect. Co-live buffers and separations
    required by semantics, declared storage or target correctness stay hard.
-3. The retry uses `Solve` on the relaxed problem. With no eligible pairs, the
-   adapter calls `Solve` directly on the strict problem. After a heuristic miss,
-   `Solve` tries greedy orders without penalty guidance if soft weights exist.
-   It ranks those placements under the original objective. If needed, backtracking
-   tries aligned addresses until it finds a placement, proves infeasibility
-   (`kNoFit`), or exhausts the default 100,000 candidate budget (`kSearchExhausted`).
+3. The retry calls `Solve` once on the relaxed problem. A final failure raises
+   a compiler error naming the function and space. `kNoFit` proves that mutually
+   disjoint buffers exceed unreserved capacity. `kHeuristicMiss` means the
+   attempts found no placement and feasibility remains unresolved.
 4. The allocator validates the placement against the selected problem and writes
    addresses only after all spaces succeed. A failed validation raises an internal
    error immediately. When released pairs actually overlap, `PH-DSA-001` reports
@@ -280,8 +277,8 @@ passes.def("allocate_memory_addr", &pass::AllocateMemoryAddr,
   deterministic canonical-greedy placement, and independent validation
 - Tests exact pre-solver recognized-edge sets as well as their final placement geometry
 - Checks per-space pipeline relaxation, group ownership, overlap counts and mandatory separations
-- Checks paired byte costs, equal-base legality, geometry retries and the distinction between
-  a capacity proof, a heuristic miss and an exhausted search budget
+- Checks paired byte costs, equal-base legality, placement attempt counts and
+  distinct diagnostics for capacity proofs and terminal heuristic misses
 
 ## Allocation Policy
 

@@ -64,7 +64,7 @@ struct PipelineSolveResult {
 };
 
 /// Prefer strict placement. On a capacity proof or heuristic miss, relax all
-/// eligible pipeline pairs together before allowing recovery on the final problem.
+/// eligible pipeline pairs together and solve the relaxed problem once.
 /// Each overlapping released pair adds relaxed_pipeline_weight once, regardless
 /// of how many groups own it, in addition to any ordinary reuse penalties.
 [[nodiscard]] PipelineSolveResult SolveWithPipelineIntent(const PreparedProblem& prepared,

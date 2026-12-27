@@ -642,6 +642,42 @@ def test_ring_capacity_default_pipeline(ascend_backend, planner, buffer_ir, dept
         assert "local_slot_num" in str(exc.value)
 
 
+@pytest.mark.parametrize(
+    ("a", "b", "reason"),
+    [
+        (23552, 23552, None),
+        (23551, 23553, "feasibility remains unresolved after all heuristic attempts"),
+        (23552, 23560, "mutually disjoint buffers require more than the unreserved capacity"),
+    ],
+)
+def test_dsa_capacity_diagnostics(ascend_backend, a, b, reason):
+    # Both loads stay live together. The first two cases total 188416 bytes,
+    # but the second needs padding regardless of which tile goes first.
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(
+            self,
+            lhs: pl.Tensor[[1, a], pl.FP32],
+            rhs: pl.Tensor[[1, b], pl.FP32],
+            x: pl.Out[pl.Tensor[[1, a], pl.FP32]],
+            y: pl.Out[pl.Tensor[[1, b], pl.FP32]],
+        ) -> tuple[pl.Tensor[[1, a], pl.FP32], pl.Tensor[[1, b], pl.FP32]]:
+            first = pl.load(lhs, [0, 0], [1, a], target_memory=pl.Mem.Vec)
+            second = pl.load(rhs, [0, 0], [1, b], target_memory=pl.Mem.Vec)
+            x = pl.store(first, [0, 0], x)
+            y = pl.store(second, [0, 0], y)
+            return x, y
+
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP):
+        manager = PassManager.get_strategy(OptimizationStrategy.Default)
+        if reason is None:
+            assert manager.run_passes(Before) is not None
+        else:
+            with pytest.raises(ValueError, match=re.escape(f"for 'main' within the Vec capacity: {reason}")):
+                manager.run_passes(Before)
+
+
 def _reserve_only(core: str, base: int, size: int) -> ir.Program:
     return parse_program(
         "@pl.program\nclass Scratch:\n"

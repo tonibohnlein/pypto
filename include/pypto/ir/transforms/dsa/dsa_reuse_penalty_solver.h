@@ -35,12 +35,10 @@ namespace dsa {
  * constraints are hard. A reuse penalty is activated when two lifetime-
  * compatible buffers occupy overlapping byte ranges.
  *
- * For n buffers, R configured orders, W paired windows and a bounded
- * number of reserved ranges, constructive search takes
- * O(R * (n^2 + W) log(n + W)). Each order sweeps sorted hard and soft
- * boundaries. The explicit conflict graph can itself have O(n^2) edges.
- * If every constructive order fails, a feasibility-only fallback tests at
- * most the configured number of aligned candidates per solve.
+ * For n buffers, W paired windows and a bounded number of reserved ranges,
+ * the solver runs at most R = 8 + random_restarts placement attempts.
+ * Sweeping sorted hard and soft boundaries takes O(R * (n^2 + W) log(n + W)).
+ * The explicit conflict graph can itself have O(n^2) edges.
  */
 
 using BufferId = uint32_t;
@@ -147,25 +145,19 @@ struct DsaSolution {
 
 enum class SolveStatus {
   kFeasible,
-  // A capacity lower bound or exhaustive search proved that no placement fits.
+  // A clique of mandatory conflicts exceeds unreserved capacity.
   kNoFit,
-  // The initial heuristics found no placement and the capacity bound was inconclusive.
+  // All applicable attempts failed. Feasibility remains unresolved.
   kHeuristicMiss,
-  // The constructive search failed and the exact fallback reached its fixed
-  // work budget before proving feasibility or infeasibility.
-  kSearchExhausted,
 };
 
 struct SolverStatistics {
   /// Probes made by the incremental penalty sweep.
   uint64_t candidate_offsets_evaluated = 0;
-  /// Distinct placement attempts after the initial size-first seed, including retries.
-  size_t orders_evaluated = 0;
+  /// Distinct placement attempts, including the initial size-first fit.
+  size_t attempts_evaluated = 0;
   bool first_fit_seed_feasible = false;
   bool selected_first_fit_seed = false;
-  uint64_t exact_candidates_evaluated = 0;
-  bool exact_fallback_used = false;
-  bool exact_search_complete = false;
 };
 
 struct DsaResult {
@@ -175,14 +167,13 @@ struct DsaResult {
   SolverStatistics statistics;
   std::vector<std::string> diagnostics;
   /// Mutually disjoint buffers exceeding unreserved capacity, in deterministic
-  /// clique construction order. Other kNoFit results may have no witness.
+  /// clique construction order. Present exactly when status is kNoFit.
   std::optional<std::vector<BufferId>> capacity_conflict;
 };
 
 struct CanonicalGreedyOptions {
   uint64_t seed = 0;
   size_t random_restarts = 4;
-  uint64_t exact_search_candidate_budget = 100000;
 };
 
 /**
@@ -196,26 +187,16 @@ struct CanonicalGreedyOptions {
  * (size, birth, incident weight, hard pressure and seeded shuffles).
  * Every complete placement competes under the same active objective.
  * The first wins ties, and zero cost ends the solve immediately.
- * On a miss, Solve also tries first fit on the remaining permutations,
- * including orders generated independently of the penalties.
- * If no feasible placement has been found, backtracking
- * explores every aligned address up to a fixed candidate budget. It either
- * returns a witness, proves no fit, or reports search exhaustion explicitly.
  */
 class CanonicalGreedySolver {
  public:
   explicit CanonicalGreedySolver(CanonicalGreedyOptions options = {});
 
-  /// Check the capacity bound and run the regular heuristic portfolio.
+  /// Check the capacity bound and run the heuristic portfolio.
   /// A miss leaves feasibility unresolved. Invalid placements raise InternalError.
-  [[nodiscard]] DsaResult SolveHeuristics(const DsaProblem& problem) const;
-
-  /// On a heuristic miss, also try penalty-free orders and bounded backtracking.
   [[nodiscard]] DsaResult Solve(const DsaProblem& problem) const;
 
  private:
-  [[nodiscard]] DsaResult SolveImpl(const DsaProblem& problem, bool allow_recovery) const;
-
   CanonicalGreedyOptions options_;
 };
 

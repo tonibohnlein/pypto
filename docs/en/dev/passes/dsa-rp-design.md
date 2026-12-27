@@ -59,11 +59,18 @@ counts, then lower IDs. A sum **strictly above** the unreserved capacity proves
 infeasibility (`kNoFit`). Otherwise the solver tries placement. The bound can
 miss a larger clique, alignment costs or fragmentation.
 
-With eligible pairs, the strict attempt uses `SolveHeuristics`. A validated
-placement ends the solve. On a capacity proof or a heuristic miss
-(`kHeuristicMiss`), the adapter converts every eligible pair in this space
-to a whole-buffer penalty in one retry. The relaxed problem retains existing
-penalties and byte windows. It gets a fresh capacity check.
+Each space starts with a strict call to `Solve`. A capacity proof returns
+`kNoFit` with the conflicting buffer IDs and zero placement attempts. If
+every applicable attempt fails, `kHeuristicMiss` leaves feasibility unresolved.
+
+| Strict result | Eligible pipeline pairs | Action |
+| --- | --- | --- |
+| `kFeasible` | Any | Use the strict placement |
+| `kNoFit` or `kHeuristicMiss` | None | Report the strict failure |
+| `kNoFit` or `kHeuristicMiss` | One or more | Relax all eligible pairs and call `Solve` once more |
+
+The relaxed problem retains ordinary penalties and byte windows. It gets
+a fresh capacity check and its result is final for this space.
 
 ### Example with 128 KiB available in each space
 
@@ -83,7 +90,7 @@ already exceed capacity.
 ## Choosing a placement
 
 The default search tries up to eight deterministic placements and four
-seeded shuffles on each problem. It skips run 6 for uniform alignments.
+shuffles with seed 0 on each problem. It skips run 6 for uniform alignments.
 
 | Run | Buffer order | Address selection |
 | --- | ------------ | ----------------- |
@@ -99,15 +106,17 @@ seeded shuffles on each problem. It skips run 6 for uniform alignments.
 
 Pressure is the sum of the sizes of distinct hard neighbors, including
 co-live buffers and explicit separations. Recompute it after relaxation.
-Runs 4 and 6–8 break ties by decreasing size, then increasing buffer ID.
+Run 3 breaks ties by increasing ID. Runs 4 and 6–8 break ties by decreasing size, then increasing buffer ID.
 Size order breaks ties by lifetime start, then ID. Best fit chooses the
 earliest aligned base in each legal run of starting addresses and minimizes
 the slack to the last legal base in that run. Address ties favor lower offsets.
 
-Skip duplicate permutations within each address rule. Without effective
-penalties, minimum incremental penalty reduces to first fit. Validate every
-complete placement and score it against the active penalties, including
-first fit and best fit. Keep the first minimum and stop at zero cost.
+Without effective penalties, minimum incremental penalty reduces to first fit.
+Skip duplicate permutations within each effective address rule. A duplicate
+shuffle still consumes a draw. `attempts_evaluated` counts actual placements
+tried, including run 1. Validate every complete placement and score it
+against the active penalties, including first fit and best fit. Keep the
+first minimum and stop at zero cost.
 Invalid placements raise an internal compiler error.
 
 The C++ argument `relaxed_pipeline_weight` defaults to 10. A released pair
@@ -130,7 +139,6 @@ last buffer must differ from both its neighbors. The strict heuristics report
 a miss. Releasing all five pairs permits a placement with one overlap and
 cost 10.
 
-The final attempt uses `Solve` on the relaxed problem, or on the strict
-problem when no pair is eligible. After a heuristic miss it can retry without
-penalty guidance and then use bounded backtracking. Exhausting the candidate
-budget yields `kSearchExhausted`. The long-term recovery policy remains open.
+If the cycle edges are mandatory, the miss is terminal even when the adapter
+relaxes a separate eligible pair. A miss can also occur on a feasible input
+when every attempted order gets stuck.
