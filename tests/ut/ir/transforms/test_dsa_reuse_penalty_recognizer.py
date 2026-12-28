@@ -11,6 +11,10 @@ import pypto.language as pl
 import pytest
 from pypto import DataType, ir, passes, testing
 from pypto.backend import BackendType
+from pypto.ir.op import tile
+from pypto.ir.op.distributed import system_ops as dist_system
+from pypto.ir.op.distributed import tile_ops as dist_tile
+from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 
 
 def _plan_with_dsa_rp(program):
@@ -82,6 +86,584 @@ def _overlap(first: tuple[int, int], second: tuple[int, int]) -> bool:
     first_offset, first_size = first
     second_offset, second_size = second
     return first_offset < second_offset + second_size and second_offset < first_offset + first_size
+
+
+def test_dsa_rp_collects_sites_before_allocation(ascend_backend):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(self, x: pl.Tensor[[16, 16], pl.FP32]) -> pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec]:
+            created = pl.tile.create([16, 16], pl.FP32, target_memory=pl.Mem.Vec)
+            _view = pl.tile.slice(created, [8, 16], [0, 0])
+            loaded = pl.load(x, [0, 0], [16, 16], target_memory=pl.Mem.Vec)
+            summed = pl.add(loaded, loaded)
+            return summed
+
+    # No InitMemRef or allocation plan is needed to describe the GM source.
+    function = Before.get_function("main")
+    assert function is not None
+    create, view, load, add = testing._collect_dsa_operation_sites(function)
+    descriptor = {"is_result": True, "index": 0, "role": "descriptor", "read": "never", "write": "never"}
+    assert create["slots"] == [descriptor]
+    assert view["slots"] == [{**descriptor, "is_result": False}, descriptor]
+    assert create["aliases"] == {}
+    assert view["aliases"] == {0: 0}
+    assert load["operation"].args[0].same_as(function.params[0])
+    source = {"is_result": False, "index": 0, "role": "payload", "read": "always", "write": "never"}
+    result = {"is_result": True, "index": 0, "role": "payload", "read": "never", "write": "always"}
+    assert load["slots"] == [source, result]
+    assert add["slots"] == [source, {**source, "index": 1}, result]
+    assert add["operation"].args[0].same_as(add["operation"].args[1])
+    assert not any(site["may_have_unlisted_effects"] for site in (create, view, load, add))
+    assert all(site["ordering"] == "none" for site in (create, view, load, add))
+    assert isinstance(add["operation"], ir.Call)
+    assert add["pipe"] == testing.try_infer_pipe(add["operation"])
+
+
+def test_dsa_rp_direct_return_keeps_result_write(ascend_backend):
+    # Construct the return directly so the frontend cannot introduce a temporary.
+    span = ir.Span.unknown()
+    tile = ir.TileType([16, 16], DataType.FP32, memory_space=ir.MemorySpace.Vec)
+    x = ir.Var("x", tile, span)
+    summed = ir.Var("summed", tile, span)
+    add = ir.get_op("tile.add")
+    body = ir.SeqStmts(
+        [
+            ir.AssignStmt(summed, ir.Call(add, [x, x], tile, span), span),
+            ir.ReturnStmt([ir.Call(add, [summed, summed], tile, span)], span),
+        ],
+        span,
+    )
+    function = ir.Function("main", [x], [tile], body, span, type=ir.FunctionType.AIV)
+    bound, direct = testing._collect_dsa_operation_sites(function)
+    assert bound["result"] is not None and bound["result"].same_as(summed)
+    assert direct["result"] is None
+    assert direct["slots"] == bound["slots"]
+    assert direct["slots"][-1] == {
+        "is_result": True,
+        "index": 0,
+        "role": "payload",
+        "read": "never",
+        "write": "always",
+    }
+    assert not direct["may_have_unlisted_effects"]
+
+
+def test_dsa_rp_retains_unresolved_submit(ascend_backend):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def copy(
+            self, src: pl.Tensor[[16], pl.FP32], dst: pl.Out[pl.Tensor[[16], pl.FP32]]
+        ) -> pl.Tensor[[16], pl.FP32]:
+            return pl.store(pl.load(src, [0], [16]), [0], dst)
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(
+            self, x: pl.Tensor[[16], pl.FP32], dst: pl.Out[pl.Tensor[[16], pl.FP32]]
+        ) -> pl.Tensor[[16], pl.FP32]:
+            with pl.manual_scope():
+                first, tid = pl.submit(self.copy, x, dst)
+                result, _tid = pl.submit(self.copy, x, first, deps=[tid])
+            return result
+
+    function = Before.get_function("main")
+    assert function is not None
+    first, second = testing._collect_dsa_operation_sites(function)
+    assert isinstance(second["operation"], ir.Submit)
+    assert len(second["operation"].deps) == 1
+    for site in (first, second):
+        assert site["ordering"] == "unknown"
+        assert site["may_have_unlisted_effects"]
+        assert site["pipe"] is None
+        assert [(slot["read"], slot["write"]) for slot in site["slots"]] == [("unknown", "unknown")] * 3
+
+
+def test_dsa_rp_expand_descriptor_and_arithmetic_payload(ascend_backend):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(
+            self,
+            target: pl.Tile[[64, 64], pl.FP32, pl.Mem.Vec],
+            col: pl.Tile[[1, 64], pl.FP32, pl.Mem.Vec],
+            row: pl.Tile[[64, 1], pl.FP32, pl.Mem.Vec],
+            tmp: pl.Tile[[64, 64], pl.FP32, pl.Mem.Vec],
+        ):
+            _col = pl.tile.col_expand(target, col)
+            _col_added = pl.tile.col_expand_add(target, col)
+            _row = pl.tile.row_expand(target, row)
+            _row_added = pl.tile.row_expand_add(target, row, tmp)
+
+    function = Before.get_function("main")
+    assert function is not None
+    col, col_added, row, row_added = testing._collect_dsa_operation_sites(function)
+    for expand, arithmetic in ((col, col_added), (row, row_added)):
+        assert expand["operation"].args[0].same_as(arithmetic["operation"].args[0])
+        assert expand["slots"][0]["role"] == "descriptor"
+        assert expand["slots"][0]["read"] == "never"
+        assert arithmetic["slots"][0]["role"] == "payload"
+        assert arithmetic["slots"][0]["read"] == "always"
+        assert expand["slots"][1] == arithmetic["slots"][1]
+        assert expand["slots"][1]["read"] == "always"
+        assert expand["slots"][-1]["write"] == arithmetic["slots"][-1]["write"] == "always"
+    assert row_added["slots"][2]["role"] == "workspace"
+    assert row_added["slots"][2]["read"] == row_added["slots"][2]["write"] == "unknown"
+
+
+def test_dsa_rp_localizes_unknown_scratch_effects(ascend_backend):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(
+            self,
+            x: pl.Tile[[16, 64], pl.FP32, pl.Mem.Vec],
+            tmp: pl.Tile[[16, 64], pl.FP32, pl.Mem.Vec],
+            ci_tmp: pl.Tile[[1, 192], pl.FP32, pl.Mem.Vec],
+            cast_tmp: pl.Tile[[1, 256], pl.INT8, pl.Mem.Vec],
+        ):
+            _seq = pl.tile.ci(0, [1, 64], dtype=pl.INT32, tmp=ci_tmp)
+            _cast = pl.tile.cast(x, pl.INT8, mode="trunc", tmp=cast_tmp)
+            _sum = pl.tile.row_sum(x, tmp)
+            _minimum = pl.tile.row_min(x, tmp)
+            _maximum = pl.tile.row_max(x, tmp)
+            _col = pl.tile.col_sum(x)
+            _col_with_tmp = pl.tile.col_sum(x, tmp)
+
+    function = Before.get_function("main")
+    assert function is not None
+    with passes.PassContext([], enable_buffer_ir=False):
+        ci, cast, total, minimum, maximum, col, col_with_tmp = testing._collect_dsa_operation_sites(function)
+    assert ci["slots"][0]["index"] == 2  # Start and shape are scalar controls.
+    assert col["slots"] == [col_with_tmp["slots"][0], col_with_tmp["slots"][-1]]
+    for site in (ci, cast, col_with_tmp):
+        scratch = site["slots"][-2]
+        assert scratch["role"] == "workspace"
+        assert scratch["read"] == scratch["write"] == "unknown"
+        assert site["slots"][-1]["write"] == "always"
+        assert not site["may_have_unlisted_effects"]
+    # 64 FP32 columns fit one A2/A3 repeat. The row operations use no scratch.
+    for site in (total, minimum, maximum):
+        scratch = site["slots"][1]
+        assert scratch["role"] == "workspace"
+        assert scratch["read"] == scratch["write"] == "never"
+        assert site["slots"][-1]["write"] == "always"
+        assert not site["may_have_unlisted_effects"]
+    for site in (cast, total, minimum, maximum, col, col_with_tmp):
+        assert site["slots"][0]["read"] == "always"
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
+def test_dsa_rp_row_scratch_requires_target_and_width_evidence(ascend_backend):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(
+            self,
+            x: pl.Tensor[[16, 80], pl.FP32],
+            valid: pl.Scalar[pl.INDEX],
+            tmp: pl.Tile[[16, 80], pl.FP32, pl.Mem.Vec],
+        ):
+            narrow = pl.load(x, [0, 0], [16, 32], target_memory=pl.Mem.Vec)
+            wide = pl.load(x, [0, 0], [16, 80], target_memory=pl.Mem.Vec)
+            masked = pl.load(x, [0, 0], [16, 80], valid_shape=[16, 32], target_memory=pl.Mem.Vec)
+            dynamic = pl.load(x, [0, 0], [16, 80], valid_shape=[16, valid], target_memory=pl.Mem.Vec)
+            _narrow = pl.row_sum(narrow, tmp)
+            _wide = pl.row_sum(wide, tmp)
+            _masked = pl.row_sum(masked, tmp)
+            _dynamic = pl.row_sum(dynamic, tmp)
+
+    function = Before.get_function("main")
+    assert function is not None
+    with passes.PassContext([], enable_buffer_ir=False):
+        sites = testing._collect_dsa_operation_sites(function)
+    reductions = [site for site in sites if site["operation"].op.name == ir.get_op("tile.row_sum").name]
+    assert len(reductions) == 4
+    for i, site in enumerate(reductions):
+        # Wide descriptors need live validity evidence even with a static mask.
+        expected = "never" if i == 0 and ascend_backend == BackendType.Ascend910 else "unknown"
+        assert site["slots"][0]["read"] == "always"
+        assert site["slots"][1]["read"] == site["slots"][1]["write"] == expected
+        assert site["slots"][2]["write"] == "always"
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_dsa_rp_selected_recipes_at_allocation(ascend_backend, enabled: bool):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self, x: pl.Tensor[[16, 32], pl.FP32], out: pl.Out[pl.Tensor[[32, 16], pl.FP32]]
+        ) -> pl.Tensor[[32, 16], pl.FP32]:
+            src = pl.load(x, [0, 0], [16, 32])
+            tmp = pl.create_tile([16, 32], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+            total = pl.row_sum(src, tmp)
+            scaled = pl.row_expand_div(src, total)
+            result = pl.tile.transpose(scaled, 0, 1)
+            return pl.store(result, [0, 0], out)
+
+    captured: list[ir.Function] = []
+
+    def before_pass(pass_obj: passes.Pass, program: ir.Program) -> None:
+        if pass_obj.get_name() == "AllocateMemoryAddr":
+            function = program.get_function("main")
+            assert function is not None
+            assert function.attrs.get("buffer_ir_selected", False) is enabled
+            captured.append(function)
+
+    instrument = passes.CallbackInstrument(before_pass=before_pass)
+    with passes.PassContext(
+        [instrument], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=enabled
+    ):
+        lowered = PassManager(OptimizationStrategy.Default).run_passes(Before)
+        (before_allocation,) = captured
+        # The disabled path has no selection attribute. Query under the same
+        # context as allocation to preserve the explicit Tile override.
+        sites = {
+            site["operation"].op.name: site
+            for site in testing._collect_dsa_operation_sites(before_allocation)
+        }
+    function = lowered.get_function("main")
+    assert function is not None
+    assert (function.ir_stage == ir.FunctionIRStage.Buffer) is enabled
+    for op_name, scratch_index in (("tile.row_sum", 1), ("tile.transpose", 3)):
+        site = sites[ir.get_op(op_name).name]
+        assert not site["may_have_unlisted_effects"]
+        src, scratch, result = site["slots"]
+        assert [src["index"], scratch["index"], result["index"]] == [0, scratch_index, 0]
+        assert [src["role"], scratch["role"], result["role"]] == ["payload", "workspace", "payload"]
+        assert src["read"] == result["write"] == "always"
+        if enabled:
+            # Buffer argument 1 writes scratch and reads its descriptor only.
+            assert scratch["read"] == "never"
+            assert scratch["write"] == "always"
+        else:
+            expected = "never" if scratch_index == 1 else "unknown"
+            assert scratch["read"] == scratch["write"] == expected
+
+
+def test_dsa_rp_merge_sort_workspace_follows_sources(ascend_backend):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(
+            self,
+            a: pl.Tile[[1, 64], pl.FP32, pl.Mem.Vec],
+            b: pl.Tile[[1, 64], pl.FP32, pl.Mem.Vec],
+            c: pl.Tile[[1, 64], pl.FP32, pl.Mem.Vec],
+            d: pl.Tile[[1, 64], pl.FP32, pl.Mem.Vec],
+            tmp: pl.Tile[[1, 256], pl.FP32, pl.Mem.Vec],
+        ):
+            _two = pl.tile.mrgsort(a, b, tmp=tmp)
+            _three = pl.tile.mrgsort(a, b, c, tmp=tmp)
+            _four = pl.tile.mrgsort(a, b, c, d, tmp=tmp)
+
+    function = Before.get_function("main")
+    assert function is not None
+    sites = testing._collect_dsa_operation_sites(function)
+    assert len(sites) == 3
+    for count, site in enumerate(sites, start=2):
+        sources = site["slots"][:count]
+        assert all(slot["role"] == "payload" and slot["read"] == "always" for slot in sources)
+        scratch = site["slots"][count]
+        assert scratch["index"] == count and scratch["role"] == "workspace"
+        assert scratch["read"] == scratch["write"] == "unknown"
+        assert site["slots"][-1]["write"] == "always"
+
+
+def test_dsa_rp_mgather_distinguishes_shape_and_gm_scratch(ascend_backend):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            table: pl.Tensor[[64, 32], pl.FP16],
+            rows: pl.Tensor[[1, 16], pl.INT32],
+            indices: pl.Tensor[[16, 32], pl.INT32],
+            scratch: pl.Tensor[[512], pl.FP16],
+            idx_tile: pl.Tile[[1, 16], pl.INT32, pl.Mem.Vec],
+        ):
+            _vec = pl.tile.mgather(table, idx_tile)
+            _mat = pl.tile.mgather(table, rows, target_memory=pl.Mem.Mat, valid_shape=[9, 21])
+            _elem = pl.tile.mgather(
+                table, indices, coalesce="elem", target_memory=pl.Mem.Mat, scratch=scratch
+            )
+
+    function = Before.get_function("main")
+    assert function is not None
+    vec, mat, elem = testing._collect_dsa_operation_sites(function)
+    assert len(vec["operation"].args) == 2
+    assert len(mat["operation"].args) == 3
+    assert vec["slots"] == mat["slots"]
+    assert elem["slots"][:2] == mat["slots"][:2]
+    assert elem["slots"][2]["role"] == "workspace"
+    assert elem["slots"][2]["read"] == "never"
+    assert elem["slots"][2]["write"] == "always"
+
+
+def test_dsa_rp_store_atomic_changes_only_destination_read(ascend_backend):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(
+            self,
+            x: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec],
+            out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+        ):
+            _plain = pl.tile.store(x, [0, 0], out)
+            _atomic = pl.tile.store(x, [0, 0], out, atomic=pl.AtomicType.Add)
+
+    function = Before.get_function("main")
+    assert function is not None
+    plain, atomic = testing._collect_dsa_operation_sites(function)
+    for site in (plain, atomic):
+        assert site["aliases"] == {0: 2}
+        assert not site["may_have_unlisted_effects"]
+        assert [slot["index"] for slot in site["slots"]] == [0, 2, 0]
+        assert [slot["write"] for slot in site["slots"]] == ["never", "always", "never"]
+    assert plain["slots"][1]["read"] == "never"
+    assert atomic["slots"][1]["read"] == "always"
+    assert plain["slots"][0] == atomic["slots"][0]
+    assert plain["slots"][2] == atomic["slots"][2]
+
+
+def test_dsa_rp_accumulator_read_tracks_init_condition(ascend_backend):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIC)
+        def main(
+            self,
+            acc: pl.Tile[[16, 16], pl.FP32, pl.Mem.Acc],
+            lhs: pl.Tile[[16, 16], pl.BF16, pl.Mem.Left],
+            rhs: pl.Tile[[16, 16], pl.BF16, pl.Mem.Right],
+            init: pl.Scalar[pl.BOOL],
+        ):
+            _absent = pl.tile.matmul_acc(acc, lhs, rhs)
+            _false = pl.tile.matmul_acc(acc, lhs, rhs, init_cond=False)
+            _true = pl.tile.matmul_acc(acc, lhs, rhs, init_cond=True)
+            _guarded = pl.tile.matmul_acc(acc, lhs, rhs, init_cond=init)
+
+    function = Before.get_function("main")
+    assert function is not None
+    absent, disabled, enabled, guarded = testing._collect_dsa_operation_sites(function)
+    for site in (absent, disabled, enabled, guarded):
+        assert site["aliases"] == {0: 0}
+        assert [slot["write"] for slot in site["slots"]] == ["always", "never", "never", "never"]
+        assert [slot["read"] for slot in site["slots"][1:]] == ["always", "always", "never"]
+    assert absent["slots"][0]["read"] == disabled["slots"][0]["read"] == "always"
+    assert enabled["slots"][0]["read"] == "never"
+    read = guarded["slots"][0]["read"]
+    assert isinstance(read, tuple)
+    assert read[0].same_as(guarded["operation"].args[3])
+    assert read[1] is False
+
+
+def test_dsa_rp_tied_result_uses_argument_position(ascend_backend):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(
+            self,
+            x: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec],
+            indices: pl.Tile[[16, 16], pl.INT32, pl.Mem.Vec],
+        ):
+            _updated = pl.tile.scatter(x, x, indices)
+
+    function = Before.get_function("main")
+    assert function is not None
+    (site,) = testing._collect_dsa_operation_sites(function)
+    assert site["operation"].args[0].same_as(site["operation"].args[1])
+    assert [slot["index"] for slot in site["slots"] if not slot["is_result"]] == [0, 1, 2]
+    assert site["aliases"] == {0: 0}
+    assert site["slots"][-1]["write"] == "never"
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+def test_dsa_rp_mx_accumulator_has_no_init_condition(ascend_backend):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIC)
+        def main(
+            self,
+            acc: pl.Tile[[16, 128], pl.FP32, pl.Mem.Acc],
+            lhs: pl.Tile[[16, 64], pl.FP8E4M3FN, pl.Mem.Left],
+            lhs_scale: pl.Tile[[16, 2], pl.FP8E8M0, pl.Mem.LeftScale],
+            rhs: pl.Tile[[64, 128], pl.FP8E4M3FN, pl.Mem.Right],
+            rhs_scale: pl.Tile[[2, 128], pl.FP8E8M0, pl.Mem.RightScale],
+        ):
+            _updated = pl.tile.matmul_mx_acc(acc, lhs, lhs_scale, rhs, rhs_scale)
+
+    function = Before.get_function("main")
+    assert function is not None
+    (site,) = testing._collect_dsa_operation_sites(function)
+    assert site["aliases"] == {0: 0}
+    assert [s["read"] for s in site["slots"]] == ["always"] * 5 + ["never"]
+    assert [s["write"] for s in site["slots"]] == ["always"] + ["never"] * 5
+
+
+def test_dsa_rp_sparse_gather_results_keep_original_fields(ascend_backend):
+    span = ir.Span.unknown()
+    src = ir.Var("src", ir.TileType([16, 64], DataType.INT32, memory_space=ir.MemorySpace.Vec), span)
+    threshold = ir.Var("threshold", ir.ScalarType(DataType.INT32), span)
+    tmp = ir.Var("tmp", ir.TileType([1, 4672], DataType.UINT8, memory_space=ir.MemorySpace.Vec), span)
+    call = tile.gather_compare(src, threshold, tmp, cmp_mode="eq", out_cols=8)
+    pair = ir.Var("pair", call.type, span)
+    # Bind only the count. The indices are still computed even without a projection.
+    field = ir.TupleGetItemExpr(pair, 1, span)
+    count = ir.Var("count", field.type, span)
+    body = ir.SeqStmts([ir.AssignStmt(pair, call, span), ir.AssignStmt(count, field, span)], span)
+    function = ir.Function("main", [src, threshold, tmp], [], body, span, type=ir.FunctionType.AIV)
+    (site,) = testing._collect_dsa_operation_sites(function)
+    assert site["result_bindings"][0] is None
+    binding = site["result_bindings"][1]
+    assert binding is not None and binding.same_as(count)
+    assert [(s["is_result"], s["index"], s["role"], s["read"], s["write"]) for s in site["slots"]] == [
+        (False, 0, "payload", "always", "never"),
+        (False, 2, "workspace", "never", "always"),
+        (True, 0, "payload", "never", "always"),
+        (True, 1, "payload", "never", "always"),
+    ]
+
+
+def test_dsa_rp_extract_retains_scale_and_dynamic_offset(ascend_backend):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIC)
+        def main(
+            self,
+            src: pl.Tile[[64, 256], pl.INT32, pl.Mem.Acc],
+            scale: pl.Tile[[1, 96], pl.INT64, pl.Mem.Scaling],
+            row: pl.Scalar[pl.INDEX],
+        ):
+            _part = pl.tile.extract(
+                src, row, 32, [16, 64], target_memory=pl.Mem.Mat, dtype=pl.FP16, pre_quant=scale
+            )
+
+    function = Before.get_function("main")
+    assert function is not None
+    (site,) = testing._collect_dsa_operation_sites(function)
+    assert site["operation"].args[1].same_as(function.params[2])
+    assert [s["index"] for s in site["slots"]] == [0, 4, 0]
+    assert [s["read"] for s in site["slots"]] == ["always", "always", "never"]
+    assert [s["write"] for s in site["slots"]] == ["never", "never", "always"]
+
+
+def test_dsa_rp_preserves_ordering_without_placed_operands(ascend_backend):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(self, event: pl.Scalar[pl.INDEX], workspace: pl.Tensor[[16], pl.INT32]):
+            pl.system.barrier(pipe=pl.PipeType.V, core_type=pl.KernelType.AIV)
+            pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 3, core_type=pl.KernelType.AIV)
+            pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, event, core_type=pl.KernelType.AIV)
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            pl.system.syncall(
+                mode=pl.SyncAllMode.SOFT, core_type=pl.KernelType.AIV, gm_workspace=workspace, used_cores=1
+            )
+
+    function = Before.get_function("main")
+    assert function is not None
+    barrier, signal, wait, hard, soft = testing._collect_dsa_operation_sites(function)
+    for site in (barrier, signal, wait, hard, soft):
+        assert site["ordering"] == "explicit"
+        assert not site["may_have_unlisted_effects"]
+    assert all(not site["slots"] for site in (barrier, signal, wait, hard))
+    assert barrier["operation"].op.name == ir.get_op("system.bar_v").name
+    assert isinstance(signal["operation"], ir.Call) and isinstance(wait["operation"], ir.Call)
+    assert signal["operation"].kwargs["event_id"] == 3
+    assert wait["operation"].args[0].same_as(function.params[0])
+    assert wait["operation"].kwargs["src_pipe"] == pl.PipeType.MTE2
+    assert wait["operation"].kwargs["dst_pipe"] == pl.PipeType.V
+    assert wait["operation"].kwargs["core_type"] == "aiv"
+    assert soft["operation"].args[0].same_as(function.params[1])
+    (scratch,) = soft["slots"]
+    assert scratch["role"] == "workspace"
+    assert scratch["read"] == scratch["write"] == "always"
+
+
+@pytest.mark.parametrize("direction", ["get", "put"])
+def test_dsa_rp_async_transfer_keeps_session_and_tuple_alias(ascend_backend, direction: str):
+    span = ir.Span.unknown()
+    remote = ir.Var("remote", ir.DistributedTensorType([16, 32], DataType.FP32), span)
+    local = ir.Var("local", ir.TensorType([16, 32], DataType.FP32), span)
+    session = ir.Var("session", ir.AsyncSessionType.get(), span)
+    scratch = ir.Var("scratch", ir.TileType([1, 512], DataType.UINT8, memory_space=ir.MemorySpace.Vec), span)
+    dst, src = (local, remote) if direction == "get" else (remote, local)
+    # The internal Tile transfer returns (destination, event). Its mutable
+    # session is queue state, separate from the optional UB workspace.
+    result = ir.TupleType([dst.type, ir.AsyncEventType.get()])
+    transfer = ir.Call(
+        ir.get_op(f"pld.tile.{direction}_async"),
+        [dst, ir.ConstInt(1, DataType.INT32, span), src, session, scratch],
+        result,
+        span,
+    )
+    pair = ir.Var("pair", result, span)
+    function = ir.Function(
+        "main",
+        [remote, local, session, scratch],
+        [],
+        ir.AssignStmt(pair, transfer, span),
+        span,
+        type=ir.FunctionType.AIV,
+    )
+    (site,) = testing._collect_dsa_operation_sites(function)
+    assert site["ordering"] == "unknown"
+    assert site["operation"].args[3].same_as(session)
+    assert site["aliases"] == {0: 0}
+    assert [(s["index"], s["role"], s["read"], s["write"]) for s in site["slots"]] == [
+        (0, "payload", "always", "always"),
+        (2, "payload", "always", "never"),
+        (3, "session", "always", "always"),
+        (4, "workspace", "always", "always"),
+        (0, "payload", "never", "never"),
+    ]
+
+
+def test_dsa_rp_wait_event_distinguishes_task_handoff(ascend_backend):
+    span = ir.Span.unknown()
+    context = ir.Var("context", ir.CommCtxType.get(), span)
+    event = ir.Var("event", ir.AsyncEventType.get(), span)
+    session = ir.Var("session", ir.AsyncSessionType.get(), span)
+    body = ir.SeqStmts(
+        [
+            ir.AssignStmt(session, dist_system.make_session(context), span),
+            ir.EvalStmt(dist_system.wait_event(event, session), span),
+            ir.EvalStmt(dist_system.defer_wait_event(event, session), span),
+        ],
+        span,
+    )
+    function = ir.Function("main", [context, event], [], body, span, type=ir.FunctionType.AIV)
+    make, wait, defer = testing._collect_dsa_operation_sites(function)
+    assert make["may_have_unlisted_effects"]
+    assert wait["ordering"] == "explicit" and wait["may_have_unlisted_effects"]
+    assert defer["ordering"] == "unknown"
+    for site in (wait, defer):
+        assert site["operation"].args[0].same_as(event)
+        assert site["operation"].args[1].same_as(session)
+
+
+def test_dsa_rp_transfer_staging_is_not_a_payload_read(ascend_backend):
+    span = ir.Span.unknown()
+    remote = ir.Var("remote", ir.DistributedTensorType([16, 32], DataType.FP32), span)
+    local = ir.Var("local", ir.TensorType([16, 32], DataType.FP32), span)
+    stage_type = ir.TileType([16, 32], DataType.FP32, memory_space=ir.MemorySpace.Vec)
+    first, second = ir.Var("first", stage_type, span), ir.Var("second", stage_type, span)
+    get = dist_tile.get(local, 1, remote, first)
+    put = dist_tile.put(remote, 1, local, first, stage2=second, atomic=ir.AtomicType.Add)
+    body = ir.SeqStmts([ir.EvalStmt(get, span), ir.EvalStmt(put, span)], span)
+    function = ir.Function("main", [remote, local, first, second], [], body, span, type=ir.FunctionType.AIV)
+    pull, push = testing._collect_dsa_operation_sites(function)
+    assert pull["slots"][0]["read"] == "never"
+    assert push["slots"][0]["read"] == "always"
+    for site in (pull, push):
+        assert site["ordering"] == "unknown"
+        assert site["slots"][0]["write"] == "always"
+        assert site["slots"][1]["read"] == "always"
+        for scratch in site["slots"][2:]:
+            assert scratch["role"] == "workspace"
+            assert scratch["read"] == scratch["write"] == "unknown"
+    assert [s["index"] for s in push["slots"]] == [0, 2, 3, 4]
 
 
 def test_dsa_rp_recognizes_cross_pipe_war(ascend_backend):
@@ -465,6 +1047,16 @@ def test_dsa_rp_tile_assemble_is_an_execution_write():
             return pl.store(next_value, [0, 0], output)
 
     ranges = _tile_ranges(_plan_with_dsa_rp(Before))
+    function = Before.get_function("main")
+    assert function is not None
+    assemble = next(
+        site
+        for site in testing._collect_dsa_operation_sites(function)
+        if site["operation"].op.name == ir.get_op("tile.assemble").name
+    )
+    assert assemble["aliases"] == {0: 0}
+    assert [s["write"] for s in assemble["slots"]] == ["always", "never", "never"]
+    assert assemble["slots"][0]["read"] == "unknown"
     assert not _overlap(ranges["_assembled"], ranges["next_value"])
 
 
@@ -735,11 +1327,55 @@ def test_dsa_rp_tracks_tmov_x2zz_write_workspace(ascend_backend):
             _later = pl.load(input_b, [0, 0], [1, 96], target_memory=pl.Mem.Vec)
             return pl.store(moved, [0, 0], output)
 
+    function = Before.get_function("main")
+    assert function is not None
+    moved = testing._collect_dsa_operation_sites(function)[2]
+    assert [(slot["role"], slot["read"], slot["write"]) for slot in moved["slots"]] == [
+        ("payload", "always", "never"),
+        ("workspace", "never", "always"),
+        ("payload", "never", "always"),
+    ]
     pairs = _recognized_pairs(Before)
     ranges = _tile_ranges(_plan_with_dsa_rp(Before))
     for prior in ("source", "temporary"):
         assert frozenset((prior, "_later")) in pairs
         assert not _overlap(ranges[prior], ranges["_later"])
+
+
+@pytest.mark.parametrize("valid_columns", [24, 32])
+def test_dsa_rp_accumulator_init_does_not_prove_a_whole_write(ascend_backend, valid_columns: int):
+    # The result retains the accumulator's full [16, 32] descriptor even
+    # when the initializing product writes only [16, 24]. Neither form has
+    # a whole-window proof for the first update in the legacy pair model.
+    program = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIC)
+    def main(self, lhs: pl.Tensor[[16, 16], pl.FP16], seed: pl.Tensor[[16, 32], pl.FP16],
+             rhs: pl.Tensor[[16, 32], pl.FP16], out: pl.Out[pl.Tensor[[16, 32], pl.FP32]]
+             ) -> pl.Tensor[[16, 32], pl.FP32]:
+        left = pl.load(lhs, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
+        full = pl.load(seed, [0, 0], [16, 32], target_memory=pl.Mem.Mat)
+        partial = pl.load(rhs, [0, 0], [16, 32], valid_shape=[16, {valid_columns}], target_memory=pl.Mem.Mat)
+        a = pl.move(left, target_memory=pl.Mem.Left)
+        b = pl.move(full, target_memory=pl.Mem.Right)
+        c = pl.move(partial, target_memory=pl.Mem.Right)
+        prior = pl.matmul(a, b)
+        first = pl.store(prior, [0, 0], out)
+        acc = pl.tile.create([16, 32], pl.FP32, target_memory=pl.Mem.Acc)
+        updated = pl.matmul_acc(acc, a, c, init_cond=True)
+        return pl.store(updated, [0, 0], first)
+""")
+    function = program.get_function("main")
+    assert function is not None
+    update = next(
+        site
+        for site in testing._collect_dsa_operation_sites(function)
+        if site["operation"].op.name == ir.get_op("tile.matmul_acc").name
+    )
+    assert update["slots"][0]["read"] == "never"
+    assert update["slots"][0]["write"] == "always"
+    assert frozenset(("prior", "acc")) not in _recognized_pairs(program)
 
 
 def test_matmul_acc_functional_access_does_not_poison_allocation(ascend_backend):

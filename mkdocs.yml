@@ -378,6 +378,8 @@ nav:
           - en/dev/passes/92-diagnostics.md
           - en/dev/passes/99-verifier.md
           - en/dev/passes/dsa-rp-design.md
+          - en/dev/passes/dsa-rp-recognition-principles.md
+          - en/dev/passes/dsa-rp-access-design.md
           - en/dev/passes/loop-carried-dep-compression.md
           - en/dev/passes/utils.md
       - Language:

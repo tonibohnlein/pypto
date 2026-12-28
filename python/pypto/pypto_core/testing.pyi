@@ -15,7 +15,7 @@ Internal testing utilities (do not use in production)
 
 from typing import Literal, NoReturn, TypedDict
 
-from .ir import BufferAccess, BufferResultBehavior, Call, Expr, Function, OpIRStage, Type
+from .ir import BufferAccess, BufferResultBehavior, Call, Expr, Function, OpIRStage, Submit, Type, Var
 
 def validate_buffer_op_contract(
     stage: OpIRStage,
@@ -40,6 +40,23 @@ def validate_op_type_registration(
 
 def validate_buffer_call(call: Call) -> None:
     """Validate a stored Buffer call without changing its arguments or result type."""
+
+class _DsaSlotEffects(TypedDict):
+    is_result: bool
+    index: int
+    role: Literal["unknown", "payload", "workspace", "descriptor", "session"]
+    read: Literal["unknown", "never", "always"] | tuple[Expr, bool]
+    write: Literal["unknown", "never", "always"] | tuple[Expr, bool]
+
+class _DsaOperationSite(TypedDict):
+    operation: Call | Submit
+    result: Var | None
+    result_bindings: dict[int, Var | None]
+    aliases: dict[int, int]
+    pipe: int | None
+    may_have_unlisted_effects: bool
+    ordering: Literal["unknown", "none", "explicit"]
+    slots: list[_DsaSlotEffects]
 
 class DsaReusePenaltyEdge(TypedDict):
     """One internal pre-solver DSA-RP recognizer result."""
@@ -79,6 +96,9 @@ def raise_internal_error_with_span(message: str, filename: str, line: int, col: 
 
 def rethrow_with_message(kind: str, original: str, replacement: str) -> NoReturn:
     """Raise `kind` and rethrow it via Error::RethrowWithMessage for testing"""
+
+def _collect_dsa_operation_sites(function: Function) -> list[_DsaOperationSite]:
+    """Return DSA-RP operation effects before allocation lookup."""
 
 def recognize_dsa_reuse_penalties(function: Function) -> list[DsaReusePenaltyEdge]:
     """Return recognized DSA-RP edges without running placement."""

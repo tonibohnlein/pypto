@@ -96,6 +96,24 @@ half-open lifetime. The problem has:
 - a hard arena-capacity bound. Capacity and correctness are never traded for a
   lower reuse cost.
 
+Before looking up placement intervals, the recognizer collects the
+[operation effects](dsa-rp-access-design.md) of each static site. This
+keeps GM operands, views and explicit ordering operations visible. A
+result tied to an operand represents the same update. A descriptor-only
+operand contributes no payload read. A workspace declaration can
+describe a write without proving that the instruction touches the whole
+workspace.
+
+For example, `tile.matmul_acc` with `init_cond=True` skips the old
+accumulator read. The product can still cover only part of the accumulator.
+The whole-buffer recognizer retains the declared `ReadWrite` update for
+this handoff check. It requires separate evidence of a complete first write.
+
+The current whole-buffer recognizer projects these facts onto placed
+tiles. It does not match signal and wait events, reason about individual
+loop visits or charge partial byte conflicts. Those questions belong
+to the proposed [reuse analysis](dsa-rp-recognition-principles.md).
+
 Recognition is conservative. It requires complete access information,
 full-allocation handoff endpoints, and a verified initial write. Same-pipe,
 partial-view, or uncertain cases receive no penalty. The active backend maps

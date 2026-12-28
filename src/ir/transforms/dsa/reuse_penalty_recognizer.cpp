@@ -33,11 +33,11 @@
 #include "pypto/ir/pipe.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/stmt.h"
-#include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
+#include "src/ir/transforms/dsa/operation_effects.h"
 
 namespace pypto {
 namespace ir {
@@ -64,17 +64,6 @@ enum class AccessKind : uint8_t {
 constexpr size_t kResourceCount = static_cast<size_t>(PipeType::ALL) + 1;
 
 size_t ResourceIndex(PipeType resource) { return static_cast<size_t>(resource); }
-
-struct StructuredPath {
-  size_t id = 0;
-  bool in_loop = false;
-
-  bool operator==(const StructuredPath& other) const { return id == other.id; }
-
-  bool operator!=(const StructuredPath& other) const { return !(*this == other); }
-
-  bool operator<(const StructuredPath& other) const { return id < other.id; }
-};
 
 struct AccessEndpoint {
   size_t global_order = 0;
@@ -131,75 +120,15 @@ bool SameAllocation(const VarPtr& first, const VarPtr& second) {
   return GetDefinedMemRef(first_tile)->base_.get() == GetDefinedMemRef(second_tile)->base_.get();
 }
 
-using TupleResultElements = std::unordered_map<const Var*, std::map<int, VarPtr>>;
-
-class TupleResultCollector : public IRVisitor {
+class AccessCollector {
  public:
-  const TupleResultElements& Elements() const { return elements_; }
-
- protected:
-  void VisitStmt_(const AssignStmtPtr& op) override {
-    if (const auto get_item = As<TupleGetItemExpr>(op->value_)) {
-      if (const VarPtr tuple = AsVarLike(get_item->tuple_); tuple && get_item->index_ >= 0) {
-        elements_[tuple.get()][get_item->index_] = op->var_;
-      }
-    }
-    IRVisitor::VisitStmt_(op);
-  }
-
- private:
-  TupleResultElements elements_;
-};
-
-class AccessCollector : public IRVisitor {
- public:
-  AccessCollector(const AllocationPlan& plan, std::unordered_map<const Var*, size_t> interval_by_base,
-                  TupleResultElements tuple_results, const backend::Backend& backend)
-      : plan_(plan),
-        interval_by_base_(std::move(interval_by_base)),
-        tuple_results_(std::move(tuple_results)),
-        backend_(backend),
-        summaries_(plan.intervals.size()) {}
-
-  void Collect(const StmtPtr& body) { VisitStmt(body); }
+  AccessCollector(const AllocationPlan& plan, std::unordered_map<const Var*, size_t> interval_by_base)
+      : plan_(plan), interval_by_base_(std::move(interval_by_base)), summaries_(plan.intervals.size()) {}
 
   const std::vector<AllocationAccessSummary>& Summaries() const { return summaries_; }
 
- protected:
-  void VisitStmt_(const AssignStmtPtr& op) override {
-    RecordCall(As<Call>(op->value_), op->var_);
-    ++global_order_;
-  }
-
-  void VisitStmt_(const EvalStmtPtr& op) override {
-    RecordCall(As<Call>(op->expr_), nullptr);
-    ++global_order_;
-  }
-
-  void VisitStmt_(const ReturnStmtPtr& op) override {
-    for (const ExprPtr& value : op->value_) {
-      RecordCall(As<Call>(value), nullptr);
-    }
-    ++global_order_;
-  }
-
-  void VisitStmt_(const IfStmtPtr& op) override {
-    const StructuredPath parent = current_path_;
-    current_path_ = {next_path_id_++, parent.in_loop};
-    VisitControlFlowBody(op->then_body_);
-    current_path_ = parent;
-    if (op->HasElse()) {
-      current_path_ = {next_path_id_++, parent.in_loop};
-      VisitControlFlowBody(op->else_body_);
-      current_path_ = parent;
-    }
-  }
-
-  void VisitLoopStmt_(const LoopStmtPtr& op) override {
-    const StructuredPath parent = current_path_;
-    current_path_ = {next_path_id_++, true};
-    VisitControlFlowBody(op->body_);
-    current_path_ = parent;
+  void Collect(const std::vector<OperationSite>& sites) {
+    for (const auto& site : sites) RecordCall(site);
   }
 
  private:
@@ -210,20 +139,6 @@ class AccessCollector : public IRVisitor {
     const MemRefPtr memref = GetDefinedMemRef(tile);
     const auto found = interval_by_base_.find(memref->base_.get());
     return found == interval_by_base_.end() ? std::nullopt : std::optional<size_t>(found->second);
-  }
-
-  std::vector<VarPtr> ResolveCallResults(const VarPtr& result) const {
-    if (!result) return {};
-    if (!As<TupleType>(result->GetType())) return {result};
-    const auto found = tuple_results_.find(result.get());
-    if (found == tuple_results_.end()) return {};
-    std::vector<VarPtr> results;
-    results.reserve(found->second.size());
-    for (const auto& [index, element] : found->second) {
-      static_cast<void>(index);
-      results.push_back(element);
-    }
-    return results;
   }
 
   bool IsFullAllocationAccess(const VarPtr& var, size_t interval) const {
@@ -254,12 +169,11 @@ class AccessCollector : public IRVisitor {
     return IsFullyValidTile(As<TileType>(call->args_[0]->GetType()));
   }
 
-  static bool IsProvablyWholeAssemble(const CallPtr& call, const std::vector<VarPtr>& results) {
-    if (!IsOp(call, "tile.assemble") || call->args_.size() != 3 || results.size() != 1) return false;
+  static bool IsProvablyWholeAssemble(const CallPtr& call, const VarPtr& result_var) {
+    if (!IsOp(call, "tile.assemble") || call->args_.size() != 3 || !result_var) return false;
 
     const VarPtr target_var = AsVarLike(call->args_[0]);
     const VarPtr source_var = AsVarLike(call->args_[1]);
-    const VarPtr& result_var = results.front();
     const auto target = target_var ? As<TileType>(target_var->GetType()) : nullptr;
     const auto source = source_var ? As<TileType>(source_var->GetType()) : nullptr;
     const auto result = result_var ? As<TileType>(result_var->GetType()) : nullptr;
@@ -275,8 +189,8 @@ class AccessCollector : public IRVisitor {
     return SameAllocation(target_var, result_var);
   }
 
-  static bool IsProvablyBoundScaleExtract(const CallPtr& call, const std::vector<VarPtr>& results) {
-    if (!IsOp(call, "tile.extract_into") || call->args_.size() != 4 || results.size() != 1) {
+  static bool IsProvablyBoundScaleExtract(const CallPtr& call, const VarPtr& result) {
+    if (!IsOp(call, "tile.extract_into") || call->args_.size() != 4 || !result) {
       return false;
     }
     const auto dst_var = AsVarLike(call->args_[0]);
@@ -286,40 +200,7 @@ class AccessCollector : public IRVisitor {
     // of a whole-allocation transfer, so do not promote it.
     return dst &&
            (dst->memory_space_ == MemorySpace::LeftScale || dst->memory_space_ == MemorySpace::RightScale) &&
-           SameAllocation(dst_var, results.front());
-  }
-
-  static ExecutionMemoryAccessEvidence ResolveAccessEvidence(const CallPtr& call,
-                                                             const std::vector<VarPtr>& results) {
-    const auto& registry = OpRegistry::GetInstance();
-    if (!registry.IsRegistered(call->op_->name_)) return ExecutionMemoryAccessEvidence::Unknown;
-
-    const ExecutionMemoryAccessEvidence registered =
-        registry.GetEntry(call->op_->name_).GetExecutionMemoryAccessEvidence();
-    if (registered != ExecutionMemoryAccessEvidence::Unknown) return registered;
-
-    // Destination-passing and subrange operations remain Unknown by default.
-    // These cases are promoted locally only when their operands prove an
-    // exact whole-window access.
-    if (IsProvablyWholeStore(call) || IsProvablyWholeAssemble(call, results) ||
-        IsProvablyBoundScaleExtract(call, results)) {
-      return ExecutionMemoryAccessEvidence::Functional;
-    }
-    return ExecutionMemoryAccessEvidence::Unknown;
-  }
-
-  void Poison(const std::vector<std::pair<size_t, VarPtr>>& reads,
-              const std::vector<std::pair<size_t, VarPtr>>& writes) {
-    std::unordered_set<size_t> touched;
-    for (const auto& [interval, var] : reads) {
-      static_cast<void>(var);
-      touched.insert(interval);
-    }
-    for (const auto& [interval, var] : writes) {
-      static_cast<void>(var);
-      touched.insert(interval);
-    }
-    for (size_t interval : touched) summaries_[interval].has_unknown_access = true;
+           SameAllocation(dst_var, result);
   }
 
   void RecordAccess(size_t interval, AccessEndpoint endpoint, const VarPtr& var) {
@@ -332,65 +213,64 @@ class AccessCollector : public IRVisitor {
     summaries_[interval].accesses.push_back(endpoint);
   }
 
-  void RecordCall(const CallPtr& call, const VarPtr& result) {
-    if (!call || !call->op_) return;
+  void RecordCall(const OperationSite& site) {
+    const auto& effects = site.effects;
+    if (effects.evidence == ExecutionMemoryAccessEvidence::NoAccess) return;
+    const auto call = As<Call>(site.operation);
 
-    const std::vector<VarPtr> results = ResolveCallResults(result);
-    const bool whole_assemble = IsProvablyWholeAssemble(call, results);
-    std::vector<std::pair<size_t, VarPtr>> reads;
-    std::vector<std::pair<size_t, VarPtr>> writes;
-    const auto& registry = OpRegistry::GetInstance();
-    const OpRegistryEntry* entry =
-        registry.IsRegistered(call->op_->name_) ? &registry.GetEntry(call->op_->name_) : nullptr;
-    for (size_t argument_index = 0; argument_index < call->args_.size(); ++argument_index) {
-      // A whole-window assemble overwrites the target. Its old contents are
-      // not an input access; partial assemble remains Unknown and is poisoned.
-      const VarPtr var = AsVarLike(call->args_[argument_index]);
-      const auto interval = FindInterval(var);
+    // These are whole-window proofs for the existing pair model. They do
+    // not change the operation's data effects or establish a general
+    // transfer contract for a partial view.
+    const auto* entry = call ? LookupOpEntry(call->op_) : nullptr;
+    const bool whole_assemble = entry && IsProvablyWholeAssemble(call, site.result);
+    const bool known = effects.evidence == ExecutionMemoryAccessEvidence::Functional ||
+                       (entry && (whole_assemble || IsProvablyWholeStore(call) ||
+                                  IsProvablyBoundScaleExtract(call, site.result)));
+    for (const auto& slot : effects.slots) {
+      const auto interval = FindInterval(slot.binding);
       if (!interval) continue;
-      const ArgEffect effect = entry ? entry->GetArgEffect(argument_index, call->kwargs_) : ArgEffect::Read;
-      if (ArgEffectReads(effect) && !(whole_assemble && argument_index == 0)) {
-        reads.emplace_back(*interval, var);
+      if (!known || !effects.pipe) {
+        summaries_[*interval].has_unknown_access = true;
+        continue;
       }
-      if (ArgEffectWrites(effect)) writes.emplace_back(*interval, var);
-    }
-    for (const VarPtr& output : results) {
-      if (const auto interval = FindInterval(output)) writes.emplace_back(*interval, output);
-    }
-    if (reads.empty() && writes.empty()) return;
 
-    const ExecutionMemoryAccessEvidence evidence = ResolveAccessEvidence(call, results);
-    if (evidence == ExecutionMemoryAccessEvidence::NoAccess) return;
-    if (evidence == ExecutionMemoryAccessEvidence::Unknown) {
-      Poison(reads, writes);
-      return;
+      // The argument owns the update. A mismatched allocation cannot
+      // safely inherit the argument's access summary.
+      if (slot.aliased_argument) {
+        const auto operand = AsVarLike(call->args_[*slot.aliased_argument]);
+        if (!SameAllocation(operand, slot.binding)) summaries_[*interval].has_unknown_access = true;
+        continue;
+      }
+      const bool overwrite = whole_assemble && slot.index == 0;
+      if ((!overwrite && slot.read.kind == Effect::Unknown) || slot.write.kind == Effect::Unknown) {
+        summaries_[*interval].has_unknown_access = true;
+        continue;
+      }
+      // The whole-pair sweep cannot evaluate runtime conditions. Keep a
+      // guarded direction as a possible access on every visit.
+      const bool write = slot.write.kind != Effect::Never;
+      // An initializing MAD can omit the accumulator read while writing
+      // only the product-shaped view of a wider accumulator. Preserve the
+      // declared ReadWrite update in this sweep so the full accumulator
+      // descriptor alone cannot establish a fresh whole-allocation write.
+      const bool declared_update = !slot.is_result && write && slot.read.kind == Effect::Never &&
+                                   entry->GetOutputReusesInputArg() == slot.index &&
+                                   entry->GetArgEffect(slot.index, call->kwargs_) == ArgEffect::ReadWrite;
+      const bool read = !overwrite && (slot.read.kind != Effect::Never || declared_update);
+      if (read) {
+        RecordAccess(*interval, {site.global_order, *effects.pipe, AccessKind::Read, site.path},
+                     slot.binding);
+      }
+      if (write) {
+        RecordAccess(*interval, {site.global_order, *effects.pipe, AccessKind::Write, site.path},
+                     slot.binding);
+      }
     }
-
-    const std::optional<PipeType> resource = backend_.TryInferPipe(call);
-    if (!resource) {
-      Poison(reads, writes);
-      return;
-    }
-
-    AccessEndpoint read_endpoint;
-    read_endpoint.global_order = global_order_;
-    read_endpoint.resource = *resource;
-    read_endpoint.access_kind = AccessKind::Read;
-    read_endpoint.path = current_path_;
-    AccessEndpoint write_endpoint = read_endpoint;
-    write_endpoint.access_kind = AccessKind::Write;
-    for (const auto& [interval, var] : reads) RecordAccess(interval, read_endpoint, var);
-    for (const auto& [interval, output] : writes) RecordAccess(interval, write_endpoint, output);
   }
 
   const AllocationPlan& plan_;
   std::unordered_map<const Var*, size_t> interval_by_base_;
-  TupleResultElements tuple_results_;
-  const backend::Backend& backend_;
   std::vector<AllocationAccessSummary> summaries_;
-  size_t global_order_ = 0;
-  size_t next_path_id_ = 1;
-  StructuredPath current_path_;
 };
 
 std::optional<CompactAccessSummary> CompactSummary(const AllocationAccessSummary& summary) {
@@ -445,6 +325,7 @@ std::vector<RecognizedReusePenalty> RecognizeReusePenalties(
   if (pipeline_hazards) pipeline_hazards->clear();
   if (!func || allocation_plan.intervals.empty()) return {};
 
+  const auto sites = CollectOperationSites(func, backend);
   std::unordered_map<const Var*, size_t> interval_by_base;
   for (size_t index = 0; index < allocation_plan.intervals.size(); ++index) {
     const auto tile = As<TileType>(allocation_plan.intervals[index].variable->GetType());
@@ -452,11 +333,8 @@ std::vector<RecognizedReusePenalty> RecognizeReusePenalties(
     interval_by_base.emplace(GetDefinedMemRef(tile)->base_.get(), index);
   }
 
-  TupleResultCollector tuple_result_collector;
-  tuple_result_collector.VisitStmt(func->body_);
-  AccessCollector collector(allocation_plan, std::move(interval_by_base), tuple_result_collector.Elements(),
-                            backend);
-  collector.Collect(func->body_);
+  AccessCollector collector(allocation_plan, std::move(interval_by_base));
+  collector.Collect(sites);
 
   std::vector<std::optional<CompactAccessSummary>> compact_summaries;
   compact_summaries.reserve(collector.Summaries().size());

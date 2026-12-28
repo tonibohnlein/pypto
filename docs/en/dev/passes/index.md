@@ -111,6 +111,8 @@ Keep the English and Chinese documentation synchronized.
 | ---- | -------------- |
 | [Shared Pass Utilities](utils.md) | Reusable helpers in `include/pypto/ir/transforms/utils/` |
 | [DSA-RP Design](dsa-rp-design.md) | How a function's allocations form independent placement problems |
+| [DSA-RP Reuse Recognition Principles](dsa-rp-recognition-principles.md) | How to identify extra ordering caused by optional storage reuse |
+| [DSA-RP Access Design](dsa-rp-access-design.md) | Proposed interfaces for operation semantics and physical storage access |
 | [Loop-Carried Compiler Dependency Compression](loop-carried-dep-compression.md) | How loop-carried dependency edges are compressed |
 
 ## See Also

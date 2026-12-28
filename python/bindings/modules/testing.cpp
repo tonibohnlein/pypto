@@ -45,8 +45,10 @@
 #include "pypto/ir/span.h"
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
 #include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
+#include "pypto/ir/transforms/utils/buffer_ir_selection.h"
 #include "pypto/ir/transforms/utils/core_affinity.h"
 #include "pypto/ir/type.h"
+#include "src/ir/transforms/dsa/operation_effects.h"
 
 namespace nb = nanobind;
 
@@ -212,6 +214,59 @@ void ValidateOpTypeRegistrationForTesting(ir::OpIRStage stage, bool internal_onl
   INTERNAL_UNREACHABLE << "Error::RethrowWithMessage returned for kind '" << kind << "'";
 }
 
+// Expose the recognizer's own site records before any interval lookup.
+nb::list CollectDsaOperationSitesForTesting(const ir::FunctionPtr& func) {
+  ir::BufferIRFunctionScope buffer_scope(func);
+  using ir::dsa_adapter::Effect;
+  using ir::dsa_adapter::Ordering;
+  using ir::dsa_adapter::Role;
+  const auto role_name = [](Role role) {
+    if (role == Role::Payload) return "payload";
+    if (role == Role::Workspace) return "workspace";
+    if (role == Role::Descriptor) return "descriptor";
+    if (role == Role::Session) return "session";
+    return "unknown";
+  };
+  const auto direction = [](const Effect& effect) -> nb::object {
+    if (effect.kind == Effect::If) return nb::make_tuple(effect.condition, effect.sense);
+    if (effect.kind == Effect::Always) return nb::str("always");
+    if (effect.kind == Effect::Never) return nb::str("never");
+    return nb::str("unknown");
+  };
+  nb::list sites;
+  for (const auto& site :
+       ir::dsa_adapter::CollectOperationSites(func, *backend::BackendConfig::GetBackend())) {
+    nb::dict item;
+    item["operation"] = site.operation;
+    item["result"] = site.result;
+    item["pipe"] = nb::none();
+    if (site.effects.pipe) item["pipe"] = static_cast<int>(*site.effects.pipe);
+    item["may_have_unlisted_effects"] = site.effects.may_have_unlisted_effects;
+    item["ordering"] = "unknown";
+    if (site.effects.ordering == Ordering::None) item["ordering"] = "none";
+    if (site.effects.ordering == Ordering::Explicit) item["ordering"] = "explicit";
+    nb::list slots;
+    nb::dict result_bindings;
+    nb::dict aliases;
+    for (const auto& slot : site.effects.slots) {
+      if (slot.is_result) result_bindings[nb::int_(slot.index)] = slot.binding;
+      if (slot.aliased_argument) aliases[nb::int_(slot.index)] = *slot.aliased_argument;
+      nb::dict record;
+      record["is_result"] = slot.is_result;
+      record["index"] = slot.index;
+      record["role"] = role_name(slot.role);
+      record["read"] = direction(slot.read);
+      record["write"] = direction(slot.write);
+      slots.append(std::move(record));
+    }
+    item["slots"] = std::move(slots);
+    item["result_bindings"] = std::move(result_bindings);
+    item["aliases"] = std::move(aliases);
+    sites.append(std::move(item));
+  }
+  return sites;
+}
+
 /**
  * @brief Return DSA-RP recognizer output without running placement.
  *
@@ -220,6 +275,7 @@ void ValidateOpTypeRegistrationForTesting(ir::OpIRStage stage, bool internal_onl
  * to distinguish edge construction from solver tie-breaking.
  */
 nb::list RecognizeDsaReusePenaltiesForTesting(const ir::FunctionPtr& func) {
+  ir::BufferIRFunctionScope buffer_scope(func);
   const ir::dsa_adapter::AllocationPlan plan = ir::dsa_adapter::BuildDsaAllocationPlan(func);
   const auto penalties =
       ir::dsa_adapter::RecognizeReusePenalties(func, plan, *backend::BackendConfig::GetBackend());
@@ -374,6 +430,9 @@ void BindTesting(nb::module_& m) {
   testing.def("rethrow_with_message", &rethrow_with_message, nb::arg("kind"), nb::arg("original"),
               nb::arg("replacement"),
               "Raise `kind` and rethrow it via Error::RethrowWithMessage for testing");
+
+  testing.def("_collect_dsa_operation_sites", &CollectDsaOperationSitesForTesting, nb::arg("function"),
+              "Return DSA-RP operation effects before allocation lookup.");
 
   testing.def("recognize_dsa_reuse_penalties", &RecognizeDsaReusePenaltiesForTesting, nb::arg("function"),
               "Return recognized DSA-RP edges without running placement");
