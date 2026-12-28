@@ -40,15 +40,18 @@ first looked up allocation intervals. Calls without mapped operands were
 dropped, losing information about GM and ordering sites. The new
 `CollectOperationSites` describes each site before looking up intervals.
 The whole-buffer recognizer projects those records onto the allocations
-it knows about. The footprint query below is still a design proposal.
-This sketch shows how the two queries fit together.
+it knows about. The physical query consumes the same records in the
+private testing interface. Penalty selection still uses the existing
+whole-buffer checks. This sketch shows how the two queries fit together.
 
 ```cpp
-auto effects = DescribeOperation(site, backend, lowering);
-index.RecordSite(site, effects);
+auto sites = CollectOperationSites(func, backend);
+const auto root_extents = IndexAllocationExtents(plan);
+FootprintAnalysis footprints(backend, func->body_, sites, root_extents);
 
-// Later, for an execution under consideration
-auto bytes = DescribeFootprint(index.GetAccess(id), storage, bindings);
+// One slot of this site, under facts supplied for this visit
+const auto& site = sites[site_index];
+auto access = footprints.Describe(site, site.effects.slots[slot_index], direction, visit);
 ```
 
 ### 1. Which operands does this operation access?
@@ -261,7 +264,7 @@ directions at allocation for the tested IR.
 **Workspace contents and physical use.** A workspace read describes
 consumption of the incoming contents. An instruction can write its own
 intermediate values and read them back without consuming those contents.
-The proposed footprint query could refine an unknown scratch access at
+The footprint query can refine an unknown scratch access at
 a particular visit. For plain native A2/A3 row sum, take a source and a
 scratch tile each with shape 2 × 80, FP32 elements, a row pitch of 80
 elements and both rows valid. With 80 valid source columns, the reduction uses scratch
@@ -335,33 +338,134 @@ groups all Tile names by the evidence and additional checks they need.
 
 ### 2. Which physical bytes does one access touch?
 
-Resolve one occurrence under supplied loop indices and conditions. An
-unbound value stays unknown. The caller chooses the visit. The footprint
-query never picks a last iteration or compares two operations.
+**Which allocation does this operand use on this visit, and exactly which
+bytes does it access in this direction?** Ask separately for the local
+read and GM write of a store. Either answer can be useful on its own.
+
+| Recognizer question | What the footprint supplies | What the caller still decides |
+| --- | --- | --- |
+| Can a refill reuse the old buffer without a new wait? | Root and exact runs for the old use and the new write | Whether the write is fresh, the old use is outstanding and placement would overlap |
+| Can an intervening operation be ignored? | An empty access, or ranges that can be compared on a common root | Whether it executes and whether its entire effect is disjoint or already ordered |
+| Does the first MAD initialize the accumulator? | Separate old-value read and write footprints with the predicate bound | Whether this is the first executing MAD and its write covers the relevant bytes |
+| Which rows matter across a backedge? | The same query with each visit's indices | Which visits can follow one another and which windows to pair |
+
+#### Physical access contract
+
+Keep one pass-private `FootprintAnalysis` per function in
+`src/ir/transforms/dsa/access_footprint.{h,cpp}`. Reuse the actual
+`OperationSite` and `SlotEffects` from `operation_effects.h`. Two sites
+can share a statement number. Two arguments can name the same value.
+Identify the occurrence by its site and argument position or result field.
+Project read and write on demand. No second access table is needed.
+Use the same backend, pass context and function selection as
+`CollectOperationSites` (`operation_effects.cpp:510–521`). Matching
+directions alone cannot identify the Tile or Buffer lowering.
 
 ```cpp
+struct StorageRef { std::optional<MemorySpace> space; VarPtr base; };
 struct ByteRun { uint64_t offset, count, pitch, width; };
-struct Footprint {
+struct PhysicalAccess {
   StorageRef storage;
-  Runs guaranteed;
-  std::optional<Runs> possible;
+  std::optional<std::vector<ByteRun>> bytes;
 };
 ```
 
-`storage` identifies the memory space and allocation root, or the affected
-scope if unresolved. For an executing access, **guaranteed ⊆ touched ⊆ possible**.
-Two empty sets mean no bytes. An absent upper bound means unknown coverage.
-A `ByteRun` denotes `count` half-open intervals of `width` bytes at root-relative
-offsets `offset + i * pitch`. One row represents a contiguous interval.
-Use a bounded list for split layouts. Defer general symbolic set operations.
+| `bytes` | Meaning | Permitted use |
+| --- | --- | --- |
+| Present, nonempty | Exact root-relative union of runs | Prove coverage, overlap or disjointness in a common coordinate system |
+| Present, empty | Proven no access in this direction | Ignore this direction alone, even if the root is unknown |
+| `std::nullopt` | Unknown footprint | Retain any known root or space. Skip proofs that require these bytes. |
 
-Use `MemRef::base_` for identity. Establish the origin from a proven flat
-offset **or** the root origin and composed view indices with inherited
-pitch. Count a resolved slot offset once. Reuse `BufferViewAnalysis` in
-`include/pypto/ir/transforms/utils/buffer_view_analysis.h` for Vec views,
-plus `tile_view_semantics.h` and `storage_size.h` for layout and packing.
-Check arithmetic and root bounds. Neither the allocation size nor the
-logical valid shape proves that a hardware operation touches padding.
+Default to unknown. A potentially active access without a proven root is
+unknown. An unknown intervening access can block a proof within its alias
+scope. It cannot supply a penalty witness, establish disjointness or erase
+earlier accesses. Preserve `may_have_unlisted_effects` independently.
+
+The caller supplies known scalar values in `VisitFacts`, keyed by IR
+identity for one occurrence. The query follows scalar SSA definitions
+and handles literals, checked index addition, multiplication and floor
+modulo with a positive divisor. It limits one expression evaluation to
+32 nodes and follows at most 16 uncached window definitions. Reaching
+a limit leaves that result unknown. Static geometry is cached once per
+function. The caller chooses visits and retains responsibility for path
+feasibility and placement.
+
+For `tile.matmul_acc`, `p=true` gives an empty incoming read. With
+`p=false` the read is enabled but still needs a byte proof. With an
+unbound `p` it is unknown. Evaluate the write independently. A lowering
+rule may resolve an unknown direction when the necessary facts are present.
+
+**Precision trade-off.** A store that reads 24 payload bytes and might
+read 8 padding bytes returns unknown. Neither 24 nor 32 is exact.
+Production uses exact rows for directional stores
+(`reuse_access_analysis.cpp:790–796`) but accepts guaranteed subsets for
+Mat transfers (`reuse_mat_transfers.cpp:133–151`). Defer those partial
+proofs. Record missed production cases before considering a separate
+guaranteed set. Require a concrete disjointness use case before adding
+a conservative upper bound.
+
+**Workspace lifetime.** Read denotes consumption of incoming contents.
+In the 80-column row sum above, the write covers the two scratch runs.
+An internal reread consumes the values just written. It adds no dependency
+on previous scratch contents. At 64 valid columns both scratch directions
+are empty. Keep unresolved workspace slots until the lowering is checked.
+
+A refill that already waits for the scratch write might still need to
+wait for the reread. Conversely, if only the first of two written segments
+is reread, its late release says nothing about a refill of the second.
+Execution analysis may combine phases only when their conflict and ordering
+rules are equivalent for the overlapping bytes, including issue and release.
+Otherwise analyze the phases separately or leave the comparison unresolved.
+A bound on the last use can prove an existing wait covers all uses. It
+cannot by itself prove a new wait. Leave any unaccounted internal touches
+unresolved without expanding the proven writes.
+
+#### Resolve storage, then apply the instruction contract
+
+1. **Find the allocation.** Use `GetTypeMemRef` and `MemRef::base_` in
+   its memory space. Obtain local extents from `allocation_plan.cpp:42–68`,
+   including shared members and declared capacity. Keep known roots
+   outside the placement problem. A null base restricts uncertainty to
+   the known space, or all spaces if unknown. Emit no root-relative runs
+   without a root. Distinct GM parameter names alone cannot prove disjointness.
+   In `y = tile.write(x, ...)` followed by `tile.add(y, y)`, the emitter
+   rebinds y to x even if their base tokens differ
+   (`test_dsa_operation_effects.py:84–101`). The tied result has no
+   separate write. Until the conflict is resolved, keep the root
+   uncertain through both later operands and any derived views. Propagate
+   uncertainty through copies, branch yields and loop-carried values.
+2. **Prove the origin.** Use a verified flat offset or compose the root
+   origin and native view indices with inherited pitch. Check each link,
+   including the selected arm of a join. Compose `BufferViewAnalysis` from
+   `include/pypto/ir/transforms/utils/buffer_view_analysis.h:51–59` with
+   definition checks. Its fallback can return the input as its own root
+   with zero offsets. That alone proves no provenance. A resolved
+   `byte_offset_` already includes the slot contribution (`memref.h:66–67`).
+   For two 256-byte slots, slot 1 and a further 32-byte displacement give
+   288. Verify that the offset agrees with the selected slot. Reject
+   `[240, 272)` for slot 0 even though it fits the 512-byte allocation.
+3. **Resolve the live descriptor.** Two handles can share bytes and have
+   different valid extents. If a `tile.set_validshape` through an alias
+   could change this handle and its current extent cannot be proved,
+   return unknown for directions that depend on it.
+   Reuse `tile_view_semantics.h` and `storage_size.h` for layout and packing.
+   A valid shape or allocation extent alone proves no padding access.
+4. **Map the selected instruction.** Keep target and lowering checks beside
+   the byte formula. Reuse geometry across instructions with identical
+   contracts. For a dense 8 × 32 FP32 Vec root at offset zero, scalar
+   index (3, 16) selects `[448, 452)`. The emitter flattens by tile shape
+   (`src/backend/ascend/pto_ops_memory.cpp:985,1016`). Applying a pitched
+   store formula to a scalar subview requires separate proof. The same
+   emitter elides a statically empty ordinary store but preserves phased
+   stores (`:568–578`). Keep unsupported paths unresolved.
+
+A run describes `count` half-open intervals of `width` bytes starting at
+`offset + i * pitch` for `0 ≤ i < count`. Require positive count and width.
+Use an empty list for the empty set. Check arithmetic before computing
+offsets and the last exclusive end. Merge adjacent rows without filling
+gaps. Bound the number of runs. On overflow, invalid geometry or exhausted
+capacity, return unknown coverage for the affected direction. Never
+return a partial list as exact or treat failed arithmetic as disjointness.
 
 **Nested Vec slice.** In production's
 `test_dsa_rp_nested_store_footprint_uses_native_pitch_once`, an 8 × 32
@@ -371,24 +475,253 @@ annotation says 384 because it used the intermediate width. The store
 reads `[448, 480)` and `[576, 608)`. Using the bounding interval would
 invent a read in the gap.
 
-**Mat extract.** In `test_terminal_mat_slice_pairs`, for the tested INT8
-layout, the final 32 rows of a 96 × 64 panel occupy two stripes. Binding
+**Mat extract.** Treat the windows in `test_terminal_mat_slice_pairs`
+as a geometry check. Require independent proof that both footprints
+are exact before using them. For the tested INT8 layout, the final
+32 rows of a 96 × 64 panel occupy two stripes. Binding
 `k = 2` for a source row of `32*k` gives `(2048, 2, 3072, 1024)`.
 The result can fill a whole Right tile while the Mat read stays partial.
 For a refill writing `[0, 3072)` relative to B, the two candidate pairs are
 `([2048, 3072), [0, 3072))` and `([5120, 6144), [0, 3072))`. With A at
 0 and B at 3072 only the second pair overlaps.
 
+#### Implemented coverage and limits
+
+The private query checks native A2/A3 lowering when the function uses Tile IR.
+It preserves separate read and write answers even when one side is unknown.
+The following table covers active directions. A disabled direction is empty.
+
+| Operation | Exact or empty when proved | Where evidence is missing |
+| --- | --- | --- |
+| Vec load and store | Full aligned refill writes and ordinary store reads, including pitched slices. A statically elided store reads nothing. | GM bytes, phased stores, uncertain padding or a mutable live descriptor |
+| Scalar Vec access | A selected lane of a dense owner, including a checked slot displacement | An out-of-range index or an unresolved slot |
+| Row sum | On a direct load with separate scratch created by `tile.create`, up to 256 valid bytes per row need no scratch. Above 256 and below 512, the write covers the first 256 bytes per row and the incoming read is empty. | A missing live mask, a possibly rebound handle or a wider reduction without a verified scratch rule |
+| Mat load | A full, aligned ND partition writes all NZ groups for INT8, FP16 or BF16. The GM read stays unknown. | A blocked GM source needs its own lowering proof. With a partial group the logical payload leaves padding unresolved. |
+| Mat extract and move | An aligned transfer reads the selected NZ groups and writes the full Left or Right tile. The INT8 Right path requires whole 32 × 32 transpose blocks. | A missing index, an unverified layout or rounding at a boundary |
+| MAD and FIX | A MAD writes complete 16 × 16 Acc boxes across the full row pitch. Accumulation reads that range, initialization reads nothing and an unbound predicate leaves the read unknown. An ordinary FIX store reads its own full Acc rectangle. | Partial boxes, promoted single rows, unsupported dtype combinations or K greater than 4095 |
+
+For the ordinary ND case in `test_terminal_mat_slice_pairs`, the Mat read
+above and the 3072-byte refill are exact. The blocked GM variant lacks
+a verified load rule, so both Mat writes and the dependent transfers stay
+unknown. In `test_partial_box_column_write_preserves_live_suffix`,
+a single static update to a directly created Right descriptor can narrow
+the MAD write to 1024 bytes while FIX reads 2048. Use of the original
+Right descriptor stays unresolved across its update, so the seed MAD
+write remains unknown. A 16 × 32 INT32 result
+can likewise write 2048 bytes within a 4096-byte reservation. Allocation
+size alone does not establish a write.
+
+#### Consolidation with production
+
+Use `feat/dsa-rp-production` at `a4bbcf94` as a source of checked arithmetic,
+instruction contracts and regression cases. Keep this branch's operation
+collector and current IR utilities. Production's `reuse_footprint.cpp`
+also handles endpoint selection and completion proofs. Those belong to
+execution analysis here.
+
+| Production source | Decision |
+| --- | --- |
+| `include/pypto/ir/transforms/utils/physical_access.h:24–77` and `tests/ut/cpp/physical_access_test.cpp` | Reuse the subtraction-first bounds check and adjacency math. Keep a single optional list of exact runs for stripes and tails. Test empty sets separately from unknown coverage. |
+| `src/ir/transforms/dsa/reuse_footprint.cpp:205–216,379–577,1403–1430` | Adapt checked offsets, view-chain checks, store partitions and scalar lanes. Recheck the target, alignment, live validity and emitter path. |
+| `reuse_footprint.cpp:694–846` | Recover NZ group pitch, complete groups and a separate tail. Verify each Mat load, move or extract contract and transpose mode before using the formula. |
+| `reuse_access_analysis.cpp:1808` and `reuse_footprint.h:159–234` | Retain the validity questions. Leave interval IDs, traversal, special pair proofs and pricing diagnostics outside the query. |
+
+#### Implementation plan for the physical access query
+
+Start from `d0d37c9e` with production at `a4bbcf94` as a reference.
+The existing `reuse_penalty_recognizer.cpp:144–170,212–228` tests whole windows
+using allocation size, validity and special call checks. The new query
+must distinguish a four-byte scalar lane, a full read and two separated
+rows on the same allocation. Validate those facts alongside the current
+recognizer in tests. Keep the existing edge path active and avoid a second
+analysis in normal compilation. Switching the recognizer over requires
+a later review of edge differences and is outside this milestone.
+
+**1. Establish the contract with a scalar access.** In
+`src/ir/transforms/dsa/access_footprint.h` and `access_footprint.cpp`
+add the types above and a single query. Register the source beside
+`operation_effects.cpp` in `CMakeLists.txt:201–205`. The following sketch
+shows how the caller supplies the original site, slot and direction.
+
+```cpp
+enum class Direction { Read, Write };
+
+class FootprintAnalysis {
+ public:
+  // Constructor and private fields omitted.
+  PhysicalAccess Describe(const OperationSite& site, const SlotEffects& slot,
+                          Direction direction, const VisitFacts& visit) const;
+};
+```
+
+- Index the plan's extents by base once. The analysis owns this lookup
+  and reads it during queries. Keep interval numbers outside. Reuse the collected sites
+  for ties and positions. Keep `VisitFacts` empty until step 3. Map
+  `Never` to an engaged empty vector. Use `std::nullopt` for an unresolved
+  guard, unmodelled `Submit` or unsupported active effect.
+  A tied result contributes no duplicate update. Propagate conflicting
+  roots to dependent uses. Preserve any independently known space.
+- Check every run using production's `FitsWithin` arithmetic. After
+  checking positive count and width, require `offset <= extent` and
+  `width <= extent - offset`. For multiple rows require
+  `pitch <= (extent - offset - width) / (count - 1)`. Check index
+  conversion, products and sums before constructing runs. Start with
+  room for two runs, enough for full NZ groups and one tail. A run can
+  contain many rows. Reject the entire answer on failure.
+- Use `SupportsTileScalarAccess` in
+  `src/backend/ascend/ascend_tile_access.cpp:50` and the selected
+  lowering. Start with native A2/A3 unpacked, dense, byte-addressable
+  Vec root tiles and in-bounds constant indices. Require an identified
+  owner such as a supported direct load in the collected sites. Offset
+  zero alone is insufficient. Leave unverified forwarding, views and
+  joins unknown. Prove the lane for
+  `tile.read` or the write of `tile.write`. Preserve the latter's
+  unresolved incoming read. Keep scalar subviews and packed types unknown.
+- **Gate.** Add `tests/ut/cpp/dsa_access_footprint_test.cpp` and register
+  `pypto_dsa_access_footprint_test` in `tests/ut/cpp/CMakeLists.txt:28–35`
+  with `pypto_native_objects`, the private source include directory and
+  assertions enabled. Check zero lengths, a final byte at the boundary,
+  unsigned overflow, adjacency, gaps and exceeding the run limit. Exercise
+  the real query on a scalar. Expect `[448, 452)` for the example above,
+  empty for the tied result, and unknown for an unbound index.
+
+**2. Resolve native views and aligned Vec stores.** Extend the same
+analysis with a definition index and `BufferViewAnalysis`. Cache
+provenance and cumulative static offsets once per value. Check the
+owner, every parent window, inherited pitch and storage identity.
+Treat an unsupported join, unproved offset or missing extent as unknown.
+Accept a differing leaf annotation only for a verified native slice
+chain with an explained intermediate-width calculation.
+
+- Index potential descriptor mutations once. Initially invalidate
+  dependent geometry for the whole function on a possibly affected
+  handle, even if an update occurs textually later. Include alias chains
+  and loop backedges. Widen uncertainty to the root or space when
+  necessary. Sharing bytes alone never transfers a valid extent.
+- Adapt production's store checks at `reuse_footprint.cpp:379–577`.
+  Start with ordinary native A2/A3 Vec-to-ND stores. Verify the partition,
+  supported dtype, descriptor limits, aligned origin, pitch, complete
+  32-byte blocks and row bounds. A proven elision yields empty. Keep
+  phased stores, uncertain padding and unsupported Buffer paths unknown.
+  Leave the GM side independent. Add the supported dense Vec refill
+  write as the other endpoint, checking its own load contract
+  (production `reuse_footprint.cpp:978–984` and
+  `src/backend/ascend/ascend_tile_access.cpp:216–227,261–263`).
+- A direct `tile.load` or literal `tile.full` can establish the owner
+  of a dense Vec window. Its provenance alone cannot prove which bytes
+  the producer writes. A runtime GM origin can leave the DMA footprint
+  unknown while a later scalar lane has an exact local offset.
+- **Gate.** Test the nested slice, the unaccessed gap, the ordinary
+  zero-extent case, the phased control and a six-element FP32 tail.
+  Test a later alias update reaching the next visit, and two independent
+  handles sharing storage. Require independent proof for each descriptor.
+
+**3. Bind a visit without enumerating it.** Add a read-only lookup of
+known scalar values by IR identity to `VisitFacts`. Resolve literals
+and direct bindings first. Evaluate only checked integer operations
+needed by the cases, such as a scaled row and a modulo slot. Unsupported
+expressions, overflow, ambiguous paths and missing values stay unknown.
+Bind `If(expr, sense)` separately per direction. Use the existing
+`MemRef` slot metadata and validated offset once. Derive a changing
+valid extent only from a proved current descriptor and supplied values.
+
+- **Gate.** Query the same site under two bindings and then with no
+  binding. The alternating-row fixture must yield `[0, 32)`, `[64, 96)`,
+  then unknown. Check the 288-byte origin, a slot crossing and a
+  conflicting offset. Bind the existing MAD predicate to true, false
+  and unknown. Check the disabled read is empty before adding Acc
+  geometry. An enabled read still needs its own byte proof.
+
+**4. Check internal workspace use.** Reuse the narrow reduction rule
+in `ascend_tile_access.cpp:144–170`. For native A2/A3 row sum, verify
+the actual reduction path, layout, dtype, scratch capacity, live mask
+and pitch before deriving row runs. Keep target-specific checks beside
+the existing helper in `include/pypto/backend/ascend/ascend_tile_access.h`
+and its source. Return instruction geometry to the pass. Keep allocation
+identities and run construction private to DSA-RP.
+
+- **Gate.** On the same physical 2 × 80 FP32 shape, verify no scratch
+  use at 64 valid columns and the two exact write ranges above at 80.
+  An internal reread cannot create an incoming read. Require unknown
+  for unresolved live width and any path without an equivalent contract.
+  Preserve the source effect. No release or ordering inference is needed.
+
+**5. Validate boxed layouts separately.** In the same query, start with
+the INT8 Mat case above. Adapt the NZ group and tail arithmetic from
+`reuse_footprint.cpp:694–846`. Check the load, move and extract paths
+individually, including transpose, alignment and the destination layout.
+Then evaluate FIX reads and MAD writes using the boxed Acc geometry in
+`reuse_footprint.cpp:246–259,598–673`. Keep initialization predicates
+separate from byte geometry.
+
+- **Gate.** Compare compact runs against independently enumerated bytes
+  in small C++ cases. Verify stripe gaps, full groups, a partial tail,
+  and a write covering complete boxes in part of an Acc allocation.
+  Check dtype and K limits. Require unknown for partial boxes, including
+  the `m == 1` promotion. For each production example classify each
+  direction as exact, empty or unknown. If the lowering proves only
+  a subset, require unknown even when the arithmetic reproduces the
+  production windows. Record the affected case and missing proof here.
+  Never relax exactness to match an edge count.
+
+#### Validation across packages
+
+Call `testing._collect_dsa_physical_accesses(function)` on the IR at
+entry to `AllocateMemoryAddr`. The private adapter in
+`python/bindings/modules/testing.cpp` uses `BufferIRFunctionScope`,
+collects sites and builds the plan once. Each record includes `site`
+(the zero-based ordinal shared with the operation probe), `is_result`, `index`, `direction`, `space`,
+`base` and `runs`. The stub in `python/pypto/pypto_core/testing.pyi`
+defines the result type. Unknown runs are `None` and empty runs are `[]`.
+The operation probe still works before allocation planning. The Python
+adapter only projects results. Test visit bindings directly in C++.
+
+Use the default pipeline capture in
+`tests/ut/ir/transforms/test_dsa_operation_effects.py:21–48` and extend
+the scalar and fragmented store cases in that file. For example, on
+the existing 4 × 16 FP32 Vec source, the second store reads local row 1
+even though the GM offset selects row 2. Compare the projected read
+with `[(64, 1, 0, 64)]` after canonicalizing a single row to pitch zero.
+Check that a fence leaves footprints unchanged. Keep current operation
+facts and `test_dsa_reuse_penalty_recognizer.py` edge expectations intact.
+
+Index definitions, extents and descriptor uncertainty in a fixed number
+of traversals. Given the existing allocation plan, keep query construction
+and one static sweep within O(N log N) time and O(N) space. Memoize
+shared view chains, bound expression work per query and avoid expanding
+rows outside small test oracles. No pass
+option, solver change, new public IR or production tracing is required.
+
+Run these checks in the implementing worktree after each package.
+
+```bash
+source .claude/skills/testing/load-env.sh
+cmake -S . -B build -DBUILD_TESTING=ON
+cmake --build build --parallel "$PYPTO_BUILD_JOBS"
+ctest --test-dir build -R pypto_dsa_ --parallel "$PYPTO_TEST_JOBS" --output-on-failure
+export PYTHONPATH="$PWD/python:$PYTHONPATH"
+python -m pytest tests/ut/ir/transforms/test_dsa_*.py -n "$PYPTO_TEST_JOBS"
+```
+
+At the final gate run all native tests and
+`tests/ut/ir/transforms/test_allocate_memory_addr_pass.py`, then check
+both translations. Review unsupported directions before proposing any
+change to whole-pair recognition. Before merging the larger redesign,
+connect the validated query to a production consumer or remove unused
+paths. Keep test projections free of independent recognition logic.
+
 ## From access facts to placement
 
 The [reuse recognition principles](dsa-rp-recognition-principles.md)
 describe how to test whether a hazard would introduce a new wait.
-For candidate bases, disjoint possible sets rule out a byte conflict.
-Intersecting guaranteed sets prove shared bytes on a feasible visit.
-Otherwise byte overlap is unresolved. A partial overlap cannot establish
+Translate the two exact sets by their candidate bases. Intersection
+proves shared bytes on a feasible visit. Disjoint sets rule out a byte
+conflict for that pair. An unknown footprint leaves byte overlap
+unresolved. A partial overlap cannot establish
 a full overwrite. Preserve paired windows from the same execution together.
 Crossing ranges from unrelated iterations can invent a hazard. If expanding
-a witness exceeds the bound, skip it in full.
+a witness exceeds the bound, skip it in full. An empty footprint yields
+no witness. An empty solver window list means whole-allocation pricing.
 
 The [solver](dsa-rp-design.md) already tests paired windows at candidate
 bases and charges a record once. The current `RecognizedReusePenalty` and

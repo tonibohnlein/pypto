@@ -1,0 +1,909 @@
+/*
+ * Copyright (c) PyPTO Contributors.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ * -----------------------------------------------------------------------------------------------------------
+ */
+
+#include "src/ir/transforms/dsa/access_footprint.h"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <limits>
+#include <optional>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "pypto/backend/ascend/ascend_target_spec.h"
+#include "pypto/backend/ascend/ascend_tile_access.h"
+#include "pypto/backend/common/backend.h"
+#include "pypto/backend/common/op_rules.h"
+#include "pypto/core/dtype.h"
+#include "pypto/ir/expr.h"
+#include "pypto/ir/kind_traits.h"
+#include "pypto/ir/memory_space.h"
+#include "pypto/ir/memref.h"
+#include "pypto/ir/op_registry.h"
+#include "pypto/ir/pipe.h"
+#include "pypto/ir/scalar_expr.h"
+#include "pypto/ir/stmt.h"
+#include "pypto/ir/storage_size.h"
+#include "pypto/ir/tile_view_semantics.h"
+#include "pypto/ir/transforms/base/visitor.h"
+#include "pypto/ir/transforms/pass_context.h"
+#include "pypto/ir/transforms/utils/buffer_view_analysis.h"
+#include "pypto/ir/transforms/utils/l0c_footprint.h"
+#include "pypto/ir/transforms/utils/memref_utils.h"
+#include "pypto/ir/transforms/utils/tensor_view_semantics.h"
+#include "pypto/ir/type.h"
+#include "pypto/ir/type_inference.h"
+#include "src/ir/transforms/dsa/operation_effects.h"
+
+namespace pypto::ir::dsa_adapter {
+namespace {
+
+StorageRef StorageOf(const TypePtr& type) {
+  const auto shaped = As<ShapedType>(type);
+  if (!shaped) return {};
+  const auto ref = GetTypeMemRef(type).value_or(nullptr);
+  return {shaped->GetMemorySpace(), ref ? ref->base_ : nullptr};
+}
+
+TypePtr SlotType(const OperationSite& site, const SlotEffects& slot) {
+  if (slot.binding) return slot.binding->GetType();
+  if (slot.is_result) {
+    const auto type = site.operation->GetType();
+    const auto tuple = As<TupleType>(type);
+    return tuple ? tuple->types_[slot.index] : type;
+  }
+  const auto call = As<Call>(site.operation);
+  return (call ? call->args_ : As<Submit>(site.operation)->args_)[slot.index]->GetType();
+}
+
+using Rectangle = std::array<uint64_t, 2>;
+
+// Index direct assignments for scalar evaluation and storage provenance.
+// A loop argument or join does not identify a unique definition.
+class DefinitionIndex : public IRVisitor {
+ public:
+  DefinitionIndex(std::unordered_map<const Var*, ExprPtr>& definitions,
+                  std::function<void(const ExprPtr&, const Var*)> record_alias)
+      : definitions_(definitions), record_alias_(std::move(record_alias)) {}
+
+ private:
+  void VisitStmt_(const AssignStmtPtr& stmt) override {
+    definitions_.emplace(stmt->var_.get(), stmt->value_);
+    if (AsVarLike(stmt->value_)) record_alias_(stmt->value_, stmt->var_.get());
+  }
+
+  void VisitStmt_(const IfStmtPtr& stmt) override {
+    IRVisitor::VisitStmt_(stmt);
+    // IfStmt always has two bodies with matching yields. An omitted else
+    // is an empty body with no result slots.
+    for (size_t i = 0; i < stmt->return_vars_.size(); ++i) {
+      const auto* result = stmt->return_vars_[i].get();
+      record_alias_(stmt->then_body_->yield_values_.at(i), result);
+      record_alias_(stmt->else_body_->yield_values_.at(i), result);
+    }
+  }
+
+  void VisitLoopStmt_(const LoopStmtPtr& stmt) override {
+    IRVisitor::VisitLoopStmt_(stmt);
+    for (size_t i = 0; i < stmt->iter_args_.size(); ++i) {
+      const auto& carry = stmt->iter_args_[i];
+      // Include zero trips, the backedge and the final carried value.
+      record_alias_(carry->initValue_, carry.get());
+      record_alias_(stmt->body_->yield_values_.at(i), carry.get());
+      record_alias_(carry, stmt->return_vars_.at(i).get());
+    }
+  }
+
+  std::unordered_map<const Var*, ExprPtr>& definitions_;
+  std::function<void(const ExprPtr&, const Var*)> record_alias_;
+};
+
+struct Scalars {
+  const std::unordered_map<const Var*, ExprPtr>& definitions;
+  const VisitFacts& visit;
+
+  std::optional<int64_t> Get(const ExprPtr& expr) const {
+    // Bound the total number of nodes, including shared subexpressions.
+    unsigned remaining = 32;
+    return Evaluate(expr, remaining);
+  }
+
+ private:
+  std::optional<int64_t> Evaluate(const ExprPtr& expr, unsigned& remaining) const {
+    if (!expr || !remaining) return std::nullopt;
+    --remaining;
+    const auto type = As<ScalarType>(expr->GetType());
+    if (!type) return std::nullopt;
+    const auto dtype = type->dtype_;
+    if (const auto literal = As<ConstBool>(expr)) return literal->value_;
+    const auto binding = visit.values.find(expr.get());
+    int64_t value;
+    if (const auto literal = As<ConstInt>(expr)) {
+      value = literal->value_;
+    } else if (binding != visit.values.end()) {
+      value = binding->second;
+    } else if (const auto var = As<Var>(expr)) {
+      const auto def = definitions.find(var.get());
+      if (def == definitions.end()) return std::nullopt;
+      const auto resolved = Evaluate(def->second, remaining);
+      if (!resolved) return std::nullopt;
+      value = *resolved;
+    } else {
+      const auto binary = As<BinaryExpr>(expr);
+      if (!binary || !dtype.IsIndexLike()) return std::nullopt;
+      const auto left = Evaluate(binary->left_, remaining);
+      const auto right = Evaluate(binary->right_, remaining);
+      if (!left || !right) return std::nullopt;
+      if (As<Add>(binary)) {
+        if (__builtin_add_overflow(*left, *right, &value)) return std::nullopt;
+      } else if (As<Mul>(binary)) {
+        if (__builtin_mul_overflow(*left, *right, &value)) return std::nullopt;
+      } else if (As<FloorMod>(binary) && *right > 0) {
+        value = *left % *right;
+        if (value < 0) value += *right;
+      } else {
+        return std::nullopt;
+      }
+    }
+    if (dtype == DataType::BOOL && (value == 0 || value == 1)) return value;
+    if (!dtype.IsIndexLike() || (dtype.IsUnsignedInt() && value < 0)) return std::nullopt;
+    return value;
+  }
+};
+
+std::optional<Rectangle> BoundRectangle(const std::vector<ExprPtr>& dimensions, const Scalars& scalars) {
+  if (dimensions.size() != 2) return std::nullopt;
+  const auto rows = scalars.Get(dimensions[0]);
+  const auto cols = scalars.Get(dimensions[1]);
+  if (!rows || !cols || *rows < 0 || *cols < 0) return std::nullopt;
+  return Rectangle{static_cast<uint64_t>(*rows), static_cast<uint64_t>(*cols)};
+}
+
+std::optional<Rectangle> StaticRectangle(const std::vector<ExprPtr>& dimensions) {
+  if (dimensions.size() != 2) return std::nullopt;
+  const auto rows = GetConstantDimension(dimensions[0]);
+  const auto cols = GetConstantDimension(dimensions[1]);
+  if (!rows || !cols || *rows < 0 || *cols < 0) return std::nullopt;
+  return Rectangle{static_cast<uint64_t>(*rows), static_cast<uint64_t>(*cols)};
+}
+
+bool Fits(const Rectangle& child, const Rectangle& origin, const Rectangle& parent) {
+  for (size_t i = 0; i < 2; ++i) {
+    if (origin[i] > parent[i] || child[i] > parent[i] - origin[i]) return false;
+  }
+  return true;
+}
+
+bool PlainVec(const TileTypePtr& tile) {
+  if (!tile || tile->memory_space_ != MemorySpace::Vec || tile->shape_.size() != 2 ||
+      tile->dtype_.GetBit() < 8 || tile->dtype_.GetBit() % 8 != 0 || tile->dtype_.IsPackedFp4()) {
+    return false;
+  }
+  const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
+  return view.blayout == TileLayout::row_major && view.slayout == TileLayout::none_box &&
+         view.pad == PadValue::null && view.compact == CompactMode::null &&
+         (!view.start_offset || GetConstantDimension(view.start_offset) == 0) &&
+         (view.stride.empty() ||
+          (view.stride.size() == 2 && GetConstantDimension(view.stride[1]) == 1 &&
+           GetConstantDimension(view.stride[0]) == GetConstantDimension(tile->shape_[1])));
+}
+
+// The native Tile emitter maps a singleton trailing GM dimension to DN.
+// Require an ordinary ND partition and a representable GM row stride.
+bool FitsPartition(const ExprPtr& tensor, const ExprPtr& offsets, const TileTypePtr& tile,
+                   const Rectangle& valid, const Scalars& scalars) {
+  const auto gm = AsTensorTypeLike(tensor->GetType());
+  const auto tuple = As<MakeTuple>(offsets);
+  if (!AsVarLike(tensor) || !gm || gm->dtype_ != tile->dtype_ || !tuple ||
+      !tensor_view_semantics::IsStaticContiguousTensor(*gm)) {
+    return false;
+  }
+  const auto shape = StaticRectangle(gm->shape_);
+  const auto origin = BoundRectangle(tuple->elements_, scalars);
+  if (!shape || !origin || (*shape)[0] == 0 || (*shape)[1] <= 1 ||
+      (*shape)[1] > std::numeric_limits<int32_t>::max() / tile->dtype_.GetByte() ||
+      !Fits(valid, *origin, *shape)) {
+    return false;
+  }
+  if (!gm->tensor_view_) return true;
+  const auto& view = *gm->tensor_view_;
+  return view.pad == PadValue::null &&
+         (view.valid_shape.empty() || StaticRectangle(view.valid_shape) == shape) &&
+         (view.stride.empty() || StaticRectangle(view.stride) == Rectangle{(*shape)[1], 1});
+}
+
+bool OrdinaryLoad(const CallPtr& call, const TileTypePtr& tile, const Rectangle& shape,
+                  const Rectangle& valid_shape, const Scalars& scalars) {
+  if (call->args_.size() != 3 && call->args_.size() != 4) return false;
+  // The native emitter uses the physical shape when valid_shape is omitted.
+  const auto sizes = As<MakeTuple>(call->args_[2]);
+  const auto valid = call->args_.size() == 4 ? As<MakeTuple>(call->args_[3]) : sizes;
+  const auto source = AsTensorTypeLike(call->args_[0]->GetType());
+  const auto offsets = As<MakeTuple>(call->args_[1]);
+  // GM offsets affect the DMA proof but cannot change the allocated
+  // native tile's physical pitch or the origin of a later scalar access.
+  return source && AsVarLike(call->args_[0]) && source->dtype_ == tile->dtype_ && offsets &&
+         offsets->elements_.size() == 2 && sizes && valid && StaticRectangle(sizes->elements_) == shape &&
+         BoundRectangle(valid->elements_, scalars) == valid_shape;
+}
+
+bool LiteralFill(const CallPtr& call, const TileTypePtr& tile, const Rectangle& shape) {
+  if (call->args_.size() != 2 || call->GetKwarg<DataType>("dtype", DataType{}) != tile->dtype_) return false;
+  const auto sizes = As<MakeTuple>(call->args_[0]);
+  return sizes && StaticRectangle(sizes->elements_) == shape &&
+         (As<ConstInt>(call->args_[1]) || As<ConstFloat>(call->args_[1]));
+}
+
+// MemRef offsets already include the slot. Check the selected range before
+// interpreting the offset, including for slices that narrow the MemRef size.
+std::optional<uint64_t> CheckedOffset(const MemRefPtr& ref, uint64_t extent, const Scalars& scalars,
+                                      bool owner = false) {
+  if (!ref || ref->is_pinned_ || !ref->slot_count_ || extent % ref->slot_count_ != 0) return std::nullopt;
+  const auto offset = scalars.Get(ref->byte_offset_);
+  if (!offset || *offset < 0) return std::nullopt;
+  const auto slot = ref->slot_index_ ? scalars.Get(*ref->slot_index_) : std::optional<int64_t>{0};
+  if (!slot || *slot < 0 || static_cast<uint64_t>(*slot) >= ref->slot_count_ ||
+      (ref->slot_count_ > 1 && !ref->slot_index_)) {
+    return std::nullopt;
+  }
+  const uint64_t size = extent / ref->slot_count_;
+  const uint64_t start = static_cast<uint64_t>(*slot) * size;
+  const uint64_t origin = static_cast<uint64_t>(*offset);
+  // The multi-buffer emitter selects the slot's start for a direct owner.
+  // Only a proven subview or lane may add an intra-slot displacement.
+  if (owner && origin != start) return std::nullopt;
+  if (origin < start || origin > start + size || ref->size_ > start + size - origin) return std::nullopt;
+  return origin;
+}
+
+std::optional<VecWindow> RootWindow(const backend::Backend& backend, const CallPtr& call,
+                                    const VarPtr& result, const AllocationExtents& extents,
+                                    const BufferViewAnalysis::View& view, const Scalars& scalars) {
+  const bool load = IsOp(call, "tile.load");
+  const bool create = IsOp(call, "tile.create");
+  if (!result || (!load && !create && !IsOp(call, "tile.full")) || !backend.GetOpInfo(call->op_->name_) ||
+      backend.CheckOpSupport(call).status != backend::OpSupportStatus::Supported) {
+    return std::nullopt;
+  }
+  const auto tile = As<TileType>(result->GetType());
+  if (!PlainVec(tile)) return std::nullopt;
+  const auto ref = GetTypeMemRef(tile).value_or(nullptr);
+  if (!ref || !ref->base_) return std::nullopt;
+  const auto extent = extents.find(ref->base_.get());
+  if (extent == extents.end() || extent->second > backend.GetMemSize(MemorySpace::Vec) ||
+      utils::StaticPhysicalAllocationBytes(tile, MemorySpace::Vec) != ref->size_) {
+    return std::nullopt;
+  }
+  const auto offset = CheckedOffset(ref, extent->second, scalars, true);
+  if (!offset || ref->size_ != extent->second / ref->slot_count_) return std::nullopt;
+  const auto shape = StaticRectangle(tile->shape_);
+  const auto valid = BoundRectangle(GetValidShape(tile), scalars);
+  if (!shape || !valid || view.window || !view.row_bytes || !Fits(*valid, {0, 0}, *shape)) {
+    return std::nullopt;
+  }
+  if (load) {
+    if (!OrdinaryLoad(call, tile, *shape, *valid, scalars)) return std::nullopt;
+  } else if (create) {
+    if (call->args_.size() != 1 || call->GetKwarg<DataType>("dtype", DataType{}) != tile->dtype_) {
+      return std::nullopt;
+    }
+    const auto sizes = As<MakeTuple>(call->args_[0]);
+    if (!sizes || StaticRectangle(sizes->elements_) != shape || valid != shape) return std::nullopt;
+  } else if (valid != shape || !LiteralFill(call, tile, *shape)) {
+    return std::nullopt;
+  }
+  return VecWindow{result.get(), *shape, *valid, *offset, static_cast<uint64_t>(*view.row_bytes)};
+}
+
+std::optional<VecWindow> SliceWindow(const CallPtr& call, const VarPtr& result, const VecWindow& parent,
+                                     const AllocationExtents& extents, const BufferViewAnalysis::View& view,
+                                     const Scalars& scalars) {
+  if ((call->args_.size() != 3 && call->args_.size() != 4) || !call->kwargs_.empty()) return std::nullopt;
+  const auto tile = As<TileType>(result->GetType());
+  const auto source = As<TileType>(call->args_[0]->GetType());
+  if (!PlainVec(tile) || tile->dtype_ != source->dtype_) return std::nullopt;
+  const auto ref = GetTypeMemRef(tile).value_or(nullptr);
+  const auto source_ref = GetDefinedMemRef(source);
+  if (!ref || ref->base_ != source_ref->base_ || ref->slot_count_ != source_ref->slot_count_ ||
+      ref->slot_index_ != source_ref->slot_index_) {
+    return std::nullopt;
+  }
+  const auto sizes = As<MakeTuple>(call->args_[1]);
+  const auto offsets = As<MakeTuple>(call->args_[2]);
+  const auto requested = call->args_.size() == 4 ? As<MakeTuple>(call->args_[3]) : sizes;
+  if (!sizes || !offsets || !requested) return std::nullopt;
+  const auto shape = StaticRectangle(sizes->elements_);
+  const auto origin = BoundRectangle(offsets->elements_, scalars);
+  const auto valid = BoundRectangle(GetValidShape(tile), scalars);
+  if (!shape || !origin || !valid || !(*shape)[0] || !(*shape)[1] || StaticRectangle(tile->shape_) != shape ||
+      (!requested->elements_.empty() ? BoundRectangle(requested->elements_, scalars) : shape) != valid ||
+      !Fits(*shape, *origin, parent.shape) || !Fits(*valid, {0, 0}, *shape) ||
+      !Fits(*valid, *origin, parent.valid)) {
+    return std::nullopt;
+  }
+
+  // Every parent window fits a checked Vec allocation. Its shape bounds
+  // both the native displacement and the smaller logical-width displacement.
+  const auto bytes = tile->dtype_.GetByte();
+  const auto [row, col] = *origin;
+  const auto offset = parent.offset + row * parent.pitch + col * bytes;
+  if (view.root.get() != parent.owner || view.slice != call ||
+      view.row_bytes != static_cast<int64_t>(parent.pitch)) {
+    return std::nullopt;
+  }
+  // BufferViewAnalysis records only literal offsets. For a dynamic chain
+  // the checked parent and the evaluated native indices establish the origin.
+  if (view.offsets) {
+    const auto [r, c] = *view.offsets;
+    const auto root_offset = scalars.Get(GetDefinedMemRef(As<TileType>(view.root->GetType()))->byte_offset_);
+    if (!root_offset || offset != *root_offset + r * parent.pitch + c * bytes) return std::nullopt;
+  }
+  // InitMemRef flattens each step using the intermediate logical width.
+  // Accept that annotation only after proving this exact native slice.
+  const auto extent = extents.at(ref->base_.get());
+  const auto stored = CheckedOffset(ref, extent, scalars);
+  const auto parent_stored = CheckedOffset(source_ref, extent, scalars);
+  if (!stored || !parent_stored ||
+      (*stored != offset && *stored != *parent_stored + (row * parent.shape[1] + col) * bytes)) {
+    return std::nullopt;
+  }
+  return VecWindow{parent.owner, *shape, *valid, offset, parent.pitch};
+}
+
+bool SupportedDmaType(DataType dtype) {
+  return dtype == DataType::FP16 || dtype == DataType::BF16 || dtype == DataType::FP32 ||
+         dtype == DataType::INT8 || dtype == DataType::UINT8 || dtype == DataType::INT16 ||
+         dtype == DataType::UINT16 || dtype == DataType::INT32 || dtype == DataType::UINT32 ||
+         dtype == DataType::INT64 || dtype == DataType::UINT64;
+}
+
+bool OrdinaryStore(const backend::Backend& backend, const OperationSite& site, const CallPtr& call,
+                   const TileTypePtr& tile, const Scalars& scalars) {
+  if (site.effects.pipe != PipeType::MTE3 || call->args_.size() != 3 || !PlainVec(tile) ||
+      !SupportedDmaType(tile->dtype_) || GetIntKwarg(call->kwargs_, "st_phase", 0) != 0 ||
+      GetIntKwarg(call->kwargs_, "atomic", 0) != 0 || GetOptionalDoubleKwarg(call->kwargs_, "pre_quant") ||
+      call->GetKwarg<bool>("pre_relu", false) || !backend.GetOpInfo(call->op_->name_) ||
+      backend.CheckOpSupport(call).status != backend::OpSupportStatus::Supported) {
+    return false;
+  }
+  const auto valid = BoundRectangle(GetValidShape(tile), scalars);
+  return valid && FitsPartition(call->args_[2], call->args_[1], tile, *valid, scalars);
+}
+
+std::optional<std::vector<ByteRun>> DmaRows(const VecWindow& window, const TileTypePtr& tile,
+                                            uint64_t extent) {
+  const auto width = window.valid[1] * tile->dtype_.GetByte();
+  // TStoreUb2gmNd2nd encodes the UB gap in 32-byte blocks. A partial
+  // block leaves the padding uncertain. TLoadGm2ubNd2nd also requires
+  // fewer than 4096 physical rows and only a full aligned refill is proven.
+  if (!SupportedDmaType(tile->dtype_) || window.valid[0] >= 4096 || window.offset % 32 || window.pitch % 32 ||
+      width % 32 || width > window.pitch - window.offset % window.pitch) {
+    return std::nullopt;
+  }
+  return ExactRuns(extent, {{window.offset, window.valid[0], window.pitch, width}});
+}
+
+std::optional<std::vector<ByteRun>> ScalarLane(const CallPtr& call, const TileTypePtr& tile,
+                                               const VecWindow& window, uint64_t extent,
+                                               const Scalars& scalars) {
+  const auto indices = As<MakeTuple>(call->args_[1]);
+  const auto row = scalars.Get(indices->elements_[0]);
+  const auto col = scalars.Get(indices->elements_[1]);
+  const auto rows = GetConstantDimension(tile->shape_[0]);
+  const auto cols = GetConstantDimension(tile->shape_[1]);
+  if (!row || !col || !rows || !cols || *row < 0 || *col < 0 || *row >= *rows || *col >= *cols) {
+    return std::nullopt;
+  }
+  // TGETVAL/TSETVAL flatten by the tile shape in signed index arithmetic.
+  // The dense root proof bounds the whole product, including the last lane.
+  if (*rows > std::numeric_limits<int64_t>::max() / *cols) return std::nullopt;
+  const auto offset =
+      storage_size::StaticLogicalOffsetToByte(static_cast<uint64_t>(*row * *cols + *col), tile->dtype_);
+  if (!offset) return std::nullopt;
+  return ExactRuns(extent, {{window.offset + *offset, 1, 0, tile->dtype_.GetByte()}});
+}
+
+struct BoxedTile {
+  CallPtr definition;
+  TileTypePtr tile;
+  Rectangle shape;
+  Rectangle valid;
+  uint64_t extent;
+};
+
+std::optional<BoxedTile> DescribeBoxedTile(const backend::Backend& backend, const VarPtr& value,
+                                           const CallPtr& definition, MemorySpace space,
+                                           const AllocationExtents& extents) {
+  if (!value || !definition || !backend.GetOpInfo(definition->op_->name_) ||
+      backend.CheckOpSupport(definition).status != backend::OpSupportStatus::Supported) {
+    return std::nullopt;
+  }
+  const auto tile = As<TileType>(value->GetType());
+  if (!tile || tile->memory_space_ != space) return std::nullopt;
+  const auto ref = GetTypeMemRef(tile).value_or(nullptr);
+  if (!ref || !ref->base_ || ref->is_pinned_ || ref->slot_index_ || ref->slot_count_ != 1 ||
+      GetConstantDimension(ref->byte_offset_) != 0) {
+    return std::nullopt;
+  }
+  const auto extent = extents.find(ref->base_.get());
+  if (extent == extents.end() || extent->second != ref->size_ || extent->second > backend.GetMemSize(space) ||
+      utils::StaticPhysicalAllocationBytes(tile, space, backend) != ref->size_) {
+    return std::nullopt;
+  }
+  using tile_view_semantics::TileLayoutSpec;
+  const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
+  const auto layout = TileLayoutSpec::From(view);
+  if (view.pad != PadValue::null || view.compact != CompactMode::null || !view.stride.empty() ||
+      (view.start_offset && GetConstantDimension(view.start_offset) != 0) ||
+      (space == MemorySpace::Mat && layout != TileLayoutSpec::NZ()) ||
+      (space == MemorySpace::Right && layout != TileLayoutSpec::ZN()) ||
+      (space == MemorySpace::Left && layout != TileLayoutSpec::ZZ() && layout != TileLayoutSpec::NZ()) ||
+      (space == MemorySpace::Acc && !tile_view_semantics::GetAccumulatorTileGeometry(*tile))) {
+    return std::nullopt;
+  }
+  const auto shape = StaticRectangle(tile->shape_);
+  const auto valid = StaticRectangle(view.valid_shape);
+  const auto box = tile_view_semantics::GetBoxedTileAlignment(*tile);
+  if (!shape || !valid || !box || !(*valid)[0] || !(*valid)[1] || !Fits(*valid, {0, 0}, *shape) ||
+      (*shape)[0] % box->rows || (*shape)[1] % box->cols) {
+    return std::nullopt;
+  }
+  return BoxedTile{definition, tile, *shape, *valid, extent->second};
+}
+
+// Each NZ column group contains one 32-byte line for every physical row.
+// A logical tail alone cannot establish padding access. All products are
+// bounded by the validated physical size and the in-bounds window.
+std::optional<std::vector<ByteRun>> NzGroups(const BoxedTile& source, Rectangle origin, Rectangle window) {
+  constexpr uint64_t line = tensor_view_semantics::kNzC0SizeByte;
+  const auto bytes = source.tile->dtype_.GetByte();
+  if (!Fits(window, origin, source.shape) || origin[1] * bytes % line || window[1] * bytes % line) {
+    return std::nullopt;
+  }
+  const auto pitch = source.shape[0] * line;
+  const auto offset = origin[1] * bytes / line * pitch + origin[0] * line;
+  return ExactRuns(source.extent, {{offset, window[1] * bytes / line, pitch, window[0] * line}});
+}
+
+bool IsMatLoad(const BoxedTile& mat, const Scalars& scalars) {
+  const auto& call = mat.definition;
+  const auto dtype = mat.tile->dtype_;
+  if (!IsOp(call, "tile.load") ||
+      (dtype != DataType::INT8 && dtype != DataType::FP16 && dtype != DataType::BF16) ||
+      mat.valid != mat.shape || mat.shape[0] > 16384 || mat.shape[1] > 65535 ||
+      !OrdinaryLoad(call, mat.tile, mat.shape, mat.valid, scalars) ||
+      !FitsPartition(call->args_[0], call->args_[1], mat.tile, mat.valid, scalars)) {
+    return false;
+  }
+  // TLoadGm2L1Nd2nz encodes the GM row stride in 16 bits.
+  const auto gm = AsTensorTypeLike(call->args_[0]->GetType());
+  return GetConstantDimension(gm->shape_[1]) <= 65535;
+}
+
+std::optional<std::vector<ByteRun>> MatTransfer(const BoxedTile& mat, const BoxedTile& dst,
+                                                const CallPtr& call, Direction direction,
+                                                const Scalars& scalars) {
+  if (!IsMatLoad(mat, scalars) || mat.tile->dtype_ != dst.tile->dtype_ || dst.valid != dst.shape ||
+      call->GetKwarg<bool>("pre_relu", false) || GetOptionalDoubleKwarg(call->kwargs_, "pre_quant") ||
+      GetIntKwarg(call->kwargs_, "st_phase", 0) != 0 || call->HasKwarg("dtype")) {
+    return std::nullopt;
+  }
+  const bool right = dst.tile->memory_space_ == MemorySpace::Right;
+  // TMOV retains NZ on Left. TEXTRACT chooses ZZ. Both use the
+  // non-transpose path because their inner layout matches Mat.
+  using tile_view_semantics::TileLayoutSpec;
+  const auto left_layout = IsOp(call, "tile.move") ? TileLayoutSpec::NZ() : TileLayoutSpec::ZZ();
+  if (!right && tile_view_semantics::GetEffectiveTileLayout(*dst.tile) != left_layout) {
+    return std::nullopt;
+  }
+  Rectangle origin{0, 0};
+  if (IsOp(call, "tile.extract") && call->args_.size() == 4) {
+    const auto sizes = As<MakeTuple>(call->args_[3]);
+    const auto row = scalars.Get(call->args_[1]);
+    const auto col = scalars.Get(call->args_[2]);
+    if (!sizes || StaticRectangle(sizes->elements_) != dst.shape || !row || !col || *row < 0 || *col < 0) {
+      return std::nullopt;
+    }
+    origin = {static_cast<uint64_t>(*row), static_cast<uint64_t>(*col)};
+  } else if (!IsOp(call, "tile.move") || call->args_.size() != 1 || mat.shape != dst.shape) {
+    return std::nullopt;
+  }
+  // Right transposes NZ to ZN. One-byte inputs take the compact transpose
+  // path even with CompactMode::null. Its uint16 destination stride is
+  // ceil(cols / 16) * 256, and the 32x32 bricks must be complete.
+  const bool int8 = mat.tile->dtype_ == DataType::INT8;
+  const uint64_t rows = right && int8 ? 32 : 16;
+  const uint64_t cols = int8 ? 32 : 16;
+  if (!Fits(dst.shape, origin, mat.shape) || mat.shape[0] % rows || origin[0] % rows || origin[1] % cols ||
+      dst.shape[0] % rows || dst.shape[1] % cols || (right && int8 && dst.shape[1] > 65535 / 16)) {
+    return std::nullopt;
+  }
+  if (direction == Direction::Read) return NzGroups(mat, origin, dst.shape);
+  return ExactRuns(dst.extent, {{0, 1, 0, dst.extent}});
+}
+
+std::optional<std::vector<ByteRun>> AccPrefix(const BoxedTile& acc, Rectangle touched) {
+  const auto geometry = tile_view_semantics::GetAccumulatorTileGeometry(*acc.tile);
+  if (!geometry || !Fits(touched, {0, 0}, acc.valid) ||
+      touched[0] != static_cast<uint64_t>(geometry->col_stride) || touched[1] % geometry->box.cols ||
+      touched[0] > 4095 || touched[1] > 4095) {
+    return std::nullopt;
+  }
+  // Full physical rows make consecutive box columns contiguous. A partial
+  // row box or a promoted single row cannot establish coverage of padding.
+  return ExactRuns(acc.extent, {{0, 1, 0, touched[0] * touched[1] * acc.tile->dtype_.GetByte()}});
+}
+
+bool IsMadInput(const BoxedTile& tile) {
+  const auto& call = tile.definition;
+  return (IsOp(call, "tile.extract") && call->args_.size() == 4) ||
+         (IsOp(call, "tile.move") && call->args_.size() == 1) ||
+         (IsOp(call, "tile.create") && call->args_.size() == 1);
+}
+
+std::optional<std::vector<ByteRun>> MadBytes(const BoxedTile& lhs, const BoxedTile& rhs,
+                                             const BoxedTile& acc) {
+  const auto dtype = lhs.tile->dtype_;
+  if (!IsMadInput(lhs) || !IsMadInput(rhs) || dtype != rhs.tile->dtype_ ||
+      !((dtype == DataType::INT8 && acc.tile->dtype_ == DataType::INT32) ||
+        ((dtype == DataType::FP16 || dtype == DataType::BF16) && acc.tile->dtype_ == DataType::FP32))) {
+    return std::nullopt;
+  }
+  const auto [m, k] = lhs.valid;
+  const auto [rhs_k, n] = rhs.valid;
+  if (m == 1 || k != rhs_k || k > 4095 || k % (32 / dtype.GetByte()) ||
+      acc.shape != Rectangle{lhs.shape[0], rhs.shape[1]} || lhs.shape[1] != rhs.shape[0]) {
+    return std::nullopt;
+  }
+  return AccPrefix(acc, {m, n});
+}
+
+}  // namespace
+
+std::optional<std::vector<ByteRun>> ExactRuns(uint64_t extent, std::vector<ByteRun> runs) {
+  if (runs.size() > 2) return std::nullopt;
+  for (auto& run : runs) {
+    // Subtract before multiplying so an overflowing last end cannot pass.
+    if (!run.count || !run.width || run.offset > extent || run.width > extent - run.offset ||
+        (run.count > 1 && run.pitch > (extent - run.offset - run.width) / (run.count - 1))) {
+      return std::nullopt;
+    }
+    if (run.count > 1 && run.pitch == run.width) {
+      run.width *= run.count;
+      run.count = 1;
+    }
+    if (run.count == 1) run.pitch = 0;
+  }
+  return runs;
+}
+
+AllocationExtents IndexAllocationExtents(const AllocationPlan& plan) {
+  AllocationExtents extents;
+  for (const auto& interval : plan.intervals) {
+    const auto storage = StorageOf(interval.variable->GetType());
+    if (storage.base) extents.emplace(storage.base.get(), interval.size);
+  }
+  return extents;
+}
+
+FootprintAnalysis::FootprintAnalysis(const backend::Backend& backend, const StmtPtr& body,
+                                     const std::vector<OperationSite>& sites, AllocationExtents extents)
+    : backend_(backend), extents_(std::move(extents)) {
+  const auto* target = backend.GetExtension<backend::AscendTargetSpec>();
+  const auto* context = PassContext::Current();
+  native_a2a3_ =
+      target && target->toolchain.pto_target_arch == "a2a3" && !(context && context->GetEnableBufferIR());
+  // A tied result can be rebound by the emitter despite a different MemRef.
+  // Propagate the conflict along alias edges, independently of site order.
+  std::unordered_map<const Var*, std::vector<const Var*>> dependents;
+  std::vector<const Var*> worklist;
+  const auto record_alias = [&](const ExprPtr& input, const Var* output) {
+    if (!As<ShapedType>(output->GetType())) return;
+    const auto source = AsVarLike(input);
+    const auto origin = StorageOf(input->GetType());
+    const auto result = StorageOf(output->GetType());
+    if (source) dependents[source.get()].push_back(output);
+    if (!source || !origin.base || origin.base != result.base || origin.space != result.space) {
+      worklist.push_back(output);
+    }
+  };
+  // SSA copies and control-flow forwarding have no OperationSite.
+  DefinitionIndex(definitions_, record_alias).VisitStmt(body);
+  for (const auto& site : sites) {
+    const auto call = As<Call>(site.operation);
+    if (!call) continue;
+    for (const auto& slot : site.effects.slots) {
+      if (!slot.aliased_argument || !slot.binding) continue;
+      record_alias(call->args_[*slot.aliased_argument], slot.binding.get());
+    }
+  }
+  while (!worklist.empty()) {
+    const auto* value = worklist.back();
+    worklist.pop_back();
+    if (!uncertain_roots_.insert(value).second) continue;
+    const auto found = dependents.find(value);
+    if (found != dependents.end()) {
+      worklist.insert(worklist.end(), found->second.begin(), found->second.end());
+    }
+  }
+  if (!native_a2a3_) return;
+
+  // Sites follow lexical SSA order. A slice is accepted only with a
+  // previously certified parent, never from BufferViewAnalysis's fallback.
+  const BufferViewAnalysis views(body);
+  const VisitFacts empty;
+  for (const auto& site : sites) {
+    const auto call = As<Call>(site.operation);
+    if (!call) continue;
+    if (IsOp(call, "tile.set_validshape")) {
+      // Include mutations after the use, since they can reach the next
+      // visit. An unresolved alias or loop argument may name any Vec handle.
+      const auto input = AsVarLike(call->args_[0]);
+      const auto tile = As<TileType>(call->args_[0]->GetType());
+      if (!tile || !tile->memory_space_) {
+        mutable_spaces_.insert({MemorySpace::Mat, MemorySpace::Left, MemorySpace::Right, MemorySpace::Acc});
+      } else if (tile->memory_space_ != MemorySpace::Vec) {
+        const auto definition = definitions_.find(input.get());
+        const auto owner = definition == definitions_.end() ? nullptr : As<Call>(definition->second);
+        if (!owner || !IsOp(owner, "tile.create") || site.path.in_loop) {
+          mutable_spaces_.insert(*tile->memory_space_);
+        } else {
+          ++descriptor_updates_[input.get()];
+        }
+        continue;
+      }
+      const auto window = windows_.find(input.get());
+      if (window == windows_.end()) {
+        unresolved_vec_mutation_ = true;
+      } else {
+        mutable_owners_.insert(window->second.native.root.get());
+      }
+    }
+    if (!site.result || uncertain_roots_.count(site.result.get())) continue;
+    if (!IsOp(call, "tile.load") && !IsOp(call, "tile.full") && !IsOp(call, "tile.create") &&
+        !IsOp(call, "tile.slice")) {
+      continue;
+    }
+    const auto native = views.Get(site.result);
+    if (!native.root) continue;
+    auto& definition = windows_.emplace(site.result.get(), WindowDefinition{call, native, {}}).first->second;
+    definition.fixed = ResolveWindow(site.result, empty, 0);
+  }
+}
+
+std::optional<VecWindow> FootprintAnalysis::ResolveWindow(const VarPtr& value, const VisitFacts& visit,
+                                                          unsigned depth) const {
+  const auto found = windows_.find(value.get());
+  if (found == windows_.end()) return std::nullopt;
+  const auto& definition = found->second;
+  if (definition.fixed) return definition.fixed;
+  // Only unresolved links require per-visit work. Static chains are
+  // memoized during construction, and dynamic ancestry is bounded.
+  if (depth >= 16) return std::nullopt;
+  const Scalars scalars{definitions_, visit};
+  const auto& call = definition.call;
+  if (!IsOp(call, "tile.slice")) {
+    return RootWindow(backend_, call, value, extents_, definition.native, scalars);
+  }
+  const auto parent = ResolveWindow(AsVarLike(call->args_[0]), visit, depth + 1);
+  if (!parent) return std::nullopt;
+  return SliceWindow(call, value, *parent, extents_, definition.native, scalars);
+}
+
+std::optional<std::vector<ByteRun>> FootprintAnalysis::RowSumScratch(const OperationSite& site,
+                                                                     const CallPtr& call,
+                                                                     const VarPtr& scratch,
+                                                                     Direction direction,
+                                                                     const VisitFacts& visit) const {
+  if (call->args_.size() != 2 || !site.result || unresolved_vec_mutation_ ||
+      mutable_owners_.count(site.result.get())) {
+    return std::nullopt;
+  }
+  const auto source = AsVarLike(call->args_[0]);
+  const auto src = ResolveWindow(source, visit, 0);
+  const auto tmp = ResolveWindow(scratch, visit, 0);
+  if (!src || !tmp || src->owner != source.get() || tmp->owner != scratch.get() ||
+      mutable_owners_.count(src->owner) || mutable_owners_.count(tmp->owner) ||
+      !IsOp(windows_.at(tmp->owner).call, "tile.create") ||
+      !IsOp(windows_.at(src->owner).call, "tile.load")) {
+    return std::nullopt;
+  }
+  // The target instruction has three separate handles. In particular,
+  // consuming the scratch just written cannot depend on incoming scratch.
+  const auto input = StorageOf(source->GetType()).base;
+  const auto workspace = StorageOf(scratch->GetType()).base;
+  const auto result = StorageOf(site.result->GetType()).base;
+  const auto output = As<TileType>(site.result->GetType());
+  if (!output || !result || result == input || result == workspace || input == workspace ||
+      !extents_.count(result.get()) ||
+      BoundRectangle(GetValidShape(output), {definitions_, visit}) != Rectangle{src->valid[0], 1}) {
+    return std::nullopt;
+  }
+  const auto geometry =
+      backend::GetRowSumScratchGeometry(backend_, call, site.effects.pipe, src->valid[0], src->valid[1]);
+  if (!geometry || geometry->rows > tmp->shape[0] ||
+      (geometry->rows && geometry->pitch_bytes != tmp->pitch)) {
+    return std::nullopt;
+  }
+  if (!geometry->rows || direction == Direction::Read) return std::vector<ByteRun>{};
+  return ExactRuns(extents_.at(workspace.get()),
+                   {{tmp->offset, geometry->rows, geometry->pitch_bytes, geometry->width_bytes}});
+}
+
+std::optional<std::vector<ByteRun>> FootprintAnalysis::BoxedAccess(const OperationSite& site,
+                                                                   const SlotEffects& slot,
+                                                                   Direction direction,
+                                                                   const VisitFacts& visit) const {
+  if (slot.index != 0) return std::nullopt;
+  const auto call = As<Call>(site.operation);
+  const Scalars scalars{definitions_, visit};
+  const auto descriptor = [&](const VarPtr& value, MemorySpace space) -> std::optional<BoxedTile> {
+    if (!value || mutable_spaces_.count(space) || uncertain_roots_.count(value.get()) ||
+        descriptor_updates_.count(value.get())) {
+      return std::nullopt;
+    }
+    const auto found = definitions_.find(value.get());
+    if (found == definitions_.end()) return std::nullopt;
+    const auto definition = As<Call>(found->second);
+    auto tile = DescribeBoxedTile(backend_, value, definition, space, extents_);
+    if (!tile || !IsOp(definition, "tile.set_validshape")) return tile;
+    // A single, straight-line relabel of a direct tile.create supplies the
+    // current handle. The original handle remains invalidated throughout.
+    if (definition->args_.size() != 3 || (space != MemorySpace::Left && space != MemorySpace::Right)) {
+      return std::nullopt;
+    }
+    const auto parent = AsVarLike(definition->args_[0]);
+    const auto updates = descriptor_updates_.find(parent.get());
+    if (updates == descriptor_updates_.end() || updates->second != 1) return std::nullopt;
+    const auto owner =
+        DescribeBoxedTile(backend_, parent, As<Call>(definitions_.at(parent.get())), space, extents_);
+    if (!owner || !IsOp(owner->definition, "tile.create") || owner->shape != tile->shape ||
+        owner->tile->dtype_ != tile->tile->dtype_ ||
+        GetDefinedMemRef(owner->tile)->base_ != GetDefinedMemRef(tile->tile)->base_ ||
+        GetConstantDimension(definition->args_[1]) != static_cast<int64_t>(tile->valid[0]) ||
+        GetConstantDimension(definition->args_[2]) != static_cast<int64_t>(tile->valid[1])) {
+      return std::nullopt;
+    }
+    tile->definition = owner->definition;
+    return tile;
+  };
+
+  if (slot.is_result && direction == Direction::Write && site.effects.pipe == PipeType::MTE2 &&
+      IsOp(call, "tile.load")) {
+    const auto mat = descriptor(slot.binding, MemorySpace::Mat);
+    if (!mat || !IsMatLoad(*mat, scalars)) return std::nullopt;
+    return NzGroups(*mat, {0, 0}, mat->shape);
+  }
+  if (site.effects.pipe == PipeType::MTE1 && (IsOp(call, "tile.extract") || IsOp(call, "tile.move")) &&
+      slot.is_result == (direction == Direction::Write) && !call->args_.empty() && site.result) {
+    const auto mat = descriptor(AsVarLike(call->args_[0]), MemorySpace::Mat);
+    const auto space = StorageOf(site.result->GetType()).space;
+    if (!mat || (space != MemorySpace::Left && space != MemorySpace::Right)) return std::nullopt;
+    const auto dst = descriptor(site.result, *space);
+    if (!dst || GetDefinedMemRef(dst->tile)->base_ == GetDefinedMemRef(mat->tile)->base_) return std::nullopt;
+    return MatTransfer(*mat, *dst, call, direction, scalars);
+  }
+  if (site.effects.pipe == PipeType::FIX && !slot.is_result && direction == Direction::Read &&
+      IsOp(call, "tile.store") && call->args_.size() == 3) {
+    const auto acc = descriptor(slot.binding, MemorySpace::Acc);
+    if (!acc || (acc->tile->dtype_ != DataType::FP32 && acc->tile->dtype_ != DataType::INT32) ||
+        (!IsOp(acc->definition, "tile.matmul") && !IsOp(acc->definition, "tile.matmul_acc")) ||
+        acc->valid != acc->shape || GetIntKwarg(call->kwargs_, "atomic", 0) != 0 ||
+        GetIntKwarg(call->kwargs_, "st_phase", 0) != 0 || call->GetKwarg<bool>("pre_relu", false) ||
+        GetOptionalDoubleKwarg(call->kwargs_, "pre_quant") ||
+        !FitsPartition(call->args_[2], call->args_[1], acc->tile, acc->valid, scalars) ||
+        backend_.CheckOpSupport(call).status != backend::OpSupportStatus::Supported) {
+      return std::nullopt;
+    }
+    // TStoreAccNz2nd masks N to 12 bits. AccPrefix checks this limit
+    // and requires full pitch and complete box columns.
+    return AccPrefix(*acc, acc->valid);
+  }
+
+  const bool update = IsOp(call, "tile.matmul_acc");
+  if (site.effects.pipe != PipeType::M ||
+      !(update ? (!slot.is_result && (call->args_.size() == 3 || call->args_.size() == 4))
+               : (slot.is_result && direction == Direction::Write && IsOp(call, "tile.matmul") &&
+                  call->args_.size() == 2))) {
+    return std::nullopt;
+  }
+  const auto acc = descriptor(site.result, MemorySpace::Acc);
+  const auto lhs = descriptor(AsVarLike(call->args_[update ? 1 : 0]), MemorySpace::Left);
+  const auto rhs = descriptor(AsVarLike(call->args_[update ? 2 : 1]), MemorySpace::Right);
+  if (!acc || !lhs || !rhs) return std::nullopt;
+  if (update) {
+    const auto prior = descriptor(slot.binding, MemorySpace::Acc);
+    if (!prior || prior->shape != acc->shape || prior->valid != acc->valid ||
+        prior->tile->dtype_ != acc->tile->dtype_ ||
+        GetDefinedMemRef(prior->tile)->base_ != GetDefinedMemRef(acc->tile)->base_ ||
+        (!IsOp(prior->definition, "tile.matmul") && !IsOp(prior->definition, "tile.matmul_acc") &&
+         !IsOp(prior->definition, "tile.create"))) {
+      return std::nullopt;
+    }
+  }
+  return MadBytes(*lhs, *rhs, *acc);
+}
+
+PhysicalAccess FootprintAnalysis::Describe(const OperationSite& site, const SlotEffects& slot,
+                                           Direction direction, const VisitFacts& visit) const {
+  PhysicalAccess access{StorageOf(SlotType(site, slot)), std::nullopt};
+  if (uncertain_roots_.count(slot.binding.get())) access.storage.base.reset();
+  const auto& effect = direction == Direction::Read ? slot.read : slot.write;
+  const Scalars scalars{definitions_, visit};
+  if (effect.kind == Effect::Unknown && native_a2a3_ && slot.role == Role::Workspace && !slot.is_result &&
+      slot.index == 1 && slot.binding) {
+    const auto call = As<Call>(site.operation);
+    if (IsOp(call, "tile.row_sum")) access.bytes = RowSumScratch(site, call, slot.binding, direction, visit);
+    return access;
+  }
+  if (effect.kind == Effect::If) {
+    const auto predicate = scalars.Get(effect.condition);
+    if (!predicate) return access;
+    if ((*predicate != 0) != effect.sense) {
+      access.bytes.emplace();
+      return access;
+    }
+  } else if (effect.kind == Effect::Never) {
+    access.bytes.emplace();
+    return access;
+  } else if (effect.kind != Effect::Always) {
+    return access;
+  }
+  if (!native_a2a3_ || !slot.binding) return access;
+  const auto call = As<Call>(site.operation);
+  if (!call) return access;
+  if (access.storage.space == MemorySpace::Mat || access.storage.space == MemorySpace::Acc ||
+      access.storage.space == MemorySpace::Right || access.storage.space == MemorySpace::Left) {
+    access.bytes = BoxedAccess(site, slot, direction, visit);
+    return access;
+  }
+  const bool store = !slot.is_result && slot.index == 0 && direction == Direction::Read;
+  const bool gm_write = !slot.is_result && slot.index == 2 && direction == Direction::Write;
+  if ((store || gm_write) && IsOp(call, "tile.store")) {
+    const auto source = As<TileType>(call->args_[0]->GetType());
+    if (!OrdinaryStore(backend_, site, call, source, scalars)) return access;
+    // The emitter elides a statically empty ordinary store before reading
+    // the live descriptor. This proof needs no allocation or view origin.
+    if (tile_view_semantics::HasZeroValidExtent(GetValidShape(source))) {
+      access.bytes.emplace();
+      return access;
+    }
+  }
+  if (slot.index != 0) return access;
+  const auto tile = As<TileType>(slot.binding->GetType());
+  const auto window = ResolveWindow(slot.binding, visit, 0);
+  const auto extent = extents_.find(access.storage.base.get());
+  if (!window || extent == extents_.end()) return access;
+  const auto& geometry = *window;
+  const bool root = geometry.owner == slot.binding.get();
+  const bool refill = root && slot.is_result && direction == Direction::Write &&
+                      geometry.valid == geometry.shape && site.effects.pipe == PipeType::MTE2 &&
+                      IsOp(call, "tile.load") &&
+                      FitsPartition(call->args_[0], call->args_[1], tile, geometry.valid, scalars);
+  if ((store && IsOp(call, "tile.store")) || refill) {
+    if (!unresolved_vec_mutation_ && !mutable_owners_.count(geometry.owner)) {
+      access.bytes = DmaRows(geometry, tile, extent->second);
+    }
+  } else if (root && !slot.is_result && geometry.valid == geometry.shape &&
+             !IsOp(windows_.at(slot.binding.get()).call, "tile.create") &&
+             IsOp(call, direction == Direction::Read ? "tile.read" : "tile.write") &&
+             backend::SupportsTileScalarAccess(backend_, call)) {
+    // Scalar instructions flatten the physical root shape, independent
+    // of live validity. Their subview lowering needs separate proof.
+    access.bytes = ScalarLane(call, tile, geometry, extent->second, scalars);
+  }
+  return access;
+}
+
+}  // namespace pypto::ir::dsa_adapter

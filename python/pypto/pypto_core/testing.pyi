@@ -15,7 +15,18 @@ Internal testing utilities (do not use in production)
 
 from typing import Literal, NoReturn, TypedDict
 
-from .ir import BufferAccess, BufferResultBehavior, Call, Expr, Function, OpIRStage, Submit, Type, Var
+from .ir import (
+    BufferAccess,
+    BufferResultBehavior,
+    Call,
+    Expr,
+    Function,
+    MemorySpace,
+    OpIRStage,
+    Submit,
+    Type,
+    Var,
+)
 
 def validate_buffer_op_contract(
     stage: OpIRStage,
@@ -49,6 +60,7 @@ class _DsaSlotEffects(TypedDict):
     write: Literal["unknown", "never", "always"] | tuple[Expr, bool]
 
 class _DsaOperationSite(TypedDict):
+    site: int
     operation: Call | Submit
     result: Var | None
     result_bindings: dict[int, Var | None]
@@ -57,6 +69,15 @@ class _DsaOperationSite(TypedDict):
     may_have_unlisted_effects: bool
     ordering: Literal["unknown", "none", "explicit"]
     slots: list[_DsaSlotEffects]
+
+class _DsaPhysicalAccess(TypedDict):
+    site: int
+    is_result: bool
+    index: int
+    direction: Literal["read", "write"]
+    space: MemorySpace | None
+    base: Var | None
+    runs: list[tuple[int, int, int, int]] | None
 
 class DsaReusePenaltyEdge(TypedDict):
     """One internal pre-solver DSA-RP recognizer result."""
@@ -99,6 +120,9 @@ def rethrow_with_message(kind: str, original: str, replacement: str) -> NoReturn
 
 def _collect_dsa_operation_sites(function: Function) -> list[_DsaOperationSite]:
     """Return DSA-RP operation effects before allocation lookup."""
+
+def _collect_dsa_physical_accesses(function: Function) -> list[_DsaPhysicalAccess]:
+    """Return exact (offset, count, pitch, width) runs per direction, or None for unknown bytes."""
 
 def recognize_dsa_reuse_penalties(function: Function) -> list[DsaReusePenaltyEdge]:
     """Return recognized DSA-RP edges without running placement."""

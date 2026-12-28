@@ -41,6 +41,7 @@
 #include "pypto/ir/core_affinity_kind.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
+#include "pypto/ir/memory_space.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
@@ -48,6 +49,7 @@
 #include "pypto/ir/transforms/utils/buffer_ir_selection.h"
 #include "pypto/ir/transforms/utils/core_affinity.h"
 #include "pypto/ir/type.h"
+#include "src/ir/transforms/dsa/access_footprint.h"
 #include "src/ir/transforms/dsa/operation_effects.h"
 
 namespace nb = nanobind;
@@ -237,6 +239,7 @@ nb::list CollectDsaOperationSitesForTesting(const ir::FunctionPtr& func) {
   for (const auto& site :
        ir::dsa_adapter::CollectOperationSites(func, *backend::BackendConfig::GetBackend())) {
     nb::dict item;
+    item["site"] = nb::len(sites);
     item["operation"] = site.operation;
     item["result"] = site.result;
     item["pipe"] = nb::none();
@@ -265,6 +268,43 @@ nb::list CollectDsaOperationSitesForTesting(const ir::FunctionPtr& func) {
     sites.append(std::move(item));
   }
   return sites;
+}
+
+nb::list CollectDsaPhysicalAccessesForTesting(const ir::FunctionPtr& func) {
+  ir::BufferIRFunctionScope buffer_scope(func);
+  using ir::dsa_adapter::Direction;
+  using ir::dsa_adapter::FootprintAnalysis;
+  const auto& backend = *backend::BackendConfig::GetBackend();
+  const auto sites = ir::dsa_adapter::CollectOperationSites(func, backend);
+  const FootprintAnalysis analysis(
+      backend, func->body_, sites,
+      ir::dsa_adapter::IndexAllocationExtents(ir::dsa_adapter::BuildDsaAllocationPlan(func)));
+  nb::list records;
+  for (size_t ordinal = 0; ordinal < sites.size(); ++ordinal) {
+    const auto& site = sites[ordinal];
+    for (const auto& slot : site.effects.slots) {
+      for (const auto direction : {Direction::Read, Direction::Write}) {
+        const auto access = analysis.Describe(site, slot, direction, {});
+        nb::dict record;
+        record["site"] = ordinal;
+        record["is_result"] = slot.is_result;
+        record["index"] = slot.index;
+        record["direction"] = direction == Direction::Read ? "read" : "write";
+        record["space"] = access.storage.space;
+        record["base"] = access.storage.base;
+        record["runs"] = nb::none();
+        if (access.bytes) {
+          nb::list runs;
+          for (const auto& run : *access.bytes) {
+            runs.append(nb::make_tuple(run.offset, run.count, run.pitch, run.width));
+          }
+          record["runs"] = std::move(runs);
+        }
+        records.append(std::move(record));
+      }
+    }
+  }
+  return records;
 }
 
 /**
@@ -433,6 +473,9 @@ void BindTesting(nb::module_& m) {
 
   testing.def("_collect_dsa_operation_sites", &CollectDsaOperationSitesForTesting, nb::arg("function"),
               "Return DSA-RP operation effects before allocation lookup.");
+
+  testing.def("_collect_dsa_physical_accesses", &CollectDsaPhysicalAccessesForTesting, nb::arg("function"),
+              "Return DSA-RP storage and exact byte runs per site, slot and direction.");
 
   testing.def("recognize_dsa_reuse_penalties", &RecognizeDsaReusePenaltiesForTesting, nb::arg("function"),
               "Return recognized DSA-RP edges without running placement");

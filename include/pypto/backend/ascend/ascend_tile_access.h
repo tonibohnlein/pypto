@@ -12,6 +12,7 @@
 #ifndef PYPTO_BACKEND_ASCEND_ASCEND_TILE_ACCESS_H_
 #define PYPTO_BACKEND_ASCEND_ASCEND_TILE_ACCESS_H_
 
+#include <cstdint>
 #include <optional>
 
 #include "pypto/ir/expr.h"
@@ -42,6 +43,18 @@ std::optional<bool> TileGatherWritesScratch(const Backend& backend, const ir::Ca
 /// A wider descriptor alone does not establish a scratch access.
 bool IsUnusedRowReductionScratch(const AscendTargetSpec* target, const ir::CallPtr& call,
                                  std::optional<ir::PipeType> pipe);
+
+struct RowSumScratchGeometry {
+  uint64_t rows;  // Zero means no scratch access.
+  uint64_t pitch_bytes;
+  uint64_t width_bytes;
+};
+
+/// Native TROWSUM scratch writes for a proved live source mask. Rereads
+/// consume only the data written by this instruction.
+std::optional<RowSumScratchGeometry> GetRowSumScratchGeometry(const Backend& backend, const ir::CallPtr& call,
+                                                              std::optional<ir::PipeType> pipe,
+                                                              uint64_t valid_rows, uint64_t valid_cols);
 
 }  // namespace pypto::backend
 

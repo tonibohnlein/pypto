@@ -36,6 +36,8 @@ namespace pypto::backend {
 
 namespace {
 
+constexpr uint64_t kRepeatBytes = 256;  // PTO-ISA REPEAT_BYTE
+
 const AscendTargetSpec* SupportedTileTarget(const Backend& backend, const ir::CallPtr& call) {
   const auto* target = backend.GetExtension<AscendTargetSpec>();
   if (!target || !backend.GetOpInfo(call->op_->name_) ||
@@ -160,9 +162,58 @@ bool IsUnusedRowReductionScratch(const AscendTargetSpec* target, const ir::CallP
   // takes src and dst. A physical upper bound covers every legal valid
   // width, even if a later operation changes the mask. For wider sources
   // the live valid width must be established separately at the visit.
-  constexpr size_t kRepeatBytes = 256;  // PTO-ISA REPEAT_BYTE
   const auto cols = ir::GetConstantDimension(src->shape_.back());
   return cols && *cols > 0 && static_cast<uint64_t>(*cols) <= kRepeatBytes / src->dtype_.GetByte();
+}
+
+std::optional<RowSumScratchGeometry> GetRowSumScratchGeometry(const Backend& backend, const ir::CallPtr& call,
+                                                              std::optional<ir::PipeType> pipe,
+                                                              uint64_t valid_rows, uint64_t valid_cols) {
+  if (!ir::IsOp(call, "tile.row_sum") || call->args_.size() != 2 || !call->kwargs_.empty() ||
+      pipe != ir::PipeType::V) {
+    return std::nullopt;
+  }
+  const auto* target = SupportedTileTarget(backend, call);
+  if (!target || target->toolchain.pto_target_arch != "a2a3") return std::nullopt;
+  const auto src = ir::As<ir::TileType>(call->args_[0]->GetType());
+  const auto tmp = ir::As<ir::TileType>(call->args_[1]->GetType());
+  const auto dst = ir::As<ir::TileType>(call->GetType());
+  if (!src || !tmp || !dst || src->memory_space_ != ir::MemorySpace::Vec ||
+      tmp->memory_space_ != ir::MemorySpace::Vec || dst->memory_space_ != ir::MemorySpace::Vec ||
+      src->dtype_ != tmp->dtype_ || src->dtype_ != dst->dtype_ ||
+      (src->dtype_ != DataType::FP32 && src->dtype_ != DataType::FP16) || src->shape_.size() != 2 ||
+      tmp->shape_.size() != 2 || dst->shape_.size() != 2) {
+    return std::nullopt;
+  }
+  using ir::tile_view_semantics::GetEffectiveTileLayout;
+  if (!GetEffectiveTileLayout(*src).IsND() || !GetEffectiveTileLayout(*tmp).IsND() ||
+      GetEffectiveTileLayout(*dst).IsBoxed() || ir::GetConstantDimension(dst->shape_[1]) != 1) {
+    return std::nullopt;
+  }
+  const auto rows = ir::GetConstantDimension(src->shape_[0]);
+  const auto cols = ir::GetConstantDimension(src->shape_[1]);
+  const auto tmp_rows = ir::GetConstantDimension(tmp->shape_[0]);
+  const auto tmp_cols = ir::GetConstantDimension(tmp->shape_[1]);
+  if (!rows || !cols || !tmp_rows || !tmp_cols || *rows <= 0 || *cols <= 0 || *tmp_rows < *rows ||
+      *tmp_cols < *cols || ir::GetConstantDimension(dst->shape_[0]) != rows || !valid_rows ||
+      valid_rows >= 255 || valid_rows > static_cast<uint64_t>(*rows) || !valid_cols ||
+      valid_cols > static_cast<uint64_t>(*cols)) {
+    return std::nullopt;
+  }
+  // TRowReduceInstr encodes row strides in 32-byte blocks and the final
+  // reduction has an 8-bit repeat count. Exclude the optimized FP32
+  // reductions and the multi-segment tree by staying below two repeats.
+  const auto bytes = src->dtype_.GetByte();
+  constexpr uint64_t kBlockBytes = 32;
+  constexpr uint64_t kMaxPitch = 255 * kBlockBytes;
+  if (static_cast<uint64_t>(*tmp_cols) > kMaxPitch / bytes || *cols * bytes % kBlockBytes ||
+      *tmp_cols * bytes % kBlockBytes || valid_cols * bytes >= 2 * kRepeatBytes) {
+    return std::nullopt;
+  }
+  if (valid_cols * bytes <= kRepeatBytes) return RowSumScratchGeometry{};
+  // Between one and two repeats, TRowReduceInstr copies the first repeat
+  // into tmp. TRowSumOp's masked tail updates that segment in place.
+  return RowSumScratchGeometry{valid_rows, static_cast<uint64_t>(*tmp_cols) * bytes, kRepeatBytes};
 }
 
 }  // namespace pypto::backend
