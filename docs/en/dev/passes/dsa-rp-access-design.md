@@ -129,15 +129,17 @@ hazard on the old accumulator value. The write-after-write candidate
 remains. Whether it forces a new wait still depends on byte overlap and
 existing ordering.
 
-Keep uncertainty local. Set `may_have_unlisted_effects` to false only
-when every possible effect is accounted for, including any unresolved
-slots. An empty list can then establish no data access. For opaque calls
-or unmodelled `Submit` sites keep it true. Preserve known facts even if
-the pipe is unknown. A single issue with common completion requires
-independent evidence from the selected lowering. For example, the
-`tile.addc` registration documents a two-step lowering with a late carry
-read. Its functional input directions remain usable, but one common
-issue and finish cannot be assumed.
+The flag `may_have_unlisted_effects` covers effects outside the listed
+slots, including hidden runtime state and storage passed through function
+parameters. A listed slot can have an `Unknown` direction even when the
+flag is false. For example, a wide `tile.row_sum` has an explicit scratch
+slot with unresolved use. An empty list with the flag false establishes
+no data access. Opaque calls and unmodelled `Submit` sites keep the flag
+true. Preserve known facts even if the pipe is unknown. A single issue
+with common completion requires independent evidence from the selected
+lowering. For example, the `tile.addc` registration documents a two-step
+lowering with a late carry read. The functional input directions still
+apply. The two steps can finish at different times.
 
 `Ordering` is separate from the data effects. Use `None` for a known
 ordinary site, `Explicit` for a recognized ordering operation with scope
@@ -153,10 +155,14 @@ establishes release. For a flag, the original call retains the core,
 pipes and static or dynamic event ID. The collector does not match the
 signal to a wait.
 
-Session construction can read an opaque communication context.
-A blocking `pld.system.wait_event` can poll a completion queue. Both
-retain possible unlisted effects. The first is a transfer-related site
-with unresolved ordering. The second explicitly orders the caller.
+All six distributed transfers retain possible unlisted effects.
+A peer view can read a communication context. On Ascend950, a PUT can
+also write a descriptor through the hidden GM parameter
+`__urma_scatter_scratch`. This storage has no call slot. The collector
+keeps the explicit operand directions and ties, with `Unknown` ordering.
+`pld.system.make_session` can read an opaque context and has unresolved
+ordering. A blocking `pld.system.wait_event` can poll a completion queue
+and explicitly orders the caller. Both retain possible unlisted effects.
 `pld.system.defer_wait_event` hands completion to the task. Its local
 ordering stays unknown.
 
@@ -275,10 +281,50 @@ can use a scratch access as evidence for a new wait only if the guard
 holds, the footprints prove overlap on that visit and the execution
 model establishes that the wait would be new.
 
+**Indexed and masked accesses.** For the native Tile forms, the collector
+checks the target and arity. `tile.gather` and `tile.gatherb` read the
+source and the index or byte-offset tile. `tile.gather_mask` reads the
+source and keeps the mask on the call. All three write a fresh result.
+`tile.gather_row` reads GM argument 1 and updates argument 0. Native
+`tile.scatter` and A2/A3 `tile.scatter_mask` update argument 0 and read
+the source and any index. For these tied updates, preserving untouched
+elements leaves the old-value read unknown. `tile.mscatter` reads
+arguments 0 and 1 and writes the tied GM destination 2.
+
+For `tile.gather`, the scratch read describes incoming data. A2/A3
+`TGather.hpp` writes scaled offsets to scratch for 16-bit sources and
+uses the destination for 32-bit sources. Internal consumption of those
+offsets adds no incoming read. A5 index gather ignores scratch. On A2/A3,
+if the collector cannot verify the index type or show that the scratch
+and index shapes and valid extents match, it leaves the scratch write
+unknown. The selected Buffer recipe declares a scratch write on both
+widths. These facts leave completion and byte coverage open.
+
+Indexed Buffer recipes require positive function selection, a supported
+signature and bound outputs. An enabled scope alone cannot prove that
+`tile.scatter` exclusively consumes a zero base. With that selection,
+physical operands are source, index and destination. The tied argument 0
+has one write and no old-value read. For `tile.gather_compare`, the mask
+view and full backing operand share logical workspace 2. Both physical
+writes map to that slot. Ordered destinations 4 and 5 map to fields 0
+and 1, even when a bound field is unused. Sparse projections retain
+their field numbers without establishing the Buffer mapping.
+
+**Scalar and MX operands.** A supported `tile.read` reads the tile and
+retains its scalar indices. A supported `tile.write` writes argument 0
+and ties its result to that argument. Its old-value read remains unknown.
+The tie describes the emitter's rebinding even when the two names have
+different allocation roots. On Ascend950, `tile.matmul_mx` and
+`tile.matmul_mx_bias` read both matrices, both scales and any bias at
+argument 4, then write a fresh result. `tile.tget_scale_addr` binds a
+handle. The matrix instruction consumes the scale payload it names.
+Ascend910 lacks these two lowerings. `tile.matmul_mx_acc` retains its
+separate read-write accumulator contract without `init_cond`.
+
 **Migration gate.** Inspect the same collector with
 `testing._collect_dsa_operation_sites(function)` under the allocation
-pass context. First compare slot facts directly, then compare the
-existing whole-pair results in `test_dsa_reuse_penalty_recognizer.py`.
+pass context. Compare slot facts in `test_dsa_operation_effects.py` and
+whole-pair results in `test_dsa_reuse_penalty_recognizer.py`.
 Use the same collector for any internal testing view. Keep the existing
 whole-window checks for stores, assembly and bound extracts at the
 footprint boundary. Review edge changes individually before replacing
@@ -442,18 +488,25 @@ questions. A single operator can need several of the following checks.
   Keep indexed, masked or partially valid access bounds in the footprint
   query. A known source read can have an unknown extent.
 
-Start with a small set of checks for roles, ties and scratch. Where a
-regular operation such as `tri` or `matmul_mx` lacks execution evidence,
-verify all supported signatures before considering a shared registry
-annotation. An `Unknown` entry alone gives no authority to assume a read.
+These rows describe registry routing. The collector resolves the supported
+forms above locally. In Mat element mode, `mgather` writes GM scratch
+at argument 2 without reading its incoming contents. The exact byte
+coverage remains unresolved.
+The remaining math and selection forms `prelu`, `rem`, `rems`, `rsqrt`,
+`sel`, `xor` and `xors` still lack a complete local contract. The same
+holds for `fillpad`, `fillpad_inplace`, `part_add`, `part_max`, `part_min`,
+`part_mul` and `tri`. Preserve any declared workspace facts and keep
+unproven payload directions open.
 
 ### Earlier lowering and protocol boundaries
 
 For these nine names, check what reaches `AllocateMemoryAddr`.
 `LowerCompositeOps`, `FlattenTileNdTo2D`, scatter conversion and
 `ExpandMixedKernel` can replace the original sites. Use the actual
-replacement operations. If a form survives, require evidence for that
-form before modeling it as a single issue.
+replacement operations. For example, the Tile path lowers a two-tile
+`select` to `create` and `sel`. At allocation the declaration has no
+payload access and the replacement `sel` still has unknown directions.
+A surviving form needs its own evidence.
 
 | Purpose | Count | `Functional` | `Unknown` |
 | --- | ---: | --- | --- |
@@ -474,7 +527,9 @@ A peer may own the write. For example, the A5 emitter treats
 `mark_remote_written` as a record of a write that already happened.
 `tget_scale_addr` binds a derived address. Neither declaration suffices
 to infer an ordinary local payload write. For `expands`, require a
-supported lowering before inferring a scalar fill.
+supported lowering before inferring a scalar fill. A result-less
+`tpush_to_aiv` retains the source operand and unknown ordering. The
+collector leaves cross-core ownership and release unresolved.
 
 ### Related sites outside the Tile count
 
@@ -489,7 +544,10 @@ The 38 public system operations deserve a separate check because a site
 can affect ordering without a Tile result. Preserve the actual scope,
 event identity and any memory operands. For example, `syncall` can take
 GM workspace and `set_quant_vector` consumes a control tile. Do not treat
-every system call as a completion barrier.
+every system call as a completion barrier. Device controls such as
+`set_ffts`, `set_quant_scalar` and `set_quant_vector` still lack a
+complete local description. Event matching and byte ranges remain
+separate queries.
 
 | Purpose | Count | Names without `system.` |
 | --- | ---: | --- |

@@ -20,6 +20,20 @@
 namespace pypto::backend {
 
 struct AscendTargetSpec;
+class Backend;
+
+/// A local Vec scalar access with a registered TGETVAL or TSETVAL lowering.
+bool SupportsTileScalarAccess(const Backend& backend, const ir::CallPtr& call);
+
+/// Fresh-result MX matrix products with an optional bias.
+bool SupportsTileMxProduct(const Backend& backend, const ir::CallPtr& call);
+
+/// Supported native indexed forms. Operand types are checked by Tile type deduction.
+bool SupportsTileIndexedAccess(const Backend& backend, const ir::CallPtr& call);
+
+/// For a supported native tile.gather, distinguish explicit writes, unused
+/// scratch, and an unresolved scratch contract.
+std::optional<bool> TileGatherWritesScratch(const Backend& backend, const ir::CallPtr& call);
 
 /// True only when the Tile instruction cannot use its scratch operand.
 /// A wider descriptor alone does not establish a scratch access.

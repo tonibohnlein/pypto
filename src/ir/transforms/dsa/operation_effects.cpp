@@ -22,6 +22,7 @@
 #include "pypto/backend/ascend/ascend_tile_access.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/buffer_axis_recipes.h"
+#include "pypto/backend/common/buffer_indexed_recipes.h"
 #include "pypto/backend/common/buffer_transpose_recipe.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
@@ -60,21 +61,12 @@ class TupleResultCollector : public IRVisitor {
   TupleResultElements elements_;
 };
 
-// The registry leaves these signatures open because a shape-only operand
-// or optional scratch precludes the ordinary all-payload rule. Classify
-// the call once and use that answer for its operands and fresh result.
-enum class Signature {
-  Unknown,
-  Functional,
-  Reduction,
-  Expand,
-  RowExpandAdd,
-  MergeSort,
-  Mgather,
-  Payload,
-  Synchronization,
-  Transfer
-};
+// A matched operand pattern establishes roles, not execution evidence.
+enum class Signature { Unknown, Ordinary, Synchronization, Transfer };
+
+bool IsSupportedEventTransfer(const CallPtr& call) {
+  return IsTileEventTransfer(call) && (call->args_.size() == 4 || call->args_.size() == 5);
+}
 
 bool IsExplicitOrdering(const CallPtr& call) {
   return core_affinity::IsPipeBarrier(call) || core_affinity::IsBufferToken(call) ||
@@ -84,101 +76,117 @@ bool IsExplicitOrdering(const CallPtr& call) {
          IsOp(call, "system.wait_intra_block") || IsOp(call, "pld.system.wait_event");
 }
 
-Signature ResolveSignature(const CallPtr& call, const OpRegistryEntry& entry) {
-  if (entry.GetExecutionMemoryAccessEvidence() == ExecutionMemoryAccessEvidence::Functional) {
-    return Signature::Functional;
-  }
+// Assign each argument role once, using the original index. A sparse
+// argument list can omit scalar controls and shape tuples.
+Signature AssignRoles(const CallPtr& call, const OpRegistryEntry& entry, const backend::Backend& backend,
+                      bool use_buffer_ir, std::vector<SlotEffects>& slots) {
   const size_t arity = call->args_.size();
+  auto assign = [&](auto role) {
+    for (auto& slot : slots) {
+      if (!slot.is_result) slot.role = role(slot.index);
+    }
+    return Signature::Ordinary;
+  };
+  // These optional temporaries have no lane-invariant declaration.
+  const bool ci = IsOp(call, "tile.ci");
+  const bool transpose = IsOp(call, "tile.transpose");
+  auto is_workspace = [&](size_t index) {
+    return entry.IsWorkspaceArg(index) || entry.GetLaneInvariantArgKind(index) == LaneInvariantArg::Scratch ||
+           (ci && index == 2) || (transpose && index == 3);
+  };
+  if (entry.GetExecutionMemoryAccessEvidence() == ExecutionMemoryAccessEvidence::Functional) {
+    const bool load = IsOp(call, "tile.load");
+    return assign([&](size_t index) {
+      if (is_workspace(index)) return Role::Workspace;
+      if (As<TileType>(call->args_[index]->GetType()) || (index == 0 && load)) {
+        return Role::Payload;
+      }
+      return Role::Unknown;
+    });
+  }
+  if (!use_buffer_ir && backend::SupportsTileScalarAccess(backend, call)) {
+    // TSETVAL writes the original tile, and the emitter binds the result
+    // to that value. This is a semantic tie independent of the MemRefs.
+    for (auto& slot : slots) {
+      if (slot.is_result)
+        slot.aliased_argument = 0;
+      else
+        slot.role = Role::Payload;
+    }
+    return Signature::Ordinary;
+  }
+  if (!use_buffer_ir && backend::SupportsTileMxProduct(backend, call)) {
+    // The address binding is a handle. The MX instruction consumes the
+    // actual scale payloads alongside the two matrices and optional bias.
+    return assign([](size_t) { return Role::Payload; });
+  }
+  if (!use_buffer_ir && backend::SupportsTileIndexedAccess(backend, call)) {
+    return assign([&](size_t index) { return is_workspace(index) ? Role::Workspace : Role::Payload; });
+  }
   if (IsOp(call, "system.syncall")) {
     const auto mode = GetStringKwarg(call->kwargs_, "mode", "hard");
     if ((mode == "hard" && arity == 0) || (mode == "soft" && (arity == 1 || arity == 2))) {
+      assign([](size_t index) { return index == 0 ? Role::Workspace : Role::Unknown; });
       return Signature::Synchronization;
     }
     return Signature::Unknown;
   }
   if (IsExplicitOrdering(call)) return Signature::Synchronization;
 
-  if ((IsTileEventTransfer(call) && (arity == 4 || arity == 5)) ||
-      ((IsOp(call, "pld.tile.get") || IsOp(call, "pld.tile.put")) &&
-       (arity == 4 || arity == 5 || arity == 7 || arity == 8)) ||
-      (IsOp(call, "pld.tile.remote_store") && arity == 4) ||
+  const bool staged = (IsOp(call, "pld.tile.get") || IsOp(call, "pld.tile.put")) &&
+                      (arity == 4 || arity == 5 || arity == 7 || arity == 8);
+  if (IsSupportedEventTransfer(call) || staged || (IsOp(call, "pld.tile.remote_store") && arity == 4) ||
       (IsOp(call, "pld.tile.remote_load") && (arity == 4 || arity == 5)) ||
       (IsOp(call, "pld.system.make_session") && (arity == 1 || arity == 2))) {
+    assign([&](size_t index) {
+      if (entry.GetMutableSessionArg() == index) return Role::Session;
+      if (entry.IsWorkspaceArg(index) || (staged && index >= 3)) return Role::Workspace;
+      return Role::Payload;
+    });
     return Signature::Transfer;
   }
   if (arity == 2 && (IsOp(call, "tile.col_expand") || IsOp(call, "tile.row_expand"))) {
-    return Signature::Expand;
+    // The target provides the output shape. Only the vector is consumed.
+    return assign([](size_t index) { return index == 0 ? Role::Descriptor : Role::Payload; });
   }
-  if ((arity == 2 || arity == 3) && IsOp(call, "tile.row_expand_add")) return Signature::RowExpandAdd;
-  if (arity >= 3 && arity <= 5 && IsOp(call, "tile.mrgsort_format2")) return Signature::MergeSort;
-  if (arity >= 2 && arity <= 4 && IsOp(call, "tile.mgather")) return Signature::Mgather;
+  if ((arity == 2 || arity == 3) && IsOp(call, "tile.row_expand_add")) {
+    return assign([](size_t index) { return index == 2 ? Role::Workspace : Role::Payload; });
+  }
+  if (arity >= 3 && arity <= 5 && IsOp(call, "tile.mrgsort_format2")) {
+    return assign([&](size_t index) { return index + 1 == arity ? Role::Workspace : Role::Payload; });
+  }
+  if (arity >= 2 && arity <= 4 && IsOp(call, "tile.mgather")) {
+    // Mat row mode uses a non-storage valid-shape tuple at position 2.
+    return assign([&](size_t index) {
+      if (index < 2) return Role::Payload;
+      if (index == 2 && AsTensorTypeLike(call->args_[index]->GetType())) return Role::Workspace;
+      return Role::Unknown;
+    });
+  }
   if ((arity == 3 && IsOp(call, "tile.gather_compare")) ||
       ((arity == 4 || arity == 5) && IsOp(call, "tile.extract")) ||
       (arity == 5 && IsOp(call, "tile.matmul_mx_acc")) ||
       (arity >= 3 && arity <= 5 && IsOp(call, "tile.store")) ||
       ((arity == 3 || arity == 4) && IsOp(call, "tile.assemble")) ||
-      (arity == 4 && IsOp(call, "tile.extract_into")) ||
-      ((arity == 3 || arity == 4) && IsOp(call, "tile.transpose"))) {
-    return Signature::Payload;
+      (arity == 4 && IsOp(call, "tile.extract_into")) || ((arity == 3 || arity == 4) && transpose)) {
+    return assign([&](size_t index) { return is_workspace(index) ? Role::Workspace : Role::Payload; });
   }
 
   // These reductions share a single source and a scratch tile, except for
   // the single-source form of col_sum. Scratch use depends on the lowering.
-  if ((arity == 1 || arity == 2) && IsOp(call, "tile.col_sum")) return Signature::Reduction;
-  if (arity == 2 &&
-      (IsOp(call, "tile.row_sum") || IsOp(call, "tile.row_min") || IsOp(call, "tile.row_max") ||
-       IsOp(call, "tile.row_prod") || IsOp(call, "tile.row_argmax") || IsOp(call, "tile.row_argmin") ||
-       IsOp(call, "tile.col_argmax") || IsOp(call, "tile.col_argmin"))) {
-    return Signature::Reduction;
+  if (((arity == 1 || arity == 2) && IsOp(call, "tile.col_sum")) ||
+      (arity == 2 &&
+       (IsOp(call, "tile.row_sum") || IsOp(call, "tile.row_min") || IsOp(call, "tile.row_max") ||
+        IsOp(call, "tile.row_prod") || IsOp(call, "tile.row_argmax") || IsOp(call, "tile.row_argmin") ||
+        IsOp(call, "tile.col_argmax") || IsOp(call, "tile.col_argmin")))) {
+    return assign([](size_t index) { return index == 0 ? Role::Payload : Role::Workspace; });
   }
+  // An unsupported form can still have a declared workspace.
+  assign([&](size_t index) { return is_workspace(index) ? Role::Workspace : Role::Unknown; });
   return Signature::Unknown;
 }
 
-Role ArgumentRole(const CallPtr& call, const OpRegistryEntry& entry, Signature signature, size_t index) {
-  if (signature == Signature::Synchronization) {
-    return IsOp(call, "system.syncall") && index == 0 ? Role::Workspace : Role::Unknown;
-  }
-  if (signature == Signature::Transfer) {
-    // The session is opaque queue state, not tile scratch. It has no
-    // allocation interval and the handle remains on the original call.
-    if (entry.GetMutableSessionArg() == index) return Role::Session;
-    if (entry.IsWorkspaceArg(index)) return Role::Workspace;
-    if (IsOp(call, "pld.tile.get") || IsOp(call, "pld.tile.put")) {
-      return index >= 3 ? Role::Workspace : Role::Payload;
-    }
-    return Role::Payload;
-  }
-  if (signature == Signature::Reduction) return index == 0 ? Role::Payload : Role::Workspace;
-  if (signature == Signature::RowExpandAdd) return index == 2 ? Role::Workspace : Role::Payload;
-  if (signature == Signature::Expand) {
-    // Only the vector is emitted as an input. The first tile supplies the result shape.
-    return index == 0 ? Role::Descriptor : Role::Payload;
-  }
-  if (signature == Signature::MergeSort) {
-    return index + 1 == call->args_.size() ? Role::Workspace : Role::Payload;
-  }
-  if (signature == Signature::Mgather) {
-    // Only Mat element mode has a shaped operand at position 2. Mat row mode
-    // uses a valid-shape tuple there, which is not a storage operand.
-    if (index < 2) return Role::Payload;
-    if (index == 2 && AsTensorTypeLike(call->args_[index]->GetType())) return Role::Workspace;
-    return Role::Unknown;
-  }
-  if (entry.IsWorkspaceArg(index) || entry.GetLaneInvariantArgKind(index) == LaneInvariantArg::Scratch ||
-      (IsOp(call, "tile.ci") && index == 2) || (IsOp(call, "tile.transpose") && index == 3)) {
-    return Role::Workspace;
-  }
-  if (IsOp(call, "tile.load") && index == 0) return Role::Payload;
-  if (signature == Signature::Payload) return Role::Payload;
-  if (signature == Signature::Functional && As<TileType>(call->args_[index]->GetType())) {
-    return Role::Payload;
-  }
-  return Role::Unknown;
-}
-
-void DescribeArgument(const CallPtr& call, const OpRegistryEntry& entry, Signature signature,
-                      SlotEffects& slot) {
-  slot.role = ArgumentRole(call, entry, signature, slot.index);
+void DescribeArgument(const CallPtr& call, const OpRegistryEntry& entry, SlotEffects& slot) {
   if (slot.role == Role::Descriptor) {
     slot.read = slot.write = Effect::Never;
     return;
@@ -196,8 +204,14 @@ void DescribeArgument(const CallPtr& call, const OpRegistryEntry& entry, Signatu
   const ArgEffect effect = entry.GetArgEffect(slot.index, call->kwargs_);
   slot.read = ArgEffectReads(effect) ? Effect::Always : Effect::Never;
   slot.write = ArgEffectWrites(effect) ? Effect::Always : Effect::Never;
+  if (slot.role == Role::Workspace && IsOp(call, "tile.gather")) slot.write = Effect::Unknown;
   if (slot.index != 0) return;
-  if (IsOp(call, "tile.assemble")) slot.read = Effect::Unknown;
+  // Preserving untouched elements is not evidence that the hardware
+  // reads them. This applies to assembly, scalar and indexed updates.
+  if (IsOp(call, "tile.assemble") || IsOp(call, "tile.write") || IsOp(call, "tile.scatter") ||
+      IsOp(call, "tile.scatter_mask") || IsOp(call, "tile.gather_row")) {
+    slot.read = Effect::Unknown;
+  }
 
   // Both accumulator instructions write the destination. Only the
   // accumulating form reads its old value. MX forms have no init_cond.
@@ -215,10 +229,57 @@ void DescribeArgument(const CallPtr& call, const OpRegistryEntry& entry, Signatu
   }
 }
 
+void ApplyBufferArgument(const OpRegistryEntry& entry, size_t physical, SlotEffects& slot) {
+  slot.role = entry.IsWorkspaceArg(physical) ? Role::Workspace : Role::Payload;
+  const auto& access = entry.GetBufferArgEffect(physical);
+  // Metadata reads describe the handle, not the incoming scratch payload.
+  slot.read = access.data == BufferAccess::Read || access.data == BufferAccess::ReadWrite ? Effect::Always
+                                                                                          : Effect::Never;
+  slot.write = access.data == BufferAccess::Write || access.data == BufferAccess::ReadWrite ? Effect::Always
+                                                                                            : Effect::Never;
+}
+
+void ApplyIndexedRecipe(const backend::BufferIndexedRecipe& recipe, OperationEffects& effects) {
+  // Selection validates the projections. A sparse or unbound call has no
+  // explicit Buffer destination for every logical result.
+  for (const auto& slot : effects.slots) {
+    if (slot.is_result && !slot.binding) return;
+  }
+  const auto& entry = OpRegistry::GetInstance().GetEntry(recipe.buffer_op);
+  if (recipe.compare) {
+    // The mask is a prefix view into the full workspace. Both contracts
+    // must describe the same access before folding them into logical arg 2.
+    const auto& mask = entry.GetBufferArgEffect(2);
+    const auto& backing = entry.GetBufferArgEffect(3);
+    if (mask.data != backing.data || mask.metadata != backing.metadata) return;
+  }
+  effects.may_have_unlisted_effects = false;
+  effects.ordering = Ordering::None;
+  for (auto& slot : effects.slots) {
+    if (slot.aliased_argument) continue;
+    size_t physical = slot.index;
+    if (slot.is_result) {
+      physical += recipe.input_count;
+    } else if (recipe.scatter) {
+      // The selected zero base is the destination, after source and indices.
+      physical = slot.index == 0 ? recipe.input_count : slot.index - 1;
+    } else if (recipe.compare && slot.index == 2) {
+      physical = 3;
+    }
+    ApplyBufferArgument(entry, physical, slot);
+  }
+}
+
 // The allocator sees Tile IR on both paths. LowerTileToBuffer keeps the
 // axis inputs in order and appends the destination. Transpose drops the
 // two axis scalars, placing logical scratch 3 at physical argument 1.
-void ApplyBufferRecipe(const CallPtr& call, OperationEffects& effects) {
+void ApplyBufferRecipe(const CallPtr& call, bool indexed_selected, OperationEffects& effects) {
+  if (indexed_selected) {
+    if (const auto* indexed = backend::FindLogicalBufferIndexedRecipe(call->op_->name_)) {
+      if (backend::SupportsLogicalBufferIndexed(*indexed, call)) ApplyIndexedRecipe(*indexed, effects);
+      return;
+    }
+  }
   const auto* axis = backend::FindLogicalBufferAxisRecipe(call->op_->name_);
   const bool transpose = IsOp(call, "tile.transpose");
   if (transpose) {
@@ -232,21 +293,15 @@ void ApplyBufferRecipe(const CallPtr& call, OperationEffects& effects) {
     size_t physical = slot.index;
     if (slot.is_result) physical = entry.GetArgumentCount() - 1;
     if (transpose && !slot.is_result && slot.index == 3) physical = 1;
-    slot.role = entry.IsWorkspaceArg(physical) ? Role::Workspace : Role::Payload;
-    const auto& access = entry.GetBufferArgEffect(physical);
-    // Metadata reads describe the handle, not the incoming scratch payload.
-    slot.read = access.data == BufferAccess::Read || access.data == BufferAccess::ReadWrite ? Effect::Always
-                                                                                            : Effect::Never;
-    slot.write = access.data == BufferAccess::Write || access.data == BufferAccess::ReadWrite ? Effect::Always
-                                                                                              : Effect::Never;
+    ApplyBufferArgument(entry, physical, slot);
   }
 }
 
 void ApplyLowering(const CallPtr& call, const backend::Backend& backend, bool use_buffer_ir,
-                   OperationEffects& effects) {
+                   bool indexed_selected, OperationEffects& effects) {
   if (use_buffer_ir) {
     const auto* spec = backend.GetExtension<backend::AscendBufferIrSpec>();
-    if (spec && spec->supports_selection) ApplyBufferRecipe(call, effects);
+    if (spec && spec->supports_selection) ApplyBufferRecipe(call, indexed_selected, effects);
     return;
   }
   if (backend::IsUnusedRowReductionScratch(backend.GetExtension<backend::AscendTargetSpec>(), call,
@@ -259,57 +314,21 @@ void ApplyLowering(const CallPtr& call, const backend::Backend& backend, bool us
   }
 }
 
-// Classify each occurrence before consulting storage. A known role can still
-// have unresolved directions, independently of other operands or the pipe.
-OperationEffects DescribeOperation(const ExprPtr& operation, const std::vector<VarPtr>& results,
-                                   const backend::Backend& backend, bool use_buffer_ir) {
-  OperationEffects effects;
+// Slots retain the original argument positions and tuple field numbers
+// even when storage is unbound or two operands name the same value.
+std::vector<SlotEffects> BuildSlots(const ExprPtr& operation, const std::vector<VarPtr>& results,
+                                    const OpRegistryEntry* entry) {
+  std::vector<SlotEffects> slots;
   const auto call = As<Call>(operation);
-  const auto submit = As<Submit>(operation);
-  const auto* entry = call ? LookupOpEntry(call->op_) : nullptr;
-  if (entry) {
-    effects.evidence = entry->GetExecutionMemoryAccessEvidence();
-    effects.pipe = backend.TryInferPipe(call);
-  }
-
-  const bool no_access = effects.evidence == ExecutionMemoryAccessEvidence::NoAccess;
-  const bool can_describe = entry && !no_access && entry->GetIRStage() == OpIRStage::Functional;
-  const Signature signature = can_describe ? ResolveSignature(call, *entry) : Signature::Unknown;
-  // Session creation reads the opaque communication context. Native waits
-  // poll the completion queue using dispatch state outside the storage slots.
-  // A deferred wait hands completion to the task and is not a local wait.
-  effects.may_have_unlisted_effects = (!no_access && signature == Signature::Unknown) ||
-                                      IsOp(call, "pld.system.make_session") ||
-                                      IsOp(call, "pld.system.wait_event");
-  // Transfer signatures identify operand effects, not when a peer or DMA
-  // engine releases local storage. An opaque call or Submit also remains open.
-  if (signature == Signature::Synchronization) {
-    effects.ordering = Ordering::Explicit;
-  } else if (no_access || (signature != Signature::Unknown && signature != Signature::Transfer)) {
-    effects.ordering = Ordering::None;
-  }
-  auto record = [&](SlotEffects slot) {
-    if (no_access) {
-      slot.role = Role::Descriptor;
-      slot.read = slot.write = Effect::Never;
-    }
-    if (slot.role == Role::Unknown) effects.may_have_unlisted_effects = true;
-    effects.slots.push_back(std::move(slot));
-  };
-  const auto& args = call ? call->args_ : submit->args_;
+  const auto& args = call ? call->args_ : As<Submit>(operation)->args_;
+  const bool event_transfer = entry && IsSupportedEventTransfer(call);
   for (size_t i = 0; i < args.size(); ++i) {
-    const bool session = signature == Signature::Transfer && entry->GetMutableSessionArg() == i;
-    if (!session && !As<ShapedType>(args[i]->GetType())) continue;
-    SlotEffects slot{i, false, AsVarLike(args[i])};
-    if (can_describe) {
-      DescribeArgument(call, *entry, signature, slot);
-    }
-    record(std::move(slot));
+    const bool session = event_transfer && entry->GetMutableSessionArg() == i;
+    if (session || As<ShapedType>(args[i]->GetType())) slots.push_back({i, false, AsVarLike(args[i])});
   }
   const auto tuple = As<TupleType>(operation->GetType());
   const auto tuple_aliases = call && tuple ? TupleResultAliasOperands(call) : std::vector<ExprPtr>{};
   for (size_t i = 0; i < results.size(); ++i) {
-    // A direct return or evaluation still computes a result without an SSA binding.
     const auto& type = tuple ? tuple->types_[i] : operation->GetType();
     if (!As<ShapedType>(type)) continue;
     SlotEffects slot{i, true, results[i]};
@@ -324,24 +343,77 @@ OperationEffects DescribeOperation(const ExprPtr& operation, const std::vector<V
       // declared position rather than looking for the first matching value.
       slot.aliased_argument = entry->GetTupleResultAliases().at(i);
     }
-    if (slot.aliased_argument) {
+    slots.push_back(std::move(slot));
+  }
+  return slots;
+}
+
+// Classify each occurrence before consulting storage. A known role can still
+// have unresolved directions, independently of other operands or the pipe.
+OperationEffects DescribeOperation(const ExprPtr& operation, const std::vector<VarPtr>& results,
+                                   const backend::Backend& backend, bool use_buffer_ir,
+                                   bool indexed_selected) {
+  OperationEffects effects;
+  const auto call = As<Call>(operation);
+  const auto* entry = call ? LookupOpEntry(call->op_) : nullptr;
+  effects.slots = BuildSlots(operation, results, entry);
+  if (entry) {
+    effects.evidence = entry->GetExecutionMemoryAccessEvidence();
+    effects.pipe = backend.TryInferPipe(call);
+  }
+
+  const bool no_access = effects.evidence == ExecutionMemoryAccessEvidence::NoAccess;
+  const bool can_describe = entry && !no_access && entry->GetIRStage() == OpIRStage::Functional;
+  const Signature signature =
+      can_describe ? AssignRoles(call, *entry, backend, use_buffer_ir, effects.slots) : Signature::Unknown;
+  // The runtime can consult a communication context or write GM descriptor
+  // scratch supplied through function parameters rather than call operands.
+  // A native wait also polls a completion queue through opaque dispatch state.
+  effects.may_have_unlisted_effects = (!no_access && signature == Signature::Unknown) ||
+                                      signature == Signature::Transfer || IsOp(call, "pld.system.wait_event");
+  // Transfer signatures identify operand effects, not when a peer or DMA
+  // engine releases local storage. An opaque call or Submit also remains open.
+  if (signature == Signature::Synchronization) {
+    effects.ordering = Ordering::Explicit;
+  } else if (no_access || signature == Signature::Ordinary) {
+    effects.ordering = Ordering::None;
+  }
+  const auto tuple = As<TupleType>(operation->GetType());
+  for (auto& slot : effects.slots) {
+    if (no_access) {
+      slot.role = Role::Descriptor;
+      slot.read = slot.write = Effect::Never;
+    } else if (!slot.is_result) {
+      if (can_describe) DescribeArgument(call, *entry, slot);
+    } else if (slot.aliased_argument) {
       slot.role = Role::Payload;
       slot.read = slot.write = Effect::Never;
-    } else if (signature != Signature::Unknown && As<TileType>(type)) {
+    } else if (signature != Signature::Unknown &&
+               As<TileType>(tuple ? tuple->types_[slot.index] : operation->GetType())) {
       slot.role = Role::Payload;
       slot.read = Effect::Never;
       slot.write = Effect::Always;
     }
-    record(std::move(slot));
+    if (slot.role == Role::Unknown) effects.may_have_unlisted_effects = true;
   }
-  if (can_describe) ApplyLowering(call, backend, use_buffer_ir, effects);
+  if (!use_buffer_ir && signature == Signature::Ordinary && IsOp(call, "tile.gather")) {
+    const auto writes = backend::TileGatherWritesScratch(backend, call);
+    for (auto& slot : effects.slots) {
+      if (slot.role == Role::Workspace && writes) slot.write = *writes ? Effect::Always : Effect::Never;
+    }
+  }
+  if (can_describe) ApplyLowering(call, backend, use_buffer_ir, indexed_selected, effects);
   return effects;
 }
 
 class SiteCollector : public IRVisitor {
  public:
-  SiteCollector(const TupleResultElements& tuple_results, const backend::Backend& backend, bool use_buffer_ir)
-      : tuple_results_(tuple_results), backend_(backend), use_buffer_ir_(use_buffer_ir) {}
+  SiteCollector(const TupleResultElements& tuple_results, const backend::Backend& backend, bool use_buffer_ir,
+                bool indexed_selected)
+      : tuple_results_(tuple_results),
+        backend_(backend),
+        use_buffer_ir_(use_buffer_ir),
+        indexed_selected_(indexed_selected) {}
 
   std::vector<OperationSite> Collect(const StmtPtr& body) {
     VisitStmt(body);
@@ -403,14 +475,15 @@ class SiteCollector : public IRVisitor {
 
   void RecordSite(const ExprPtr& operation, const VarPtr& result) {
     if (!As<Call>(operation) && !As<Submit>(operation)) return;
-    sites_.push_back(
-        {operation, result, global_order_, current_path_,
-         DescribeOperation(operation, ResolveCallResults(operation, result), backend_, use_buffer_ir_)});
+    sites_.push_back({operation, result, global_order_, current_path_,
+                      DescribeOperation(operation, ResolveCallResults(operation, result), backend_,
+                                        use_buffer_ir_, indexed_selected_)});
   }
 
   const TupleResultElements& tuple_results_;
   const backend::Backend& backend_;
   const bool use_buffer_ir_;
+  const bool indexed_selected_;
   std::vector<OperationSite> sites_;
   size_t global_order_ = 0;
   size_t next_path_id_ = 1;
@@ -426,7 +499,11 @@ std::vector<OperationSite> CollectOperationSites(const FunctionPtr& func, const 
   // scope once, before traversing the original Tile operations.
   const auto* context = PassContext::Current();
   const bool use_buffer_ir = context && context->GetEnableBufferIR();
-  return SiteCollector(tuple_result_collector.Elements(), backend, use_buffer_ir).Collect(func->body_);
+  // An enabled scope can also cover an unselected function. Only explicit
+  // selection certifies exclusive zero-base scatter and canonical projections.
+  const bool indexed_selected = use_buffer_ir && func->GetAttr<bool>(kAttrBufferIrSelected, false);
+  return SiteCollector(tuple_result_collector.Elements(), backend, use_buffer_ir, indexed_selected)
+      .Collect(func->body_);
 }
 
 }  // namespace pypto::ir::dsa_adapter

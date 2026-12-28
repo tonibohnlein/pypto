@@ -8,6 +8,7 @@
 # -----------------------------------------------------------------------------------------------------------
 
 import pypto.language as pl
+import pypto.language.distributed as pld
 import pytest
 from pypto import DataType, ir, passes, testing
 from pypto.backend import BackendType
@@ -592,32 +593,76 @@ def test_dsa_rp_async_transfer_keeps_session_and_tuple_alias(ascend_backend, dir
     # The internal Tile transfer returns (destination, event). Its mutable
     # session is queue state, separate from the optional UB workspace.
     result = ir.TupleType([dst.type, ir.AsyncEventType.get()])
-    transfer = ir.Call(
-        ir.get_op(f"pld.tile.{direction}_async"),
-        [dst, ir.ConstInt(1, DataType.INT32, span), src, session, scratch],
-        result,
-        span,
-    )
-    pair = ir.Var("pair", result, span)
-    function = ir.Function(
-        "main",
-        [remote, local, session, scratch],
-        [],
-        ir.AssignStmt(pair, transfer, span),
-        span,
-        type=ir.FunctionType.AIV,
-    )
-    (site,) = testing._collect_dsa_operation_sites(function)
-    assert site["ordering"] == "unknown"
-    assert site["operation"].args[3].same_as(session)
-    assert site["aliases"] == {0: 0}
-    assert [(s["index"], s["role"], s["read"], s["write"]) for s in site["slots"]] == [
-        (0, "payload", "always", "always"),
-        (2, "payload", "always", "never"),
-        (3, "session", "always", "always"),
-        (4, "workspace", "always", "always"),
-        (0, "payload", "never", "never"),
-    ]
+    for workspace in ([scratch], []):
+        transfer = ir.Call(
+            ir.get_op(f"pld.tile.{direction}_async"),
+            [dst, ir.ConstInt(1, DataType.INT32, span), src, session, *workspace],
+            result,
+            span,
+        )
+        pair = ir.Var("pair", result, span)
+        function = ir.Function(
+            "main",
+            [remote, local, session, *workspace],
+            [],
+            ir.AssignStmt(pair, transfer, span),
+            span,
+            type=ir.FunctionType.AIV,
+        )
+        (site,) = testing._collect_dsa_operation_sites(function)
+        assert site["may_have_unlisted_effects"]
+        assert site["ordering"] == "unknown"
+        assert site["operation"].args[3].same_as(session)
+        assert site["aliases"] == {0: 0}
+        expected = [
+            (0, "payload", "always", "always"),
+            (2, "payload", "always", "never"),
+            (3, "session", "always", "always"),
+        ]
+        if workspace:
+            expected.append((4, "workspace", "always", "always"))
+        expected.append((0, "payload", "never", "never"))
+        assert [(s["index"], s["role"], s["read"], s["write"]) for s in site["slots"]] == expected
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+def test_dsa_rp_urma_put_has_unlisted_descriptor_scratch(ascend_backend):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(self, src: pl.Tensor[[32], pl.FP32], dst: pl.InOut[pld.DistributedTensor[[32], pl.FP32]]):
+            session = pld.system.make_session(pld.get_comm_ctx(dst))
+            _after, sent = pld.tensor.put_async_event(dst, 1, src, session)
+            pld.system.defer_wait_event(sent, session)
+
+    captured: list[ir.Function] = []
+
+    def before_pass(pass_obj: passes.Pass, program: ir.Program) -> None:
+        if pass_obj.get_name() == "AllocateMemoryAddr":
+            function = program.get_function("main")
+            assert function is not None
+            captured.append(function)
+
+    instrument = passes.CallbackInstrument(before_pass=before_pass)
+    with passes.PassContext([instrument], memory_planner=passes.MemoryPlanner.DSA_RP):
+        lowered = PassManager(OptimizationStrategy.Default).run_passes(Before)
+        (function,) = captured
+        sites = testing._collect_dsa_operation_sites(function)
+        put = next(
+            site for site in sites if site["operation"].op.name == ir.get_op("pld.tile.put_async").name
+        )
+        assert put["may_have_unlisted_effects"]
+        assert put["ordering"] == "unknown"
+        assert put["aliases"] == {0: 0}
+        assert [s["role"] for s in put["slots"]] == ["payload", "payload", "session", "payload"]
+        assert not testing.recognize_dsa_reuse_penalties(function)
+
+    # The descriptor scratch is a hidden GM parameter rather than a fifth
+    # transfer operand. Check the actual lowered signature, not printed code.
+    final = lowered.get_function("main")
+    assert final is not None
+    assert any(p.name_hint == "__urma_scatter_scratch" for p in final.params)
+    assert len(put["operation"].args) == 4
 
 
 def test_dsa_rp_wait_event_distinguishes_task_handoff(ascend_backend):
@@ -657,6 +702,7 @@ def test_dsa_rp_transfer_staging_is_not_a_payload_read(ascend_backend):
     assert pull["slots"][0]["read"] == "never"
     assert push["slots"][0]["read"] == "always"
     for site in (pull, push):
+        assert site["may_have_unlisted_effects"]
         assert site["ordering"] == "unknown"
         assert site["slots"][0]["write"] == "always"
         assert site["slots"][1]["read"] == "always"
@@ -664,6 +710,27 @@ def test_dsa_rp_transfer_staging_is_not_a_payload_read(ascend_backend):
             assert scratch["role"] == "workspace"
             assert scratch["read"] == scratch["write"] == "unknown"
     assert [s["index"] for s in push["slots"]] == [0, 2, 3, 4]
+
+
+def test_dsa_rp_remote_views_have_unlisted_context_reads(ascend_backend):
+    span = ir.Span.unknown()
+    remote = ir.Var("remote", ir.DistributedTensorType([16, 32], DataType.FP32), span)
+    peer = ir.ConstInt(1, DataType.INT32, span)
+    load = dist_tile.remote_load(remote, peer, [0, 0], [16, 32])
+    value = ir.Var("value", load.type, span)
+    store = dist_tile.remote_store(value, remote, peer, [0, 0])
+    body = ir.SeqStmts([ir.AssignStmt(value, load, span), ir.EvalStmt(store, span)], span)
+    function = ir.Function("main", [remote], [], body, span, type=ir.FunctionType.AIV)
+    pull, push = testing._collect_dsa_operation_sites(function)
+    for site in (pull, push):
+        assert site["may_have_unlisted_effects"]
+        assert site["ordering"] == "unknown"
+        assert [(s["role"], s["read"], s["write"]) for s in site["slots"]] == [
+            ("payload", "always", "never"),
+            ("payload", "never", "always"),
+        ]
+    assert [s["index"] for s in pull["slots"]] == [0, 0]
+    assert [s["index"] for s in push["slots"]] == [0, 1]
 
 
 def test_dsa_rp_recognizes_cross_pipe_war(ascend_backend):

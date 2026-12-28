@@ -16,6 +16,8 @@
 #include <optional>
 
 #include "pypto/backend/ascend/ascend_target_spec.h"
+#include "pypto/backend/common/backend.h"
+#include "pypto/backend/common/op_rules.h"
 #include "pypto/core/dtype.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
@@ -27,6 +29,84 @@
 #include "pypto/ir/type_inference.h"
 
 namespace pypto::backend {
+
+namespace {
+
+const AscendTargetSpec* SupportedTileTarget(const Backend& backend, const ir::CallPtr& call) {
+  const auto* target = backend.GetExtension<AscendTargetSpec>();
+  if (!target || !backend.GetOpInfo(call->op_->name_) ||
+      backend.CheckOpSupport(call).status != OpSupportStatus::Supported) {
+    return nullptr;
+  }
+  return target;
+}
+
+}  // namespace
+
+bool SupportsTileScalarAccess(const Backend& backend, const ir::CallPtr& call) {
+  const bool write = ir::IsOp(call, "tile.write");
+  if (!write && !ir::IsOp(call, "tile.read")) return false;
+  if (call->args_.size() != (write ? 3 : 2) || !call->kwargs_.empty()) return false;
+  const auto* target = SupportedTileTarget(backend, call);
+  if (!target) return false;
+  const auto tile = ir::As<ir::TileType>(call->args_[0]->GetType());
+  const auto indices = ir::As<ir::MakeTuple>(call->args_[1]);
+  if (!tile || tile->memory_space_ != ir::MemorySpace::Vec || !indices ||
+      indices->elements_.size() != tile->shape_.size() ||
+      CheckAscendIncoreDataTypeSupport(*target, tile->dtype_).status != OpSupportStatus::Supported) {
+    return false;
+  }
+  // Tile type deduction already checks the scalar value and index dtypes.
+  return true;
+}
+
+bool SupportsTileMxProduct(const Backend& backend, const ir::CallPtr& call) {
+  const size_t arity = call->args_.size();
+  if (!((arity == 4 && ir::IsOp(call, "tile.matmul_mx")) ||
+        (arity == 5 && ir::IsOp(call, "tile.matmul_mx_bias")))) {
+    return false;
+  }
+  const auto* target = SupportedTileTarget(backend, call);
+  return target && target->toolchain.pto_target_arch == "a5";
+}
+
+bool SupportsTileIndexedAccess(const Backend& backend, const ir::CallPtr& call) {
+  const size_t arity = call->args_.size();
+  const bool gather = ir::IsOp(call, "tile.gather");
+  const bool scatter_mask = ir::IsOp(call, "tile.scatter_mask");
+  if (!((arity == 3 && (gather || ir::IsOp(call, "tile.scatter") || ir::IsOp(call, "tile.mscatter"))) ||
+        (arity == 2 && (ir::IsOp(call, "tile.gatherb") || scatter_mask)) ||
+        (arity == 1 && ir::IsOp(call, "tile.gather_mask")) ||
+        ((arity == 5 || arity == 6) && ir::IsOp(call, "tile.gather_row")))) {
+    return false;
+  }
+  const auto* target = SupportedTileTarget(backend, call);
+  if (!target) return false;
+  const auto& arch = target->toolchain.pto_target_arch;
+  if (arch != "a2a3" && arch != "a5") return false;
+  if (scatter_mask && arch != "a2a3") return false;
+  if (gather && arch == "a2a3") {
+    const auto index = ir::As<ir::TileType>(call->args_[1]->GetType());
+    return index && index->dtype_ == DataType::INT32;
+  }
+  return true;
+}
+
+std::optional<bool> TileGatherWritesScratch(const Backend& backend, const ir::CallPtr& call) {
+  const auto& arch = backend.RequireExtension<AscendTargetSpec>().toolchain.pto_target_arch;
+  // A5 TGather.hpp dispatches all index forms without tmp. A2/A3 uses
+  // dst for the scaled offsets on b32 and tmp for those offsets on b16.
+  if (arch == "a5") return false;
+  const auto src = ir::As<ir::TileType>(call->args_[0]->GetType());
+  const auto index = ir::As<ir::TileType>(call->args_[1]->GetType());
+  const auto scratch = ir::As<ir::TileType>(call->args_[2]->GetType());
+  if (!src || !index || !scratch || scratch->dtype_ != index->dtype_ ||
+      !ir::PhysicalShapesEqual(index->shape_, scratch->shape_) ||
+      !ir::ValidExtentsEqual(ir::GetValidShape(index), ir::GetValidShape(scratch))) {
+    return std::nullopt;
+  }
+  return src->dtype_.GetByte() == 2;
+}
 
 bool IsUnusedRowReductionScratch(const AscendTargetSpec* target, const ir::CallPtr& call,
                                  std::optional<ir::PipeType> pipe) {
