@@ -41,7 +41,9 @@ struct MatchedPointwiseWriter {
   // Full NZ matrix addressing indexed by the original argument position.
   // An empty entry keeps that occurrence on the ordinary dense addressing.
   std::vector<std::optional<VecNzGeometry>> nz_inputs = {};
-  bool transposed_source = false;
+  // When present, the source is a dense transpose view whose gather
+  // offsets were proved in the original load's initialized storage.
+  std::optional<DataType> transpose_index_dtype = std::nullopt;
 };
 
 struct NativePointwiseWork {
@@ -62,10 +64,15 @@ struct PointwiseModel {
 std::optional<PointwiseModel> AnalyzePointwise(const Backend& backend, const ir::CallPtr& call,
                                                const ir::TileTypePtr& flat_result,
                                                bool allow_nz_inputs = false);
+// Materialize the access groups only for the test ledger.
+A5MemoryIssues DescribeA5NativeArithmeticAccesses(const MatchedPointwiseWriter& writer);
+A5MemoryIssues DescribeA5NativeExpansionAccesses(const MatchedPointwiseWriter& writer);
+
 std::optional<MatchedPointwiseWriter> MatchConfiguredPointwise(const Backend& backend,
                                                                const ir::CallPtr& call,
                                                                const layout::ExecutionContext& execution,
-                                                               const PointwiseModel* analyzed = nullptr);
+                                                               const PointwiseModel* analyzed = nullptr,
+                                                               A5MemoryIssues* accesses = nullptr);
 /// The target can prove ordinary addressed helper execution for this site.
 bool CanEmitConfiguredPointwise(const Backend& backend, const layout::ExecutionContext& execution);
 bool HasAuthoredPointwiseBinding(const Backend& backend, const ir::CallPtr& call);

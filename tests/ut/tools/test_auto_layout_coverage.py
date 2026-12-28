@@ -111,6 +111,102 @@ def test_pointwise_work_keeps_ordered_inputs_and_unweighted_estimate() -> None:
     assert rows["action_estimate"][0]["recurring_cycles"] == "263"
 
 
+def test_work_capture_preserves_missing_zero_scatter_and_ordered_slots() -> None:
+    rows = _parse_records(
+        "work_action,snapshot,action/2/0/0,2,0,0\n"
+        "work_description,snapshot,action/2/0/0,zero\n"
+        "work_price,snapshot,action/2/0/0,0,0,4,4,0\n"
+        "work_conversion,snapshot,retained/1/0/1/2/0,1,2,0,0,1,2,1,0,identity\n"
+        "work_description,snapshot,retained/1/0/1/2/0,unavailable\n"
+        "work_price,snapshot,retained/1/0/1/2/0,,,4,4,\n"
+        "work_vector,snapshot,action/5/0/0,main,32,0,2,32,0,0,0,0,32,96,0,0,0,32,0,0,0\n"
+        "work_issue,snapshot,action/5/0/0,main,0,0,read,contiguous,2,128,128,0,2,32\n"
+        "work_issue,snapshot,action/5/0/0,main,1,1,read,contiguous,2,128,128,0,2,32\n"
+        "work_issue,snapshot,action/5/0/0,main,2,,write,scatter,2,128,32,0,64,32\n"
+    )
+    assert [row["mode"] for row in rows["work_description"]] == ["zero", "unavailable"]
+    assert [row["weighted_cycles"] for row in rows["work_price"]] == ["0", ""]
+    assert rows["work_conversion"][0]["identity"] == "identity"
+    assert rows["work_vector"][0]["scatters"] == "32"
+    assert [(row["group"], row["slot"], row["active_lanes"]) for row in rows["work_issue"]] == [
+        ("0", "0", "128"),
+        ("1", "1", "128"),
+        ("2", "", "32"),
+    ]
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("profile", ["default", "vector.arithmetic=1e-8,vector.block_load=0.375"])
+def test_replay_profiles_checks_assignments_and_emission(
+    ascend_backend: BackendType, tmp_path: Path, profile: str
+) -> None:
+    with passes.PassContext([], enable_buffer_ir=False):
+        manager = PassManager.get_strategy(OptimizationStrategy.AutoLayout)
+        boundary = manager.pass_names.index("AutoLayout")
+        snapshot = pipeline(manager.passes[:boundary]).run(maximum_matmul(16, dtype="FP32"))
+        source = tmp_path / "snapshot.msgpack"
+        ir.serialize_to_file(snapshot, str(source))
+    report = _collector["replay_profiles"](probe_path(), source, tmp_path / "replay", profile)
+    assert report["exhaustive"]
+    assert report["production_emission"]["status"] == "emitted"
+    feasible = [row for row in report["comparisons"] if row["reference"]["status"] == "feasible"]
+    assert len(feasible) > 1
+    for row in feasible:
+        assert row["reference"]["emission"] == row["candidate"]["emission"]
+        assert row["reference"]["capacity"] == row["candidate"]["capacity"]
+    if profile != "default":
+        assert any(row["reference"]["cycles"] != row["candidate"]["cycles"] for row in feasible)
+        assert any("000000" in row["recurring_cycles"] for row in report["candidate_ledger"]["work_price"])
+
+    materialize = _collector["_profile_materialization"]
+    missing, _ = materialize(
+        probe_path(),
+        source,
+        "PyPTO",
+        "tile",
+        tmp_path / "missing.msgpack",
+        "vector.block_load=none",
+        "solver",
+    )
+    assert len(missing["binding_identity"]) < len(report["reference_ledger"]["binding_identity"])
+    with pytest.raises(ValueError, match="Invalid A5 rate"):
+        materialize(
+            probe_path(), source, "PyPTO", "tile", tmp_path / "bad.msgpack", "vector.block_load=-1", "solver"
+        )
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+def test_replay_emits_independent_groups_separately(ascend_backend: BackendType, tmp_path: Path) -> None:
+    maximum, minimum = (
+        maximum_matmul(16, dtype="FP32", operation=operation)["kernel"]
+        for operation in ("maximum", "minimum")
+    )
+    assert maximum is not None and minimum is not None
+    second = ir.Function(
+        "other_kernel",
+        list(zip(minimum.params, minimum.param_directions, strict=True)),
+        minimum.return_types,
+        minimum.body,
+        minimum.span,
+        minimum.func_type,
+    )
+    program = ir.Program([maximum, second], "TwoGroups", maximum.span)
+    with passes.PassContext([], enable_buffer_ir=True):
+        manager = PassManager.get_strategy(OptimizationStrategy.AutoLayout)
+        boundary = manager.pass_names.index("AutoLayout")
+        snapshot = pipeline(manager.passes[:boundary]).run(program)
+        source = tmp_path / "two_groups.msgpack"
+        ir.serialize_to_file(snapshot, str(source))
+    result = _collector["replay_profiles"](
+        probe_path(), source, tmp_path / "replay", "vector.load=0.125", mode="buffer", exhaustive_limit=0
+    )
+    assert not result["exhaustive"]
+    assert result["production_matches_reference_winner"]
+    peaks = result["production_emission"]["vec_peaks"]
+    assert len(peaks) == 2
+    assert all(len(group["entries"]) == 2 and group["vec_bytes"] > 0 for group in peaks)
+
+
 def test_invariant_site_preserves_evidence_without_a_priced_offer() -> None:
     def site(site_id: int, offered: int, priced: int, choices: int) -> str:
         return (

@@ -18,6 +18,8 @@
 #include <optional>
 #include <utility>
 
+#include "pypto/core/logging.h"
+
 namespace pypto::backend {
 namespace {
 
@@ -35,17 +37,33 @@ std::optional<layout::Estimate> Price(
   return layout::Estimate{0, cycles};
 }
 
-uint64_t CountUnstaggeredPanelAddresses(const VecNzGeometry& geometry, uint64_t stores_per_row) {
-  if (geometry.representation.compact != ir::CompactMode::null || geometry.panels <= stores_per_row) {
-    return 0;
-  }
-  // Each store writes one register chunk of up to eight 32-byte panels.
-  // Count every additional panel address in that store for an unstaggered
-  // pitch. RowPlusOne changes the pitch without adding another store.
-  return geometry.rows * (geometry.panels - stores_per_row);
+}  // namespace
+
+void A5MemoryIssues::Add(A5MemoryIssue group) {
+  if (!group.repetitions) return;
+  INTERNAL_CHECK(size < groups.size()) << "A5 work description exceeds the full/tail issue bound";
+  groups[size++] = group;
 }
 
-}  // namespace
+A5MemoryIssue A5BlockIssue(const VecNzGeometry& geometry, A5IssueGroup group, uint64_t issue_lanes,
+                           std::optional<size_t> slot) {
+  return {slot,
+          A5AccessMode::Block,
+          kA5NzBlockBytes / geometry.panel_columns,
+          issue_lanes,
+          group.lanes,
+          group.lanes / geometry.panel_columns,
+          geometry.panel_step_bytes,
+          geometry.rows * group.repetitions};
+}
+
+void CountA5BlockStore(A5VectorCounts& counts, const A5MemoryIssue& issue, ir::CompactMode compact) {
+  counts.block_stores += issue.repetitions;
+  // Keep the legacy plain-pitch proxy separate from the real panel stride.
+  if (compact == ir::CompactMode::null && issue.panels > 0) {
+    counts.unstaggered_panel_addresses += issue.repetitions * (issue.panels - 1);
+  }
+}
 
 A5PointwiseTraversal MakeA5PointwiseTraversal(const VecNzGeometry& geometry, uint64_t lanes) {
   const auto columns = lanes ? lanes : kA5NzPanelsPerRegister * geometry.panel_columns;
@@ -137,18 +155,37 @@ A5VectorCounts CountA5ColumnArithmetic(const A5PointwiseTraversal& traversal) {
   return counts;
 }
 
-A5VectorCounts CountA5VecNzPack(const VecNzPack& pack) {
+static A5VectorCounts CountPack(const VecNzPack& pack, A5MemoryIssues* accesses) {
   // TMovNd2NzLoop (TMov.hpp) sets one predicate per chunk around a row loop.
-  const auto chunks = pack.geometry.register_chunks;
-  const auto row_chunks = pack.geometry.rows * chunks;
+  const auto& geometry = pack.geometry;
+  const auto traversal = MakeA5PointwiseTraversal(geometry);
+  const auto chunks = geometry.register_chunks;
+  const auto bytes = kA5NzBlockBytes / geometry.panel_columns;
   A5VectorCounts counts;
-  counts.row_iterations = row_chunks;
+  counts.row_iterations = geometry.rows * chunks;
   counts.chunk_iterations = chunks;
   counts.predicates = chunks;
-  counts.matrix_loads = row_chunks;
-  counts.block_stores = row_chunks;
-  counts.unstaggered_panel_addresses = CountUnstaggeredPanelAddresses(pack.geometry, chunks);
+  for (const auto& group : traversal.IssueGroups()) {
+    if (!group.repetitions) continue;
+    // The load reads a full register even when the store is predicated.
+    const auto lanes = traversal.chunk_columns;
+    const auto store = A5BlockIssue(geometry, group, lanes, std::nullopt);
+    if (accesses) {
+      accesses->Add({0, A5AccessMode::Contiguous, bytes, lanes, lanes, 0, bytes, store.repetitions});
+      accesses->Add(store);
+    }
+    counts.matrix_loads += store.repetitions;
+    CountA5BlockStore(counts, store, geometry.representation.compact);
+  }
   return counts;
+}
+
+A5VectorCounts CountA5VecNzPack(const VecNzPack& pack) { return CountPack(pack, nullptr); }
+
+A5VectorWork DescribeA5VecNzPackWork(const VecNzPack& pack) {
+  A5MemoryIssues accesses;
+  const auto counts = CountPack(pack, &accesses);
+  return {counts, accesses};
 }
 
 A5FifoCounts CountA5VecNzTransfer(const VecNzTransfer& transfer) {
@@ -178,14 +215,30 @@ std::optional<layout::Estimate> PriceA5Vector(const A5VectorCounts& work, const 
                 {work.unstaggered_panel_addresses, rates.unstaggered_panel_address}});
 }
 
-std::optional<layout::Estimate> PriceA5Transpose(uint64_t rows, uint64_t columns, uint64_t element_bytes,
-                                                 const A5VectorRates& rates) {
+bool FitsA5Transpose(uint64_t rows, uint64_t cols, uint64_t bytes) {
+  if ((bytes != 1 && bytes != 2 && bytes != 4) || rows == 0 || cols == 0 || rows > UINT16_MAX ||
+      cols > UINT16_MAX || rows % (32 / bytes) || cols % (32 / bytes)) {
+    return false;
+  }
+  // TTRANS uses uint16 loop counters and B8/B16 or B32 indices.
+  const auto index_limit = bytes == 4 ? UINT32_MAX : UINT16_MAX;
+  return rows * cols - 1 <= index_limit;
+}
+
+bool FitsA5FlatTranspose(uint64_t rows, uint64_t cols, uint64_t bytes) {
+  // The wide input path uses scatter and needs whole vector registers.
+  return FitsA5Transpose(rows, cols, bytes) && (rows >= cols || cols % A5TransposeIssueLanes(bytes) == 0);
+}
+
+static A5VectorCounts CountTranspose(uint64_t rows, uint64_t columns, uint64_t element_bytes,
+                                     A5MemoryIssues* accesses) {
   // A5 TTransTile selects row-wise load/scatter for a wide input and
   // column-wise gather/store otherwise. B8 uses the half-register path.
   const bool scatter = rows < columns;
-  const uint64_t lanes = 256 / std::max<uint64_t>(element_bytes, 2);
+  const auto lanes = A5TransposeIssueLanes(element_bytes);
   const auto outer = scatter ? rows : columns;
   const auto inner = scatter ? columns : rows;
+  const A5PointwiseTraversal traversal{outer, inner / lanes, inner % lanes, lanes};
   const auto chunks = outer * ((inner + lanes - 1) / lanes);
   A5VectorCounts counts;
   counts.row_iterations = outer;
@@ -197,7 +250,26 @@ std::optional<layout::Estimate> PriceA5Transpose(uint64_t rows, uint64_t columns
   counts.scatters = scatter ? chunks : 0;
   counts.gathers = scatter ? 0 : chunks;
   counts.flat_stores = scatter ? 0 : chunks;
-  return PriceA5Vector(counts, rates);
+  if (!accesses) return counts;
+  for (const auto& group : traversal.IssueGroups()) {
+    const auto repetitions = outer * group.repetitions;
+    accesses->Add({0, scatter ? A5AccessMode::Contiguous : A5AccessMode::Gather, element_bytes, lanes,
+                   scatter ? lanes : group.lanes, 0, element_bytes * (scatter ? 1 : columns), repetitions});
+    accesses->Add({std::nullopt, scatter ? A5AccessMode::Scatter : A5AccessMode::Contiguous, element_bytes,
+                   lanes, group.lanes, 0, element_bytes * (scatter ? rows : 1), repetitions});
+  }
+  return counts;
+}
+
+A5VectorWork DescribeA5TransposeWork(uint64_t rows, uint64_t columns, uint64_t element_bytes) {
+  A5MemoryIssues accesses;
+  const auto counts = CountTranspose(rows, columns, element_bytes, &accesses);
+  return {counts, accesses};
+}
+
+std::optional<layout::Estimate> PriceA5Transpose(uint64_t rows, uint64_t columns, uint64_t element_bytes,
+                                                 const A5VectorRates& rates) {
+  return PriceA5Vector(CountTranspose(rows, columns, element_bytes, nullptr), rates);
 }
 
 A5VectorCounts CountA5OrderedColumnExpansion(const A5PointwiseTraversal& traversal) {
@@ -230,20 +302,17 @@ std::optional<layout::Estimate> PriceA5VecNzPack(const VecNzPack& pack, const A5
   return PriceA5Vector(CountA5VecNzPack(pack), rates);
 }
 
-std::optional<layout::Estimate> PriceA5AccFifo(uint64_t payload_bytes, const A5FifoRates& rates) {
-  constexpr uint64_t kBlockBytes = 32;
-  if (!payload_bytes || payload_bytes % kBlockBytes) return std::nullopt;
-  // One FIXPIPE delivery writes the full contiguous slot. NZ2ND and
-  // NZ2DN perform the layout conversion in this instruction. Both count
-  // the same payload blocks and one launch, with no software repack.
-  return Price({{1, rates.invocation}, {1, rates.burst}, {payload_bytes / kBlockBytes, rates.block}});
+std::optional<A5FifoCounts> CountA5AccFifo(uint64_t payload_bytes) {
+  if (!payload_bytes || payload_bytes % kA5NzBlockBytes) return std::nullopt;
+  // One FIXPIPE writes the full contiguous slot in either layout.
+  return A5FifoCounts{payload_bytes, 1, payload_bytes / kA5NzBlockBytes, 0, 0};
 }
 
-std::optional<layout::Estimate> PriceA5VecNzTransfer(const VecNzTransfer& transfer,
-                                                     const A5FifoRates& rates) {
+namespace {
+
+std::optional<layout::Estimate> PriceA5Fifo(const A5FifoCounts& counts, const A5FifoRates& rates) {
   // copy_ubuf_to_cbuf sees the gap only between bursts. It does not transfer
   // those blocks, so only the payload is charged the block coefficient.
-  const auto counts = CountA5VecNzTransfer(transfer);
   if (!counts.bursts || !counts.blocks) return std::nullopt;
   const auto gaps = counts.bursts - 1;
   return Price({{1, rates.invocation},
@@ -251,6 +320,40 @@ std::optional<layout::Estimate> PriceA5VecNzTransfer(const VecNzTransfer& transf
                 {counts.blocks, rates.block},
                 {gaps * counts.source_gap_blocks, rates.source_gap},
                 {gaps * counts.destination_gap_blocks, rates.destination_gap}});
+}
+
+}  // namespace
+
+std::optional<layout::Estimate> PriceA5AccFifo(uint64_t payload_bytes, const A5FifoRates& rates) {
+  const auto counts = CountA5AccFifo(payload_bytes);
+  return counts ? PriceA5Fifo(*counts, rates) : std::nullopt;
+}
+
+A5FifoWork DescribeA5VecNzTransferWork(const VecNzTransfer& transfer) {
+  return {CountA5VecNzTransfer(transfer),
+          ir::MemorySpace::Vec,
+          ir::MemorySpace::Mat,
+          ir::TileLayout::col_major,
+          ir::TileLayout::col_major,
+          kA5NzBlockBytes / transfer.source.panel_columns,
+          transfer.source.panel_step_bytes,
+          kA5NzBlockBytes * (transfer.source.rows + transfer.destination_gap_blocks)};
+}
+
+std::optional<layout::Estimate> PriceA5VecNzTransfer(const VecNzTransfer& transfer,
+                                                     const A5FifoRates& rates) {
+  return PriceA5Fifo(CountA5VecNzTransfer(transfer), rates);
+}
+
+std::optional<layout::Estimate> PriceA5ActionWork(const A5ActionWork& work, const A5LayoutPricing& rates) {
+  if (const auto* vector = std::get_if<A5VectorWork>(&work)) {
+    return PriceA5Vector(vector->counts, rates.vector);
+  }
+  if (const auto* fifo = std::get_if<A5FifoWork>(&work)) return PriceA5Fifo(fifo->counts, rates.fifo);
+  if (const auto* ordered = std::get_if<A5OrderedWork>(&work)) {
+    return PriceA5OrderedColumn(ordered->expansion.counts, ordered->arithmetic.counts, rates.vector);
+  }
+  return layout::Estimate{0, 0};
 }
 
 }  // namespace pypto::backend

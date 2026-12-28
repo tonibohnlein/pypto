@@ -12,6 +12,8 @@
 #ifndef PYPTO_SRC_BACKEND_ASCEND_ASCEND_LAYOUT_IMPLEMENTATION_H_
 #define PYPTO_SRC_BACKEND_ASCEND_ASCEND_LAYOUT_IMPLEMENTATION_H_
 
+#include <functional>
+#include <initializer_list>
 #include <optional>
 
 #include "pypto/backend/common/layout_implementation.h"
@@ -34,8 +36,18 @@ enum class A5ReceiptReader { Store, Pointwise, Transpose };
 
 class Backend;
 
+// Optional local capture used by the coverage probe. The layout instance
+// and executable recipes carry only the existing numeric prices and bindings.
+struct A5WorkCapture {
+  std::function<void(const ir::CallPtr&, const ir::VarPtr&, const layout::Offer&,
+                     std::initializer_list<A5ActionWork>)>
+      offer;
+  A5CopyWorkRecorder copy;
+};
+
 [[nodiscard]] LayoutImplementation MakeAscendLayoutImplementation(const Backend& backend,
-                                                                  A5LayoutPricing pricing = {});
+                                                                  A5LayoutPricing pricing = {},
+                                                                  const A5WorkCapture* capture = nullptr);
 
 }  // namespace pypto::backend
 

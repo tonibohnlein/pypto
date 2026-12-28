@@ -12,20 +12,44 @@
 #ifndef PYPTO_SRC_BACKEND_ASCEND_LAYOUT_PRICING_H_
 #define PYPTO_SRC_BACKEND_ASCEND_LAYOUT_PRICING_H_
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <initializer_list>
 #include <limits>
 #include <optional>
+#include <variant>
 
 #include "pypto/backend/common/layout_implementation.h"
 #include "src/backend/ascend/vec_nz_geometry.h"
 
 namespace pypto::backend {
 
+// TTRANS uses half-register issues for the byte path and full registers otherwise.
+[[nodiscard]] inline uint64_t A5TransposeIssueLanes(uint64_t element_bytes) {
+  return kA5VectorRegisterBytes / (element_bytes < 2 ? 2 : element_bytes);
+}
+
+[[nodiscard]] bool FitsA5Transpose(uint64_t rows, uint64_t cols, uint64_t element_bytes);
+[[nodiscard]] bool FitsA5FlatTranspose(uint64_t rows, uint64_t cols, uint64_t element_bytes);
+
+// Constant-sized partition of an instruction's column or row stream. The
+// last issue can use fewer active lanes than the instruction reads or writes.
+struct A5IssueGroup {
+  uint64_t lanes;
+  uint64_t repetitions;
+};
+
 struct A5PointwiseTraversal {
   uint64_t rows;
   uint64_t full_chunks;
   uint64_t tail_columns;
   uint64_t chunk_columns = 0;
+
+  [[nodiscard]] std::array<A5IssueGroup, 2> IssueGroups() const {
+    return {{{chunk_columns, full_chunks}, {tail_columns, tail_columns != 0}}};
+  }
 
   [[nodiscard]] bool FitsNativeIssueBounds() const {
     constexpr auto limit = std::numeric_limits<uint16_t>::max();
@@ -62,6 +86,39 @@ struct A5VectorCounts {
   uint64_t block_loads = 0;
 };
 
+enum class A5AccessMode { Contiguous, Gather, Scatter, Block, Broadcast, Deinterleave, PackedHalf };
+
+// Accesses within an action, in operand order within each issue group.
+// Missing slot denotes a store. Strides are byte displacements between
+// panels for Block and between lanes for other modes.
+struct A5MemoryIssue {
+  std::optional<size_t> slot;
+  A5AccessMode mode;
+  uint64_t element_bytes;
+  uint64_t issue_lanes;   ///< Lanes addressable in the instruction's register mode.
+  uint64_t active_lanes;  ///< Lanes actually touched, including an unmasked load's tail.
+  uint64_t panels;
+  uint64_t stride_bytes;
+  uint64_t repetitions;
+};
+
+struct A5MemoryIssues {
+  // At most two ordered reads and a write for each of full and tail.
+  std::array<A5MemoryIssue, 6> groups{};
+  size_t size = 0;
+
+  void Add(A5MemoryIssue group);
+};
+
+struct A5VectorWork {
+  A5VectorCounts counts;
+  std::optional<A5MemoryIssues> accesses = std::nullopt;
+};
+
+[[nodiscard]] A5MemoryIssue A5BlockIssue(const VecNzGeometry& geometry, A5IssueGroup group,
+                                         uint64_t issue_lanes, std::optional<size_t> slot);
+void CountA5BlockStore(A5VectorCounts& counts, const A5MemoryIssue& issue, ir::CompactMode compact);
+
 struct A5FifoCounts {
   uint64_t payload_bytes;
   uint64_t bursts;
@@ -69,6 +126,32 @@ struct A5FifoCounts {
   uint64_t source_gap_blocks;
   uint64_t destination_gap_blocks;
 };
+
+struct A5FifoWork {
+  A5FifoCounts counts;
+  ir::MemorySpace source;
+  ir::MemorySpace destination;
+  ir::TileLayout source_block;
+  ir::TileLayout destination_block;
+  uint64_t element_bytes;
+  // Displacement between consecutive burst addresses. Acc delivery has one
+  // burst and no inter-burst step.
+  uint64_t source_stride_bytes;
+  uint64_t destination_stride_bytes;
+};
+
+struct A5OrderedWork {
+  A5VectorWork expansion;
+  A5VectorWork arithmetic;
+};
+
+struct A5ZeroWork {};
+
+using A5ActionWork = std::variant<A5VectorWork, A5OrderedWork, A5FifoWork, A5ZeroWork>;
+using A5OfferWorkRecorder = std::function<void(const layout::Offer&, std::initializer_list<A5ActionWork>)>;
+using A5CopyWorkRecorder = std::function<void(const layout::Recipe&, std::initializer_list<A5ActionWork>)>;
+
+[[nodiscard]] A5FifoWork DescribeA5VecNzTransferWork(const VecNzTransfer& transfer);
 
 [[nodiscard]] uint64_t GetA5PackedRowGroupSize(const VecNzGeometry& geometry);
 [[nodiscard]] A5VectorCounts CountA5RowArithmetic(const A5PointwiseTraversal& traversal,
@@ -78,6 +161,9 @@ struct A5FifoCounts {
 [[nodiscard]] A5VectorCounts CountA5ColumnArithmetic(const A5PointwiseTraversal& traversal);
 [[nodiscard]] A5VectorCounts CountA5BinaryArithmetic(const A5PointwiseTraversal& traversal);
 [[nodiscard]] A5VectorCounts CountA5OrderedColumnExpansion(const A5PointwiseTraversal& traversal);
+[[nodiscard]] A5VectorWork DescribeA5VecNzPackWork(const VecNzPack& pack);
+[[nodiscard]] A5VectorWork DescribeA5TransposeWork(uint64_t rows, uint64_t columns, uint64_t element_bytes);
+[[nodiscard]] std::optional<A5FifoCounts> CountA5AccFifo(uint64_t payload_bytes);
 [[nodiscard]] A5VectorCounts CountA5VecNzPack(const VecNzPack& pack);
 [[nodiscard]] A5FifoCounts CountA5VecNzTransfer(const VecNzTransfer& transfer);
 
@@ -120,6 +206,8 @@ struct A5LayoutPricing {
   A5FifoRates fifo;
 };
 
+[[nodiscard]] std::optional<layout::Estimate> PriceA5ActionWork(const A5ActionWork& work,
+                                                                const A5LayoutPricing& rates);
 [[nodiscard]] std::optional<layout::Estimate> PriceA5Vector(const A5VectorCounts& work,
                                                             const A5VectorRates& rates);
 [[nodiscard]] std::optional<layout::Estimate> PriceA5OrderedColumn(const A5VectorCounts& expansion,

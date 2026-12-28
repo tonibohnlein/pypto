@@ -12,6 +12,7 @@
 #include "src/backend/ascend/layout_pointwise.h"
 
 #include <algorithm>
+#include <array>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -51,7 +52,7 @@ ir::CallPtr BindA5PointwiseLayouts(const ir::CallPtr& call, const ir::TileTypePt
 std::optional<layout::OperationDescription> DescribeA5Pointwise(
     const Backend& backend, const ir::CallPtr& call, const ir::TileTypePtr& result,
     const layout::OperationFacts& facts, const A5LayoutPricing& pricing, bool defines_valid_result,
-    std::optional<A5VectorCounts> bounded_native_work) {
+    std::optional<A5VectorCounts> bounded_native_work, const A5OfferWorkRecorder& record) {
   const auto* access = facts.access ? std::get_if<ir::PointwiseSiteAccess>(&*facts.access) : nullptr;
   if (!access || !facts.output || !facts.output->fresh || facts.inputs.size() != call->args_.size()) {
     return std::nullopt;
@@ -101,15 +102,31 @@ std::optional<layout::OperationDescription> DescribeA5Pointwise(
                                  external || (native && native->bounded_loads)},
                                 true,
                                 {}});
+  if (record) {
+    if (external) {
+      record(description.offers.back(), {A5VectorWork{*bounded_native_work}});
+    } else if (native) {
+      const A5VectorWork arithmetic{native->arithmetic, DescribeA5NativeArithmeticAccesses(analyzed->writer)};
+      if (expands) {
+        record(description.offers.back(),
+               {A5OrderedWork{{*native->expansion, DescribeA5NativeExpansionAccesses(analyzed->writer)},
+                              arithmetic}});
+      } else {
+        record(description.offers.back(), {arithmetic});
+      }
+    }
+  }
   if (!ordinary_price || external) return description;
   const auto& pointwise = *analyzed;
 
   constexpr ir::Projection kMatrix{ir::Index::Row, ir::Index::Column};
   using CandidateInputs = std::vector<std::pair<size_t, layout::Representation>>;
   std::vector<CandidateInputs> tuples(1);  // The unchanged input tuple.
-  const auto pitches = {ir::CompactMode::null, ir::CompactMode::row_plus_one};
-  for (const auto pitch : pitches) {
-    CandidateInputs uniform;
+  constexpr std::array pitches{ir::CompactMode::null, ir::CompactMode::row_plus_one};
+  std::array<CandidateInputs, pitches.size()> sources_by_pitch;
+  for (size_t i = 0; i < pitches.size(); ++i) {
+    const auto pitch = pitches[i];
+    auto& uniform = sources_by_pitch[i];
     for (const auto slot : disjoint_slots) {
       if (pointwise.writer.projections[slot] != kMatrix) continue;
       const auto operand = ir::AsVarLike(call->args_[slot]);
@@ -122,13 +139,23 @@ std::optional<layout::OperationDescription> DescribeA5Pointwise(
     }
     // Vary one distinct matrix source at a time, preserving repeated
     // occurrences as separate slots that request the same representation.
-    // A binary writer also supports reading both sources at a uniform
-    // pitch. Output pitch is independent. These tuples declare reader
-    // requirements. The instance checks which source can supply each use.
     if (uniform.size() == 2 && call->args_[uniform[0].first] != call->args_[uniform[1].first]) {
       for (const auto& source : uniform) tuples.push_back({source});
     }
-    if (!uniform.empty()) tuples.push_back(std::move(uniform));
+    if (!uniform.empty()) tuples.push_back(uniform);
+  }
+  // A binary matrix writer issues each NZ load with that occurrence's pitch.
+  // Complete the ordered input pairs after the unchanged, single-input and
+  // uniform tuples. Repeated SSA operands still require a single shared layout.
+  // The instance proves that each requested source is available at its use.
+  if (call->args_.size() == 2 && call->args_[0] != call->args_[1]) {
+    const auto& [plain, padded] = sources_by_pitch;
+    for (const auto& p : plain) {
+      for (const auto& q : padded) {
+        if (p.first < q.first) tuples.push_back({p, q});
+        if (q.first < p.first) tuples.push_back({q, p});
+      }
+    }
   }
   for (const auto pitch : pitches) {
     const auto type = MakeVecNzTile(result, pitch);
@@ -136,8 +163,11 @@ std::optional<layout::OperationDescription> DescribeA5Pointwise(
     for (const auto& tuple : tuples) {
       const auto typed = BindA5PointwiseLayouts(call, type, tuple);
       if (!typed) continue;
+      std::optional<A5MemoryIssues> accesses;
+      if (record) accesses.emplace();
       const auto match =
-          MatchConfiguredPointwise(backend, typed, facts.context, tuple.empty() ? &pointwise : nullptr);
+          MatchConfiguredPointwise(backend, typed, facts.context, tuple.empty() ? &pointwise : nullptr,
+                                   accesses ? &*accesses : nullptr);
       if (!match) continue;
       const auto price = PriceA5Vector(match->work, pricing.vector);
       if (!price) continue;
@@ -168,6 +198,7 @@ std::optional<layout::OperationDescription> DescribeA5Pointwise(
                                      true},
                                     false,
                                     disjoint_slots});
+      if (record) record(description.offers.back(), {A5VectorWork{match->work, accesses}});
     }
   }
   return description;

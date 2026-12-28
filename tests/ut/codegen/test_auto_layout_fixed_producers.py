@@ -23,8 +23,16 @@ from test_reg_bundle import compile_vf_bundle
 from tests.auto_layout_cases import coverage, emit, materialize, pipeline, probe_path
 
 
-def _dn_input(cols: int, pinned: bool = False, *, offset: int = 0, direct: bool = False) -> ir.Program:
-    leading = 48 if offset else 32
+def _dn_input(
+    cols: int,
+    pinned: bool = False,
+    *,
+    offset: int = 0,
+    direct: bool = False,
+    dtype: str = "FP16",
+    rows: int = 32,
+) -> ir.Program:
+    leading = rows + (16 if offset else 0)
     layout = ", blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major" if pinned else ""
     name, target = ("m", "Mat") if direct else ("a", "Vec")
     transfer = "" if direct else f"        m = pl.tile.move(a, target_memory=pl.Mem.Mat{layout})\n"
@@ -32,11 +40,11 @@ def _dn_input(cols: int, pinned: bool = False, *, offset: int = 0, direct: bool 
 @pl.program
 class DNInput:
     @pl.function(type=pl.FunctionType.InCore)
-    def kernel(self, x: pl.Tensor[[{leading}, {cols}], pl.FP16,
+    def kernel(self, x: pl.Tensor[[{leading}, {cols}], pl.{dtype},
                                   pl.TensorView(stride=[1, {leading}], layout=pl.TensorLayout.DN)],
-               b: pl.Tensor[[{cols}, 16], pl.FP16], y: pl.Out[pl.Tensor[[32, 16], pl.FP32]]
-    ) -> pl.Tensor[[32, 16], pl.FP32]:
-        {name} = pl.tile.load(x, [{offset}, 0], [32, {cols}], target_memory=pl.Mem.{target})
+               b: pl.Tensor[[{cols}, 16], pl.{dtype}], y: pl.Out[pl.Tensor[[{rows}, 16], pl.FP32]]
+    ) -> pl.Tensor[[{rows}, 16], pl.FP32]:
+        {name} = pl.tile.load(x, [{offset}, 0], [{rows}, {cols}], target_memory=pl.Mem.{target})
 {transfer}        rhs = pl.tile.load(b, [0, 0], [{cols}, 16], target_memory=pl.Mem.Mat)
         return pl.tile.store(pl.tile.matmul(m, rhs), [0, 0], y)
 """)
@@ -161,12 +169,21 @@ class ColumnReduction:
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
-@pytest.mark.parametrize("cols", [16, 32])
+@pytest.mark.parametrize(
+    ("dtype", "cols", "offset", "element_bytes"),
+    [("FP16", 16, 0, 2), ("FP16", 32, 0, 2), ("BF16", 144, 16, 2), ("FP32", 80, 8, 4)],
+)
 @pytest.mark.parametrize("pinned", [False, True])
 def test_dn_load_with_native_mat_reader(
-    ascend_backend: BackendType, tmp_path: Path, cols: int, pinned: bool
+    ascend_backend: BackendType,
+    tmp_path: Path,
+    cols: int,
+    pinned: bool,
+    dtype: str,
+    offset: int,
+    element_bytes: int,
 ) -> None:
-    program = _dn_input(cols, pinned)
+    program = _dn_input(cols, pinned, offset=offset, dtype=dtype)
     source = tmp_path / "dn.msgpack"
     with passes.PassContext([]):
         manager = PassManager.get_strategy(OptimizationStrategy.AutoLayout)
@@ -181,7 +198,11 @@ def test_dn_load_with_native_mat_reader(
             PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program)
         )
     window, _ = records["load_window"]
-    assert window["layout"] == "DN" and window["strides"] == "1 x 32" and window["bounded"] == "1"
+    assert (
+        window["layout"] == "DN"
+        and window["strides"] == f"1 x {48 if offset else 32}"
+        and window["bounded"] == "1"
+    )
     assert window["valid_shape"] == window["shape"] == f"32 x {cols}"
     (load,) = [s for s in records["site"] if s["id"] == window["site"]]
     (move,) = [s for s in records["site"] if s["ordinary_binding"] == "borrowed"]
@@ -189,14 +210,23 @@ def test_dn_load_with_native_mat_reader(
     # Native DN staging shares its allocation with the view. The NZ result
     # needs one more Tile, and the Mat reader pushes that same result.
     workspace = {w["site"]: int(w["bytes"]) for w in records["ordinary_workspace"]}
-    assert workspace[load["id"]] == int(load["ordinary_bytes"]) == 32 * cols * 2
+    assert workspace[load["id"]] == int(load["ordinary_bytes"]) == 32 * cols * element_bytes
     assert workspace[move["id"]] == 0
-    assert peak == ordinary_peak == 2 * 32 * cols * 2
+    assert peak == ordinary_peak == 2 * 32 * cols * element_bytes
     assert {int(p["peak_bytes"]) for p in records["capacity"] if p["memory"] == "Vec"} == {peak}
     assert bundle.caller_source == ordinary.caller_source
     (helper,) = bundle.helpers
     assert helper.source == ordinary.helpers[0].source
     assert "pto.vmi.vgather " in helper.source and "pto.vmi.vstore " in helper.source
+    assert f"xui{element_bytes * 8}>" in helper.source
+    if offset:
+        # One full issue and a 16-lane tail. The final mask is used by the
+        # gather, so the last column cannot read into the next staging buffer.
+        assert helper.source.count("pto.vmi.vgather ") == 2
+        (tail_gather,) = [
+            line for line in helper.source.splitlines() if "pto.vmi.vgather " in line and "16x" in line
+        ]
+        assert f"16xui{element_bytes * 8}" in tail_gather
     lines = bundle.caller_source.splitlines()
     (native,) = [line for line in lines if "pto.tload " in line and "loc=vec" in line]
     assert "blayout=col_major, slayout=none_box" in native
@@ -211,9 +241,14 @@ def test_dn_load_with_native_mat_reader(
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
-@pytest.mark.parametrize("cols", [16, 32])
-def test_direct_dn_mat_load_uses_native_zn(ascend_backend: BackendType, cols: int, tmp_path: Path) -> None:
-    program = _dn_input(cols, direct=True)
+@pytest.mark.parametrize(("dtype", "cols"), [("FP16", 16), ("BF16", 32), ("FP32", 32)])
+def test_direct_dn_mat_load_uses_native_zn(
+    ascend_backend: BackendType,
+    cols: int,
+    dtype: str,
+    tmp_path: Path,
+) -> None:
+    program = _dn_input(cols, direct=True, dtype=dtype)
     with passes.PassContext([]):
         manager = PassManager.get_strategy(OptimizationStrategy.AutoLayout)
         boundary = manager.pass_names.index("AutoLayout")
@@ -246,17 +281,21 @@ def test_misaligned_dn_window_stays_fixed(ascend_backend: BackendType, tmp_path:
         ir.serialize_to_file(snapshot, str(source))
         records = coverage(probe_path(), source, "Ascend950")
         ir.assert_structural_equal(snapshot, manager.passes[boundary](snapshot))
-        bundle, _ = emit(snapshot, pipeline(manager.passes[boundary:]))
+        for strategy in (OptimizationStrategy.Default, OptimizationStrategy.AutoLayout):
+            lowered = PassManager.get_strategy(strategy).run_passes(program)
+            with pytest.raises(ValueError, match=r"A5 tile\.load from DN into Vec requires"):
+                emit(lowered)
     window, _ = records["load_window"]
     assert window["offsets"] == "1 x 0" and window["bounded"] == "1"
     (load,) = [s for s in records["site"] if s["id"] == window["site"]]
     assert load["readable_result"] == load["offered"] == "0"
-    assert not bundle.helpers
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
 @pytest.mark.parametrize("flat_reader", [False, True])
-def test_dn_load_requires_agreement_of_all_readers(ascend_backend: BackendType, flat_reader: bool) -> None:
+def test_dn_load_requires_agreement_of_all_readers(
+    ascend_backend: BackendType, flat_reader: bool, tmp_path: Path
+) -> None:
     second = "pl.tile.abs(a)" if flat_reader else "a"
     program = pl.parse_program(f"""
 @pl.program
@@ -274,12 +313,98 @@ class SharedLoad:
         return pl.tile.store(pl.tile.matmul(n, rhs), [32, 0], first)
 """)
     with passes.PassContext([]):
+        if flat_reader:
+            auto = PassManager.get_strategy(OptimizationStrategy.AutoLayout)
+            boundary = auto.pass_names.index("AutoLayout")
+            snapshot = pipeline(auto.passes[:boundary]).run(program)
+            source = tmp_path / "mixed-reader.msgpack"
+            ir.serialize_to_file(snapshot, str(source))
+            trace = coverage(probe_path(), source, "Ascend950", mode="buffer")
+            (window,) = [row for row in trace["load_window"] if row["layout"] == "DN"]
+            (load,) = [row for row in trace["site"] if row["id"] == window["site"]]
+            # The ordinary repair owns a flat result and still has no grant
+            # to read the provisional DMA binding in an inferred conversion.
+            assert load["readable_result"] == "0"
+            assert int(load["ordinary_bytes"]) == 32 * 32 * 2
+            (workspace,) = [row for row in trace["ordinary_workspace"] if row["site"] == load["id"]]
+            # Staging and scratch each need a full copy-sized allocation.
+            assert int(workspace["bytes"]) == 2 * int(load["ordinary_bytes"])
+            selected, _ = materialize(
+                probe_path(), source, tmp_path / "selected.msgpack", "Ascend950", "solver", mode="buffer"
+            )
+            packed, _ = emit(selected, pipeline(auto.passes[boundary + 1 :]))
+            assert packed.caller_source.count("pto.ttrans ") == 1
         for strategy in (OptimizationStrategy.Default, OptimizationStrategy.AutoLayout):
-            bundle, _ = emit(PassManager.get_strategy(strategy).run_passes(program))
+            lowered = PassManager.get_strategy(strategy).run_passes(program)
+            bundle, _ = emit(lowered)
             assert bundle.caller_source.count("pto.tpush_to_aic(") == 2
-            assert len(bundle.helpers) == int(not flat_reader)
-            if not flat_reader:
+            (native,) = [
+                line
+                for line in bundle.caller_source.splitlines()
+                if "pto.tload " in line and "loc=vec" in line
+            ]
+            assert "blayout=col_major, slayout=none_box" in native
+            if flat_reader:
+                assert bundle.caller_source.count("pto.ttrans ") == 1
+            else:
+                assert len(bundle.helpers) == 1
                 assert bundle.helpers[0].source.count("pto.vmi.vgather ") == 1
+            if find_ptoas_binary() is not None:
+                work = tmp_path / strategy.name
+                work.mkdir()
+                compile_vf_bundle(bundle, work)
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize(
+    ("dtype", "pitch", "columns", "column", "rows", "cols", "valid_rows"),
+    [
+        # The tile fits Vec, while its GM origin exceeds even uint64 byte addressing.
+        ("FP32", 4294967296, 2147483648, 2147483568, 16, 80, 16),
+        # A full FP16 issue would need a relative offset of 127 * 528 > UINT16_MAX.
+        ("FP16", 528, 128, 0, 528, 128, 528),
+        # Unwritten rows cannot be gathered into the packed result.
+        ("BF16", 32, 64, 0, 32, 64, 16),
+    ],
+)
+def test_dn_load_rejects_unproved_gather(
+    ascend_backend: BackendType,
+    dtype: str,
+    pitch: int,
+    columns: int,
+    column: int,
+    rows: int,
+    cols: int,
+    valid_rows: int,
+) -> None:
+    program = pl.parse_program(f"""
+@pl.program
+class UnprovedGather:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        self, x: pl.Tensor[[{pitch}, {columns}], pl.{dtype},
+                          pl.TensorView(stride=[1, {pitch}], layout=pl.DN)],
+        w: pl.Tensor[[{cols}, 16], pl.{dtype}], out: pl.Out[pl.Tensor[[{rows}, 16], pl.FP32]],
+    ) -> pl.Tensor[[{rows}, 16], pl.FP32]:
+        a = pl.tile.load(x, [0, {column}], [{rows}, {cols}], valid_shape=[{valid_rows}, {cols}],
+                         target_memory=pl.Mem.Vec)
+        m = pl.tile.move(a, target_memory=pl.Mem.Mat)
+        b = pl.tile.load(w, [0, 0], [{cols}, 16], target_memory=pl.Mem.Mat)
+        return pl.tile.store(pl.tile.matmul(m, b), [0, 0], out)
+""")
+    with passes.PassContext([], enable_buffer_ir=False):
+        for strategy in (OptimizationStrategy.Default, OptimizationStrategy.AutoLayout):
+            manager = PassManager.get_strategy(strategy)
+            if (cols - 1) * rows > 65535:
+                # This shape also exceeds Vec capacity, so check the rejected
+                # helper before the unrelated allocator failure.
+                boundary = manager.pass_names.index("LowerConfiguredPointwise") + 1
+                lowered = pipeline(manager.passes[:boundary]).run(program)
+                assert all(fn.func_type != ir.FunctionType.VF for fn in lowered.functions.values())
+                continue
+            lowered = manager.run_passes(program)
+            with pytest.raises(ValueError, match=r"A5 tile[.]load from DN into Vec requires"):
+                emit(lowered)
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)

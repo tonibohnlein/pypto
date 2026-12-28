@@ -893,9 +893,11 @@ def test_dense_dn_tensor_slice_cast_preserves_packing_axis(tmp_path, dtype, dire
         assert "dtype=bf16, rows=128, cols=64, v_row=128, v_col=64" in cast, cast
         assert "rows=64, cols=64, v_row=64, v_col=64" in cast, cast
         assert "v_row=?" not in cast and "v_col=?" not in cast, cast
-    # A BF16 slice is already materialized as row-major values. Encoding must
-    # transpose that snapshot before viewing it as the original DN matrix.
-    assert mlir.count("pto.ttrans ") == (1 if direction == "encode" else 0), mlir
+    # Encoding loads the DN bytes into a native column-major descriptor,
+    # then reconstructs the row-major slice before preparing the cast's view.
+    load = next(line for line in mlir.splitlines() if "pto.tload " in line)
+    assert "blayout=col_major, slayout=none_box" in load
+    assert mlir.count("pto.ttrans ") == (2 if direction == "encode" else 0), mlir
     assert "pto.tmov " not in mlir, mlir
     if find_ptoas_binary() is not None:
         pto = tmp_path / "slice_cast_dn.pto"
@@ -932,7 +934,9 @@ def test_dense_dn_tensor_slice_cast_preserves_other_consumer_layout(tmp_path, dt
     assert cast.count("blayout=col_major") == 2, cast
     assert "dtype=bf16, rows=128, cols=64, v_row=128, v_col=64" in cast, cast
     assert "rows=64, cols=64, v_row=64, v_col=64" in cast, cast
-    assert mlir.count("pto.ttrans ") == 1, mlir
+    load = next(line for line in mlir.splitlines() if "pto.tload " in line)
+    assert "blayout=col_major, slayout=none_box" in load
+    assert mlir.count("pto.ttrans ") == 2, mlir
     addition = next(line for line in mlir.splitlines() if "pto.tadd " in line)
     assert "blayout=col_major" not in addition, addition
     assert addition.count("blayout=row_major") == 3, addition

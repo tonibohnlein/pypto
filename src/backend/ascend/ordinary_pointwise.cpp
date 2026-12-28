@@ -30,6 +30,7 @@
 
 #include "pypto/backend/ascend/ascend_buffer_ir_spec.h"
 #include "pypto/backend/ascend/ascend_reg_spec.h"
+#include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/core/error.h"
 #include "pypto/ir/cast_saturation.h"
@@ -106,7 +107,7 @@ class DirectWriter {
                const std::vector<std::optional<ir::Projection>>& projections,
                const std::vector<std::optional<VecNzGeometry>>& nz_inputs, const std::vector<TypePtr>& inputs,
                const TileTypePtr& destination, const Span& span, const Kwargs& arithmetic_attrs,
-               bool transposed_source)
+               std::optional<DataType> transpose_index_dtype, A5MemoryIssues* accesses)
       : backend_(backend),
         arithmetic_(arithmetic),
         scalar_(std::move(scalar)),
@@ -116,11 +117,12 @@ class DirectWriter {
         projections_(projections),
         nz_inputs_(nz_inputs),
         arithmetic_attrs_(arithmetic_attrs),
-        transposed_source_(transposed_source),
+        transpose_index_dtype_(transpose_index_dtype),
         span_(span),
         dtype_(destination->dtype_),
         source_dtype_(As<TileType>(inputs.front())->dtype_),
-        lanes_(static_cast<int>(traversal_.chunk_columns)) {
+        lanes_(static_cast<int>(traversal_.chunk_columns)),
+        accesses_(accesses) {
     // Reuse canonical types so implicit input views stay absent and the NZ pitch stays explicit.
     constexpr std::array names{"lhs", "rhs"};
     formals_.reserve(inputs.size() + 1);
@@ -162,26 +164,28 @@ class DirectWriter {
       negated_operand_ = std::make_shared<ir::Var>("negated_scalar", negated->GetType(), span_);
       if (emit_) scope.push_back(std::make_shared<ir::AssignStmt>(negated_operand_, negated, span_));
     }
-    if (traversal_.full_chunks != 0) {
+    const auto [full, tail_group] = traversal_.IssueGroups();
+    if (full.repetitions != 0) {
       ++work_.predicates;
-      work_.chunk_iterations += traversal_.full_chunks;
+      work_.chunk_iterations += full.repetitions;
       const auto mask = Bind(scope, "full_mask", "reg.full_mask", {}, {{"lanes", lanes_}});
       const auto chunk = Index("chunk");
       std::vector<StmtPtr> chunks;
       const auto column = ir::MakeMul(chunk, Constant(lanes_), span_);
-      EmitChunk(chunks, column, mask, nullptr, traversal_.full_chunks);
-      if (emit_) scope.push_back(Loop(chunk, traversal_.full_chunks, std::move(chunks)));
+      EmitChunk(chunks, column, mask, nullptr, full);
+      if (emit_) scope.push_back(Loop(chunk, full.repetitions, std::move(chunks)));
     }
-    if (traversal_.tail_columns != 0) {
+    if (tail_group.repetitions != 0) {
       ++work_.predicates;
       ++work_.index_generations;
-      const auto tail = static_cast<int>(traversal_.tail_columns);
-      const auto index_dtype = source_dtype_.GetByte() == 4 ? DataType::UINT32 : DataType::UINT16;
+      const auto tail = static_cast<int>(tail_group.lanes);
+      const auto index_dtype =
+          transpose_index_dtype_.value_or(source_dtype_.GetByte() == 4 ? DataType::UINT32 : DataType::UINT16);
       const auto zero = std::make_shared<ir::ConstInt>(0, index_dtype, span_);
       const auto mask = Bind(scope, "tail_mask", "reg.active_mask", {Constant(tail)}, {{"lanes", tail}});
       const auto indices =
           Bind(scope, "tail_indices", "reg.index_gen", {zero}, {{"lanes", tail}, {"dtype", index_dtype}});
-      EmitChunk(scope, Constant(traversal_.full_chunks * lanes_), mask, indices, 1);
+      EmitChunk(scope, Constant(full.repetitions * lanes_), mask, indices, tail_group);
     }
     if (source_dtype_.GetByte() != dtype_.GetByte()) {
       // VMI expands or packs the element widths in the register read/write path.
@@ -218,32 +222,42 @@ class DirectWriter {
     return var;
   }
 
-  VarPtr Load(std::vector<StmtPtr>& statements, const char* name, const VarPtr& source, const ExprPtr& offset,
-              const VarPtr& mask, const VarPtr& indices, uint64_t repetitions, uint64_t& dense_loads) {
-    if (indices) {
-      work_.gathers += repetitions;
-      return Bind(statements, name, "reg.gather", {source, indices, mask, offset});
+  VarPtr Load(std::vector<StmtPtr>& statements, const char* name, size_t slot, const ExprPtr& offset,
+              const VarPtr& mask, const VarPtr& indices, A5IssueGroup group, uint64_t& dense_loads) {
+    if (accesses_) {
+      const auto bytes = As<TileType>(formals_[slot]->GetType())->dtype_.GetByte();
+      const auto mode = indices                    ? A5AccessMode::Gather
+                        : bytes < dtype_.GetByte() ? A5AccessMode::PackedHalf
+                                                   : A5AccessMode::Contiguous;
+      accesses_->Add(
+          {slot, mode, bytes, static_cast<uint64_t>(lanes_), group.lanes, 0, bytes, group.repetitions});
     }
-    dense_loads += repetitions;
-    return Bind(statements, name, "reg.load", {source, offset}, {{"lanes", lanes_}});
+    if (indices) {
+      work_.gathers += group.repetitions;
+      return Bind(statements, name, "reg.gather", {formals_[slot], indices, mask, offset});
+    }
+    dense_loads += group.repetitions;
+    return Bind(statements, name, "reg.load", {formals_[slot], offset}, {{"lanes", lanes_}});
   }
 
   void EmitChunk(std::vector<StmtPtr>& chunk, const ExprPtr& column, const VarPtr& mask,
-                 const VarPtr& indices, uint64_t repetitions) {
+                 const VarPtr& indices, A5IssueGroup group) {
+    const auto repetitions = group.repetitions;
     const auto row_repetitions = repetitions * traversal_.rows;
+    const auto row_group = A5IssueGroup{group.lanes, row_repetitions};
     work_.row_iterations += row_repetitions;
     const auto row = Index("row");
     std::vector<StmtPtr> body;
     const auto input_offset =
         ir::MakeAdd(ir::MakeMul(row, Constant(geometry_.columns), span_), column, span_);
     VarPtr transpose_indices;
-    if (transposed_source_) {
-      const auto zero = std::make_shared<ir::ConstInt>(0, DataType::UINT16, span_);
-      const auto rows =
-          std::make_shared<ir::ConstInt>(static_cast<int64_t>(geometry_.rows), DataType::UINT16, span_);
+    if (transpose_index_dtype_) {
+      const auto zero = std::make_shared<ir::ConstInt>(0, *transpose_index_dtype_, span_);
+      const auto rows = std::make_shared<ir::ConstInt>(static_cast<int64_t>(geometry_.rows),
+                                                       *transpose_index_dtype_, span_);
       const auto indices_in_row = indices ? indices
                                           : Bind(chunk, "indices_in_row", "reg.index_gen", {zero},
-                                                 {{"lanes", lanes_}, {"dtype", DataType::UINT16}});
+                                                 {{"lanes", lanes_}, {"dtype", *transpose_index_dtype_}});
       transpose_indices = Bind(chunk, "transpose_indices", "reg.muls", {indices_in_row, rows, mask});
       work_.index_generations += indices ? 0 : repetitions;
       work_.arithmetic += repetitions;
@@ -258,18 +272,25 @@ class DirectWriter {
       } else if (projections_[slot] == ir::kRowCoefficient) {
         // PTOAS combines the one-lane load and its broadcast into BRC.
         work_.coefficient_loads += row_repetitions;
-        const auto lanes = indices ? static_cast<int>(traversal_.tail_columns) : lanes_;
+        if (accesses_) {
+          const auto bytes = As<TileType>(formals_[slot]->GetType())->dtype_.GetByte();
+          accesses_->Add({slot, A5AccessMode::Broadcast, bytes, 1, 1, 0, bytes, row_repetitions});
+        }
+        const auto lanes = static_cast<int>(group.lanes);
         const auto scalar = Bind(body, "coefficient", "reg.load", {formals_[slot], row}, {{"lanes", 1}});
         ordered[slot] =
             Bind(body, names[slot], "reg.broadcast", {scalar}, {{"lanes", lanes}, {"dtype", dtype_}});
       } else if (projections_[slot] == kBroadcastRow) {
-        ordered[slot] =
-            Load(chunk, names[slot], formals_[slot], column, mask, indices, repetitions, work_.row_loads);
+        ordered[slot] = Load(chunk, names[slot], slot, column, mask, indices, group, work_.row_loads);
       } else if (transpose_indices) {
         // A row of the logical DN tile is a strided column of the ND
         // transpose view. Each active lane reads exactly one source element.
         const auto origin = ir::MakeAdd(row, ir::MakeMul(column, Constant(geometry_.rows), span_), span_);
         work_.gathers += row_repetitions;
+        const auto bytes = source_dtype_.GetByte();
+        if (accesses_)
+          accesses_->Add({slot, A5AccessMode::Gather, bytes, static_cast<uint64_t>(lanes_), group.lanes, 0,
+                          bytes * geometry_.rows, row_repetitions});
         ordered[slot] =
             Bind(body, names[slot], "reg.gather", {formals_[slot], transpose_indices, mask, origin});
       } else if (slot < nz_inputs_.size() && nz_inputs_[slot]) {
@@ -278,12 +299,15 @@ class DirectWriter {
         // own pitch determines the distance between panels in this chunk.
         const auto offset = ir::MakeAdd(ir::MakeMul(row, Constant(source.panel_columns), span_),
                                         ir::MakeMul(column, Constant(source.panel_rows), span_), span_);
-        work_.block_loads += row_repetitions;
-        ordered[slot] = Bind(body, names[slot], "reg.load", {formals_[slot], offset},
-                             {{"lanes", lanes_}, {"block_stride", static_cast<int>(source.panel_rows)}});
+        const auto load = A5BlockIssue(source, group, lanes_, slot);
+        work_.block_loads += load.repetitions;
+        if (accesses_) accesses_->Add(load);
+        ordered[slot] = Bind(
+            body, names[slot], "reg.load", {formals_[slot], offset},
+            {{"lanes", lanes_}, {"block_stride", static_cast<int>(load.stride_bytes / kA5NzBlockBytes)}});
       } else {
-        ordered[slot] = Load(body, names[slot], formals_[slot], input_offset, mask, indices, row_repetitions,
-                             work_.matrix_loads);
+        ordered[slot] =
+            Load(body, names[slot], slot, input_offset, mask, indices, row_group, work_.matrix_loads);
       }
     }
     auto computed = ordered.front();
@@ -299,13 +323,12 @@ class DirectWriter {
                                            ir::MakeMul(column, Constant(geometry_.panel_rows), span_), span_);
     // The register emitter requires a named SSA version for a store. The
     // write is observable through the captured destination itself.
+    const auto store =
+        A5BlockIssue(geometry_, group, kA5VectorRegisterBytes / dtype_.GetByte(), std::nullopt);
     Bind(body, "written", "reg.store", {formals_.back(), output_offset, computed, mask},
-         {{"block_stride", static_cast<int>(geometry_.panel_rows)}});
-    work_.block_stores += row_repetitions;
-    if (geometry_.representation.compact == ir::CompactMode::null) {
-      const auto columns = indices ? traversal_.tail_columns : traversal_.chunk_columns;
-      work_.unstaggered_panel_addresses += row_repetitions * (columns / geometry_.panel_columns - 1);
-    }
+         {{"block_stride", static_cast<int>(store.stride_bytes / kA5NzBlockBytes)}});
+    CountA5BlockStore(work_, store, geometry_.representation.compact);
+    if (accesses_) accesses_->Add(store);
     if (emit_) chunk.push_back(Loop(row, traversal_.rows, std::move(body)));
   }
 
@@ -318,7 +341,7 @@ class DirectWriter {
   const std::vector<std::optional<ir::Projection>>& projections_;
   const std::vector<std::optional<VecNzGeometry>>& nz_inputs_;
   const Kwargs& arithmetic_attrs_;
-  const bool transposed_source_;
+  const std::optional<DataType> transpose_index_dtype_;
   Span span_;
   DataType dtype_;
   DataType source_dtype_;
@@ -326,6 +349,7 @@ class DirectWriter {
   std::vector<VarPtr> formals_;
   VarPtr negated_operand_;
   A5VectorCounts work_;
+  A5MemoryIssues* accesses_;
   bool supported_ = true;
   bool emit_ = true;
 };
@@ -345,18 +369,20 @@ bool FullDenseVec(const TileTypePtr& tile) {
 
 namespace {
 
-DirectWriter MakeWriter(const Backend& backend, const CallPtr& call, const MatchedPointwiseWriter& match) {
+DirectWriter MakeWriter(const Backend& backend, const CallPtr& call, const MatchedPointwiseWriter& match,
+                        A5MemoryIssues* accesses = nullptr) {
   std::vector<TypePtr> inputs;
   inputs.reserve(call->args_.size());
   for (const auto& arg : call->args_) inputs.push_back(arg->GetType());
   return DirectWriter(backend, match.arithmetic, match.scalar, match.negate_operand, match.geometry,
                       match.traversal, match.projections, match.nz_inputs, inputs,
                       As<TileType>(ir::CloneTypeWithoutMemRef(call->GetType())), call->span_,
-                      match.arithmetic_attributes, match.transposed_source);
+                      match.arithmetic_attributes, match.transpose_index_dtype, accesses);
 }
 
 std::optional<A5VectorCounts> CheckWriter(const Backend& backend, const CallPtr& call,
-                                          const MatchedPointwiseWriter& match) {
+                                          const MatchedPointwiseWriter& match,
+                                          A5MemoryIssues* accesses = nullptr) {
   constexpr auto max_trip_count = std::numeric_limits<int16_t>::max();
   const auto& traversal = match.traversal;
   const auto& destination = As<TileType>(call->GetType());
@@ -370,7 +396,7 @@ std::optional<A5VectorCounts> CheckWriter(const Backend& backend, const CallPtr&
     return std::nullopt;
   }
   try {
-    return MakeWriter(backend, call, match).Check();
+    return MakeWriter(backend, call, match, accesses).Check();
   } catch (const ValueError&) {
     return std::nullopt;
   } catch (const TypeError&) {
@@ -380,6 +406,66 @@ std::optional<A5VectorCounts> CheckWriter(const Backend& backend, const CallPtr&
 
 CallPtr WithResult(const CallPtr& call, const TypePtr& result) {
   return std::make_shared<ir::Call>(call->op_, call->args_, call->kwargs_, call->attrs_, result, call->span_);
+}
+
+A5MemoryIssues DescribeNativeArithmeticAccesses(const MatchedPointwiseWriter& writer, uint64_t packed_rows) {
+  const auto& geometry = writer.geometry;
+  const auto bytes = kA5NzBlockBytes / geometry.panel_columns;
+  const auto& traversal = writer.traversal;
+  auto issues = traversal;
+  const bool paired = writer.cast && !writer.widening && traversal.rows > 1;
+  if (paired) {
+    // TCVT uses a deinterleaving load and two conversion operations per pair.
+    issues = MakeA5PointwiseTraversal(geometry, 2 * traversal.chunk_columns);
+  } else if (packed_rows) {
+    // One contiguous instruction spans a group of complete short rows.
+    issues = {1, traversal.rows / packed_rows, 0, packed_rows * geometry.columns};
+  }
+  A5MemoryIssues accesses;
+  const auto add_data = [&](A5IssueGroup group, uint64_t row_repetitions, uint64_t issue_lanes) {
+    for (size_t slot = 0; slot < writer.projections.size(); ++slot) {
+      if (!writer.projections[slot] || writer.projections[slot] == ir::kRowCoefficient) continue;
+      const auto mode = paired            ? A5AccessMode::Deinterleave
+                        : writer.widening ? A5AccessMode::PackedHalf
+                                          : A5AccessMode::Contiguous;
+      const auto source_bytes = writer.cast ? (writer.widening ? 2u : 4u) : bytes;
+      // The native binary/broadcast and cast paths can read the whole issue
+      // even for a short final store. Read safety is proved independently.
+      accesses.Add({slot, mode, source_bytes, issue_lanes, issue_lanes, 0, source_bytes, row_repetitions});
+    }
+    accesses.Add(
+        {std::nullopt, A5AccessMode::Contiguous, bytes, issue_lanes, group.lanes, 0, bytes, row_repetitions});
+  };
+  if (const auto coefficient =
+          std::find(writer.projections.begin(), writer.projections.end(), ir::kRowCoefficient);
+      coefficient != writer.projections.end()) {
+    accesses.Add({static_cast<size_t>(coefficient - writer.projections.begin()), A5AccessMode::Broadcast,
+                  bytes, 1, 1, 0, bytes, traversal.rows});
+  }
+  for (const auto& group : issues.IssueGroups()) {
+    if (group.repetitions) add_data(group, group.repetitions * issues.rows, issues.chunk_columns);
+  }
+  if (packed_rows && traversal.rows % packed_rows) {
+    add_data({geometry.columns, traversal.rows % packed_rows}, traversal.rows % packed_rows,
+             traversal.chunk_columns);
+  }
+  return accesses;
+}
+
+A5MemoryIssues DescribeNativeExpansionAccesses(const MatchedPointwiseWriter& writer) {
+  const auto& traversal = writer.traversal;
+  const auto bytes = kA5NzBlockBytes / writer.geometry.panel_columns;
+  const auto slot =
+      static_cast<size_t>(std::find(writer.projections.begin(), writer.projections.end(), kBroadcastRow) -
+                          writer.projections.begin());
+  A5MemoryIssues accesses;
+  for (const auto& group : traversal.IssueGroups()) {
+    accesses.Add({slot, A5AccessMode::Contiguous, bytes, traversal.chunk_columns, traversal.chunk_columns, 0,
+                  bytes, group.repetitions});
+    accesses.Add({std::nullopt, A5AccessMode::Contiguous, bytes, traversal.chunk_columns, group.lanes, 0,
+                  bytes, traversal.rows * group.repetitions});
+  }
+  return accesses;
 }
 
 std::optional<NativePointwiseWork> DescribeNativeWork(const MatchedPointwiseWriter& writer, bool coefficient,
@@ -406,6 +492,16 @@ std::optional<NativePointwiseWork> DescribeNativeWork(const MatchedPointwiseWrit
 }
 
 }  // namespace
+
+A5MemoryIssues DescribeA5NativeArithmeticAccesses(const MatchedPointwiseWriter& writer) {
+  const bool coefficient = std::find(writer.projections.begin(), writer.projections.end(),
+                                     ir::kRowCoefficient) != writer.projections.end();
+  return DescribeNativeArithmeticAccesses(writer, coefficient ? GetA5PackedRowGroupSize(writer.geometry) : 0);
+}
+
+A5MemoryIssues DescribeA5NativeExpansionAccesses(const MatchedPointwiseWriter& writer) {
+  return DescribeNativeExpansionAccesses(writer);
+}
 
 std::optional<PointwiseModel> AnalyzePointwise(const Backend& backend, const CallPtr& call,
                                                const TileTypePtr& result, bool allow_nz_inputs) {
@@ -595,7 +691,8 @@ bool CanEmitConfiguredPointwise(const Backend& backend, const layout::ExecutionC
 
 std::optional<MatchedPointwiseWriter> MatchConfiguredPointwise(const Backend& backend, const CallPtr& call,
                                                                const layout::ExecutionContext& execution,
-                                                               const PointwiseModel* analyzed) {
+                                                               const PointwiseModel* analyzed,
+                                                               A5MemoryIssues* accesses) {
   if (!CanEmitConfiguredPointwise(backend, execution) || !MayHaveConfiguredPointwise(backend, call)) {
     return std::nullopt;
   }
@@ -630,7 +727,7 @@ std::optional<MatchedPointwiseWriter> MatchConfiguredPointwise(const Backend& ba
     match = pointwise->writer;
     match->geometry = *geometry;
   }
-  const auto work = CheckWriter(backend, call, *match);
+  const auto work = CheckWriter(backend, call, *match, accesses);
   if (!work) return std::nullopt;
   match->work = *work;
   match->work.scalar_operations = match->negate_operand && match->runtime_scalar;
@@ -644,7 +741,7 @@ bool MayHaveDnVecLoad(const CallPtr& call) {
   const auto source = As<ir::TensorType>(call->args_[0]->GetType());
   const auto tile = As<TileType>(call->GetType());
   return source && source->tensor_view_ && source->tensor_view_->layout == ir::TensorLayout::DN && tile &&
-         tile->dtype_ == DataType::FP16 && FullDenseVec(tile);
+         tile->GetMemorySpace() == ir::MemorySpace::Vec && tile->shape_.size() == 2;
 }
 
 class ConfiguredPointwiseDetector : public ir::IRVisitor {
@@ -667,15 +764,48 @@ namespace la = ir::layout_analysis;
 struct DnLoadPack {
   TileTypePtr native_load;
   TileTypePtr transpose_view;
-  TileTypePtr packed;
-  MatchedPointwiseWriter writer;
+  TileTypePtr result;
+  uint64_t result_bytes;
+  uint64_t workspace_bytes;
+  // With no NZ writer the original flat result is restored by TTRANS.
+  std::optional<MatchedPointwiseWriter> writer;
+  ir::CallPtr scratch;
   std::vector<std::pair<la::SiteId, layout::OrdinaryEvidence>> readers;
 };
 
 using DnLoadPacks = std::unordered_map<const ir::AssignStmt*, DnLoadPack>;
 
+std::optional<DataType> CheckDnGatherIndices(DataType dtype, const VecNzGeometry& geometry,
+                                             const A5PointwiseTraversal& traversal) {
+  // The unchanged value is the gather result. Byte gathers extend their
+  // elements and require a separate proof for repacking that result.
+  const uint64_t bytes = dtype.GetByte();
+  if ((bytes != 2 && bytes != 4) || dtype.GetBit() != 8 * bytes) return std::nullopt;
+  const uint64_t index_limit = bytes == 4 ? UINT32_MAX : UINT16_MAX;
+  const uint64_t elements = geometry.logical_bytes / bytes;
+  const auto rows = geometry.rows;
+  if (rows > index_limit || elements > INT32_MAX) return std::nullopt;
+  const auto fits_issue = [&](uint64_t column, uint64_t lanes) {
+    // A lane reads row + (column + lane) * rows. Bound the register
+    // product before multiplication and prove the largest scalar base
+    // plus that product is inside the initialized dense transpose view.
+    if (lanes - 1 > index_limit / rows || column > (elements - rows) / rows) return false;
+    const auto base = rows - 1 + column * rows;
+    return (lanes - 1) * rows <= elements - 1 - base;
+  };
+  const auto full_columns = traversal.full_chunks * traversal.chunk_columns;
+  if ((traversal.full_chunks &&
+       !fits_issue(full_columns - traversal.chunk_columns, traversal.chunk_columns)) ||
+      (traversal.tail_columns && !fits_issue(full_columns, traversal.tail_columns))) {
+    return std::nullopt;
+  }
+  return bytes == 4 ? DataType::UINT32 : DataType::UINT16;
+}
+
 DnLoadPacks PlanDnLoadPacks(const Backend& backend, const la::LayoutAnalysis& graph) {
   DnLoadPacks packs;
+  const auto* target = backend.GetExtension<AscendTargetSpec>();
+  if (!target || target->target != AscendPtoTarget::kA5) return packs;
   const auto& registry = ir::OpRegistry::GetInstance();
   const la::LayoutOperationEvidence evidence(graph);
   for (const auto& site : graph.sites) {
@@ -685,37 +815,79 @@ DnLoadPacks PlanDnLoadPacks(const Backend& backend, const la::LayoutAnalysis& gr
     const auto& context = evidence.Context(site.region);
     if (!window || window->layout != ir::TensorLayout::DN || !assign || site.results.size() != 1 ||
         !MayHaveDnVecLoad(call) || window->clamp || !window->independently_bounded || site.retained_load ||
-        context.function_type != ir::FunctionType::InCore || !CanEmitConfiguredPointwise(backend, context)) {
+        context.function_type != ir::FunctionType::InCore || context.split_axis || context.has_split_aiv) {
       continue;
     }
     const auto& loaded = graph.tensors[site.results.front()];
     const auto& type = loaded.descriptor;
-    if (!loaded.storage.fresh || loaded.storage.initialized.empty() ||
+    if (!FullDenseVec(type) || !loaded.storage.fresh || loaded.storage.initialized.empty() ||
         !ir::ValidExtentsEqual(loaded.storage.initialized, type->shape_) || loaded.users.empty()) {
       continue;
     }
-    const auto packed = MakeVecNzTile(type, ir::CompactMode::null);
-    const auto geometry = GetVecNzGeometry(packed);
+    const auto height = As<ir::ConstInt>(type->shape_[0]);
+    const auto width = As<ir::ConstInt>(type->shape_[1]);
+    const auto element_bytes = type->dtype_.GetByte();
+    if (!height || !width || height->value_ <= 0 || width->value_ <= 0 ||
+        (element_bytes != 2 && element_bytes != 4) || type->dtype_.GetBit() != 8 * element_bytes) {
+      continue;
+    }
+    const auto rows = static_cast<uint64_t>(height->value_);
+    const auto columns = static_cast<uint64_t>(width->value_);
     const auto row_offset = As<ir::ConstInt>(window->offsets[0]);
     const auto stride = As<ir::ConstInt>(window->strides[1]);
-    constexpr uint64_t block_elements = kA5NzBlockBytes / 2;  // One FP16 DMA burst.
+    const auto block_elements = kA5NzBlockBytes / element_bytes;
     constexpr uint64_t max_dma_pitch_bytes = (1ULL << 40) - 1;
+    constexpr uint64_t max_dma_burst_field = (1ULL << 21) - 1;
     const auto source = As<ir::TensorType>(window->source->GetType());
     const auto source_view = source->tensor_view_.value_or(ir::TensorView{});
-    if (!geometry || source_view.pad != ir::PadValue::null || source_view.c0 ||
+    if (source_view.pad != ir::PadValue::null || source_view.c0 ||
         (window->cache && !ir::IsTileCachePolicy(*window->cache)) || !row_offset || row_offset->value_ < 0 ||
         static_cast<uint64_t>(row_offset->value_) % block_elements || !stride || stride->value_ <= 0 ||
         static_cast<uint64_t>(stride->value_) % block_elements ||
-        static_cast<uint64_t>(stride->value_) > max_dma_pitch_bytes / 2 ||
+        static_cast<uint64_t>(stride->value_) > max_dma_pitch_bytes / element_bytes ||
         !ir::IsConstValue(window->strides[0], 1) ||
         ir::ProveValidExtentEqual(window->strides[1], window->source_shape[0]) != ir::ProofResult::kTrue ||
-        geometry->rows % block_elements || geometry->logical_bytes / 2 > (1ULL << 16) ||
-        geometry->logical_bytes > backend.GetMemSize(ir::MemorySpace::Vec) / 2) {
+        rows % block_elements || rows > max_dma_burst_field / element_bytes ||
+        columns > max_dma_burst_field) {
       continue;
     }
-    const auto packed_operand = std::make_shared<ir::Var>("packed", packed, call->span_);
+    // The signed INDEX address must cover the last byte of the window.
+    // Bounding whole DN columns includes every possible row offset within
+    // the pitch, and avoids multiplying either a symbolic origin or a large shape.
+    const auto pitch_bytes = static_cast<uint64_t>(stride->value_) * element_bytes;
+    const auto columns_in_address_range = INT64_MAX / pitch_bytes;
+    if (columns > columns_in_address_range ||
+        (ir::ProveValidExtentLessEqual(window->source_shape[1],
+                                       ir::MakeIndexConst(columns_in_address_range, call->span_)) !=
+             ir::ProofResult::kTrue &&
+         ir::ProveValidExtentLessEqual(window->offsets[1],
+                                       ir::MakeIndexConst(columns_in_address_range - columns, call->span_)) !=
+             ir::ProofResult::kTrue)) {
+      continue;
+    }
+
+    auto dn_view = ir::tile_view_semantics::GetEffectiveTileView(*type);
+    dn_view.blayout = ir::TileLayout::col_major;
+    const auto native =
+        std::make_shared<TileType>(type->shape_, type->dtype_, std::nullopt, dn_view, ir::MemorySpace::Vec);
+    const auto native_operand = std::make_shared<ir::Var>("native_dn", native, call->span_);
+    const auto view = registry.Create("tile.transpose_view", {native_operand}, {}, call->span_);
+    const auto transposed = As<TileType>(view->GetType());
+    const auto native_bytes = ir::utils::StaticPhysicalAllocationBytes(native, ir::MemorySpace::Vec, backend);
+    const auto capacity = backend.GetMemSize(ir::MemorySpace::Vec);
+    if (!FullDenseVec(transposed) || !native_bytes || *native_bytes > capacity ||
+        backend.CheckTypeSupport(native, true).status != OpSupportStatus::Supported ||
+        backend.CheckOpSupport(WithResult(call, native)).status != OpSupportStatus::Supported ||
+        backend.CheckOpSupport(view).status != OpSupportStatus::Supported) {
+      continue;
+    }
+
+    const auto packed = MakeVecNzTile(type, ir::CompactMode::null);
+    const auto geometry = GetVecNzGeometry(packed);
+    const auto packed_operand = geometry ? std::make_shared<ir::Var>("packed", packed, call->span_) : nullptr;
     std::vector<std::pair<la::SiteId, layout::OrdinaryEvidence>> readers;
     const bool direct_readers =
+        geometry && CanEmitConfiguredPointwise(backend, context) &&
         std::all_of(loaded.users.begin(), loaded.users.end(), [&](const auto& reader) {
           const auto& consumer = graph.sites[reader.site];
           const auto& use = consumer.uses[reader.occurrence];
@@ -761,31 +933,51 @@ DnLoadPacks PlanDnLoadPacks(const Backend& backend, const la::LayoutAnalysis& gr
           readers.emplace_back(reader.site, std::move(ordinary));
           return true;
         });
-    if (!direct_readers) continue;
+    const auto transposed_operand = std::make_shared<ir::Var>("transposed", transposed, call->span_);
+    if (direct_readers && *native_bytes == geometry->logical_bytes &&
+        geometry->storage_bytes <= capacity - *native_bytes) {
+      const auto traversal = MakeA5PointwiseTraversal(*geometry);
+      const auto index_type = CheckDnGatherIndices(type->dtype_, *geometry, traversal);
+      if (index_type) {
+        MatchedPointwiseWriter match{*geometry, traversal, {kMatrix}, nullptr, nullptr,
+                                     {},        false,     false,     false,   false};
+        match.transpose_index_dtype = index_type;
+        const auto copy = MakeVecNzMove(transposed_operand, packed, call->span_);
+        if (const auto work = CheckWriter(backend, copy, match)) {
+          match.work = *work;
+          packs.emplace(assign.get(),
+                        DnLoadPack{native, transposed, packed, geometry->storage_bytes, *native_bytes,
+                                   std::move(match), nullptr, std::move(readers)});
+          continue;
+        }
+      }
+    }
 
-    auto dn_view = ir::tile_view_semantics::GetEffectiveTileView(*type);
-    dn_view.blayout = ir::TileLayout::col_major;
-    const auto native =
-        std::make_shared<TileType>(type->shape_, type->dtype_, std::nullopt, dn_view, ir::MemorySpace::Vec);
-    const auto native_operand = std::make_shared<ir::Var>("native_dn", native, call->span_);
-    const auto view = registry.Create("tile.transpose_view", {native_operand}, {}, call->span_);
-    const auto transposed = As<TileType>(view->GetType());
-    if (!FullDenseVec(transposed) ||
-        backend.CheckTypeSupport(native, true).status != OpSupportStatus::Supported ||
-        backend.CheckOpSupport(WithResult(call, native)).status != OpSupportStatus::Supported ||
-        backend.CheckOpSupport(view).status != OpSupportStatus::Supported) {
+    // Keep the authored row-major snapshot for readers that require it.
+    // Transposing the row-major view of the DN load restores the original
+    // axes and produces independent row-major storage. Both input and scratch
+    // are live at the transpose together with its destination.
+    if (*native_bytes > capacity / 3 || !FitsA5FlatTranspose(columns, rows, element_bytes)) continue;
+    const auto& span = call->span_;
+    const auto shape = std::make_shared<ir::MakeTuple>(transposed->shape_, span);
+    const auto scratch = registry.Create(
+        "tile.create", {shape}, {{"dtype", type->dtype_}, {"target_memory", ir::MemorySpace::Vec}}, span);
+    const auto scratch_type = As<TileType>(scratch->GetType());
+    const auto scratch_var = std::make_shared<ir::Var>("scratch", scratch_type, span);
+    const auto transpose = registry.Create(
+        "tile.transpose",
+        {transposed_operand, ir::MakeIndexConst(0, span), ir::MakeIndexConst(1, span), scratch_var}, {},
+        span);
+    if (ir::utils::StaticPhysicalAllocationBytes(type, ir::MemorySpace::Vec, backend) != native_bytes ||
+        ir::utils::StaticPhysicalAllocationBytes(scratch_type, ir::MemorySpace::Vec, backend) !=
+            native_bytes ||
+        backend.CheckOpSupport(scratch).status != OpSupportStatus::Supported ||
+        backend.CheckOpSupport(WithResult(transpose, type)).status != OpSupportStatus::Supported) {
       continue;
     }
-    MatchedPointwiseWriter match{
-        *geometry, MakeA5PointwiseTraversal(*geometry), {kMatrix}, nullptr, nullptr, {}, false, false, false,
-        false};
-    match.transposed_source = true;
-    const auto copy =
-        MakeVecNzMove(std::make_shared<ir::Var>("transposed", transposed, call->span_), packed, call->span_);
-    const auto work = CheckWriter(backend, copy, match);
-    if (!work) continue;
-    match.work = *work;
-    packs.emplace(assign.get(), DnLoadPack{native, transposed, packed, std::move(match), std::move(readers)});
+    packs.emplace(
+        assign.get(),
+        DnLoadPack{native, transposed, type, *native_bytes, 2 * *native_bytes, std::nullopt, scratch, {}});
   }
   return packs;
 }
@@ -1431,19 +1623,29 @@ class ConfiguredPointwiseLowering final : public ir::IRMutator {
     };
     const auto native = std::make_shared<ir::Var>(name("dn_load"), plan.native_load, span);
     const auto view = std::make_shared<ir::Var>(name("dn_load_view"), plan.transpose_view, span);
-    const auto packed = std::make_shared<ir::Var>(assign->var_->name_hint_, plan.packed, span);
-    const auto copy = MakeVecNzMove(view, plan.packed, span);
-    const auto transposed = ir::OpRegistry::GetInstance().Create("tile.transpose_view", {native}, {}, span);
+    const auto& registry = ir::OpRegistry::GetInstance();
+    const auto transposed = registry.Create("tile.transpose_view", {native}, {}, span);
+    std::vector<StmtPtr> statements{
+        std::make_shared<ir::AssignStmt>(native, WithResult(call, plan.native_load), span),
+        std::make_shared<ir::AssignStmt>(view, transposed, span)};
     auto replacement = ir::MutableCopy(assign);
-    replacement->var_ = packed;
-    replacement->value_ = copy;
-    var_remap_[assign->var_.get()] = packed;
-    return std::make_shared<ir::SeqStmts>(
-        std::vector<StmtPtr>{
-            std::make_shared<ir::AssignStmt>(native, WithResult(call, plan.native_load), span),
-            std::make_shared<ir::AssignStmt>(view, transposed, span),
-            EmitWriter(replacement, copy, plan.writer)},
-        span);
+    if (plan.writer) {
+      const auto packed = std::make_shared<ir::Var>(assign->var_->name_hint_, plan.result, span);
+      const auto copy = MakeVecNzMove(view, plan.result, span);
+      replacement->var_ = packed;
+      replacement->value_ = copy;
+      var_remap_[assign->var_.get()] = packed;
+      statements.push_back(EmitWriter(replacement, copy, *plan.writer));
+    } else {
+      const auto scratch = std::make_shared<ir::Var>(name("dn_load_scratch"), plan.scratch->GetType(), span);
+      statements.push_back(std::make_shared<ir::AssignStmt>(scratch, plan.scratch, span));
+      const auto transpose = registry.Create(
+          "tile.transpose", {view, ir::MakeIndexConst(0, span), ir::MakeIndexConst(1, span), scratch}, {},
+          span);
+      replacement->value_ = WithResult(transpose, plan.result);
+      statements.push_back(replacement);
+    }
+    return std::make_shared<ir::SeqStmts>(std::move(statements), span);
   }
 
   StmtPtr EmitWriter(const ir::AssignStmtPtr& assign, const CallPtr& call,
@@ -1703,13 +1905,13 @@ std::vector<std::optional<layout::ConfiguredOrdinaryEvidence>> AnalyzeConfigured
     const auto assign = As<ir::AssignStmt>(site.statement);
     const auto result = assign ? assign->var_ : nullptr;
     if (const auto load = dn_loads.find(assign.get()); load != dn_loads.end()) {
-      const auto& geometry = load->second.writer.geometry;
-      // The ordinary lowering owns a dense load buffer plus an NZ result.
-      // The transpose view shares the load allocation. The authored ND port
-      // must not supply readable evidence for a new reader of the NZ result.
+      const auto& plan = load->second;
+      // The view aliases staging. This ordinary repair preserves the
+      // authored uses. The original load is still an incompatible DMA
+      // binding on the selection snapshot and cannot prove new reads.
       ordinary[id] = layout::ConfiguredOrdinaryEvidence{
-          {{geometry.storage_bytes},
-           {{layout::FixedWorkspace{ir::MemorySpace::Vec, geometry.logical_bytes}}},
+          {{plan.result_bytes},
+           {{layout::FixedWorkspace{ir::MemorySpace::Vec, plan.workspace_bytes}}},
            false}};
       continue;
     }

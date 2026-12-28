@@ -23,6 +23,7 @@
  */
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -141,6 +142,10 @@ void RegisterPrefetchOps(Backend& backend, AscendPtoTarget target,
 // category .cpp pulls in the names it needs via `using pto_ops_detail::X;`
 // declarations.
 namespace pto_ops_detail {
+
+// Descriptor requirements of A5's flat Vec-to-DN TSTORE.
+bool A5DnVecStoreBinding(DataType source, DataType destination, ir::TileLayout block, ir::TileLayout scatter,
+                         uint64_t rows, uint64_t columns);
 
 extern const std::vector<std::string> cmp_modes;
 extern const std::vector<std::string> round_modes;

@@ -131,7 +131,7 @@ static std::optional<std::string> GetPtoL2Hint(const CallPtr& op, const Backend&
 // Once empty transfers have been guarded, a [1,1] tile has one live address in
 // either layout. The same holds for a static [1,1] load into a padded vector.
 // Only the transfer uses this alias. Consumers such as fillpad keep the original view.
-static void UseSingletonTransferView(const ir::TileTypePtr& tile, const ir::TensorTypePtr& tensor,
+static bool UseSingletonTransferView(const ir::TileTypePtr& tile, const ir::TensorTypePtr& tensor,
                                      const std::string& tensor_view, codegen::PTOCodegen& codegen,
                                      std::string& value, std::string& type,
                                      const std::vector<ExprPtr>& load_valid_shape = {}) {
@@ -140,17 +140,17 @@ static void UseSingletonTransferView(const ir::TileTypePtr& tile, const ir::Tens
   };
   if (!tile || tile->shape_.size() != 2 || tile->GetMemorySpace() != ir::MemorySpace::Vec ||
       (!singleton(tile->shape_) && !singleton(load_valid_shape))) {
-    return;
+    return false;
   }
   const auto gm_layout = codegen.GetTensorViewLayout(tensor_view, *tensor);
   if ((gm_layout != ir::TensorLayout::ND && gm_layout != ir::TensorLayout::DN) ||
       tensor->dtype_.IsPackedFp4()) {
-    return;
+    return false;
   }
   const bool column = gm_layout == ir::TensorLayout::DN;
   const auto layout = column ? ir::TileLayout::col_major : ir::TileLayout::row_major;
   const auto view = ir::tile_view_semantics::GetEffectiveTileView(*tile);
-  if (view.blayout == layout) return;
+  if (view.blayout == layout) return false;
 
   // DenseVectorPitch describes extra backing storage. A packed vector already
   // has its full extent in the shape, and treshape must preserve that capacity.
@@ -158,11 +158,11 @@ static void UseSingletonTransferView(const ir::TileTypePtr& tile, const ir::Tens
   if (!pitch) {
     if (!view.stride.empty() || view.start_offset || view.slayout != ir::TileLayout::none_box ||
         view.compact != ir::CompactMode::null) {
-      return;
+      return false;
     }
     const size_t axis = view.blayout == ir::TileLayout::col_major ? 0 : 1;
     const auto length = As<ir::ConstInt>(tile->shape_[axis]);
-    if (!length || length->value_ <= 1 || !ir::IsConstValue(tile->shape_[1 - axis], 1)) return;
+    if (!length || length->value_ <= 1 || !ir::IsConstValue(tile->shape_[1 - axis], 1)) return false;
     pitch = length->value_;
   }
   const auto transfer_type = codegen::FormatTileBufTypeString(
@@ -173,6 +173,7 @@ static void UseSingletonTransferView(const ir::TileTypePtr& tile, const ir::Tens
   codegen.Emit(alias + " = pto.treshape " + value + " : " + type + " -> " + transfer_type);
   value = alias;
   type = transfer_type;
+  return true;
 }
 
 // tile.load: emit pto.subview + pto.tload
@@ -276,8 +277,19 @@ static std::string MakeTileLoadCodegenPTO(AscendPtoTarget pto_target, const Call
   std::string partition_view = EmitPartitionViewPTO(tensor->name_hint_, tensor_view, tensor_view_type,
                                                     partition_type, offset_codes, size_codes, codegen);
 
-  UseSingletonTransferView(codegen.GetCurrentResultTileType(), tensor_type, tensor_view, codegen, tile_buf,
-                           tile_buf_type, valid_shape_tuple->elements_);
+  const auto tile = codegen.GetCurrentResultTileType();
+  const bool singleton_alias = UseSingletonTransferView(tile, tensor_type, tensor_view, codegen, tile_buf,
+                                                        tile_buf_type, valid_shape_tuple->elements_);
+  // This is the final emitted binding. The support query sees the provisional
+  // result before ordinary lowering can install a native DN load and a pack.
+  if (!singleton_alias && pto_target == AscendPtoTarget::kA5 && tile &&
+      tile->GetMemorySpace() == ir::MemorySpace::Vec &&
+      codegen.GetTensorViewLayout(tensor_view, *tensor_type) == ir::TensorLayout::DN) {
+    const auto view = ir::tile_view_semantics::GetEffectiveTileView(*tile);
+    CHECK_SPAN(view.blayout == ir::TileLayout::col_major && view.slayout == ir::TileLayout::none_box,
+               op->span_)
+        << "A5 tile.load from DN into Vec requires a column-major, unboxed destination tile";
+  }
   std::ostringstream tload_line;
   tload_line << "pto.tload ins(" << partition_view << " : " << partition_type << ") outs(";
   tload_line << tile_buf << " : " << tile_buf_type << ")" << attributes;
@@ -417,6 +429,24 @@ static void ValidateFlatMatStore(const CallPtr& op, const ir::TileTypePtr& tile,
           << "Mat tile.store requires inter-burst gaps of 0 through 65535 whole 32-byte blocks";
     }
   }
+}
+
+bool pto_ops_detail::A5DnVecStoreBinding(DataType source, DataType destination, ir::TileLayout block,
+                                         ir::TileLayout scatter, uint64_t rows, uint64_t columns) {
+  // Match A5 TSTORE's raw DMA type and layout rules. A static vector can
+  // use the singleton exception, but still needs an aligned physical burst.
+  const auto bytes = source.GetByte();
+  const bool supported = (source.IsInt() && source.GetBit() >= 8) || source == DataType::FP16 ||
+                         source == DataType::BF16 || source == DataType::FP32 ||
+                         source == DataType::FP8E4M3FN || source == DataType::FP8E5M2 ||
+                         source == DataType::FP8E8M0 || source == DataType::HF8;
+  if (!supported || source.GetBit() != destination.GetBit()) return false;
+  if (rows != 1 && columns != 1 &&
+      (block != ir::TileLayout::col_major || scatter != ir::TileLayout::none_box)) {
+    return false;
+  }
+  const auto align = kA5NzBlockBytes / bytes;
+  return rows % align == 0 || (rows == 1 && columns % align == 0);
 }
 
 // tile.store: emit pto.partition_view + pto.tstore
@@ -616,7 +646,24 @@ static std::string MakeTileStoreCodegenPTO(AscendPtoTarget pto_target, const Cal
                                           partition_type, offset_codes, size_codes, codegen);
   }
 
-  UseSingletonTransferView(tile_type, tensor_type, tensor_view, codegen, tile_buf, tile_buf_type);
+  const bool singleton_alias =
+      UseSingletonTransferView(tile_type, tensor_type, tensor_view, codegen, tile_buf, tile_buf_type);
+  if (!singleton_alias && pto_target == AscendPtoTarget::kA5 &&
+      tile_type->GetMemorySpace() == ir::MemorySpace::Vec && tile_type->shape_.size() == 2 &&
+      !tile_type->dtype_.IsPackedFp4() &&
+      codegen.GetTensorViewLayout(tensor_view, *tensor_type) == ir::TensorLayout::DN) {
+    const auto rows = As<ir::ConstInt>(tile_type->shape_[0]);
+    const auto cols = As<ir::ConstInt>(tile_type->shape_[1]);
+    // The emitter expands padded vectors to their physical pitch.
+    const auto physical = codegen::ExtractTileTypeInfo(*tile_type);
+    CHECK_SPAN(
+        !rows || !cols ||
+            pto_ops_detail::A5DnVecStoreBinding(tile_type->dtype_, tensor_type->dtype_, physical.blayout,
+                                                physical.slayout, physical.rows, physical.cols),
+        op->span_)
+        << "A5 tile.store from Vec to DN requires a compatible column-major, unboxed source tile "
+           "with a 32-byte-aligned physical burst";
+  }
   std::ostringstream tstore_line;
   tstore_line << "pto.tstore ins(" << tile_buf;
   if (!tile_buf_type.empty()) {

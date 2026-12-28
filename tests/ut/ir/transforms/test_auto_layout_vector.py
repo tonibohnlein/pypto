@@ -789,8 +789,10 @@ class Bias:
         assert site["ordinary_bytes"] == (str(footprint) if columns == 64 else "")
 
 
-def _dn_store_kernels(*, pinned: bool = False, unproved: bool = False, mixed: bool = False) -> ir.Program:
-    out = "pl.Tensor[[32, 144], pl.FP16, pl.TensorView(stride=[1, 32], layout=pl.DN)]"
+def _dn_store_kernels(
+    *, pinned: bool = False, unproved: bool = False, mixed: bool = False, dtype: str = "FP16"
+) -> ir.Program:
+    out = f"pl.Tensor[[32, 144], pl.{dtype}, pl.TensorView(stride=[1, 32], layout=pl.DN)]"
     mirror = ", mirror: pl.Out[pl.Tensor[[16, 128], pl.FP16]]" if mixed else ""
     side = "\n        saved = pl.tile.store(result, [0, 0], mirror)" if mixed else ""
     result_type = f"tuple[{out}, pl.Tensor[[16, 128], pl.FP16]]" if mixed else out
@@ -799,7 +801,7 @@ def _dn_store_kernels(*, pinned: bool = False, unproved: bool = False, mixed: bo
     def kernel(name: str, pitch: int, blocker: str = "") -> str:
         return f"""
     @pl.function(type=pl.FunctionType.InCore)
-    def {name}(self, a: pl.Tensor[[128, {pitch}], pl.FP16], out: pl.Out[{out}]{mirror}) -> {result_type}:
+    def {name}(self, a: pl.Tensor[[128, {pitch}], pl.{dtype}], out: pl.Out[{out}]{mirror}) -> {result_type}:
         source = pl.tile.load(a, [0, 0], [128, 16], target_memory=pl.Mem.Vec)
         result = pl.tile.transpose(source, axis1=0, axis2=1){side}
         stored = pl.tile.store(result, [16, 8], out)
@@ -821,9 +823,23 @@ def _dn_store_kernels(*, pinned: bool = False, unproved: bool = False, mixed: bo
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
-@pytest.mark.parametrize("case", ["plain", "mixed", "pinned", "unproved"])
-def test_dn_store_selection(ascend_backend: BackendType, tmp_path: Path, case: str) -> None:
-    program = _dn_store_kernels(pinned=case == "pinned", unproved=case == "unproved", mixed=case == "mixed")
+@pytest.mark.parametrize(
+    ("case", "dtype"),
+    [
+        ("plain", "FP16"),
+        ("plain", "FP32"),
+        ("plain", "BF16"),
+        ("plain", "INT16"),
+        ("plain", "INT32"),
+        ("mixed", "FP16"),
+        ("pinned", "FP16"),
+        ("unproved", "FP16"),
+    ],
+)
+def test_dn_store_selection(ascend_backend: BackendType, tmp_path: Path, case: str, dtype: str) -> None:
+    program = _dn_store_kernels(
+        pinned=case == "pinned", unproved=case == "unproved", mixed=case == "mixed", dtype=dtype
+    )
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO):
         default = PassManager.get_strategy(OptimizationStrategy.Default)
         auto = PassManager.get_strategy(OptimizationStrategy.AutoLayout)
@@ -880,6 +896,70 @@ def test_dn_store_selection(ascend_backend: BackendType, tmp_path: Path, case: s
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("binding", ["direct", "misaligned", "wide_tail"])
+def test_dn_store_final_binding(ascend_backend: BackendType, tmp_path: Path, binding: str) -> None:
+    # A 16x96 tile is a legal DN TSTORE input. The same row-major tile
+    # cannot be repaired by wide TTRANS because its final issue reads 128 lanes.
+    direct = binding == "direct"
+    misaligned = binding == "misaligned"
+    cols = 128 if misaligned else 96
+    shape = f"[{cols}, 16]" if direct else f"[16, {cols}]"
+    bind = "        column = pl.tile.transpose_view(source)\n" if direct else ""
+    operand = "column" if direct else "source"
+    row = 1 if misaligned else 16
+    out = f"pl.Tensor[[48, {cols + 16}], pl.BF16, pl.TensorView(stride=[1, 48], layout=pl.DN)]"
+    program = pl.parse_program(f"""
+@pl.program
+class DnBinding:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, a: pl.Tensor[{shape}, pl.BF16], out: pl.Out[{out}]) -> {out}:
+        source = pl.tile.load(a, [0, 0], {shape}, target_memory=pl.Mem.Vec)
+{bind}        return pl.tile.store({operand}, [{row}, 8], out)
+""")
+    with passes.PassContext([], enable_buffer_ir=False):
+        for strategy in (OptimizationStrategy.Default, OptimizationStrategy.AutoLayout):
+            lowered = PassManager.get_strategy(strategy).run_passes(program)
+            if not direct:
+                with pytest.raises(ValueError, match=r"A5 tile[.]store from Vec to DN requires"):
+                    emit(lowered)
+                continue
+            bundle, _ = emit(lowered)
+            assert "pto.ttrans " not in bundle.caller_source
+            (store,) = [line for line in bundle.caller_source.splitlines() if "pto.tstore " in line]
+            assert "blayout=col_major, slayout=none_box" in store
+            if find_ptoas_binary() is not None:
+                pto_backend._compile_pto_module(
+                    bundle.caller_source, f"direct_{strategy.name}", str(tmp_path)
+                )
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+def test_padded_dn_vector_store_keeps_physical_pitch(ascend_backend: BackendType, tmp_path: Path) -> None:
+    dn = "pl.Tensor[[7, 1], pl.FP32, pl.TensorView(stride=[1, 7], layout=pl.DN)]"
+    program = pl.parse_program(f"""
+@pl.program
+class PaddedDnStore:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, x: {dn}, out: pl.Out[{dn}]) -> {dn}:
+        value: pl.Tile[[7, 1], pl.FP32, pl.Mem.Vec,
+                       pl.TileView(stride=[1, 8], blayout=pl.TileLayout.col_major)] = pl.tile.load(
+            x, [0, 0], [7, 1], target_memory=pl.Mem.Vec
+        )
+        return pl.tile.store(value, [0, 0], out)
+""")
+    with passes.PassContext([], enable_buffer_ir=False):
+        for strategy in (OptimizationStrategy.Default, OptimizationStrategy.AutoLayout):
+            bundle, _ = emit(PassManager.get_strategy(strategy).run_passes(program))
+            (store,) = [line for line in bundle.caller_source.splitlines() if "pto.tstore " in line]
+            assert "rows=8, cols=1" in store and "blayout=col_major" in store
+            assert "!pto.partition_tensor_view<7x1xf32>" in store
+            if find_ptoas_binary() is not None:
+                pto_backend._compile_pto_module(
+                    bundle.caller_source, f"padded_{strategy.name}", str(tmp_path)
+                )
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
 def test_dn_store_shared_assign_and_eval(ascend_backend: BackendType, tmp_path: Path) -> None:
     out = "pl.Tensor[[48, 128], pl.FP16, pl.TensorView(stride=[1, 48], layout=pl.DN)]"
     program = pl.parse_program(f"""
@@ -920,8 +1000,7 @@ class SharedStore:
 
 
 def _ordinary_acc_delivery(
-    rows: int,
-    cols: int,
+    shape: tuple[int, int],
     layout: str,
     dn_store: bool,
     *,
@@ -931,7 +1010,9 @@ def _ordinary_acc_delivery(
     neighbor: str = "",
     inline_neighbor: str = "",
     reader: str = "store",
+    dtype: str = "FP16",
 ) -> ir.Program:
+    rows, cols = shape
     late_peer = reader == "max_late"
     if late_peer:
         reader = "max_left"
@@ -967,6 +1048,14 @@ def _ordinary_acc_delivery(
             f"        maximum = pl.tile.maximum(peer, {stored_value})\n"
             "        stored = pl.tile.store(maximum, [0, 0], out)"
         ),
+        "min_left": (
+            f"        minimum = pl.tile.minimum({stored_value}, peer)\n"
+            "        stored = pl.tile.store(minimum, [0, 0], out)"
+        ),
+        "min_right": (
+            f"        minimum = pl.tile.minimum(peer, {stored_value})\n"
+            "        stored = pl.tile.store(minimum, [0, 0], out)"
+        ),
         "max_create": (
             f"        peer = pl.tile.create([{rows}, {cols}], pl.FP32, target_memory=pl.Mem.Vec)\n"
             f"        maximum = pl.tile.maximum({stored_value}, peer)\n"
@@ -999,7 +1088,7 @@ def _ordinary_acc_delivery(
             f"        pl.tile.store({stored_value}, [0, 0], stored)"
         ),
     }[reader]
-    has_peer = reader in {"max_left", "max_right", "max_alias"}
+    has_peer = reader in {"max_left", "max_right", "max_alias", "min_left", "min_right"}
     other = f"other: pl.Tensor[[{rows}, {cols}], pl.FP32], " if has_peer else ""
     peer = (
         f"        peer = pl.tile.load(other, [0, 0], [{rows}, {cols}], target_memory=pl.Mem.Vec)\n"
@@ -1036,7 +1125,7 @@ def _ordinary_acc_delivery(
 class AccPipe:
     @pl.function(type=pl.FunctionType.InCore)
     def kernel(
-        self, x: pl.Tensor[[{rows}, 64], pl.FP16], y: pl.Tensor[[64, {cols}], pl.FP16],
+        self, x: pl.Tensor[[{rows}, 64], pl.{dtype}], y: pl.Tensor[[64, {cols}], pl.{dtype}],
         {other}out: pl.Out[{out_type}]{mirror},
     ) -> {result_type}:
 {"" if late_peer else peer}{inline_work}{peer if late_peer else ""}
@@ -1061,10 +1150,11 @@ class AccPipe:
         ("implicit", 32, 64, False),
     ],
 )
+@pytest.mark.parametrize("dtype", ["FP16", "BF16", "FP32"])
 def test_ordinary_acc_to_vec_delivery(
-    ascend_backend: BackendType, tmp_path: Path, layout: str, rows: int, cols: int, dn_store: bool
+    ascend_backend: BackendType, tmp_path: Path, layout: str, rows: int, cols: int, dn_store: bool, dtype: str
 ) -> None:
-    program = _ordinary_acc_delivery(rows, cols, layout, dn_store)
+    program = _ordinary_acc_delivery((rows, cols), layout, dn_store, dtype=dtype)
     ir.assert_structural_equal(program, pl.parse_program(ir.python_print(program)), enable_auto_mapping=True)
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=True):
         default = PassManager.get_strategy(OptimizationStrategy.Default)
@@ -1090,6 +1180,8 @@ def test_ordinary_acc_to_vec_delivery(
             assert pto.count("pto.tfree_from_aic") == 1
             (pop,) = [line for line in pto.splitlines() if "pto.tpop_from_aic" in line]
             assert ("blayout=col_major" if selects_dn else "blayout=row_major") in pop
+            first_read = "pto.ttrans " if dn_store and not selects_dn else "pto.tstore "
+            assert pto.index(pop) < pto.index(first_read) < pto.index("pto.tfree_from_aic")
             assert pto.count("layout = nz2dn, quant = no_convert, relu = no_relu") == 2 * int(selects_dn)
             if find_ptoas_binary() is not None:
                 pto_backend._compile_pto_module(pto, f"{layout}_{manager.strategy.name}", str(tmp_path))
@@ -1097,17 +1189,18 @@ def test_ordinary_acc_to_vec_delivery(
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
 @pytest.mark.parametrize("case", ["partial_pin", "view_pin", "alias", "unsupported_stride", "accumulate"])
+@pytest.mark.parametrize("dtype", ["FP16", "BF16", "FP32"])
 def test_cube_receipt_normalization_preserves_unproved_layouts(
-    ascend_backend: BackendType, case: str
+    ascend_backend: BackendType, case: str, dtype: str
 ) -> None:
     program = _ordinary_acc_delivery(
-        64,
-        128,
+        (64, 128),
         "partial" if case == "partial_pin" else "implicit",
         True,
         stride=72 if case == "unsupported_stride" else None,
         aliased=case == "alias",
         accumulate=case == "accumulate",
+        dtype=dtype,
     )
     if case == "view_pin":
         # The printer includes an explicit result view. Removing its
@@ -1124,8 +1217,9 @@ def test_cube_receipt_normalization_preserves_unproved_layouts(
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("dtype", ["FP16", "BF16", "FP32"])
 def test_ordinary_cube_receipt_preserves_independent_selection(
-    ascend_backend: BackendType, tmp_path: Path
+    ascend_backend: BackendType, tmp_path: Path, dtype: str
 ) -> None:
     neighbor = """
     @pl.function(type=pl.FunctionType.InCore)
@@ -1138,7 +1232,7 @@ def test_ordinary_cube_receipt_preserves_independent_selection(
         stored = pl.tile.store(second, [0, 0], out)
         return stored
 """
-    program = _ordinary_acc_delivery(64, 128, "implicit", True, neighbor=neighbor)
+    program = _ordinary_acc_delivery((64, 128), "implicit", True, neighbor=neighbor, dtype=dtype)
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=True):
         default, _ = emit(PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program))
         manager = PassManager.get_strategy(OptimizationStrategy.AutoLayout)
@@ -1178,7 +1272,9 @@ def test_ordinary_cube_receipt_preserves_independent_selection(
 def test_fixed_contraction_and_accumulator_reuse(
     ascend_backend: BackendType, tmp_path: Path, rows: int, cols: int, accumulate: bool, buffer: bool
 ) -> None:
-    program = _ordinary_acc_delivery(rows, cols, "implicit", True, accumulate=accumulate)
+    program = _ordinary_acc_delivery(
+        (rows, cols), "nd" if accumulate else "implicit", not accumulate, accumulate=accumulate
+    )
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=buffer):
         manager = PassManager.get_strategy(OptimizationStrategy.AutoLayout)
         boundary = manager.pass_names.index("AutoLayout")
@@ -1187,6 +1283,12 @@ def test_fixed_contraction_and_accumulator_reuse(
         ir.serialize_to_file(snapshot, str(path))
         records = coverage(probe_path(), path, "Ascend950", mode="buffer" if buffer else "tile")
         bundle, _ = emit(snapshot, pipeline(manager.passes[boundary:]))
+        if accumulate:
+            dn = _ordinary_acc_delivery((rows, cols), "implicit", True, accumulate=True)
+            for strategy in (OptimizationStrategy.Default, OptimizationStrategy.AutoLayout):
+                lowered = PassManager.get_strategy(strategy).run_passes(dn)
+                with pytest.raises(ValueError, match=r"A5 tile[.]store from Vec to DN requires"):
+                    emit(lowered)
 
     (contraction,) = [row for row in records["contraction"] if row["accumulator"] == ""]
     assert (contraction["left"], contraction["right"]) == ("0", "1")
@@ -1227,10 +1329,11 @@ def test_fixed_contraction_and_accumulator_reuse(
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
 @pytest.mark.parametrize("layout", ["implicit", "nd"])
 @pytest.mark.parametrize("rows,cols", [(64, 128), (32, 64)])
+@pytest.mark.parametrize("dtype", ["FP16", "BF16", "FP32"])
 def test_borrowed_cube_receipt_ordinary_budget(
-    ascend_backend: BackendType, tmp_path: Path, rows: int, cols: int, layout: str
+    ascend_backend: BackendType, tmp_path: Path, rows: int, cols: int, layout: str, dtype: str
 ) -> None:
-    program = _ordinary_acc_delivery(rows, cols, layout, True)
+    program = _ordinary_acc_delivery((rows, cols), layout, True, dtype=dtype)
     probe = probe_path()
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=True):
         manager = PassManager.get_strategy(OptimizationStrategy.AutoLayout)
@@ -1259,7 +1362,7 @@ def test_unpriced_store_repair_keeps_physical_work(
     ascend_backend: BackendType, tmp_path: Path, borrowed: bool
 ) -> None:
     program = (
-        _ordinary_acc_delivery(64, 128, "implicit", True, inline_neighbor="transpose")
+        _ordinary_acc_delivery((64, 128), "implicit", True, inline_neighbor="transpose")
         if borrowed
         else _dn_store_kernels(mixed=True)
     )
@@ -1345,7 +1448,7 @@ def test_borrowed_cube_receipt_survives_same_kernel_rewrite(
     ascend_backend: BackendType, layout: str, reader: str
 ) -> None:
     program = _ordinary_acc_delivery(
-        64, 128, layout, reader == "store", inline_neighbor="transpose", reader=reader
+        (64, 128), layout, reader == "store", inline_neighbor="transpose", reader=reader
     )
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=True):
         default = PassManager.get_strategy(OptimizationStrategy.Default)
@@ -1372,12 +1475,14 @@ def test_borrowed_cube_receipt_survives_same_kernel_rewrite(
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
 @pytest.mark.parametrize(("rows", "cols"), [(32, 64), (64, 128)])
-@pytest.mark.parametrize("reader", ["store", "abs", "log", "max_left", "max_right", "two_stores"])
+@pytest.mark.parametrize(
+    "reader", ["store", "abs", "log", "max_left", "max_right", "min_left", "min_right", "two_stores"]
+)
 def test_cube_receipt_native_nd_readers(
     ascend_backend: BackendType, tmp_path: Path, rows: int, cols: int, reader: str
 ) -> None:
-    authored = _ordinary_acc_delivery(rows, cols, "nd", False, reader=reader)
-    inferred = _ordinary_acc_delivery(rows, cols, "implicit", False, reader=reader)
+    authored = _ordinary_acc_delivery((rows, cols), "nd", False, reader=reader)
+    inferred = _ordinary_acc_delivery((rows, cols), "implicit", False, reader=reader)
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=False):
         default = PassManager.get_strategy(OptimizationStrategy.Default)
         control, _ = emit(default.run_passes(authored))
@@ -1399,14 +1504,21 @@ def test_cube_receipt_native_nd_readers(
     choices = [row for row in ledger["choice"] if row[0] == receipt["id"]]
     assert [row[4] for row in choices if row[3] == "1"] == ([] if reader == "two_stores" else ["0"])
     assert not ledger["selected_copy"]
-    arithmetic = {"abs": "abs", "log": "log", "max_left": "maximum", "max_right": "maximum"}.get(reader)
+    arithmetic = {
+        "abs": "abs",
+        "log": "log",
+        "max_left": "maximum",
+        "max_right": "maximum",
+        "min_left": "minimum",
+        "min_right": "minimum",
+    }.get(reader)
     if arithmetic:
         (operation,) = [site for site in sites if site["op"] == f"tile.{arithmetic}"]
         demands = [row for row in ledger["demand"] if row[0] == operation["id"]]
-        assert len(demands) == (2 if arithmetic == "maximum" else 1)
+        assert len(demands) == (2 if arithmetic in {"maximum", "minimum"} else 1)
         assert all(row[-2:] == ["0", "1"] for row in demands)
         [borrowed] = [row[0] for row in ledger["tensor"] if row[1] == receipt["id"]]
-        assert demands[int(reader == "max_right")][2] == borrowed
+        assert demands[int(reader.endswith("_right"))][2] == borrowed
 
     for bundle in (control, inferred_default, inferred_auto, authored_auto):
         pto = bundle.caller_source
@@ -1415,7 +1527,7 @@ def test_cube_receipt_native_nd_readers(
         assert pto.count("pto.tstore ") == (2 if reader == "two_stores" else 1)
         assert "pto.ttrans " not in pto and "nz2dn" not in pto
         if arithmetic:
-            mnemonic = "max" if arithmetic == "maximum" else arithmetic
+            mnemonic = {"maximum": "max", "minimum": "min"}.get(arithmetic, arithmetic)
             assert pto.count(f"pto.t{mnemonic} ") == 1
             assert pto.index(f"pto.t{mnemonic} ") < pto.index("pto.tfree_from_aic")
             assert not bundle.helpers
@@ -1424,7 +1536,7 @@ def test_cube_receipt_native_nd_readers(
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
 @pytest.mark.parametrize("reader", ["pinned_abs", "mixed_pointwise", "max_create", "max_repeat", "max_alias"])
 def test_cube_receipt_keeps_unsupported_reader_unchanged(ascend_backend: BackendType, reader: str) -> None:
-    program = _ordinary_acc_delivery(32, 64, "implicit", False, reader=reader)
+    program = _ordinary_acc_delivery((32, 64), "implicit", False, reader=reader)
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=False):
         auto = PassManager.get_strategy(OptimizationStrategy.AutoLayout)
         normalize = auto.pass_names.index("NormalizeCubeToVecReceipts")
@@ -1436,7 +1548,7 @@ def test_cube_receipt_keeps_unsupported_reader_unchanged(ascend_backend: Backend
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
 def test_cube_receipt_withholds_peer_loaded_after_gm_write(ascend_backend: BackendType) -> None:
     program = _ordinary_acc_delivery(
-        64, 128, "implicit", False, reader="max_late", inline_neighbor="transpose"
+        (64, 128), "implicit", False, reader="max_late", inline_neighbor="transpose"
     )
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=True):
         manager = PassManager.get_strategy(OptimizationStrategy.AutoLayout)
@@ -1452,7 +1564,7 @@ def test_cube_receipt_selection_cost_reversal_and_capacity(
     ascend_backend: BackendType, tmp_path: Path, rows: int, cols: int
 ) -> None:
     probe = probe_path()
-    program = _ordinary_acc_delivery(rows, cols, "implicit", True)
+    program = _ordinary_acc_delivery((rows, cols), "implicit", True)
     payload = rows * cols * 4
     ring = 2 * payload
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=True):
@@ -1512,7 +1624,7 @@ def test_cube_receipt_selection_cost_reversal_and_capacity(
 def test_borrowed_cube_receipt_repair_survives_bounded_vf(
     ascend_backend: BackendType, tmp_path: Path, layout: str, strategy: OptimizationStrategy
 ) -> None:
-    program = _ordinary_acc_delivery(64, 128, layout, True, inline_neighbor="pointwise")
+    program = _ordinary_acc_delivery((64, 128), layout, True, inline_neighbor="pointwise")
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=True):
         manager = PassManager.get_strategy(strategy)
         boundary = manager.pass_names.index("ResolveBackendOpLayouts") + 1

@@ -28,7 +28,7 @@ only the occupied panels. An overridden backend op uses the capability
 supplied with its own binding.
 
 On A5, `tile.maximum` and `tile.minimum` can write either NZ pitch through
-the same pointwise writer for two full, equally shaped FP16 matrices with
+the same pointwise writer for two full, equally shaped FP16 or FP32 matrices with
 initialized dense Vec storage. Repeated inputs still occupy two ordered
 argument slots. The registered VMAX and VMIN instructions implement the
 operations emitted as TMAX and TMIN on the ordinary Tile path. Broadcast,
@@ -57,8 +57,8 @@ register accesses, unproved tuple fields, and other physical readers retain
 their original descriptor. A producer with a registered repair restores the
 exact NZ layout once, using a bounded register copy for short rows when
 required. Ordinary restoration also covers typed calls outside the direct
-writer's domain, such as FP32 extrema and row expansion with packed
-coefficients or explicit workspace. An outlined raw VF reader checks the
+writer's domain, such as extrema outside the full matrix signature and row
+expansion with packed coefficients or explicit workspace. An outlined raw VF reader checks the
 caller's NZ descriptor against the capture declaration before using its
 authored register offsets.
 An ND store or a backend operand that requires flat addressing may read
@@ -292,15 +292,31 @@ and input list order. The registry resolves the trailing workspace of a
 multiway merge from its actual arity. Call-specific effects support layout
 analysis. Software pipelining requires its own established workspace contract.
 
-An A5 load directly from DN GM to Mat uses the native ZN descriptor. Loading
-through Vec has a different storage contract. For a full, aligned, dense FP16
-DN window, the ordinary PyPTO lowering can load a native DN Vec tile, view its
-bytes as the transpose and gather the original logical rows into NZ. This
-requires an independent, unsplit kernel and a native NZ input grant from
-every Mat reader. One incompatible use rules out the shared pack. The view
-shares the staging allocation, and the readers need no private pack. Both
-`Default` and `AutoLayout` preserve the Mat shape and layout pins. The solver
-has no transposed FIFO alternative for this load.
+An A5 load directly from DN GM to Mat uses the native ZN descriptor. For a
+full, aligned, dense FP16, BF16 or FP32 DN window loaded through Vec, PyPTO
+can load a native DN Vec tile, view its bytes as the transpose and gather
+the original logical rows into NZ. The backend uses UINT16 indices for
+16-bit gathers and UINT32 indices for 32-bit gathers. It checks the GM byte
+address and the staging and packed footprints. For each full or masked
+final issue, it checks the relative gather offsets and the last address
+against the initialized view. The transpose view shares the staging
+allocation. Each Mat reader must independently accept the packed layout,
+which lets multiple readers share the same pack.
+
+Both `Default` and `AutoLayout` preserve the Mat shape and layout pins.
+The ordinary pack repairs a native transfer layout mismatch in an independent,
+unsplit kernel. It does not introduce a transposed FIFO option for the solver.
+For consumers that require the original row-major snapshot, ordinary lowering
+can transpose the native DN load's row-major view to restore the original
+axes and addressing in separate storage. The fallback checks TTRANS
+geometry and counts its scratch and staging allocations. It is an unpriced
+ordinary repair for the flat reader. Only when every reader accepts the
+checked NZ binding does ordinary lowering use the packed result. Both repairs
+preserve their proved readers and count their storage without granting new
+reads of the provisional DMA binding. The final A5 Vec load checks the
+effective GM and tile layouts after ordinary rewrites,
+including singleton views. An incompatible final DN binding produces a
+diagnostic at the load.
 
 The coverage probe records access, ordinary storage, readable results, prices
 and solver choices separately. Run `tests/benchmarks/auto_layout_coverage.py`
@@ -322,12 +338,12 @@ result and proved zero scratch. Alternatives that change borrowed backing or
 aliasing require their own storage proof.
 
 A5 enumerates executable pointwise input tuples from the addressing modes
-supported by its register matcher. A tuple can keep flat operands, change
-one distinct matrix source to a supported NZ pitch, or read both matrix
-sources at a common NZ pitch. Repeated occurrences of one source request the
-same representation and keep their ordered arguments. The result pitch
-varies independently. The backend prices each tuple without needing an
-upstream offer for that layout.
+supported by its register matcher. Each distinct matrix source can stay flat or
+use either supported NZ pitch independently. The current binary matrix writer
+can describe nine ordered input pairs for each output pitch when all layouts
+are legal. Each NZ load uses its own pitch for address generation. Repeated
+occurrences request the same representation and retain their ordered slots.
+The backend prices each tuple before the instance checks source availability.
 
 The instance matches each demand against layouts available from its producer.
 A native port needs an exact producer layout. A convertible port can also use
@@ -399,6 +415,112 @@ propagate. Preflight emits no pass callbacks, dumps, reports, or diagnostics.
 Calling `passes.auto_layout()` as a standalone pass runs only layout selection
 and materialization.
 
+## A5 work accounting and replay
+
+The native pack and configured writer use the same block-store counter for full and
+final register issues. Each group specifies the active lanes, panel count, physical
+panel stride and number of repetitions. Plain-pitch stores retain the existing
+price for each additional panel address in an issue. A padded pitch changes the
+physical stride by adding one 32-byte row to each panel. Transpose
+pricing counts the native row-wise scatter or column-wise gather, and Cube-to-Vec
+delivery counts one contiguous FIXPIPE burst in either output orientation.
+
+The coverage probe's `work_action` and `work_conversion` records identify a checked
+binding and recipe step. Ordered `work_issue` rows distinguish each read slot
+from the write. The issue width describes the usable register mode, while active
+lanes describe the actual access. A narrowing FP16 block store can address a
+128-lane register with only 64 lanes active. For block accesses, stride is the
+physical distance between adjacent panels. FIFO strides give the distance between
+successive bursts. A single Acc burst has no stride. The `work_price` record
+reports the setup, recurring cost and execution frequency used for weighting.
+An unavailable price remains distinct from an explicit zero-work view.
+
+These records describe ordered VMI accesses and the modeled native routines.
+PTOAS can coalesce repeated reads or lower a widening blocked load into an
+additional unpack. The replay report flags these cases, as well as unverified
+accesses, for exclusion from hardware rate fitting until checked separately.
+Ordinary and configured compiler behavior retains the current prices.
+
+Run `tests/benchmarks/auto_layout_coverage.py SNAPSHOT --replay-profile PROFILE
+--output REPORT` to compare production rates with a test profile on the same
+snapshot and memory planner. A profile can be `default` or a comma-separated
+list such as `vector.load=0.75,fifo.block=1.25`. Use `none` for an unavailable
+rate in a separate pruning check. Replay matches ordered bindings and conversions
+by structural identity, checks allocator peaks and grouped PTO emission, and
+reports infeasible assignments. It compares all assignments within
+`--exhaustive-limit` and otherwise checks the declared plan, both solver winners
+and the complete assignment supplied with `--force`. The report also compares
+production emission with the reference winner.
+
+### A5 pitch calibration
+
+The [A5 benchmark](../../../../tests/benchmarks/auto_layout_a5.py) consumes a prebuilt
+experiment under ignored build output. Put the authored pitch variants in `s4pitch`,
+library and sharing controls in `s4anchors`, and mode controls in `s4modes`. Declare
+the pitch split in `historical` and `holdout`. Archive the two seeded inputs, reference
+and observed outputs, per-seed correctness results, executable and PTO hashes under
+each suite's `check`, and compiler, SDK, runtime and device provenance. The benchmark
+validates the measured register stores against the checked plans. To regenerate their
+pricing evidence, run `bind s4pitch --output ROOT/s4bindings` on the authored `plain.txt`
+sources and `bind s4anchors --output ROOT/s4controls` on the Default and AutoLayout
+snapshots with the checked forced assignments. Run both commands on the build host.
+
+Invoke the tool with `--root ROOT --manifest ROOT/manifest.json` before its subcommand.
+Use `manifest --provenance ROOT/provenance.json`, then
+`schedule SUITE time --seed 4318` and `schedule SUITE repeat --seed 9099` for each suite.
+Run each `dispatch SUITE RUN` as a separate queue job on the assigned A5. Dispatch
+only loads the frozen binaries. Use `collect RUN --output FILE` for each run, then
+`fit --primary TIME --output FIT` and
+`analyze --primary TIME --confirmation REPEAT --fit FIT --output REPORT`.
+`TIME` and `REPEAT` are the collected files. The report preserves unresolved pairs
+and cold and repeated launches remain in the raw archive.
+
+Each pitch dispatch ran 96 iterations. Two seeds alternate across 12 randomized and
+reversed block pairs. After warmup, each block contains two occurrences per binary.
+The timing for an occurrence is the median of the last four of five device-wall
+samples. The 95% interval for the paired log ratio must clear the 95th percentile of
+absolute same-binary duplicate log differences in both jobs to confirm a direction.
+Calibration uses the first job and 34 predeclared typed graphs. Confirmation gives
+equal weight to 17 held-out typed graphs across seven physical row and panel
+configurations. Bootstrap draws preserve all alternatives of a graph and resample
+its paired blocks within seed.
+
+On Ascend950 with CANN 9.3.0-beta.1 and PTOAS 0.80, six measurement jobs recorded
+78,890 launches including warmups. There were 328 separate reference trials.
+The held-out errors and losses below are in microseconds. The scaled legacy proxy
+is collinear with the current price differences on these matched pitch sequences.
+The spacing model charges each store group whose panel stride is a multiple of 256
+bytes by `(panels - 1) / 7 * active_lanes / issue_lanes` per repetition. Full-issue
+pricing counts only complete groups at those strides. The fit assigns one scale per
+model across all shapes and types.
+
+| Model | Mean absolute error | Mean decision loss | Resolved wrong choices |
+| --- | ---: | ---: | ---: |
+| Current and scaled legacy | 2.154 | 0.000 | 0 |
+| Full issues only | 3.960 | 1.005 | 2 |
+| Active lanes and spacing | 1.897 | 0.000 | 0 |
+
+The 95% interval for the active-lane model's error change relative to current pricing
+was [−1.009, 0.473] µs and the decision-loss change was [0, 0] µs. Keep the current
+rates. The pitch experiment identifies a combined spacing penalty for the matched
+writer sequence. The additional native packing, NZ read, cast, gather and sharing
+controls measure combined effects. A requested blocked reader that falls back to the
+native path is a negative control. These results leave independent instruction rates
+unidentified.
+
+At PyPTO-Lib revision `c13c8208020db68176ab7450be3e689adb61833b`, the confirmation job
+measured a 1.677× Default-to-AutoLayout speedup for `wy_fast` at T=1024. At the same
+size, AutoLayout increased `solve_tril` time by 1.49%. The first job cleared the noise
+gate for this slowdown and the confirmation job did not. Default uses two native casts
+and four private packs. The AutoLayout choice uses two gather, widen and block-store
+helpers, and the shared alternative uses two native casts and two FP32 gather packs.
+All three paths perform four transfers. The replay's `solve_diag` repetitions are
+weighted per SPMD block. The `hc_pre` difference at B=1, S=128 remained
+unresolved and the graph had no priced layout choices. The active-lane model ranked the
+tested comparable controls the same as current pricing. This is a post-hoc comparison
+of checked alternatives. It does not establish the winning plan of a compiler with
+those revised rates.
+
 ## Effects and initialized regions
 
 Analysis resolves effects for the original argument occurrences, including fixed
@@ -421,7 +543,12 @@ invocation.
 A checked A5 Vec store into a dense DN GM window supplies a fixed DN input
 demand. The source Tile must be fully valid and the static rank-two window,
 destination strides, element type and byte alignment must be proved. A store
-can cover a subrectangle at an aligned nonzero offset. The binder replaces the
+can cover a subrectangle at an aligned nonzero offset. Native DN stores use
+the target's transfer types. The conversion covers the full-register TTRANS
+paths for byte-addressable 16- and 32-bit elements, including BF16, INT16
+and INT32. The backend checks the final TSTORE descriptor against the
+effective DN destination, including physical vector pitch and the native
+singleton exceptions. The binder replaces the
 unique Tile read resolved by analysis and retains the original offsets,
 destination alias, attributes and write position. Rank changes, atomic updates, scales, partial
 tiles, unproved data and unmatched destination handles retain ordinary lowering.
@@ -459,7 +586,7 @@ the ordinary receipt. With one bounded native pointwise reader, normalization
 also re-deduces its inferred result descriptor and rechecks the reader on the
 rebuilt graph. The pointwise result must own its storage and feed direct ND
 stores. The backend proves that the ordinary instruction can read full
-registers within the receipt. For matrix maximum, the other operand in
+registers within the receipt. For matrix extrema, the other operand in
 either slot must come from a bounded load whose current payload has disjoint
 storage. A matching shape alone does not establish that proof. The same
 operand and release checks govern normalization and layout selection. The pass
@@ -469,10 +596,10 @@ retain their existing form.
 
 A checked DN GM store can use a native DN receipt directly. For an ND receipt,
 the existing transpose and transpose-view expansion can read the borrowed slot
-when the backend proves its initialized full FP32 payload from an ordinary FP16
-contraction, exact Vec ring coverage, and a single current store use. The
-contraction uses the same ordered operand and fresh-result checks as ordinary
-lowering. The move's Acc read and the receipt's release are different
+when the backend proves its initialized full FP32 payload, exact Vec ring
+coverage and a single current store use. The ordinary contraction proof
+accepts supported FP16, BF16 or FP32 operands and checks their ordered
+occurrences and fresh Acc result. The move's Acc read and the receipt's release are different
 occurrences, each proved against its own backing and storage version. The pipe
 reservation covers the receipt. The transpose and its scratch each have a
 separate owned allocation. Default and AutoLayout use the same repair proof.
@@ -554,9 +681,22 @@ address dependencies, reservations and synchronization in ordinary lowering.
    Once the backend supports an equivalent, priced implementation that fits an existing family's
    access and storage requirements, it should become a candidate without edits to the pass or solver.
 
-7. **Generalize from hardware capabilities.** Use dtype, dimensions, alignment and pitch as parameters.
-   Every restriction should trace to a semantic requirement, instruction limit, lowering limitation or
-   missing safety proof. A benchmark shape or model name is never a legality rule.
+7. **Treat tile sizes and dtypes as parameters.** Group operators by how they access tensors.
+   Changes to dimensions, dtype, alignment or pitch must never by themselves split a family,
+   exclude an otherwise legal choice or prescribe a layout. Keep model names, benchmark sizes
+   and measured crossover thresholds out of selection.
+
+   The backend establishes which implementations preserve the requested semantics and addressing.
+   State the property behind each restriction and where it is proved. Examples include preserving
+   rounding, fitting an instruction field and reading only initialized bytes. A missing proof
+   limits only the affected implementation.
+
+   Derive each cost from the instructions, bytes and address patterns of the actual lowering.
+   A dtype can change the instruction sequence, lane count or throughput. Use a different work
+   formula when the lowering changes. Share rates for equivalent hardware work. A distinct rate
+   requires a documented hardware difference or reproducible measurements of the relevant mode.
+   Account for element width once when counting work. Validate any additional cost against other
+   shapes and dtypes, including cases where it should vanish.
 
 8. **Keep legality separate from profitability.** Admit an alternative only when the compiler can emit
    it correctly. Compare legal, priced alternatives globally.
@@ -609,6 +749,9 @@ should leave the producer description and solver unchanged.
 ### Review questions
 
 - Which existing variation or invariant justifies this abstraction?
+- If only the dimensions, dtype or another parameter changes, which semantic requirement, hardware
+  capability, safety proof or work count changes? Can every difference in the available choices
+  and their ranking be explained by those facts?
 - For the same operator and layouts, can ordinary lowering emit the same arithmetic with AutoLayout
   disabled? Which IR changes are needed solely to realize the layout decision?
 - If supporting another arithmetic instruction requires changing layout code, which access, storage

@@ -1339,8 +1339,8 @@ static const auto& SimpleOps() {
     {"tile.shl",             "pto.tshl",             2},
     {"tile.shr",             "pto.tshr",             2},
     // Tile x Tile comparison/selection operations
-    {"tile.maximum",         nullptr,                  2, std::nullopt, PointwiseInstruction::kMatrixBinary, true, "reg.maximum", {DataType::FP16, DataType::FP32}, {DataType::FP16}},
-    {"tile.minimum",         nullptr,                  2, std::nullopt, PointwiseInstruction::kMatrixBinary, true, "reg.minimum", {DataType::FP16}},
+    {"tile.maximum",         nullptr,                  2, std::nullopt, PointwiseInstruction::kMatrixBinary, true, "reg.maximum", {DataType::FP16, DataType::FP32}},
+    {"tile.minimum",         nullptr,                  2, std::nullopt, PointwiseInstruction::kMatrixBinary, true, "reg.minimum", {DataType::FP16, DataType::FP32}},
     // Unary operations
     {"tile.abs",             nullptr,                  1, std::nullopt, PointwiseInstruction::kAbs, false, "reg.abs"},
     {"tile.exp",             nullptr,                  1, std::nullopt, PointwiseInstruction::kFloatUnary, true, "reg.exp"},
@@ -1618,10 +1618,10 @@ void RegisterElementwiseOps(Backend& backend, AscendPtoTarget pto_target,
     if (!ShouldRegister(exclude_ops, entry.op_name)) continue;
     std::string pto_op = entry.pto_op_name ? entry.pto_op_name : GetPtoNativeOpSpec(entry.op_name).native_op;
     RegisterSimplePtoOp(backend, pto_target, entry.op_name, std::move(pto_op),
-                              {entry.arity, entry.register_arithmetic ? entry.register_arithmetic : "",
-                               entry.checked, entry.matrix_dtypes, entry.configured_dtypes},
-                              entry.proof_only, RequiresRowMajorLayout(entry.op_name), entry.i32_operand_idx,
-                              entry.row_reduction);
+                        {entry.arity, entry.register_arithmetic ? entry.register_arithmetic : "",
+                         entry.checked, entry.matrix_dtypes, entry.configured_dtypes},
+                        entry.proof_only, RequiresRowMajorLayout(entry.op_name), entry.i32_operand_idx,
+                        entry.row_reduction);
   }
 
   struct RemainderOpEntry {
