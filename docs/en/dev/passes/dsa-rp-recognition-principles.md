@@ -29,8 +29,8 @@ chooses addresses. PTOAS remains responsible for synchronization.
 
 For each candidate, distinguish **new order**, **no new order** and
 **unknown**. One supported execution suffices to show new order. Ruling
-it out requires covering every relevant execution. Unknown adds no soft
-penalty and changes no hard constraint.
+it out requires covering every relevant execution. Unknown supplies no
+proof of a soft hazard. It adds no penalty and changes no hard constraint.
 
 Express a positive answer as **conditions on relative placement**.
 For example, an old read of A at `[64, 96)` and a new write of B at
@@ -76,7 +76,7 @@ could still be using those bytes when the second issues.
 | Fact | What to keep |
 | --- | --- |
 | Outstanding reads and writes | References to all accesses that may still matter, indexed by root and execution resource. Keep independent readers and disjoint byte ranges. |
-| Completion | For each receiving resource, which earlier operations must have finished before its next issue. Preserve the scope of each proof. |
+| Completion | For each receiving resource, which earlier accesses must have released storage before its next issue. Preserve the scope of each proof. |
 | Initialization | Which bytes of the incoming generation can still receive their first access, and whether that access overwrites or consumes old data. |
 | Execution context | Feasible branch choices, loop visit or backedge, and index or slot bindings needed by the two sites. |
 | Placement policy | Hard exclusion, pipeline group ownership and relaxation eligibility, kept outside the execution facts. |
@@ -91,21 +91,28 @@ region. Require a known, full, write-only first access to the incoming
 root. The witnessing old access must also cover its entire root. For
 example, a read of only `[0, 32)` in a 64-byte A cannot justify a penalty
 for a 32-byte B placed at A + 32. Defer that case to paired windows.
-Treat a tied read and write as one issue that consumes old data.
-Skip a first read, partial initialization or ambiguous tie in this first
-version. Group operands only when the lowering guarantees one issue and
-a common completion point for the relevant effects.
+For a tied read and write, account for the old data consumed. Skip a
+first read, partial initialization or ambiguous tie in this first version.
 
-Give each supported issue `u` two events. `I(u)` starts it and `F(u)`
-finishes its accesses. Use the following relations as a specification
-for a small reference test. The optimized pass can compute the same
+Track three facts separately for each lowered access. Issue starts the
+access. Result readiness lets a particular consumer use a value. Release
+ends the use of the storage by that access. Follow SSA lineage to find
+the producer, then check what the consumer actually waits for. A result
+can be ready while another operand is still in use. A transfer can read
+a payload while the time of its release remains unknown.
+
+For an access `u`, use `I(u)` for its issue and `F(u)` for release.
+Share issue events only where the lowering guarantees a common issue.
+Share release events only with evidence of common completion. Use the
+following relations as a specification for a small reference test.
+The optimized pass can compute the same
 facts in a forward scan when every inter-operation edge goes forward
 in traversal order.
 
 | Baseline guarantee | Relation | What it proves |
 | --- | --- | --- |
-| An operation starts before it finishes | `I(u) → F(u)` | Its own effects are pending at issue. |
-| Ordered issue | `I(u) → I(v)` | Facts already true at the issue of u carry forward. The effects of u can still be pending. |
+| An access starts before release | `I(u) → F(u)` | The access can still be pending at issue. |
+| Ordered issue | `I(u) → I(v)` | Facts already true at the issue of u carry forward. The access u can still be pending. |
 | Ordered completion | `F(u) → F(v)` | Waiting for v to finish also covers u. This alone allows v to start while u runs. |
 | Required handoff | `F(u) → I(v)` | The receiver waits for u. This can follow from a proven payload dependence, a scoped wait or a target rule. |
 
@@ -115,23 +122,32 @@ guarantee. Include mandatory alias and GM dependencies even when the
 corresponding storage is outside the current placement problem. A fence
 covers only the preceding work and receivers named by its semantics.
 
-For each issue `v`, let `before[v]` contain the IDs of operations guaranteed
-finished before it starts. Let `finished[v]` contain those guaranteed
-finished by its completion, including itself. Both sets start empty.
-The following unions describe facts, independent of their representation.
+For each access `v`, let `before[v]` contain the IDs of accesses guaranteed
+released before it starts. Let `finished[v]` contain those guaranteed
+released by its completion, including itself. A value dependency adds
+a handoff edge only when the lowering guarantees release before issue.
+
+Merge only events proven identical, retaining all access IDs and incident
+edges. At a shared issue, every access inherits all incoming waits.
+At a shared release, `releases_at(e)` contains every ID released there.
+It is empty at issue. If the merged order prevents a forward scan, leave
+the affected comparison unknown.
 
 ```text
-for v in forward order:
-    before[v] = union(before[p]   for p in issue_predecessors(v))
-              ∪ union(finished[p] for p in required_handoffs(v))
-    check incoming writes against earlier accesses using before[v]
-    finished[v] = before[v] ∪ {v}
-                ∪ union(finished[p] for p in completion_predecessors(v))
+for e in topological order:
+    released[e] = releases_at(e) ∪ union(released[p] for p in predecessors(e))
+for each access v:
+    before[v] = released[I(v)]
+    finished[v] = released[F(v)]
 ```
 
-The check can run later in the allocation sweep using the saved
-`before[v]`. Never erase a reader globally because one receiver waited.
-Never include a proposed reuse dependency in either union.
+For example, if a store's local read and GM write share a release, a wait
+for the GM write also covers the local read.
+
+Check incoming writes against earlier accesses using `before[v]`.
+This check can run later in the allocation sweep. Never erase a reader
+globally because one receiver waited.
+Never include a proposed reuse dependency in the event graph.
 
 For each old read or write at `u` strictly earlier in the IR than the
 refill `v`, apply these checks.
@@ -218,14 +234,16 @@ Keeping just the last reader would miss the vector read. Clearing all
 readers when the cast finishes would miss the store. Two witnesses of the
 same whole-buffer hazard still yield one ordinary unit-weight penalty.
 
-Number the four issues 1 through 4. For an independent index, assume
-only the following edges between operations. MTE2 has `I(1) → I(4)`
+Project the sets onto four accesses in listing order. Access 1 writes A,
+2 reads A for the cast, 3 reads A for the store and 4 writes C.
+For an independent index, assume only the following edges between
+these accesses. MTE2 has `I(1) → I(4)`
 and `F(1) → F(4)`. The payload requires `F(1) → I(2)` and `F(1) → I(3)`.
 Thus `before[2] = before[3] = {1}` and `before[4] = {}`. Ordered completion
 places 1 in `finished[4]`. If the target also guarantees total issue order,
 `before[4] = {1}`. Both readers can still be active in either model.
 
-If the index requires completion of 2, the set projected onto these issues becomes
+If the index requires completion of 2, the projected set becomes
 `before[4] = {1, 2}`. Reader 3 is still exposed. A wait covering both
 readers gives `before[4] = {1, 2, 3}`.
 
@@ -309,12 +327,18 @@ Use the cases at `a4bbcf94` as acceptance tests. Production's
 (line 502) combines a pair sweep with dedicated recognizers for particular
 transfers. Its twelve origin labels describe ten ways to find direct
 evidence and two pricing decisions. Keep the labels for comparison.
-The new analysis can ask the same question of every supported transfer.
+The new analysis asks one question for every supported pair of accesses,
+independent of the operator names.
 
 **For this execution, can a first overwrite of the new bytes issue while
 an earlier access to the old bytes is still outstanding?** The operation
 and storage queries supply the endpoints. The execution analysis decides
 whether they can overlap. Only the placement adapter needs solver IDs.
+For example, the same test applies to a matrix read followed by a refill
+and to a sliced store followed by a vector write. Operator contracts
+provide the effects. The storage query supplies the byte ranges for
+each visit. A full barrier between the accesses can prove the required
+order in either case.
 
 | Production origin | How to recover the direct evidence | Control case |
 | --- | --- | --- |

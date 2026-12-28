@@ -87,8 +87,9 @@ std::string BackendTypeToString(BackendType type);
 // Backend op code generation function type
 using BackendCodegenFunc = std::function<std::string(const ir::CallPtr& op, codegen::CodegenBase& codegen)>;
 
-// Backend per-call pipe inference function type
-using BackendPipeInferFunc = std::function<ir::PipeType(const ir::CallPtr& call)>;
+// A registered callback owns the exact answer. An unknown signature returns
+// nullopt without falling through to the common PTO pipe rules.
+using BackendPipeInferFunc = std::function<std::optional<ir::PipeType>(const ir::CallPtr& call)>;
 
 struct BackendTileLayoutSpec {
   std::vector<std::optional<ir::TileLayout>> input_layouts;

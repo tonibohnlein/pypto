@@ -11,10 +11,12 @@
 
 #include "pypto/backend/ascend/ascend_tile_access.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
 
+#include "pypto/backend/ascend/ascend_buffer_ir_spec.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/op_rules.h"
@@ -24,7 +26,9 @@
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/pipe.h"
+#include "pypto/ir/stmt.h"
 #include "pypto/ir/tile_view_semantics.h"
+#include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
 
@@ -58,6 +62,35 @@ bool SupportsTileScalarAccess(const Backend& backend, const ir::CallPtr& call) {
   }
   // Tile type deduction already checks the scalar value and index dtypes.
   return true;
+}
+
+bool SupportsTilePayloadPush(const Backend& backend, const ir::CallPtr& call, bool buffer_selected) {
+  if (!ir::op_predicates::IsTPush(call) || ir::op_predicates::IsGmFifoEntryOp(call) ||
+      !ir::IsOp(call, "tile.tpush_to_aiv") || call->args_.size() != 1) {
+    return false;
+  }
+  // Only buffer.peer_push defaults an omitted split to zero. A GM entry
+  // releases a descriptor and a lane stride selects a different transport.
+  if (ir::GetIntKwarg(call->kwargs_, "split", buffer_selected ? 0 : -1) != ir::kSplitNone ||
+      ir::GetIntKwarg(call->kwargs_, "id", 0) < 0 ||
+      !std::all_of(call->kwargs_.begin(), call->kwargs_.end(),
+                   [](const auto& option) { return option.first == "split" || option.first == "id"; })) {
+    return false;
+  }
+  const auto* target = SupportedTileTarget(backend, call);
+  const auto source = ir::AsVarLike(call->args_[0]);
+  const auto tile = source ? ir::As<ir::TileType>(source->GetType()) : nullptr;
+  if (!target || !tile || tile->GetMemorySpace() != ir::MemorySpace::Acc || tile->shape_.size() != 2 ||
+      CheckAscendIncoreDataTypeSupport(*target, tile->dtype_).status != OpSupportStatus::Supported) {
+    return false;
+  }
+  const auto& arch = target->toolchain.pto_target_arch;
+  if (arch != "a2a3" && arch != "a5") return false;
+  // The operand contract holds even with dynamic validity. Neither the
+  // native instruction nor the selected Buffer recipe proves byte coverage.
+  if (!buffer_selected) return true;
+  const auto* spec = backend.GetExtension<AscendBufferIrSpec>();
+  return spec && spec->supports_selection;
 }
 
 bool SupportsTileMxProduct(const Backend& backend, const ir::CallPtr& call) {

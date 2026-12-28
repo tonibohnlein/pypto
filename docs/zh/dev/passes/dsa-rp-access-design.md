@@ -67,28 +67,9 @@ auto bytes = DescribeFootprint(index.GetAccess(id), storage, bindings);
 `src/ir/transforms/dsa/operation_effects.cpp` 访问分配器入口处扁平语句中的调用和异步提交。
 每个位置保留原始操作和可选的 SSA 结果。绑定到参数的结果字段也保留自身绑定和参数索引，
 用于查询。该字段的读写方向均为 `Never`，更新由其对应参数记录。
-以下草案说明预期接口。目前所有位置的共同完成时间均未获证明，
-实现中尚无 `single_issue_and_finish` 字段。
-
-在静态位置上保留原始 IR 和带索引的结果绑定。每个涉及存储的操作数或独立的结果字段各有一条记录。
-使用现有别名工具将绑定结果关联到对应参数。标量、属性、视图来源和显式同步操作数仍可从原位置获取。
-
-```cpp
-struct SlotEffects {
-  Slot slot;                    // Original argument or result field
-  Role role;                    // Payload, workspace, descriptor, session or unknown
-  Effect read;
-  Effect write;
-};
-
-struct OperationEffects {
-  std::vector<SlotEffects> slots;
-  std::optional<PipeType> pipe;
-  bool single_issue_and_finish = false;
-  Ordering ordering = Ordering::Unknown;
-  bool may_have_unlisted_effects = true;
-};
-```
+`operation_effects.h` 中的 `SlotEffects` 按位置标识参数或结果字段，保留其角色、绑定及读写方向。
+`OperationEffects` 记录槽位、可选的流水线、顺序、可能存在的未列出效应及原始注册表证据。
+标量、属性、视图来源和同步操作数仍可从原始 IR 获取。
 
 每个方向有四种可能的状态。`Never` 排除该方向。`Always` 表示只要调用执行，
 选定的契约就规定该方向的效应。`If(expr, sense)` 引用现有 IR 条件以及触发该效应的真假值。
@@ -116,8 +97,11 @@ struct OperationEffects {
 例如，宽行 `tile.row_sum` 有显式临时空间槽位，其使用情况尚未确定。
 标志为假且列表为空时可以确认没有数据访问。不透明调用和未建模的 `Submit` 保持该标志为真。
 流水线未知时仍保留已知事实。
-单次发射且所有访问一起完成需要选定的降低方式提供独立依据。例如 `tile.addc`
-的注册说明指出其降低分两步，进位读取较晚。函数式输入方向仍然适用，两步的完成时间可能不同。
+
+执行分析需要分别确定哪次发射启动每次访问、消费者何时可用各个结果、
+各个操作数的存储何时可复用。例如，`tile.addc` 分两步降低，进位读取较晚。
+即使两步完成时间不同，输入方向仍然已知。SSA 使用关系标识值的来源。
+只有已证明的依赖才能据此推导等待，且等待仅涵盖保证在此次使用前完成的效应。
 
 `Ordering` 独立于数据效应。已知的普通位置使用 `None`，已识别的显式顺序操作使用
 `Explicit` 并从原调用获取作用范围，顺序未确定时使用 `Unknown`。
@@ -152,7 +136,7 @@ struct OperationEffects {
 | `GetArgEffect(i, kwargs)` 和 `HasDeclaredArgEffect(i)` | 使用实际关键字参数，区分默认值和声明。仅凭默认的 `Read` 无法区分消费实际数据的 tile 和形状描述符。 |
 | `src/ir/transforms/utils/` 中的 `ResultAliasedArgIndex`、`TupleResultAliasOperands` 和 `IsBufferAliasingViewOp` | 复用已声明的结果绑定和视图关系。保留 IR 中已有的语义别名。仅与输入共享内存空间无法证明绑定。 |
 | `IsWorkspaceArg`、`GetLaneInvariantArgKind` 和 `Backend::PlanOpScratch` | 分别描述已声明的工作区、切分语义和编译器临时空间规划。依据选定的降低方式判断是否实际使用临时空间及其访问方向。 |
-| `src/backend/common/backend.cpp` 中的 `Backend::TryInferPipe` | 查询原始调用及传输路径。无法确定时保留未知结果。`InferPipe` 可能回退到推测值。 |
+| `src/backend/common/backend.cpp` 中的 `Backend::TryInferPipe` | 已注册的 `f_infer_pipe` 回调返回可选的准确流水线。回调返回 `nullopt` 时保留未知结果。只有未注册回调的调用才会进入通用 PTO 规则。单独的 `InferPipe` 查询可能回退到推测值。 |
 | `GetBufferArgEffect` 和 `GetBufferResultSpec` | Buffer IR 已区分数据与元数据并记录结果归属。Ascend 流水线中的 `AllocateMemoryAddr` 位于函数选择之后和 [LowerTileToBuffer](59-lower_tile_to_buffer.md) 之前。分析 Tile IR 时使用选定的降低方案。Buffer 操作数索引可能不同。 |
 
 #### 哪些调用需要细化
@@ -224,6 +208,15 @@ Buffer 路径随后生成三个操作数的 `buffer.row_sum`。
   生产版本的 `test_vec_refill_distinguishes_workspace_from_payload`
   借助额外执行信息识别出 80 列全有效时的临时空间访问。
 
+**工作区原有内容与物理使用。** 工作区读表示消费传入的原有内容。
+指令可以写入自身的中间值再读回，整个过程无需读取原有内容。
+拟议的覆盖范围查询可在具体执行时进一步确定未知的临时空间访问。
+以 A2/A3 上普通原生行求和为例，源和临时空间均为 2 × 80 的 FP32 tile，
+行距均为 80 个元素，两行均有效。源有 80 列有效时，归约使用临时空间，
+访问其每行前 64 个元素。相对于临时空间起点的字节区间为 `[0, 256)` 和 `[320, 576)`。
+源有 64 列有效时，一次重复即可完成，无需临时空间。两种情况下都保留源读。
+此例要求上述布局和实际有效宽度。
+
 只有目标、指令和描述符契约匹配，才能在两条路径间复用物理临时空间规则。
 声明的方向和输出代码中的操作数位置都无法证明实际字节覆盖范围。
 只有条件成立、覆盖范围证明该次访问存在重叠、执行模型证明将新增等待时，
@@ -254,6 +247,8 @@ A2/A3 的 `tile.scatter_mask` 更新参数 0，读取源数据和存在的索引
 **标量和 MX 操作数。** 受支持的 `tile.read` 读取 tile 并保留标量索引。
 受支持的 `tile.write` 写入参数 0，结果绑定到该参数，旧值读取保持未知。
 即使两个名称具有不同的分配根，该绑定仍描述代码生成器对结果的重新绑定。
+在 Ascend910 和 Ascend950 上，对于受支持的原生 Vec 访问，PTOAS v0.85 自动同步将
+`tgetval` 和 `tsetval` 都放在标量流水线 `S` 上。未支持的签名保留未知流水线。
 在 Ascend950 上，`tile.matmul_mx` 和 `tile.matmul_mx_bias` 读取两个矩阵、
 两个缩放 tile 以及参数 4 中可能存在的偏置，并写入新结果。
 `tile.tget_scale_addr` 绑定句柄，矩阵指令消费其指向的缩放数据。
@@ -430,7 +425,12 @@ Vec 视图复用 `include/pypto/ir/transforms/utils/buffer_view_analysis.h` 中�
 写入可能由对端执行。例如，A5 代码生成将 `mark_remote_written` 视为对已发生写入的记录。
 `tget_scale_addr` 绑定派生地址。仅凭这两种声明均无法推断普通的本地数据写入。
 对于 `expands`，先确认存在受支持的降低方式，再推断标量填充。
-没有结果的 `tpush_to_aiv` 保留源操作数，顺序保持未知。跨核所有权和释放时机仍未确定。
+
+对于受支持的二维 Acc tile，无切分的 `tile.tpush_to_aiv` 读取实际数据参数 0，
+从不写入该参数。此分析覆盖显式指定 `split=0` 的原生形式。确认已选用 Buffer 后，
+`buffer.peer_push` 读取同一参数，省略切分参数时默认为零。仅启用 Buffer IR
+无法提供这一依据。该传输仍可能存在未列出的效应，顺序、流水线、字节覆盖范围和源释放时机均未知。
+推送 GM Tensor 条目会释放描述符。反向、直接、切分及带通道步长的传输各自需要独立依据。
 
 ### Tile 计数之外的相关位置
 

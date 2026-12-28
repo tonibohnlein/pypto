@@ -29,6 +29,7 @@
 #include "pypto/backend/ascend/ascend_l0_spec.h"
 #include "pypto/backend/ascend/ascend_pto_ops.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
+#include "pypto/backend/ascend/ascend_tile_access.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/op_rules.h"
 #include "pypto/codegen/codegen_base.h"
@@ -1416,12 +1417,21 @@ void RegisterMemoryOps(Backend& backend, AscendPtoTarget pto_target,
   reg_spmd_identity_op("tile.get_block_num", &codegen::PTOCodegen::GetSpmdBlockNumArgSSA);
   reg_spmd_identity_op("tile.get_subblock_idx", &codegen::PTOCodegen::GetSpmdSubblockIdxArgSSA);
 
-  reg("tile.read", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
-    return MakeTileReadCodegenPTO(op, codegen);
-  });
-  reg("tile.write", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
-    return MakeTileWriteCodegenPTO(op, codegen);
-  });
+  auto register_tile_scalar_access = [&](const char* name, BackendCodegenFunc fn) {
+    if (!ShouldRegister(exclude_ops, name)) return;
+    backend.RegisterOp(name)
+        .f_infer_pipe([&backend](const CallPtr& call) -> std::optional<ir::PipeType> {
+          if (!SupportsTileScalarAccess(backend, call)) return std::nullopt;
+          // PTOAS v0.85 auto-sync places both tgetval and tsetval on the
+          // scalar pipe for Vec tiles on A2/A3 and A5.
+          const auto& arch = backend.RequireExtension<AscendTargetSpec>().toolchain.pto_target_arch;
+          if (arch != "a2a3" && arch != "a5") return std::nullopt;
+          return ir::PipeType::S;
+        })
+        .f_codegen(std::move(fn));
+  };
+  register_tile_scalar_access("tile.read", MakeTileReadCodegenPTO);
+  register_tile_scalar_access("tile.write", MakeTileWriteCodegenPTO);
   auto register_scalar_access = [&](const char* name, BackendCodegenFunc fn) {
     if (!ShouldRegister(exclude_ops, name)) return;
     backend.RegisterOp(name)

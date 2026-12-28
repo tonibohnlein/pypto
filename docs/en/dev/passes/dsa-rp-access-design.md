@@ -76,32 +76,12 @@ visits calls and submissions in the flattened statement form seen by
 the allocator. The site keeps the original operation and optional SSA
 result. A tied field also retains its binding and argument index for
 lookup, with both directions set to `Never` on the field. Its argument
-owns the update. The sketch below shows the intended interface. The
-current implementation leaves common completion unproven for every
-site. It has no `single_issue_and_finish` field yet.
-
-Keep the original IR and indexed result bindings on the site. Store one
-record per storage operand or independent result field. Use the existing
-alias helpers to associate a tied result with its argument. Scalar values,
-attributes, view provenance and explicit synchronization operands remain
-available through the site.
-
-```cpp
-struct SlotEffects {
-  Slot slot;                    // Original argument or result field
-  Role role;                    // Payload, workspace, descriptor, session or unknown
-  Effect read;
-  Effect write;
-};
-
-struct OperationEffects {
-  std::vector<SlotEffects> slots;
-  std::optional<PipeType> pipe;
-  bool single_issue_and_finish = false;
-  Ordering ordering = Ordering::Unknown;
-  bool may_have_unlisted_effects = true;
-};
-```
+owns the update. Each `SlotEffects` record in `operation_effects.h`
+identifies an argument or result field by position and retains its role,
+binding and two directions. `OperationEffects` records the slots, optional
+pipe, ordering, possible unlisted effects and original registry evidence.
+Scalar values, attributes, view provenance and synchronization operands
+remain available through the original IR.
 
 Each direction has four possible states. `Never` rules it out.
 `Always` means the selected contract specifies that direction whenever
@@ -135,11 +115,15 @@ parameters. A listed slot can have an `Unknown` direction even when the
 flag is false. For example, a wide `tile.row_sum` has an explicit scratch
 slot with unresolved use. An empty list with the flag false establishes
 no data access. Opaque calls and unmodelled `Submit` sites keep the flag
-true. Preserve known facts even if the pipe is unknown. A single issue
-with common completion requires independent evidence from the selected
-lowering. For example, the `tile.addc` registration documents a two-step
-lowering with a late carry read. The functional input directions still
-apply. The two steps can finish at different times.
+true. Preserve known facts even if the pipe is unknown.
+
+The execution analysis needs separate evidence for the issue that starts
+each access, when each result becomes available to a consumer and when
+each operand's storage can be reused. For example, `tile.addc` lowers in
+two steps with a late carry read. Its input directions remain known even
+when the steps finish at different times. An SSA use identifies a value's
+source. Only a proven dependency can turn that lineage into a wait, and
+the wait covers only the effects guaranteed to finish before that use.
 
 `Ordering` is separate from the data effects. Use `None` for a known
 ordinary site, `Explicit` for a recognized ordering operation with scope
@@ -186,7 +170,7 @@ in the redesign baseline.
 | `GetArgEffect(i, kwargs)` and `HasDeclaredArgEffect(i)` | Use actual keyword arguments and distinguish defaults from declarations. The default `Read` alone cannot distinguish a consumed tile from a shape descriptor. |
 | `ResultAliasedArgIndex`, `TupleResultAliasOperands` and `IsBufferAliasingViewOp` in `src/ir/transforms/utils/` | Reuse the declared ties and view relationships. Keep the existing semantic aliases in the IR. Sharing an input's memory space alone does not establish a tie. |
 | `IsWorkspaceArg`, `GetLaneInvariantArgKind` and `Backend::PlanOpScratch` | These describe declared workspace, splitting semantics and compiler scratch planning respectively. Check the selected lowering for actual scratch use and access direction. |
-| `Backend::TryInferPipe` in `src/backend/common/backend.cpp` | Query the original call and its transfer route. Preserve an unresolved answer. `InferPipe` can fall back to a guess. |
+| `Backend::TryInferPipe` in `src/backend/common/backend.cpp` | A registered `f_infer_pipe` callback returns an optional exact pipe. Its `nullopt` is authoritative. Only calls without a callback reach the common PTO rules. The separate `InferPipe` query can fall back to a guess. |
 | `GetBufferArgEffect` and `GetBufferResultSpec` | Buffer IR already separates data from metadata and records result ownership. In the Ascend pipeline, `AllocateMemoryAddr` runs after function selection and before [LowerTileToBuffer](59-lower_tile_to_buffer.md). Use the selected recipe while examining Tile IR. Buffer operand indices can differ. |
 
 #### Where a call needs refinement
@@ -274,6 +258,18 @@ directions at allocation for the tested IR.
   `test_vec_refill_distinguishes_workspace_from_payload` distinguishes
   the fully valid 80-column case with additional execution evidence.
 
+**Workspace contents and physical use.** A workspace read describes
+consumption of the incoming contents. An instruction can write its own
+intermediate values and read them back without consuming those contents.
+The proposed footprint query could refine an unknown scratch access at
+a particular visit. For plain native A2/A3 row sum, take a source and a
+scratch tile each with shape 2 × 80, FP32 elements, a row pitch of 80
+elements and both rows valid. With 80 valid source columns, the reduction uses scratch
+and touches the first 64 elements of each scratch row. The byte runs
+relative to scratch are `[0, 256)` and `[320, 576)`. With 64 valid
+columns, one repeat suffices and scratch is unused. Both cases retain
+the source read. This example requires the stated layout and live width.
+
 Require a matching target, instruction and descriptor contract before
 sharing a physical scratch rule across paths. Neither declared direction
 nor a printed operand position proves actual byte coverage. A recognizer
@@ -314,7 +310,10 @@ their field numbers without establishing the Buffer mapping.
 retains its scalar indices. A supported `tile.write` writes argument 0
 and ties its result to that argument. Its old-value read remains unknown.
 The tie describes the emitter's rebinding even when the two names have
-different allocation roots. On Ascend950, `tile.matmul_mx` and
+different allocation roots. For supported native Vec accesses on Ascend910
+and Ascend950, PTOAS v0.85 auto-sync places both `tgetval` and `tsetval`
+on the scalar pipe `S`. Unsupported signatures retain an unknown pipe.
+On Ascend950, `tile.matmul_mx` and
 `tile.matmul_mx_bias` read both matrices, both scales and any bias at
 argument 4, then write a fresh result. `tile.tget_scale_addr` binds a
 handle. The matrix instruction consumes the scale payload it names.
@@ -527,9 +526,16 @@ A peer may own the write. For example, the A5 emitter treats
 `mark_remote_written` as a record of a write that already happened.
 `tget_scale_addr` binds a derived address. Neither declaration suffices
 to infer an ordinary local payload write. For `expands`, require a
-supported lowering before inferring a scalar fill. A result-less
-`tpush_to_aiv` retains the source operand and unknown ordering. The
-collector leaves cross-core ownership and release unresolved.
+supported lowering before inferring a scalar fill.
+
+An unsplit `tile.tpush_to_aiv` with a supported rank-two Acc tile reads
+payload argument 0 and never writes it. This analysis covers the native
+form with explicit `split=0`. With confirmed Buffer selection, `buffer.peer_push` reads
+the same argument and defaults an omitted split to zero. Enabling Buffer
+IR alone supplies no such evidence. This transfer retains possible unlisted
+effects and unknown ordering, pipe, byte coverage and source release.
+A GM Tensor entry push releases a descriptor. Reverse, direct, split and
+lane-stride transfers require their own evidence.
 
 ### Related sites outside the Tile count
 

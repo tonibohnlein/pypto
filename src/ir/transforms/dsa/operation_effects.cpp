@@ -79,7 +79,7 @@ bool IsExplicitOrdering(const CallPtr& call) {
 // Assign each argument role once, using the original index. A sparse
 // argument list can omit scalar controls and shape tuples.
 Signature AssignRoles(const CallPtr& call, const OpRegistryEntry& entry, const backend::Backend& backend,
-                      bool use_buffer_ir, std::vector<SlotEffects>& slots) {
+                      bool use_buffer_ir, bool buffer_selected, std::vector<SlotEffects>& slots) {
   const size_t arity = call->args_.size();
   auto assign = [&](auto role) {
     for (auto& slot : slots) {
@@ -132,6 +132,14 @@ Signature AssignRoles(const CallPtr& call, const OpRegistryEntry& entry, const b
     return Signature::Unknown;
   }
   if (IsExplicitOrdering(call)) return Signature::Synchronization;
+
+  if ((!use_buffer_ir || buffer_selected) &&
+      backend::SupportsTilePayloadPush(backend, call, buffer_selected)) {
+    // The local payload is consumed, but the FIFO can retain ownership
+    // after the push. The transfer signature leaves release unresolved.
+    assign([](size_t) { return Role::Payload; });
+    return Signature::Transfer;
+  }
 
   const bool staged = (IsOp(call, "pld.tile.get") || IsOp(call, "pld.tile.put")) &&
                       (arity == 4 || arity == 5 || arity == 7 || arity == 8);
@@ -273,8 +281,8 @@ void ApplyIndexedRecipe(const backend::BufferIndexedRecipe& recipe, OperationEff
 // The allocator sees Tile IR on both paths. LowerTileToBuffer keeps the
 // axis inputs in order and appends the destination. Transpose drops the
 // two axis scalars, placing logical scratch 3 at physical argument 1.
-void ApplyBufferRecipe(const CallPtr& call, bool indexed_selected, OperationEffects& effects) {
-  if (indexed_selected) {
+void ApplyBufferRecipe(const CallPtr& call, bool buffer_selected, OperationEffects& effects) {
+  if (buffer_selected) {
     if (const auto* indexed = backend::FindLogicalBufferIndexedRecipe(call->op_->name_)) {
       if (backend::SupportsLogicalBufferIndexed(*indexed, call)) ApplyIndexedRecipe(*indexed, effects);
       return;
@@ -298,10 +306,10 @@ void ApplyBufferRecipe(const CallPtr& call, bool indexed_selected, OperationEffe
 }
 
 void ApplyLowering(const CallPtr& call, const backend::Backend& backend, bool use_buffer_ir,
-                   bool indexed_selected, OperationEffects& effects) {
+                   bool buffer_selected, OperationEffects& effects) {
   if (use_buffer_ir) {
     const auto* spec = backend.GetExtension<backend::AscendBufferIrSpec>();
-    if (spec && spec->supports_selection) ApplyBufferRecipe(call, indexed_selected, effects);
+    if (spec && spec->supports_selection) ApplyBufferRecipe(call, buffer_selected, effects);
     return;
   }
   if (backend::IsUnusedRowReductionScratch(backend.GetExtension<backend::AscendTargetSpec>(), call,
@@ -352,7 +360,7 @@ std::vector<SlotEffects> BuildSlots(const ExprPtr& operation, const std::vector<
 // have unresolved directions, independently of other operands or the pipe.
 OperationEffects DescribeOperation(const ExprPtr& operation, const std::vector<VarPtr>& results,
                                    const backend::Backend& backend, bool use_buffer_ir,
-                                   bool indexed_selected) {
+                                   bool buffer_selected) {
   OperationEffects effects;
   const auto call = As<Call>(operation);
   const auto* entry = call ? LookupOpEntry(call->op_) : nullptr;
@@ -365,7 +373,8 @@ OperationEffects DescribeOperation(const ExprPtr& operation, const std::vector<V
   const bool no_access = effects.evidence == ExecutionMemoryAccessEvidence::NoAccess;
   const bool can_describe = entry && !no_access && entry->GetIRStage() == OpIRStage::Functional;
   const Signature signature =
-      can_describe ? AssignRoles(call, *entry, backend, use_buffer_ir, effects.slots) : Signature::Unknown;
+      can_describe ? AssignRoles(call, *entry, backend, use_buffer_ir, buffer_selected, effects.slots)
+                   : Signature::Unknown;
   // The runtime can consult a communication context or write GM descriptor
   // scratch supplied through function parameters rather than call operands.
   // A native wait also polls a completion queue through opaque dispatch state.
@@ -384,7 +393,13 @@ OperationEffects DescribeOperation(const ExprPtr& operation, const std::vector<V
       slot.role = Role::Descriptor;
       slot.read = slot.write = Effect::Never;
     } else if (!slot.is_result) {
-      if (can_describe) DescribeArgument(call, *entry, slot);
+      if (buffer_selected && signature == Signature::Transfer && op_predicates::IsTPush(call)) {
+        // LowerTileToBuffer keeps the payload at argument 0 and appends
+        // the valid extents as a non-memory operand.
+        ApplyBufferArgument(OpRegistry::GetInstance().GetEntry("buffer.peer_push"), 0, slot);
+      } else if (can_describe) {
+        DescribeArgument(call, *entry, slot);
+      }
     } else if (slot.aliased_argument) {
       slot.role = Role::Payload;
       slot.read = slot.write = Effect::Never;
@@ -402,18 +417,18 @@ OperationEffects DescribeOperation(const ExprPtr& operation, const std::vector<V
       if (slot.role == Role::Workspace && writes) slot.write = *writes ? Effect::Always : Effect::Never;
     }
   }
-  if (can_describe) ApplyLowering(call, backend, use_buffer_ir, indexed_selected, effects);
+  if (can_describe) ApplyLowering(call, backend, use_buffer_ir, buffer_selected, effects);
   return effects;
 }
 
 class SiteCollector : public IRVisitor {
  public:
   SiteCollector(const TupleResultElements& tuple_results, const backend::Backend& backend, bool use_buffer_ir,
-                bool indexed_selected)
+                bool buffer_selected)
       : tuple_results_(tuple_results),
         backend_(backend),
         use_buffer_ir_(use_buffer_ir),
-        indexed_selected_(indexed_selected) {}
+        buffer_selected_(buffer_selected) {}
 
   std::vector<OperationSite> Collect(const StmtPtr& body) {
     VisitStmt(body);
@@ -477,13 +492,13 @@ class SiteCollector : public IRVisitor {
     if (!As<Call>(operation) && !As<Submit>(operation)) return;
     sites_.push_back({operation, result, global_order_, current_path_,
                       DescribeOperation(operation, ResolveCallResults(operation, result), backend_,
-                                        use_buffer_ir_, indexed_selected_)});
+                                        use_buffer_ir_, buffer_selected_)});
   }
 
   const TupleResultElements& tuple_results_;
   const backend::Backend& backend_;
   const bool use_buffer_ir_;
-  const bool indexed_selected_;
+  const bool buffer_selected_;
   std::vector<OperationSite> sites_;
   size_t global_order_ = 0;
   size_t next_path_id_ = 1;
@@ -501,8 +516,8 @@ std::vector<OperationSite> CollectOperationSites(const FunctionPtr& func, const 
   const bool use_buffer_ir = context && context->GetEnableBufferIR();
   // An enabled scope can also cover an unselected function. Only explicit
   // selection certifies exclusive zero-base scatter and canonical projections.
-  const bool indexed_selected = use_buffer_ir && func->GetAttr<bool>(kAttrBufferIrSelected, false);
-  return SiteCollector(tuple_result_collector.Elements(), backend, use_buffer_ir, indexed_selected)
+  const bool buffer_selected = use_buffer_ir && func->GetAttr<bool>(kAttrBufferIrSelected, false);
+  return SiteCollector(tuple_result_collector.Elements(), backend, use_buffer_ir, buffer_selected)
       .Collect(func->body_);
 }
 

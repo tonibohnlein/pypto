@@ -25,6 +25,9 @@ class Backend;
 /// A local Vec scalar access with a registered TGETVAL or TSETVAL lowering.
 bool SupportsTileScalarAccess(const Backend& backend, const ir::CallPtr& call);
 
+/// An unsplit Acc payload push, using the function's selected lowering.
+bool SupportsTilePayloadPush(const Backend& backend, const ir::CallPtr& call, bool buffer_selected);
+
 /// Fresh-result MX matrix products with an optional bias.
 bool SupportsTileMxProduct(const Backend& backend, const ir::CallPtr& call);
 

@@ -32,7 +32,7 @@ from textwrap import indent
 import pypto.language as pl
 import pytest
 import torch
-from pypto import backend, codegen, ir, passes
+from pypto import backend, codegen, ir, passes, testing
 from pypto.backend import BackendType
 from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.backend.pto_backend import _build_group_mapping, _get_ptoas_flags, _run_ptoas
@@ -158,6 +158,41 @@ def test_fifo_wrap_selects_both_device_functions(planner, enabled):
         assert endpoint is not None
         assert (endpoint.ir_stage == ir.FunctionIRStage.Buffer) == expected
         assert (op in ir.python_print(endpoint)) == expected
+
+
+@pytest.mark.usefixtures("ascend_backend")
+@pytest.mark.parametrize("enabled", [False, True])
+def test_fifo_push_effects_at_allocation(enabled: bool):
+    captured: list[ir.Function] = []
+
+    def before_pass(pass_obj: passes.Pass, candidate: ir.Program) -> None:
+        if pass_obj.get_name() == "AllocateMemoryAddr":
+            cube = candidate.get_function("cube")
+            assert cube is not None
+            captured.append(cube)
+
+    instrument = passes.CallbackInstrument(before_pass=before_pass)
+    with passes.PassContext(
+        [instrument], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=enabled
+    ):
+        lowered = PassManager(OptimizationStrategy.Default).run_passes(C2VReceiveWrap)
+        (cube,) = captured
+        assert cube.attrs.get("buffer_ir_selected", False) is enabled
+        pushes = [
+            site
+            for site in testing._collect_dsa_operation_sites(cube)
+            if site["operation"].op.name == ir.get_op("tile.tpush_to_aiv").name
+        ]
+    assert len(pushes) == 3
+    for push in pushes:
+        assert push["may_have_unlisted_effects"] and push["ordering"] == "unknown"
+        assert push["pipe"] is None
+        (source,) = push["slots"]
+        assert source["index"] == 0 and not source["is_result"]
+        assert (source["role"], source["read"], source["write"]) == ("payload", "always", "never")
+    endpoint = lowered.get_function("cube")
+    assert endpoint is not None
+    assert (endpoint.ir_stage == ir.FunctionIRStage.Buffer) is enabled
 
 
 @pytest.mark.usefixtures("ascend_backend")

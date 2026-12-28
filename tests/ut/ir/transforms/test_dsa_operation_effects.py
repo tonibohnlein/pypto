@@ -51,6 +51,7 @@ def _slots(site: testing._DsaOperationSite) -> dict[tuple[bool, int], testing._D
     return {(slot["is_result"], slot["index"]): slot for slot in site["slots"]}
 
 
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
 @pytest.mark.parametrize("enabled", [False, True])
 def test_scalar_update_keeps_semantic_tie_without_merging_roots(ascend_backend, enabled: bool):
     program = pl.parse_program("""
@@ -75,7 +76,11 @@ class Before:
     assert len(read["slots"]) == 1
     source = _slots(read)[False, 0]
     assert (source["role"], source["read"], source["write"]) == ("payload", "always", "never")
-    assert read["pipe"] is None
+    # PTOAS auto-sync assigns the scalar pipe to each element access even
+    # though the same Vec tile participates in vector arithmetic.
+    assert read["pipe"] == int(ir.PipeType.S)
+    assert write["pipe"] == int(ir.PipeType.S)
+    assert add["pipe"] == int(ir.PipeType.V)
     assert write["aliases"] == {0: 0}
     assert _slots(write)[False, 0]["read"] == "unknown"
     assert _slots(write)[False, 0]["write"] == "always"
@@ -131,6 +136,79 @@ def test_scalar_write_without_binding_and_partial_view(ascend_backend):
     assert view["result"] is not None and second["operation"].args[0].same_as(view["result"])
 
 
+@pytest.mark.parametrize("fenced", [False, True])
+def test_matrix_operand_refill_retains_accesses_and_barrier(ascend_backend, fenced: bool):
+    fence = "pl.system.barrier(pipe=pl.PipeType.ALL)" if fenced else ""
+    program = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIC)
+    def main(self, x: pl.Tensor[[48, 16], pl.FP16], w: pl.Tensor[[16, 48], pl.FP16],
+             out: pl.InOut[pl.Tensor[[48, 48], pl.FP32]]) -> pl.Tensor[[48, 48], pl.FP32]:
+        a = pl.load(x, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
+        b = pl.load(w, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
+        c = pl.load(x, [16, 0], [32, 16], target_memory=pl.Mem.Mat)
+        d = pl.load(w, [0, 16], [16, 32], target_memory=pl.Mem.Mat)
+        r0 = pl.tile.extract(b, 0, 0, [16, 16], target_memory=pl.Mem.Right)
+        l0 = pl.tile.extract(a, 0, 0, [16, 16], target_memory=pl.Mem.Left)
+        p0 = pl.tile.matmul(l0, r0)
+        first = pl.tile.store(p0, [0, 0], out)
+        {fence}
+        r1 = pl.tile.extract(d, 0, 0, [16, 32], target_memory=pl.Mem.Right)
+        l1 = pl.tile.extract(c, 0, 0, [32, 16], target_memory=pl.Mem.Left)
+        p1 = pl.tile.matmul(l1, r1)
+        return pl.tile.store(p1, [16, 16], first)
+""")
+    _, sites, _ = _at_allocation(program, enable_buffer_ir=False)
+    first, second = sites[ir.get_op("tile.matmul").name]
+    assert first["pipe"] == int(ir.PipeType.M)
+    for index, space in enumerate((ir.MemorySpace.Left, ir.MemorySpace.Right)):
+        operand = first["operation"].args[index]
+        assert isinstance(operand.type, ir.TileType) and operand.type.memory_space == space
+        assert _slots(first)[False, index]["read"] == "always"
+        refill = next(
+            site
+            for site in sites[ir.get_op("tile.extract").name]
+            if site["result"] is not None and site["result"].same_as(second["operation"].args[index])
+        )
+        assert refill["pipe"] == int(ir.PipeType.MTE1)
+        assert _slots(refill)[True, 0]["write"] == "always"
+    # A full barrier changes ordering evidence, not the operand directions.
+    barriers = sites.get(ir.get_op("system.bar_all").name, [])
+    assert len(barriers) == int(fenced)
+    if fenced:
+        assert barriers[0]["ordering"] == "explicit" and not barriers[0]["slots"]
+
+
+def test_fragmented_store_preserves_view_and_gm_offsets(ascend_backend):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(
+            self, src: pl.Tensor[[4, 16], pl.FP32], out: pl.Out[pl.Tensor[[4, 16], pl.FP32]]
+        ) -> pl.Tensor[[4, 16], pl.FP32]:
+            prior = pl.load(src, [0, 0], [4, 16], target_memory=pl.Mem.Vec)
+            first = pl.store(prior, [0, 0], out)
+            view = pl.tile.slice(prior, [1, 16], [1, 0])
+            return pl.store(view, [2, 0], first)
+
+    _, sites, _ = _at_allocation(Before, enable_buffer_ir=False)
+    first, second = sites[ir.get_op("tile.store").name]
+    (view,) = sites[ir.get_op("tile.slice").name]
+    assert view["aliases"] == {0: 0}
+    assert view["operation"].args[0].same_as(first["operation"].args[0])
+    assert view["result"] is not None and second["operation"].args[0].same_as(view["result"])
+    assert first["result"] is not None and second["operation"].args[2].same_as(first["result"])
+    # The source row and the GM destination row describe different windows.
+    for offsets, row in ((view["operation"].args[2], 1), (second["operation"].args[1], 2)):
+        assert isinstance(offsets, ir.MakeTuple)
+        assert isinstance(offsets.elements[0], ir.ConstInt) and offsets.elements[0].value == row
+    for store in (first, second):
+        assert store["pipe"] == int(ir.PipeType.MTE3)
+        assert _slots(store)[False, 0]["read"] == _slots(store)[False, 2]["write"] == "always"
+        assert store["aliases"] == {0: 2}
+
+
 @pytest.mark.parametrize("dependent", [False, True])
 def test_scalar_read_preserves_refill_index_lineage(ascend_backend, dependent: bool):
     # The index depends on either the cast result or an unrelated tile.
@@ -175,11 +253,29 @@ class Before:
     assert read["result"] is not None and operand.same_as(read["result"])
 
 
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
+def test_exact_scalar_access_pipes(ascend_backend: BackendType):
+    span = ir.Span.unknown()
+    x = ir.Var("x", ir.TileType([16, 32], DataType.FP32, memory_space=ir.MemorySpace.Vec), span)
+    value = ir.Var("value", ir.ScalarType(DataType.FP32), span)
+    assert testing.try_infer_pipe(tile.read(x, [0, 0])) == int(ir.PipeType.S)
+    assert testing.try_infer_pipe(tile.write(x, [0, 1], value)) == int(ir.PipeType.S)
+    assert testing.try_infer_pipe(tile.add(x, x)) == int(ir.PipeType.V)
+
+    # A tuple variable passes type deduction but the native emitter needs
+    # MakeTuple. The generic Vec result rule would incorrectly return V.
+    indices = ir.Var("indices", ir.TupleType([ir.ScalarType(DataType.INDEX)] * 2), span)
+    write = ir.create_op_call("tile.write", [x, indices, value], span)
+    assert testing.try_infer_pipe(write) is None
+
+
 def test_unsupported_scalar_forms_remain_unknown(ascend_backend):
     span = ir.Span.unknown()
     mat = ir.Var("mat", ir.TileType([16, 32], DataType.FP32, memory_space=ir.MemorySpace.Mat), span)
     x = ir.Var("x", ir.TileType([16, 32], DataType.FP32, memory_space=ir.MemorySpace.Vec), span)
     value = ir.Var("value", ir.ScalarType(DataType.FP32), span)
+    assert testing.try_infer_pipe(tile.read(mat, [0, 0])) is None
+    assert testing.try_infer_pipe(tile.write(mat, [0, 1], value)) is None
     call = tile.write(x, [0, 1], value)
     body = ir.SeqStmts([ir.EvalStmt(tile.read(mat, [0, 0]), span), ir.EvalStmt(call, span)], span)
     function = ir.Function("main", [mat, x, value], [], body, span, type=ir.FunctionType.AIV)
@@ -473,6 +569,7 @@ def test_mx_products_are_opaque_without_target_support(ascend_backend):
         assert all(slot["read"] == slot["write"] == "unknown" for slot in site["slots"])
 
 
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
 def test_cross_core_push_cannot_establish_source_release(ascend_backend):
     @pl.program
     class Before:
@@ -482,14 +579,82 @@ def test_cross_core_push_cannot_establish_source_release(ascend_backend):
 
     function = Before.get_function("main")
     assert function is not None
-    (push,) = testing._collect_dsa_operation_sites(function)
+    with passes.PassContext([], enable_buffer_ir=False):
+        (push,) = testing._collect_dsa_operation_sites(function)
     assert push["operation"].op.name == ir.get_op("tile.tpush_to_aiv").name
     assert push["operation"].args[0].same_as(function.params[0])
     assert push["result"] is None and push["result_bindings"] == {}
     assert push["may_have_unlisted_effects"] and push["ordering"] == "unknown"
     (source,) = push["slots"]
     assert source["index"] == 0 and not source["is_result"]
-    assert source["read"] == source["write"] == "unknown"
+    assert (source["role"], source["read"], source["write"]) == ("payload", "always", "never")
+    assert push["pipe"] is None
+
+
+def test_native_push_reads_payload_with_dynamic_valid_rows(ascend_backend):
+    span = ir.Span.unknown()
+    rows = ir.Var("rows", ir.ScalarType(DataType.INDEX), span)
+    view = ir.TileView(valid_shape=[rows, 32])
+    acc = ir.Var(
+        "acc", ir.TileType([16, 32], DataType.FP32, tile_view=view, memory_space=ir.MemorySpace.Acc), span
+    )
+    body = ir.EvalStmt(tile.tpush_to_aiv(acc, split=0), span)
+    function = ir.Function("main", [acc, rows], [], body, span, ir.FunctionType.AIC)
+    with passes.PassContext([], enable_buffer_ir=False):
+        (push,) = testing._collect_dsa_operation_sites(function)
+    # The logical read does not require a statically known byte extent.
+    assert _slots(push)[False, 0]["read"] == "always"
+    assert push["may_have_unlisted_effects"] and push["ordering"] == "unknown"
+
+
+def test_selected_buffer_push_defaults_to_no_split(ascend_backend):
+    span = ir.Span.unknown()
+    acc = ir.Var("acc", ir.TileType([16, 32], DataType.FP32, memory_space=ir.MemorySpace.Acc), span)
+    call = ir.create_op_call("tile.tpush_to_aiv", [acc], span)
+    function = ir.Function(
+        "main",
+        [acc],
+        [],
+        ir.EvalStmt(call, span),
+        span,
+        ir.FunctionType.AIC,
+        attrs={"buffer_ir_selected": True},
+    )
+    with passes.PassContext([], enable_buffer_ir=True):
+        (push,) = testing._collect_dsa_operation_sites(function)
+    source = _slots(push)[False, 0]
+    assert (source["role"], source["read"], source["write"]) == ("payload", "always", "never")
+    assert push["may_have_unlisted_effects"] and push["ordering"] == "unknown"
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_unproven_push_forms_keep_unknown_effects(ascend_backend, enabled: bool):
+    span = ir.Span.unknown()
+    acc = ir.Var("acc", ir.TileType([16, 32], DataType.FP32, memory_space=ir.MemorySpace.Acc), span)
+    vec = ir.Var("vec", ir.TileType([16, 32], DataType.FP32, memory_space=ir.MemorySpace.Vec), span)
+    entry = ir.Var("entry", ir.TensorType([16, 32], DataType.FP32), span)
+    # Enabling Buffer IR alone cannot supply its default split. The GM
+    # form releases an entry descriptor and the direct form uses a mailbox.
+    calls = [
+        ir.create_op_call("tile.tpush_to_aiv", [acc], span),
+        tile.tpush_to_aiv(acc, split=1),
+        tile.tpush_to_aiv(acc, split=0, lane_stride=16),
+        tile.tpush_to_aiv(vec, split=0),
+        tile.tpush_to_aiv(entry, split=0),
+        tile.tpush_to_aic(vec, split=0),
+        tile.tpush_to_aiv(acc, split=0, dst=vec, aiv_subblockid=0),
+    ]
+    if enabled:
+        calls.append(tile.tpush_to_aiv(acc, split=0))
+    body = ir.SeqStmts([ir.EvalStmt(call, span) for call in calls], span)
+    function = ir.Function("main", [acc, vec, entry], [], body, span, ir.FunctionType.AIC)
+    with passes.PassContext([], enable_buffer_ir=enabled):
+        sites = testing._collect_dsa_operation_sites(function)
+    assert len(sites) == len(calls)
+    for site in sites:
+        assert site["may_have_unlisted_effects"] and site["ordering"] == "unknown"
+        source = _slots(site)[False, 0]
+        assert source["role"] == source["read"] == source["write"] == "unknown"
 
 
 def test_composite_selection_uses_replacement_at_allocation(ascend_backend):
