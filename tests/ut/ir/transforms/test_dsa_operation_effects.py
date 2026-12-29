@@ -213,8 +213,13 @@ class Before:
     first, second = sites[ir.get_op("tile.matmul").name]
     assert first["pipe"] == int(ir.PipeType.M)
     stores = sites[ir.get_op("tile.store").name]
-    for product, store, width in zip((first, second), stores, (1024, 4096), strict=True):
-        assert _accesses(function, product)[True, 0, "write"]["runs"] == [(0, 1, 0, width)]
+    for product, store, width, input_bytes in zip(
+        (first, second), stores, (1024, 4096), (512, 1024), strict=True
+    ):
+        access = _accesses(function, product)
+        assert access[True, 0, "write"]["runs"] == [(0, 1, 0, width)]
+        for index in (0, 1):
+            assert access[False, index, "read"]["runs"] == [(0, 1, 0, input_bytes)]
         assert _accesses(function, store)[False, 0, "read"]["runs"] == [(0, 1, 0, width)]
     for index, space in enumerate((ir.MemorySpace.Left, ir.MemorySpace.Right)):
         operand = first["operation"].args[index]
@@ -237,27 +242,84 @@ class Before:
         assert barriers[0]["ordering"] == "explicit" and not barriers[0]["slots"]
 
 
-def test_int8_mat_transfer_preserves_nz_stripes(ascend_backend):
-    @pl.program
-    class Before:
-        @pl.function(type=pl.FunctionType.AIC)
-        def main(self, x: pl.Tensor[[96, 192], pl.INT8], y: pl.Tensor[[96, 96], pl.INT8]):
-            a = pl.load(x, [0, 0], [96, 64], target_memory=pl.Mem.Mat)
-            _r = pl.tile.extract(a, 64, 0, [32, 64], target_memory=pl.Mem.Right)
-            b = pl.load(y, [0, 0], [96, 32], target_memory=pl.Mem.Mat)
-            _s = pl.tile.move(b, target_memory=pl.Mem.Right)
-
-    function, sites, _ = _at_allocation(Before, enable_buffer_ir=False)
+@pytest.mark.parametrize("layout", ["ND", "NZ"])
+def test_int8_mat_transfer_preserves_nz_stripes(ascend_backend, layout: str):
+    program = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIC)
+    def main(self, x: pl.Tensor[[96, 192], pl.INT8, pl.{layout}],
+             y: pl.Tensor[[96, 96], pl.INT8, pl.{layout}]):
+        a = pl.load(x, [0, 64], [96, 64], target_memory=pl.Mem.Mat)
+        _r = pl.tile.extract(a, 64, 0, [32, 64], target_memory=pl.Mem.Right)
+        b = pl.load(y, [0, 32], [96, 32], target_memory=pl.Mem.Mat)
+        _s = pl.tile.move(b, target_memory=pl.Mem.Right)
+""")
+    function, sites, final = _at_allocation(program, enable_buffer_ir=False)
     first, second = sites[ir.get_op("tile.load").name]
     (extract,) = sites[ir.get_op("tile.extract").name]
     (move,) = sites[ir.get_op("tile.move").name]
     assert _accesses(function, first)[True, 0, "write"]["runs"] == [(0, 1, 0, 6144)]
     assert _accesses(function, second)[True, 0, "write"]["runs"] == [(0, 1, 0, 3072)]
+    assert _accesses(function, first)[False, 0, "read"]["runs"] is None
     read = _accesses(function, extract)
     assert read[False, 0, "read"]["runs"] == [(2048, 2, 3072, 1024)]
     assert read[True, 0, "write"]["runs"] == [(0, 1, 0, 2048)]
     transfer = _accesses(function, move)
     assert transfer[False, 0, "read"]["runs"] == transfer[True, 0, "write"]["runs"] == [(0, 1, 0, 3072)]
+    if layout == "NZ":
+        # GM column 64 is block 2. It does not shift the local Mat origin.
+        source = first["operation"].args[0].type
+        assert isinstance(source, ir.TensorType) and source.tensor_view is not None
+        assert source.tensor_view.layout == ir.TensorLayout.NZ
+        for dims, expected in (
+            (source.shape, [1, 6, 6, 16, 32]),
+            (source.tensor_view.stride, [18432, 3072, 512, 32, 1]),
+        ):
+            assert [dim.value for dim in dims if isinstance(dim, ir.ConstInt)] == expected
+        for arg, expected in zip(
+            first["operation"].args[1:], ([0, 2, 0, 0, 0], [1, 2, 6, 16, 32], [1, 2, 6, 16, 32]), strict=True
+        ):
+            assert isinstance(arg, ir.MakeTuple)
+            assert [dim.value for dim in arg.elements if isinstance(dim, ir.ConstInt)] == expected
+        pto = codegen.PTOCodegen().generate(
+            ir.Program([final], final.name, final.span), emit_source_loc=False
+        )
+        assert "#pto.layout<nz>" in pto and "!pto.partition_tensor_view<1x2x6x16x32xi8>" in pto
+
+
+@pytest.mark.parametrize("dtype,out_type", [("FP16", "FP32"), ("BF16", "FP32"), ("INT8", "INT32")])
+def test_mad_inputs_are_independent_of_initialization(ascend_backend, dtype: str, out_type: str):
+    program = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIC)
+    def main(self, x: pl.Tensor[[64, 32], pl.{dtype}], w: pl.Tensor[[32, 64], pl.{dtype}],
+             row: pl.Scalar[pl.INDEX], init: pl.Scalar[pl.BOOL],
+             out: pl.Out[pl.Tensor[[32, 64], pl.{out_type}]]) -> pl.Tensor[[32, 64], pl.{out_type}]:
+        a = pl.load(x, [row, 0], [32, 32], target_memory=pl.Mem.Mat)
+        b = pl.load(w, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
+        lhs = pl.tile.move(a, target_memory=pl.Mem.Left)
+        rhs = pl.tile.move(b, target_memory=pl.Mem.Right)
+        acc = pl.tile.matmul(lhs, rhs)
+        result = pl.tile.matmul_acc(acc, lhs, rhs, init_cond=init)
+        return pl.tile.store(result, [0, 0], out)
+""")
+    function, sites, _ = _at_allocation(program, enable_buffer_ir=False)
+    (load, _) = sites[ir.get_op("tile.load").name]
+    (first,) = sites[ir.get_op("tile.matmul").name]
+    (update,) = sites[ir.get_op("tile.matmul_acc").name]
+    width = 1024 if dtype == "INT8" else 2048
+    refill = _accesses(function, load)
+    assert refill[False, 0, "read"]["runs"] is None
+    assert refill[True, 0, "write"]["runs"] == [(0, 1, 0, width)]
+    for product, index in ((first, 0), (update, 1)):
+        access = _accesses(function, product)
+        assert access[False, index, "read"]["runs"] == [(0, 1, 0, width)]
+        assert access[False, index + 1, "read"]["runs"] == [(0, 1, 0, 2 * width)]
+    acc = _accesses(function, update)
+    assert acc[False, 0, "read"]["runs"] is None
+    assert acc[False, 0, "write"]["runs"] == [(0, 1, 0, 8192)]
 
 
 def test_partial_mat_load_does_not_claim_padding(ascend_backend):
@@ -349,7 +411,7 @@ class Before:
     touched = {offset + row * pitch + byte for row in range(count) for byte in range(width)}
     assert touched == set(range(448, 480)) | set(range(576, 608))
     assert touched.isdisjoint(range(480, 576))
-    assert refill["runs"] == ([(0, 1, 0, 1024)] if owner == "load" else None)
+    assert refill["runs"] == [(0, 1, 0, 1024)]
 
 
 def _addressed_vec_tiles(
@@ -426,10 +488,10 @@ class Before:
     write = access[True, 0, "write"]
     assert write["base"] is not None
     assert read["base"].same_as(write["base"])
-    assert write["runs"] == ([(0, 1, 0, 256)] if owner == "load" else None)
+    assert write["runs"] == [(0, 1, 0, 256)]
     if producer in ("add", "cast"):
         for index in range(2 if producer == "add" else 1):
-            assert access[False, index, "read"]["runs"] is None
+            assert access[False, index, "read"]["runs"] == [(0, 1, 0, 128 if producer == "cast" else 256)]
     for op in ("reshape", "slice"):
         for descriptor in sites.get(ir.get_op(f"tile.{op}").name, []):
             assert descriptor["aliases"] == {0: 0}
@@ -457,6 +519,148 @@ class Before:
         assert tiles[output][1:] == ("f32", *src_shape)
     else:
         assert output == root
+
+
+@pytest.mark.parametrize("narrow", ["FP16", "BF16"])
+def test_dense_vec_instruction_chain(ascend_backend, narrow: str):
+    program = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def main(self, src: pl.Tensor[[8, 16], pl.FP32], row: pl.Scalar[pl.INDEX],
+             out: pl.Out[pl.Tensor[[8, 16], pl.{narrow}]]) -> pl.Tensor[[8, 16], pl.{narrow}]:
+        a = pl.load(src, [row, 0], [4, 16])
+        b = pl.tile.add(a, a)
+        c = pl.tile.cast(b, pl.{narrow})
+        return pl.store(c, [row, 0], out)
+""")
+    function, sites, final = _at_allocation(program, enable_buffer_ir=False)
+    (load,) = sites[ir.get_op("tile.load").name]
+    (add,) = sites[ir.get_op("tile.add").name]
+    (cast,) = sites[ir.get_op("tile.cast").name]
+    (store,) = sites[ir.get_op("tile.store").name]
+    refill = _accesses(function, load)
+    arithmetic = _accesses(function, add)
+    conversion = _accesses(function, cast)
+    drain = _accesses(function, store)
+    assert refill[False, 0, "read"]["runs"] is None and drain[False, 2, "write"]["runs"] is None
+    for write, reads, width in (
+        (refill[True, 0, "write"], [arithmetic[False, i, "read"] for i in range(2)], 256),
+        (arithmetic[True, 0, "write"], [conversion[False, 0, "read"]], 256),
+        (conversion[True, 0, "write"], [drain[False, 0, "read"]], 128),
+    ):
+        base = write["base"]
+        assert base is not None
+        for access in [write, *reads]:
+            assert access["base"] is not None and base.same_as(access["base"])
+            assert access["runs"] == [(0, 1, 0, width)]
+    pto, _, tiles = _addressed_vec_tiles(final)
+    (a,) = re.findall(r"pto.tload .*?outs\((%\S+) :", pto)
+    (b,) = re.findall(rf"pto.tadd ins\({a}, {a} : .*?outs\((%\S+) :", pto)
+    (c,) = re.findall(rf"pto.tcvt ins\({b} .*?outs\((%\S+) :", pto)
+    assert re.findall(r"pto.tstore ins\((%\S+) :", pto) == [c]
+    assert tiles[a][1:] == tiles[b][1:] == ("f32", 4, 16)
+    assert tiles[c][1:] == ({"FP16": "f16", "BF16": "bf16"}[narrow], 4, 16)
+
+
+@pytest.mark.parametrize(
+    ("op", "args", "dtype", "out_type", "opcode"),
+    [
+        ("sub", "a, a", "FP32", "FP32", "tsub"),
+        ("mul", "a, a", "FP16", "FP16", "tmul"),
+        ("minimum", "a, a", "FP32", "FP32", "tmin"),
+        ("maximum", "a, a", "FP16", "FP16", "tmax"),
+        ("adds", "a, 1.0", "FP32", "FP32", "tadds"),
+        ("subs", "a, 1.0", "FP32", "FP32", "tsubs"),
+        ("muls", "a, 1.0", "FP32", "FP32", "tmuls"),
+        ("abs", "a", "FP32", "FP32", "tabs"),
+        ("cast", "a, pl.FP32", "BF16", "FP32", "tcvt"),
+    ],
+)
+def test_dense_vec_native_families(
+    ascend_backend, op: str, args: str, dtype: str, out_type: str, opcode: str
+):
+    program = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def main(self, src: pl.Tensor[[4, 16], pl.{dtype}],
+             out: pl.Out[pl.Tensor[[4, 16], pl.{out_type}]]) -> pl.Tensor[[4, 16], pl.{out_type}]:
+        a = pl.load(src, [0, 0], [4, 16])
+        c = pl.tile.{op}({args})
+        return pl.store(c, [0, 0], out)
+""")
+    function, sites, final = _at_allocation(program, enable_buffer_ir=False)
+    (producer,) = sites[ir.get_op(f"tile.{op}").name]
+    (store,) = sites[ir.get_op("tile.store").name]
+    access = _accesses(function, producer)
+    for index in range(2 if args == "a, a" else 1):
+        assert access[False, index, "read"]["runs"] == [(0, 1, 0, 256 if dtype == "FP32" else 128)]
+    expected = [(0, 1, 0, 256 if out_type == "FP32" else 128)]
+    assert access[True, 0, "write"]["runs"] == expected
+    assert _accesses(function, store)[False, 0, "read"]["runs"] == expected
+    pto, _, _ = _addressed_vec_tiles(final)
+    (output,) = re.findall(rf"pto\.{opcode} .*?outs\((%\S+) :", pto)
+    assert re.findall(r"pto.tstore ins\((%\S+) :", pto) == [output]
+
+
+@pytest.mark.parametrize(
+    ("op", "definition", "dtype", "changed"),
+    [
+        ("add", "pl.tile.add(a, a)", "FP32", "a"),
+        ("add", "pl.tile.add(a, a)", "FP32", "c"),
+        ("cast", "pl.tile.cast(a, pl.FP16)", "FP16", "c"),
+    ],
+)
+def test_vec_instruction_needs_live_destination(
+    ascend_backend, op: str, definition: str, dtype: str, changed: str
+):
+    program = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def main(self, src: pl.Tensor[[4, 16], pl.FP32],
+             out: pl.Out[pl.Tensor[[4, 16], pl.{dtype}]]) -> pl.Tensor[[4, 16], pl.{dtype}]:
+        a = pl.load(src, [0, 0], [4, 16])
+        c = {definition}
+        pl.tile.set_validshape({changed}, 2, 16)
+        return pl.store(c, [0, 0], out)
+""")
+    function, sites, _ = _at_allocation(program, enable_buffer_ir=False)
+    (producer,) = sites[ir.get_op(f"tile.{op}").name]
+    (store,) = sites[ir.get_op("tile.store").name]
+    access = _accesses(function, producer)
+    # The output controls the execution rectangle for all operands.
+    # A changed source alone leaves the destination geometry intact.
+    for index in range(2 if op == "add" else 1):
+        assert access[False, index, "read"]["runs"] is None
+    expected = None if changed == "c" else [(0, 1, 0, 256)]
+    assert access[True, 0, "write"]["runs"] == expected
+    assert _accesses(function, store)[False, 0, "read"]["runs"] == expected
+
+
+@pytest.mark.parametrize("op", ["adds", "subs"])
+def test_guarded_scalar_arithmetic_requires_live_source(ascend_backend, op: str):
+    program = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def main(self, src: pl.Tensor[[4, 16], pl.FP32],
+             out: pl.Out[pl.Tensor[[4, 16], pl.FP32]]) -> pl.Tensor[[4, 16], pl.FP32]:
+        a = pl.load(src, [0, 0], [4, 16])
+        pl.tile.set_validshape(a, 2, 16)
+        c = pl.tile.{op}(a, 1.0)
+        return pl.store(c, [0, 0], out)
+""")
+    function, sites, _ = _at_allocation(program, enable_buffer_ir=False)
+    (producer,) = sites[ir.get_op(f"tile.{op}").name]
+    (store,) = sites[ir.get_op("tile.store").name]
+    access = _accesses(function, producer)
+    # TADDS and TSUBS guard execution on matching live shapes. The
+    # unmodified output still defines the subsequent store's rectangle.
+    assert access[False, 0, "read"]["runs"] is None
+    assert access[True, 0, "write"]["runs"] is None
+    assert _accesses(function, store)[False, 0, "read"]["runs"] == [(0, 1, 0, 256)]
 
 
 @pytest.mark.parametrize("changed", ["a", "c"])
@@ -577,6 +781,9 @@ class Before:
 """)
     function, sites, _ = _at_allocation(program, enable_buffer_ir=enabled, selected=enabled)
     assert function.attrs.get("ptoas_plan_memory", False) == delegate
+    (add,) = sites[ir.get_op("tile.add").name]
+    access = _accesses(function, add, enable_buffer_ir=enabled)
+    assert access[False, 0, "read"]["runs"] is None and access[True, 0, "write"]["runs"] is None
     (store,) = sites[ir.get_op("tile.store").name]
     assert _accesses(function, store, enable_buffer_ir=enabled)[False, 0, "read"]["runs"] is None
 
@@ -584,7 +791,7 @@ class Before:
 @pytest.mark.parametrize(
     ("producer", "definition", "shape", "out_type"),
     [
-        ("cast", "pl.tile.cast(a, pl.FP16)", [4, 16], "FP16"),
+        ("cast", "pl.tile.cast(a, pl.INT16, mode='trunc')", [4, 16], "INT16"),
         ("reshape", "pl.tile.reshape(pl.tile.slice(a, [2, 8], [1, 8]), [1, 16])", [1, 16], "FP32"),
     ],
 )
@@ -605,7 +812,52 @@ class Before:
     (store,) = sites[ir.get_op("tile.store").name]
     (site,) = sites[ir.get_op(f"tile.{producer}").name]
     assert site["result"] is not None and store["operation"].args[0].same_as(site["result"])
+    if producer == "cast":
+        access = _accesses(function, site)
+        assert access[False, 0, "read"]["runs"] is None and access[True, 0, "write"]["runs"] is None
     assert _accesses(function, store)[False, 0, "read"]["runs"] is None
+
+
+@pytest.mark.parametrize("columns", [8, 24])
+def test_cast_requires_whole_blocks_on_both_sides(ascend_backend, columns: int):
+    program = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def main(self, src: pl.Tensor[[4, {columns}], pl.FP16],
+             out: pl.Out[pl.Tensor[[4, {columns}], pl.FP32]]) -> pl.Tensor[[4, {columns}], pl.FP32]:
+        a = pl.load(src, [0, 0], [4, {columns}])
+        c = pl.tile.cast(a, pl.FP32)
+        return pl.store(c, [0, 0], out)
+""")
+    function, sites, _ = _at_allocation(program, enable_buffer_ir=False)
+    (cast,) = sites[ir.get_op("tile.cast").name]
+    (store,) = sites[ir.get_op("tile.store").name]
+    access = _accesses(function, cast)
+    # The FP32 rows are aligned but the FP16 source has a half block.
+    assert access[False, 0, "read"]["runs"] is None and access[True, 0, "write"]["runs"] is None
+    assert _accesses(function, store)[False, 0, "read"]["runs"] == [(0, 1, 0, 16 * columns)]
+
+
+def test_large_row_keeps_store_geometry_without_vector_proof(ascend_backend):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(
+            self, src: pl.Tensor[[2, 2048], pl.FP32], out: pl.Out[pl.Tensor[[2, 2048], pl.FP32]]
+        ) -> pl.Tensor[[2, 2048], pl.FP32]:
+            a = pl.load(src, [0, 0], [2, 2048])
+            c = pl.tile.add(a, a)
+            return pl.store(c, [0, 0], out)
+
+    function, sites, _ = _at_allocation(Before, enable_buffer_ir=False)
+    (add,) = sites[ir.get_op("tile.add").name]
+    (store,) = sites[ir.get_op("tile.store").name]
+    access = _accesses(function, add)
+    # 256 blocks exceed the vector proof's stride limit. DMA still
+    # uses the independently established full destination descriptor.
+    assert access[False, 0, "read"]["runs"] is None and access[True, 0, "write"]["runs"] is None
+    assert _accesses(function, store)[False, 0, "read"]["runs"] == [(0, 1, 0, 16384)]
 
 
 @pytest.mark.parametrize("columns", [0, 6, 8])
@@ -669,9 +921,26 @@ def test_runtime_gm_offset_preserves_local_geometry(ascend_backend):
     (load,) = sites[ir.get_op("tile.load").name]
     (read,) = sites[ir.get_op("tile.read").name]
     (store,) = sites[ir.get_op("tile.store").name]
-    assert _accesses(function, load)[True, 0, "write"]["runs"] is None
+    assert _accesses(function, load)[True, 0, "write"]["runs"] == [(0, 1, 0, 1024)]
     assert _accesses(function, read)[False, 0, "read"]["runs"] == [(448, 1, 0, 4)]
     assert _accesses(function, store)[False, 0, "read"]["runs"] == [(0, 1, 0, 1024)]
+
+
+def test_dynamic_dma_rejects_unresolved_expression(ascend_backend):
+    program = pl.parse_program("""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def main(self, src: pl.Tensor[[8, 16], pl.FP32], row: pl.Scalar[pl.INDEX],
+             out: pl.Out[pl.Tensor[[8, 16], pl.FP32]]) -> pl.Tensor[[8, 16], pl.FP32]:
+        a = pl.load(src, [row + 1, 0], [4, 16])
+        return pl.store(a, [row + 1, 0], out)
+""")
+    function, sites, _ = _at_allocation(program, enable_buffer_ir=False)
+    (load,) = sites[ir.get_op("tile.load").name]
+    (store,) = sites[ir.get_op("tile.store").name]
+    assert _accesses(function, load)[True, 0, "write"]["runs"] is None
+    assert _accesses(function, store)[False, 0, "read"]["runs"] is None
 
 
 def test_late_alias_update_reaches_next_store_visit(ascend_backend):

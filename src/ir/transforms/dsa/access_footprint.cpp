@@ -18,6 +18,7 @@
 #include <limits>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -81,6 +82,7 @@ class DefinitionIndex : public IRVisitor {
       : definitions_(definitions), record_alias_(std::move(record_alias)) {}
 
   std::vector<AssignStmtPtr> assignments;
+  std::unordered_set<const Var*> loop_indices;
 
  private:
   // Only statements define bindings. A shared expression DAG must not
@@ -105,6 +107,7 @@ class DefinitionIndex : public IRVisitor {
   }
 
   void VisitLoopStmt_(const LoopStmtPtr& stmt) override {
+    if (const auto loop = As<ForStmt>(stmt)) loop_indices.insert(loop->loop_var_.get());
     IRVisitor::VisitLoopStmt_(stmt);
     for (size_t i = 0; i < stmt->iter_args_.size(); ++i) {
       const auto& carry = stmt->iter_args_[i];
@@ -212,7 +215,8 @@ bool PlainVec(const TileTypePtr& tile) {
 // The native Tile emitter maps a singleton trailing GM dimension to DN.
 // Require an ordinary ND partition and a representable GM row stride.
 bool FitsPartition(const ExprPtr& tensor, const ExprPtr& offsets, const TileTypePtr& tile,
-                   const Rectangle& valid, const Scalars& scalars) {
+                   const Rectangle& valid, const Scalars& scalars,
+                   const std::unordered_set<const Var*>* runtime_origins = nullptr) {
   const auto gm = AsTensorTypeLike(tensor->GetType());
   const auto tuple = As<MakeTuple>(offsets);
   if (!AsVarLike(tensor) || !gm || gm->dtype_ != tile->dtype_ || !tuple ||
@@ -220,11 +224,26 @@ bool FitsPartition(const ExprPtr& tensor, const ExprPtr& offsets, const TileType
     return false;
   }
   const auto shape = StaticRectangle(gm->shape_);
-  const auto origin = BoundRectangle(tuple->elements_, scalars);
-  if (!shape || !origin || (*shape)[0] == 0 || (*shape)[1] <= 1 ||
+  if (!shape || tuple->elements_.size() != 2 || (*shape)[0] == 0 || (*shape)[1] <= 1 ||
       (*shape)[1] > std::numeric_limits<int32_t>::max() / tile->dtype_.GetByte() ||
-      !Fits(valid, *origin, *shape)) {
+      !Fits(valid, {0, 0}, *shape)) {
     return false;
+  }
+  // ND DMA uses the GM origin only to select the external address. For
+  // fully valid local tiles accept an unbound index, never a failed
+  // evaluation of an arbitrary expression or a known invalid origin.
+  for (size_t axis = 0; axis < 2; ++axis) {
+    const auto& expr = tuple->elements_[axis];
+    if (const auto offset = scalars.Get(expr)) {
+      if (*offset < 0 || static_cast<uint64_t>(*offset) > (*shape)[axis] - valid[axis]) return false;
+    } else {
+      const auto var = As<Var>(expr);
+      if (!runtime_origins || !var || !runtime_origins->count(var.get()) ||
+          scalars.visit.values.count(var.get()) || scalars.definitions.count(var.get()) ||
+          (*shape)[0] > std::numeric_limits<int64_t>::max() / tile->dtype_.GetByte() / (*shape)[1]) {
+        return false;
+      }
+    }
   }
   if (!gm->tensor_view_) return true;
   const auto& view = *gm->tensor_view_;
@@ -327,11 +346,29 @@ std::optional<VecWindow> RootWindow(const backend::Backend& backend, const CallP
   return window;
 }
 
+bool FullShape(const TileTypePtr& tile, const Rectangle& shape) {
+  return PlainVec(tile) && shape[0] && shape[1] && StaticRectangle(tile->shape_) == shape &&
+         StaticRectangle(GetValidShape(tile)) == shape;
+}
+
+// TBinOp, TBinSOp, TUnaryOp and TCvt use 32-byte blocks. A masked
+// final repeat is exact only at a block boundary. TCvtTail steps by
+// the physical row pitch in an eight-bit repeat-stride field.
+bool FullBlockRows(const TileTypePtr& tile, const Rectangle& shape) {
+  const auto bytes = tile->dtype_.GetByte();
+  return shape[1] <= 255 * 32 / bytes && shape[1] * bytes % 32 == 0;
+}
+
 bool SupportsDirectVecDestination(const backend::Backend& backend, const CallPtr& call,
                                   const TileTypePtr& result, const BufferViewAnalysis& views) {
-  const bool add = IsOp(call, "tile.add");
-  if ((!add && !IsOp(call, "tile.cast")) || call->args_.size() != (add ? 2 : 1) ||
-      (add && !call->kwargs_.empty()) || !result || result->dtype_ != DataType::FP32) {
+  const bool binary = IsOp(call, "tile.add") || IsOp(call, "tile.sub") || IsOp(call, "tile.mul") ||
+                      IsOp(call, "tile.minimum") || IsOp(call, "tile.maximum");
+  const bool scalar = IsOp(call, "tile.adds") || IsOp(call, "tile.subs") || IsOp(call, "tile.muls");
+  const bool cast = IsOp(call, "tile.cast");
+  if ((!binary && !scalar && !cast && !IsOp(call, "tile.abs")) ||
+      call->args_.size() != (binary || scalar ? 2 : 1) || (!cast && !call->kwargs_.empty()) || !result ||
+      (result->dtype_ != DataType::FP32 && result->dtype_ != DataType::FP16 &&
+       !(cast && result->dtype_ == DataType::BF16))) {
     return false;
   }
   const auto* info = backend.GetOpInfo(call->op_->name_);
@@ -339,37 +376,65 @@ bool SupportsDirectVecDestination(const backend::Backend& backend, const CallPtr
       backend.CheckOpSupport(call).status != backend::OpSupportStatus::Supported) {
     return false;
   }
-  const auto matches = [&](const TileTypePtr& tile, DataType dtype) {
-    return PlainVec(tile) && tile->dtype_ == dtype && PhysicalShapesEqual(tile->shape_, result->shape_) &&
-           PhysicalShapesEqual(GetValidShape(tile), result->shape_);
-  };
-  if (!matches(As<TileType>(call->GetType()), DataType::FP32)) return false;
-  for (const auto& arg : call->args_) {
-    if (!AsVarLike(arg) || !matches(As<TileType>(arg->GetType()), add ? DataType::FP32 : DataType::FP16) ||
-        views.IsWindow(arg) || !views.HasDenseRowPitch(arg)) {
+  const auto shape = StaticRectangle(result->shape_);
+  const auto type = As<TileType>(call->GetType());
+  if (!shape || !FullShape(type, *shape) || type->dtype_ != result->dtype_) return false;
+  for (size_t i = 0; i < (binary ? 2 : 1); ++i) {
+    const auto& arg = call->args_[i];
+    const auto input = As<TileType>(arg->GetType());
+    if (!AsVarLike(arg) || !FullShape(input, *shape) || (!cast && input->dtype_ != result->dtype_) ||
+        views.IsWindow(arg) || !views.HasDenseRowPitch(arg) ||
+        StorageOf(input).base == StorageOf(result).base) {
       return false;
     }
   }
-  // The simple binary emitter binds tadd directly. tcvt only uses
+  if (scalar) {
+    const auto value = As<ScalarType>(call->args_[1]->GetType());
+    return value && value->dtype_ == DataType::FP32 && result->dtype_ == DataType::FP32;
+  }
+  // The simple arithmetic emitters bind their result directly. tcvt only uses
   // GenerateInsOutsClause when neither explicit nor implicit scratch is needed.
-  if (add) return true;
-  if (call->GetKwarg<DataType>("target_type", DataType{}) != DataType::FP32) return false;
+  if (!cast) return true;
   const auto src = As<TileType>(call->args_[0]->GetType());
+  const auto narrow = [](DataType dtype) { return dtype == DataType::FP16 || dtype == DataType::BF16; };
+  if (call->GetKwarg<DataType>("target_type", DataType{}) != result->dtype_ ||
+      !((src->dtype_ == DataType::FP32 && narrow(result->dtype_)) ||
+        (narrow(src->dtype_) && result->dtype_ == DataType::FP32))) {
+    return false;
+  }
   const backend::OpScratchRequest request{
-      src->dtype_, std::nullopt, DataType::FP32,
+      src->dtype_, std::nullopt, result->dtype_,
       GetEmittedSaturationMode(call) == static_cast<int>(SaturationMode::kOn), src};
   const auto plan = backend.PlanOpScratch(call->op_->name_, request);
   return plan && plan->status == backend::OpScratchStatus::NotRequired;
 }
 
+bool VectorInstructionRows(const CallPtr& call, const Rectangle& shape) {
+  // An aligned destination can still support an ordinary store when
+  // the producer has a partial block or an unrepresentable stride.
+  if (!FullBlockRows(As<TileType>(call->GetType()), shape)) return false;
+  for (const auto& arg : call->args_) {
+    if (const auto tile = As<TileType>(arg->GetType()); tile && !FullBlockRows(tile, shape)) return false;
+  }
+  return true;
+}
+
+bool SupportsLiteralVectorFill(const CallPtr& call, const TileTypePtr& tile, const Rectangle& shape) {
+  // TExpandS.hpp uses a contiguous vector_dup count for full row-major
+  // tiles. Restrict the proof to the native 16- and 32-bit lane types.
+  const auto dtype = tile->dtype_;
+  return (dtype == DataType::FP16 || dtype == DataType::BF16 || dtype == DataType::FP32 ||
+          dtype == DataType::INT16 || dtype == DataType::INT32) &&
+         FullShape(As<TileType>(call->GetType()), shape) && As<TileType>(call->GetType())->dtype_ == dtype &&
+         FullBlockRows(tile, shape);
+}
+
 // InitMemRef emits allocs for parameters too, and preserves pinning on
 // the allocation statement. Check both before trusting an addressed handle.
-std::unordered_set<const Var*> LocalVecBases(const FunctionPtr& function, const AllocationExtents& extents) {
-  std::unordered_set<const Var*> bases;
-  if (function->ir_stage_ != FunctionIRStage::Functional ||
-      GetFunctionMemoryPlanner(function) != MemoryPlanner::DsaRP) {
-    return bases;
-  }
+using LocalBases = std::unordered_map<const Var*, MemorySpace>;
+
+LocalBases IndexLocalBases(const FunctionPtr& function, const AllocationExtents& extents) {
+  LocalBases bases;
   const auto body = As<SeqStmts>(function->body_);
   if (!body) return bases;
   for (const auto& stmt : body->stmts_) {
@@ -380,28 +445,29 @@ std::unordered_set<const Var*> LocalVecBases(const FunctionPtr& function, const 
     const auto space = As<ConstInt>(alloc->args_[0]);
     const auto bytes = As<ConstInt>(alloc->args_[1]);
     const auto extent = extents.find(assign->var_.get());
-    if (space && space->value_ == static_cast<int64_t>(MemorySpace::Vec) && bytes && bytes->value_ > 0 &&
+    if (space && space->value_ >= static_cast<int64_t>(MemorySpace::Vec) &&
+        space->value_ <= static_cast<int64_t>(MemorySpace::Acc) && bytes && bytes->value_ > 0 &&
         extent != extents.end() && extent->second == static_cast<uint64_t>(bytes->value_)) {
-      bases.insert(assign->var_.get());
+      bases.emplace(assign->var_.get(), static_cast<MemorySpace>(space->value_));
     }
   }
   for (const auto& param : function->params_) {
     const auto storage = StorageOf(param->GetType());
-    if (storage.space == MemorySpace::Vec) bases.erase(storage.base.get());
+    bases.erase(storage.base.get());
   }
   return bases;
 }
 
-bool LocalSingleSlot(const TileTypePtr& tile, const std::unordered_set<const Var*>& local_bases) {
+bool LocalSingleSlot(const TileTypePtr& tile, const LocalBases& local_bases) {
   const auto ref = GetTypeMemRef(tile).value_or(nullptr);
-  return ref && !ref->is_pinned_ && local_bases.count(ref->base_.get()) && ref->slot_count_ == 1 &&
-         !ref->slot_index_;
+  if (!ref || ref->is_pinned_ || ref->slot_count_ != 1 || ref->slot_index_) return false;
+  const auto found = local_bases.find(ref->base_.get());
+  return found != local_bases.end() && found->second == tile->memory_space_;
 }
 
 std::optional<VecWindow> DeclaredWindow(const backend::Backend& backend, const VarPtr& result,
                                         const AllocationExtents& extents,
-                                        const BufferViewAnalysis::View& view,
-                                        const std::unordered_set<const Var*>& local_bases,
+                                        const BufferViewAnalysis::View& view, const LocalBases& local_bases,
                                         const Scalars& scalars) {
   const auto tile = As<TileType>(result->GetType());
   if (!LocalSingleSlot(tile, local_bases)) return std::nullopt;
@@ -427,8 +493,7 @@ bool TiedToInput(const OperationSite& site) {
 std::optional<VecWindow> AliasWindow(const backend::Backend& backend, const VarPtr& source,
                                      const VarPtr& result, const OperationSite* reshape,
                                      const AllocationExtents& extents, const BufferViewAnalysis& views,
-                                     const std::unordered_set<const Var*>& local_bases,
-                                     const Scalars& scalars) {
+                                     const LocalBases& local_bases, const Scalars& scalars) {
   const auto parent = DeclaredWindow(backend, source, extents, views.Get(source), local_bases, scalars);
   const auto native = views.Get(result);
   auto child = DeclaredWindow(backend, result, extents, native, local_bases, scalars);
@@ -542,7 +607,8 @@ bool SupportedDmaType(DataType dtype) {
 }
 
 bool OrdinaryStore(const backend::Backend& backend, const OperationSite& site, const CallPtr& call,
-                   const TileTypePtr& tile, const Scalars& scalars) {
+                   const TileTypePtr& tile, const Scalars& scalars,
+                   const std::unordered_set<const Var*>* runtime_origins) {
   if (site.effects.pipe != PipeType::MTE3 || call->args_.size() != 3 || !PlainVec(tile) ||
       !SupportedDmaType(tile->dtype_) || GetIntKwarg(call->kwargs_, "st_phase", 0) != 0 ||
       GetIntKwarg(call->kwargs_, "atomic", 0) != 0 || GetOptionalDoubleKwarg(call->kwargs_, "pre_quant") ||
@@ -551,7 +617,7 @@ bool OrdinaryStore(const backend::Backend& backend, const OperationSite& site, c
     return false;
   }
   const auto valid = BoundRectangle(GetValidShape(tile), scalars);
-  return valid && FitsPartition(call->args_[2], call->args_[1], tile, *valid, scalars);
+  return valid && FitsPartition(call->args_[2], call->args_[1], tile, *valid, scalars, runtime_origins);
 }
 
 std::optional<std::vector<ByteRun>> DmaRows(const VecWindow& window, const TileTypePtr& tile,
@@ -593,6 +659,7 @@ struct BoxedTile {
   Rectangle shape;
   Rectangle valid;
   uint64_t extent;
+  bool local = false;
 };
 
 std::optional<BoxedTile> DescribeBoxedTile(const backend::Backend& backend, const VarPtr& value,
@@ -649,27 +716,82 @@ std::optional<std::vector<ByteRun>> NzGroups(const BoxedTile& source, Rectangle 
   return ExactRuns(source.extent, {{offset, window[1] * bytes / line, pitch, window[0] * line}});
 }
 
-bool IsMatLoad(const BoxedTile& mat, const Scalars& scalars) {
+bool BlockedNzPartition(const CallPtr& call, const TensorType& tensor, const Rectangle& shape) {
+  using namespace tensor_view_semantics;
+  const auto& view = tensor.tensor_view_;
+  const auto offsets = As<MakeTuple>(call->args_[1]);
+  if (!view || view->layout != TensorLayout::NZ || view->pad != PadValue::null || view->c0 ||
+      !IsBlockedNzShape(tensor.shape_, tensor.dtype_) || view->stride.size() != kNzBlockedRank ||
+      (!view->valid_shape.empty() && view->valid_shape.size() != kNzBlockedRank) || !offsets ||
+      offsets->elements_.size() != kNzBlockedRank) {
+    return false;
+  }
+  // CheckNzFormat and TLoadGm2L1Nz2nz use one burst per column
+  // block. The partition comes from valid_shape when present.
+  const uint64_t c0 = kNzC0SizeByte / tensor.dtype_.GetByte();
+  const auto [rows, cols] = shape;
+  if (rows % kNzFractalRow || cols % c0 || rows > 65535 || cols / c0 >= 4096) return false;
+  const std::array<uint64_t, kNzBlockedRank> partition{1, cols / c0, rows / kNzFractalRow, kNzFractalRow, c0};
+  for (size_t arg = 2; arg < call->args_.size(); ++arg) {
+    const auto dims = As<MakeTuple>(call->args_[arg]);
+    if (!dims || dims->elements_.size() != kNzBlockedRank) return false;
+    for (size_t axis = 0; axis < kNzBlockedRank; ++axis) {
+      if (GetConstantDimension(dims->elements_[axis]) != static_cast<int64_t>(partition[axis])) return false;
+    }
+  }
+  // The emitter's dense blocked strides are in elements. Bound their
+  // product in bytes before any address arithmetic, including batch stride.
+  int64_t stride = 1;
+  const int64_t limit = std::numeric_limits<int64_t>::max() / tensor.dtype_.GetByte();
+  for (size_t axis = kNzBlockedRank; axis-- > 0;) {
+    const auto size = GetConstantDimension(tensor.shape_[axis]);
+    const auto offset = GetConstantDimension(offsets->elements_[axis]);
+    if (!size || *size <= 0 || *size > std::numeric_limits<int32_t>::max() || !offset || *offset < 0 ||
+        *offset > *size - static_cast<int64_t>(partition[axis]) ||
+        GetConstantDimension(view->stride[axis]) != stride ||
+        (!view->valid_shape.empty() && GetConstantDimension(view->valid_shape[axis]) != size) ||
+        *size > limit / stride) {
+      return false;
+    }
+    stride *= *size;
+  }
+  // TLoadInstrGm2L1 falls back to one burst at a time for wide GM gaps.
+  return true;
+}
+
+bool IsMatLoad(const BoxedTile& mat, const Scalars& scalars,
+               const std::unordered_set<const Var*>* runtime_origins) {
   const auto& call = mat.definition;
   const auto dtype = mat.tile->dtype_;
   if (!IsOp(call, "tile.load") ||
       (dtype != DataType::INT8 && dtype != DataType::FP16 && dtype != DataType::BF16) ||
-      mat.valid != mat.shape || mat.shape[0] > 16384 || mat.shape[1] > 65535 ||
+      mat.valid != mat.shape || (call->args_.size() != 3 && call->args_.size() != 4) ||
+      !AsVarLike(call->args_[0]) ||
+      call->GetKwarg<MemorySpace>("target_memory", MemorySpace::Mat) != MemorySpace::Mat) {
+    return false;
+  }
+  const auto gm = AsTensorTypeLike(call->args_[0]->GetType());
+  if (!gm || gm->dtype_ != dtype) return false;
+  if (tensor_view_semantics::GetTensorLayout(*gm) == TensorLayout::NZ) {
+    return mat.local && BlockedNzPartition(call, *gm, mat.shape);
+  }
+  if (mat.shape[0] > 16384 || mat.shape[1] > 65535 ||
       !OrdinaryLoad(call, mat.tile, mat.shape, mat.valid, scalars) ||
-      !FitsPartition(call->args_[0], call->args_[1], mat.tile, mat.valid, scalars)) {
+      !FitsPartition(call->args_[0], call->args_[1], mat.tile, mat.valid, scalars, runtime_origins)) {
     return false;
   }
   // TLoadGm2L1Nd2nz encodes the GM row stride in 16 bits.
-  const auto gm = AsTensorTypeLike(call->args_[0]->GetType());
   return GetConstantDimension(gm->shape_[1]) <= 65535;
 }
 
 std::optional<std::vector<ByteRun>> MatTransfer(const BoxedTile& mat, const BoxedTile& dst,
                                                 const CallPtr& call, Direction direction,
-                                                const Scalars& scalars) {
-  if (!IsMatLoad(mat, scalars) || mat.tile->dtype_ != dst.tile->dtype_ || dst.valid != dst.shape ||
-      call->GetKwarg<bool>("pre_relu", false) || GetOptionalDoubleKwarg(call->kwargs_, "pre_quant") ||
-      GetIntKwarg(call->kwargs_, "st_phase", 0) != 0 || call->HasKwarg("dtype")) {
+                                                const Scalars& scalars,
+                                                const std::unordered_set<const Var*>* runtime_origins) {
+  if (!IsMatLoad(mat, scalars, runtime_origins) || mat.tile->dtype_ != dst.tile->dtype_ ||
+      dst.valid != dst.shape || call->GetKwarg<bool>("pre_relu", false) ||
+      GetOptionalDoubleKwarg(call->kwargs_, "pre_quant") || GetIntKwarg(call->kwargs_, "st_phase", 0) != 0 ||
+      call->HasKwarg("dtype")) {
     return std::nullopt;
   }
   const bool right = dst.tile->memory_space_ == MemorySpace::Right;
@@ -775,8 +897,11 @@ FootprintAnalysis::FootprintAnalysis(const backend::Backend& backend, const Func
     : backend_(backend), extents_(std::move(extents)) {
   const auto* target = backend.GetExtension<backend::AscendTargetSpec>();
   const auto* context = PassContext::Current();
-  native_a2a3_ =
-      target && target->toolchain.pto_target_arch == "a2a3" && !(context && context->GetEnableBufferIR());
+  const auto planner = GetFunctionMemoryPlanner(function);
+  native_a2a3_ = target && target->toolchain.pto_target_arch == "a2a3" &&
+                 function->ir_stage_ == FunctionIRStage::Functional && planner != MemoryPlanner::PtoAS &&
+                 !(context && context->GetEnableBufferIR());
+  dsa_rp_ = native_a2a3_ && planner == MemoryPlanner::DsaRP;
   // A tied result can be rebound by the emitter despite a different MemRef.
   // Propagate the conflict along alias edges, independently of site order.
   std::unordered_map<const Var*, std::vector<const Var*>> dependents;
@@ -818,7 +943,14 @@ FootprintAnalysis::FootprintAnalysis(const backend::Backend& backend, const Func
   // A copy has no site. For calls, match both the assignment and its
   // binding, since the same expression can occur in multiple statements.
   const BufferViewAnalysis views(function->body_);
-  const auto local_bases = LocalVecBases(function, extents_);
+  if (dsa_rp_) {
+    local_bases_ = IndexLocalBases(function, extents_);
+    runtime_origins_ = std::move(index.loop_indices);
+    for (const auto& param : function->params_) {
+      const auto type = As<ScalarType>(param->GetType());
+      if (type && type->dtype_.IsIndexLike()) runtime_origins_.insert(param.get());
+    }
+  }
   const VisitFacts empty;
   for (const auto& stmt : index.assignments) {
     const auto& result = stmt->var_;
@@ -840,9 +972,9 @@ FootprintAnalysis::FootprintAnalysis(const backend::Backend& backend, const Func
       const auto parent = windows_.find(source.get());
       if (parent == windows_.end() || !parent->second.fixed || parent->second.native.window) continue;
       const auto window =
-          AliasWindow(backend_, source, result, site, extents_, views, local_bases, {definitions_, empty});
+          AliasWindow(backend_, source, result, site, extents_, views, local_bases_, {definitions_, empty});
       if (window && window->native_root == (call ? key : parent->second.fixed->native_root)) {
-        windows_.emplace(key, WindowDefinition{call, native, key, window});
+        windows_.emplace(key, WindowDefinition{call, native, key, window, true});
       }
       continue;
     }
@@ -853,19 +985,28 @@ FootprintAnalysis::FootprintAnalysis(const backend::Backend& backend, const Func
       if (parent == windows_.end()) continue;
       descriptor = parent->second.descriptor;
     } else if (!IsOp(call, "tile.load") && !IsOp(call, "tile.full") && !IsOp(call, "tile.create")) {
-      if (!SupportsDirectVecDestination(backend_, call, As<TileType>(result->GetType()), views) ||
+      if (site->effects.pipe != PipeType::V ||
+          !SupportsDirectVecDestination(backend_, call, As<TileType>(result->GetType()), views) ||
           !DirectPayloadResult(*site)) {
         continue;
       }
       const auto window =
-          DeclaredWindow(backend_, result, extents_, native, local_bases, {definitions_, empty});
+          DeclaredWindow(backend_, result, extents_, native, local_bases_, {definitions_, empty});
       if (window) {
-        windows_.emplace(key, WindowDefinition{call, native, key, window});
+        windows_.emplace(key, WindowDefinition{call, native, key, window, true,
+                                               VectorInstructionRows(call, window->shape)});
       }
       continue;
     }
     auto& definition = windows_.emplace(key, WindowDefinition{call, native, descriptor, {}}).first->second;
     definition.fixed = ResolveWindow(result, empty, 0);
+    if (definition.fixed && !native.window &&
+        DeclaredWindow(backend_, result, extents_, native, local_bases_, {definitions_, empty})) {
+      definition.local_dense = true;
+      definition.vector_result =
+          IsOp(call, "tile.full") && site->effects.pipe == PipeType::V && DirectPayloadResult(*site) &&
+          SupportsLiteralVectorFill(call, As<TileType>(result->GetType()), definition.fixed->shape);
+    }
   }
 
   // Collect mutations after indexing all definitions. A later update
@@ -904,8 +1045,8 @@ FootprintAnalysis::FootprintAnalysis(const backend::Backend& backend, const Func
     } else {
       mutable_descriptors_.insert(descriptor);
       if (TiedToInput(site) && !uncertain_roots_.count(site.result.get()) &&
-          LocalSingleSlot(tile, local_bases) &&
-          LocalSingleSlot(As<TileType>(site.result->GetType()), local_bases)) {
+          LocalSingleSlot(tile, local_bases_) &&
+          LocalSingleSlot(As<TileType>(site.result->GetType()), local_bases_)) {
         mutation_aliases.emplace(site.result.get(), descriptor);
       }
     }
@@ -975,9 +1116,9 @@ std::optional<std::vector<ByteRun>> FootprintAnalysis::BoxedAccess(const Operati
                                                                    const SlotEffects& slot,
                                                                    Direction direction,
                                                                    const VisitFacts& visit) const {
-  if (slot.index != 0) return std::nullopt;
   const auto call = As<Call>(site.operation);
   const Scalars scalars{definitions_, visit};
+  const auto* origins = dsa_rp_ ? &runtime_origins_ : nullptr;
   const auto descriptor = [&](const VarPtr& value, MemorySpace space) -> std::optional<BoxedTile> {
     if (!value || mutable_spaces_.count(space) || uncertain_roots_.count(value.get()) ||
         descriptor_updates_.count(value.get())) {
@@ -987,6 +1128,10 @@ std::optional<std::vector<ByteRun>> FootprintAnalysis::BoxedAccess(const Operati
     if (found == definitions_.end()) return std::nullopt;
     const auto definition = As<Call>(found->second);
     auto tile = DescribeBoxedTile(backend_, value, definition, space, extents_);
+    if (tile && dsa_rp_) {
+      if (!LocalSingleSlot(tile->tile, local_bases_)) return std::nullopt;
+      tile->local = true;
+    }
     if (!tile || !IsOp(definition, "tile.set_validshape")) return tile;
     // A single, straight-line relabel of a direct tile.create supplies the
     // current handle. The original handle remains invalidated throughout.
@@ -1009,23 +1154,27 @@ std::optional<std::vector<ByteRun>> FootprintAnalysis::BoxedAccess(const Operati
     return tile;
   };
 
-  if (slot.is_result && direction == Direction::Write && site.effects.pipe == PipeType::MTE2 &&
-      IsOp(call, "tile.load")) {
+  if (slot.index == 0 && slot.is_result && direction == Direction::Write &&
+      site.effects.pipe == PipeType::MTE2 && IsOp(call, "tile.load")) {
     const auto mat = descriptor(slot.binding, MemorySpace::Mat);
-    if (!mat || !IsMatLoad(*mat, scalars)) return std::nullopt;
+    if (!mat || mat->definition != call || !IsMatLoad(*mat, scalars, origins)) return std::nullopt;
     return NzGroups(*mat, {0, 0}, mat->shape);
   }
-  if (site.effects.pipe == PipeType::MTE1 && (IsOp(call, "tile.extract") || IsOp(call, "tile.move")) &&
+  if (slot.index == 0 && site.effects.pipe == PipeType::MTE1 &&
+      (IsOp(call, "tile.extract") || IsOp(call, "tile.move")) &&
       slot.is_result == (direction == Direction::Write) && !call->args_.empty() && site.result) {
     const auto mat = descriptor(AsVarLike(call->args_[0]), MemorySpace::Mat);
     const auto space = StorageOf(site.result->GetType()).space;
     if (!mat || (space != MemorySpace::Left && space != MemorySpace::Right)) return std::nullopt;
     const auto dst = descriptor(site.result, *space);
-    if (!dst || GetDefinedMemRef(dst->tile)->base_ == GetDefinedMemRef(mat->tile)->base_) return std::nullopt;
-    return MatTransfer(*mat, *dst, call, direction, scalars);
+    if (!dst || dst->definition != call ||
+        GetDefinedMemRef(dst->tile)->base_ == GetDefinedMemRef(mat->tile)->base_) {
+      return std::nullopt;
+    }
+    return MatTransfer(*mat, *dst, call, direction, scalars, origins);
   }
-  if (site.effects.pipe == PipeType::FIX && !slot.is_result && direction == Direction::Read &&
-      IsOp(call, "tile.store") && call->args_.size() == 3) {
+  if (slot.index == 0 && site.effects.pipe == PipeType::FIX && !slot.is_result &&
+      direction == Direction::Read && IsOp(call, "tile.store") && call->args_.size() == 3) {
     const auto acc = descriptor(slot.binding, MemorySpace::Acc);
     if (!acc || (acc->tile->dtype_ != DataType::FP32 && acc->tile->dtype_ != DataType::INT32) ||
         (!IsOp(acc->definition, "tile.matmul") && !IsOp(acc->definition, "tile.matmul_acc")) ||
@@ -1042,18 +1191,22 @@ std::optional<std::vector<ByteRun>> FootprintAnalysis::BoxedAccess(const Operati
   }
 
   const bool update = IsOp(call, "tile.matmul_acc");
-  if (site.effects.pipe != PipeType::M ||
-      !(update ? (!slot.is_result && (call->args_.size() == 3 || call->args_.size() == 4))
-               : (slot.is_result && direction == Direction::Write && IsOp(call, "tile.matmul") &&
-                  call->args_.size() == 2))) {
+  const size_t left = update ? 1 : 0;
+  const bool operand = dsa_rp_ && !slot.is_result && direction == Direction::Read &&
+                       (slot.index == left || slot.index == left + 1);
+  const bool accumulator =
+      slot.index == 0 && (update ? !slot.is_result : slot.is_result && direction == Direction::Write);
+  if (site.effects.pipe != PipeType::M || (!operand && !accumulator) ||
+      !(update ? (call->args_.size() == 3 || call->args_.size() == 4)
+               : (IsOp(call, "tile.matmul") && call->args_.size() == 2))) {
     return std::nullopt;
   }
   const auto acc = descriptor(site.result, MemorySpace::Acc);
-  const auto lhs = descriptor(AsVarLike(call->args_[update ? 1 : 0]), MemorySpace::Left);
-  const auto rhs = descriptor(AsVarLike(call->args_[update ? 2 : 1]), MemorySpace::Right);
-  if (!acc || !lhs || !rhs) return std::nullopt;
+  const auto lhs = descriptor(AsVarLike(call->args_[left]), MemorySpace::Left);
+  const auto rhs = descriptor(AsVarLike(call->args_[left + 1]), MemorySpace::Right);
+  if (!acc || acc->definition != call || !lhs || !rhs) return std::nullopt;
   if (update) {
-    const auto prior = descriptor(slot.binding, MemorySpace::Acc);
+    const auto prior = descriptor(AsVarLike(call->args_[0]), MemorySpace::Acc);
     if (!prior || prior->shape != acc->shape || prior->valid != acc->valid ||
         prior->tile->dtype_ != acc->tile->dtype_ ||
         GetDefinedMemRef(prior->tile)->base_ != GetDefinedMemRef(acc->tile)->base_ ||
@@ -1062,7 +1215,18 @@ std::optional<std::vector<ByteRun>> FootprintAnalysis::BoxedAccess(const Operati
       return std::nullopt;
     }
   }
-  return MadBytes(*lhs, *rhs, *acc);
+  const auto bytes = MadBytes(*lhs, *rhs, *acc);
+  if (!operand || !bytes) return bytes;
+  // TMATMUL and TMATMUL_ACC both derive M,K from Left and N from
+  // Right. Initialization only changes the Acc read. A full input
+  // proof needs complete boxes on both sides, with no promoted row.
+  if (lhs->valid != lhs->shape || rhs->valid != rhs->shape || acc->valid != acc->shape ||
+      slot.binding != AsVarLike(call->args_[slot.index]) || slot.role != Role::Payload ||
+      site.effects.may_have_unlisted_effects || (update && !TiedToInput(site))) {
+    return std::nullopt;
+  }
+  const auto& input = slot.index == left ? *lhs : *rhs;
+  return ExactRuns(input.extent, {{0, 1, 0, input.extent}});
 }
 
 PhysicalAccess FootprintAnalysis::Describe(const OperationSite& site, const SlotEffects& slot,
@@ -1100,9 +1264,12 @@ PhysicalAccess FootprintAnalysis::Describe(const OperationSite& site, const Slot
   }
   const bool store = !slot.is_result && slot.index == 0 && direction == Direction::Read;
   const bool gm_write = !slot.is_result && slot.index == 2 && direction == Direction::Write;
+  const auto found = windows_.find(slot.binding.get());
+  const bool dense = found != windows_.end() && found->second.local_dense;
+  const auto* origins = dense ? &runtime_origins_ : nullptr;
   if ((store || gm_write) && IsOp(call, "tile.store")) {
     const auto source = As<TileType>(call->args_[0]->GetType());
-    if (!OrdinaryStore(backend_, site, call, source, scalars)) return access;
+    if (!OrdinaryStore(backend_, site, call, source, scalars, origins)) return access;
     // The emitter elides a statically empty ordinary store before reading
     // the live descriptor. This proof needs no allocation or view origin.
     if (tile_view_semantics::HasZeroValidExtent(GetValidShape(source))) {
@@ -1110,20 +1277,46 @@ PhysicalAccess FootprintAnalysis::Describe(const OperationSite& site, const Slot
       return access;
     }
   }
-  if (slot.index != 0) return access;
+  if (found == windows_.end()) return access;
   const auto tile = As<TileType>(slot.binding->GetType());
   const auto window = ResolveWindow(slot.binding, visit, 0);
   const auto extent = extents_.find(access.storage.base.get());
   if (!window || extent == extents_.end()) return access;
   const auto& geometry = *window;
-  const auto& definition = windows_.at(slot.binding.get());
+  const auto& definition = found->second;
+  const auto live_descriptor = [&](const WindowDefinition& handle) {
+    return !unresolved_vec_mutation_ && !mutable_descriptors_.count(handle.descriptor);
+  };
+  const bool live = live_descriptor(definition);
+  // All supported vector paths take the execution rectangle from dst.
+  // Even an unchanged source therefore needs live destination validity.
+  // A repeated operand retains both slots and each needs its own storage.
+  if (dense && live && slot.role == Role::Payload && site.effects.pipe == PipeType::V) {
+    const auto result = windows_.find(site.result.get());
+    if (result != windows_.end() && result->second.vector_result && result->second.call == call &&
+        live_descriptor(result->second) &&
+        ((slot.is_result && direction == Direction::Write) ||
+         (!slot.is_result && direction == Direction::Read))) {
+      // TADDS and TSUBS only execute when the live source and destination
+      // shapes agree. The destination declaration still proves a later store.
+      if (slot.is_result && (IsOp(call, "tile.adds") || IsOp(call, "tile.subs"))) {
+        const auto source = windows_.find(AsVarLike(call->args_[0]).get());
+        if (source == windows_.end() || !source->second.local_dense || !live_descriptor(source->second)) {
+          return access;
+        }
+      }
+      access.bytes = ExactRuns(extent->second, {{0, 1, 0, extent->second}});
+      return access;
+    }
+  }
+  if (slot.index != 0) return access;
   const bool load = IsOp(definition.call, "tile.load");
   const bool refill = load && slot.is_result && direction == Direction::Write &&
                       geometry.valid == geometry.shape && site.effects.pipe == PipeType::MTE2 &&
                       call == definition.call &&
-                      FitsPartition(call->args_[0], call->args_[1], tile, geometry.valid, scalars);
+                      FitsPartition(call->args_[0], call->args_[1], tile, geometry.valid, scalars, origins);
   if ((store && IsOp(call, "tile.store")) || refill) {
-    if (!unresolved_vec_mutation_ && !mutable_descriptors_.count(definition.descriptor)) {
+    if (live) {
       access.bytes = DmaRows(geometry, tile, extent->second);
     }
   } else if ((load || IsOp(definition.call, "tile.full")) && !slot.is_result &&

@@ -199,6 +199,49 @@ void CheckAlternatingRows() {
   assert(!describe({{{i.get(), 0}, {row.get(), std::numeric_limits<int64_t>::max()}}}));
 }
 
+void CheckDynamicDmaOrigin() {
+  const auto row = std::make_shared<ir::Var>("row", std::make_shared<ir::ScalarType>(DataType::INDEX), span);
+  const auto tensor =
+      std::make_shared<ir::TensorType>(std::vector<int64_t>{8, 16}, DataType::FP32, std::nullopt);
+  const auto src = std::make_shared<ir::Var>("src", tensor, span);
+  const auto base = std::make_shared<ir::Var>("base", ir::GetPtrType(), span);
+  const auto ref = std::make_shared<ir::MemRef>(base, 0, 256, span);
+  const auto type = std::make_shared<ir::TileType>(std::vector<int64_t>{4, 16}, DataType::FP32, ref,
+                                                   std::nullopt, ir::MemorySpace::Vec);
+  const auto tile = std::make_shared<ir::Var>("tile", type, span);
+  const auto origin = Tuple(row, Index(0));
+  const auto load = Call("tile.load", type, {src, origin, Tuple(Index(4), Index(16))});
+  const auto store = Call("tile.store", tensor, {tile, origin, src});
+  const auto body = std::make_shared<ir::SeqStmts>(
+      std::vector<ir::StmtPtr>{ir::CreateAllocStatement(ref, ir::MemorySpace::Vec), Assign(tile, load),
+                               std::make_shared<ir::EvalStmt>(store, span)},
+      span);
+  const auto function = std::make_shared<ir::Function>(
+      "kernel", std::vector<ir::VarPtr>{src, row},
+      std::vector<ir::ParamDirection>{ir::ParamDirection::InOut, ir::ParamDirection::In},
+      std::vector<ir::TypePtr>{}, body, span, ir::FunctionType::AIV);
+  const auto& backend = pypto::backend::Backend910::Instance();
+  const auto sites = adapter::CollectOperationSites(function, backend);
+  const adapter::FootprintAnalysis analysis(backend, function, sites, {{base.get(), 256}});
+  const auto query = [&](const adapter::VisitFacts& facts, bool valid) {
+    const auto& refill = sites.at(1);
+    const auto& drain = sites.back();
+    for (const auto& access :
+         {analysis.Describe(refill, refill.effects.slots.back(), Direction::Write, facts),
+          analysis.Describe(drain, drain.effects.slots.front(), Direction::Read, facts)}) {
+      assert(access.bytes.has_value() == valid);
+      if (valid) assert(access.bytes->size() == 1 && access.bytes->front().width == 256);
+    }
+  };
+  // An unbound parameter only changes the GM address. A known invalid
+  // value must never fall back to that unbound case.
+  query({}, true);
+  query({{{row.get(), 4}}}, true);
+  query({{{row.get(), 5}}}, false);
+  query({{{row.get(), -1}}}, false);
+  query({{{row.get(), std::numeric_limits<int64_t>::max()}}}, false);
+}
+
 void CheckVecDeclarations() {
   const auto base = std::make_shared<ir::Var>("base", ir::GetPtrType(), span);
   const std::vector<int64_t> shape{4, 16};
@@ -440,6 +483,45 @@ ir::VarPtr Box(const char* name, ir::MemorySpace space, DataType dtype, int64_t 
   return std::make_shared<ir::Var>(name, type, span);
 }
 
+void CheckBlockedNzLoad() {
+  adapter::AllocationExtents extents;
+  const auto mat = Box("mat", ir::MemorySpace::Mat, DataType::INT8, 96, 64, extents);
+  const auto ref = ir::GetTypeMemRef(mat->GetType()).value();
+  const auto tuple = [](const std::vector<int64_t>& values) {
+    std::vector<ir::ExprPtr> dims;
+    for (const auto value : values) dims.push_back(Index(value));
+    return std::make_shared<ir::MakeTuple>(dims, span);
+  };
+  const auto shape = std::vector<int64_t>{2, 6, 8, 16, 32};
+  const auto stride = std::vector<int64_t>{24576, 4096, 512, 32, 1};
+  const auto offset = std::vector<int64_t>{1, 2, 2, 0, 0};
+  const auto partition = std::vector<int64_t>{1, 2, 6, 16, 32};
+  const auto query = [&](const std::vector<int64_t>& strides, const std::vector<int64_t>& offsets,
+                         const std::vector<int64_t>& valid, bool pinned = false) {
+    const ir::TensorView view(strides, ir::TensorLayout::NZ);
+    const auto tensor = std::make_shared<ir::TensorType>(shape, DataType::INT8, std::nullopt, view);
+    const auto src = std::make_shared<ir::Var>("src", tensor, span);
+    const auto load =
+        Call("tile.load", mat->GetType(), {src, tuple(offsets), tuple(partition), tuple(valid)});
+    const auto function =
+        Kernel({ir::CreateAllocStatement(ref, ir::MemorySpace::Mat, pinned), Assign(mat, load)});
+    const auto& backend = pypto::backend::Backend910::Instance();
+    const auto sites = adapter::CollectOperationSites(function, backend);
+    const adapter::FootprintAnalysis analysis(backend, function, sites, extents);
+    const auto& site = sites.back();
+    return analysis.Describe(site, site.effects.slots.back(), Direction::Write, {}).bytes;
+  };
+  const auto runs = query(stride, offset, partition);
+  assert(runs && runs->size() == 1 && runs->front().offset == 0 && runs->front().width == 6144);
+  assert(!query(stride, offset, partition, true));
+  assert(!query({24576, 4096, 512, 32, 2}, offset, partition));
+  assert(!query({24576, 3072, 512, 32, 1}, offset, partition));
+  assert(!query(stride, {1, 2, 3, 0, 0}, partition));
+  assert(!query(stride, {1, 2, 2, 0, 1}, partition));
+  assert(!query(stride, offset, {1, 2, 5, 16, 32}));
+  assert(!query(stride, offset, {1, 2, 6, 16, 16}));
+}
+
 void CheckNzTransfer(bool tail) {
   const auto k = std::make_shared<ir::Var>("k", std::make_shared<ir::ScalarType>(DataType::INDEX), span);
   const auto tensor =
@@ -518,8 +600,12 @@ void CheckMadGeometry(DataType dtype, int64_t k, int64_t valid_rows, int64_t val
   };
   const auto lhs = narrow(left, valid_rows, k);
   const auto rhs = narrow(right, k, valid_cols);
+  const auto alloc = [](const ir::VarPtr& value) {
+    const auto tile = ir::As<ir::TileType>(value->GetType());
+    return ir::CreateAllocStatement(ir::GetDefinedMemRef(tile), *tile->memory_space_);
+  };
   const auto function =
-      Kernel({create(left, 16, k), create(right, k, 32),
+      Kernel({alloc(left), alloc(right), alloc(acc), create(left, 16, k), create(right, k, 32),
               Assign(acc, Call("tile.matmul", acc->GetType(), {left, right})),
               Assign(lhs, Call("tile.set_validshape", lhs->GetType(), {left, Index(valid_rows), Index(k)})),
               Assign(rhs, Call("tile.set_validshape", rhs->GetType(), {right, Index(k), Index(valid_cols)})),
@@ -536,6 +622,18 @@ void CheckMadGeometry(DataType dtype, int64_t k, int64_t valid_rows, int64_t val
   const adapter::VisitFacts accumulate{{{pred.get(), 0}}};
   assert(query(Direction::Read, init).value().empty());
   assert(!query(Direction::Read, {}));
+  // The condition only selects the old Acc read. A partial input
+  // cannot establish a full operand footprint even for an exact Acc prefix.
+  for (const auto& facts : {init, accumulate, adapter::VisitFacts{}}) {
+    for (size_t index : {1, 2}) {
+      const auto input = analysis.Describe(site, site.effects.slots.at(index), Direction::Read, facts).bytes;
+      if (expected_bytes && valid_rows == 16 && valid_cols == 32) {
+        assert(input && input->size() == 1 && input->front().width == (index == 1 ? 512 : 1024));
+      } else {
+        assert(!input);
+      }
+    }
+  }
   for (const auto& runs : {query(Direction::Read, accumulate), query(Direction::Write, init),
                            query(Direction::Write, accumulate), query(Direction::Write, {})}) {
     if (!expected_bytes) {
@@ -586,19 +684,21 @@ int main() {
   ir::PassContext context({}, ir::VerificationLevel::Basic, ir::DiagnosticPhase::None, {},
                           ir::MemoryPlanner::DsaRP, false, ir::kDefaultRuntimeKind, false);
   context.EnterContext();
+  CheckDynamicDmaOrigin();
   CheckVecDeclarations();
   CheckConflictingJoin();
   CheckDynamicSliceDepth();
-  context.ExitContext();
-  CheckSlots();
-  CheckRowSumWidth();
-  CheckNzTransfer(false);
-  CheckNzTransfer(true);
+  CheckBlockedNzLoad();
   CheckMadGeometry(DataType::BF16, 16, 16, 16, 1024);
   CheckMadGeometry(DataType::FP16, 16, 16, 32, 2048);
   CheckMadGeometry(DataType::BF16, 16, 1, 16, std::nullopt);
   CheckMadGeometry(DataType::FP16, 16, 16, 24, std::nullopt);
   CheckMadGeometry(DataType::INT8, 32, 16, 16, std::nullopt);
   CheckMadGeometry(DataType::FP16, 4096, 16, 16, std::nullopt);
+  context.ExitContext();
+  CheckSlots();
+  CheckRowSumWidth();
+  CheckNzTransfer(false);
+  CheckNzTransfer(true);
   CheckMadPredicate();
 }

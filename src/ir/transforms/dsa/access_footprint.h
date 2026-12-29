@@ -87,6 +87,8 @@ class FootprintAnalysis {
     BufferViewAnalysis::View native;
     const Var* descriptor;
     std::optional<VecWindow> fixed;
+    bool local_dense = false;
+    bool vector_result = false;
   };
 
   std::optional<VecWindow> ResolveWindow(const VarPtr& value, const VisitFacts& visit, unsigned depth) const;
@@ -99,7 +101,10 @@ class FootprintAnalysis {
   const backend::Backend& backend_;
   const AllocationExtents extents_;
   bool native_a2a3_;
+  bool dsa_rp_;
+  std::unordered_map<const Var*, MemorySpace> local_bases_;
   std::unordered_map<const Var*, ExprPtr> definitions_;
+  std::unordered_set<const Var*> runtime_origins_;
   std::unordered_map<const Var*, WindowDefinition> windows_;
   std::unordered_set<MemorySpace> mutable_spaces_;
   std::unordered_map<const Var*, size_t> descriptor_updates_;

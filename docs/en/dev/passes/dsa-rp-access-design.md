@@ -47,7 +47,7 @@ whole-buffer checks. This sketch shows how the two queries fit together.
 ```cpp
 auto sites = CollectOperationSites(func, backend);
 const auto root_extents = IndexAllocationExtents(plan);
-FootprintAnalysis footprints(backend, func->body_, sites, root_extents);
+FootprintAnalysis footprints(backend, func, sites, root_extents);
 
 // One slot of this site, under facts supplied for this visit
 const auto& site = sites[site_index];
@@ -494,28 +494,31 @@ The following table covers active directions. A disabled direction is empty.
 | Operation | Exact or empty when proved | Where evidence is missing |
 | --- | --- | --- |
 | Vec load and store | Direct full aligned load writes and ordinary store reads through certified descriptors, including pitched slices. A statically elided store reads nothing. | GM bytes, phased stores, uncertain padding or a mutable live descriptor |
+| Dense Vec instructions | Full literal fill writes, pointwise arithmetic and direct floating casts read and write the certified local tiles below. | Partial blocks, unsupported forms, scratch-backed casts and uncertain live extents |
 | Scalar Vec access | A selected lane of a direct dense load or literal full, including a checked slot displacement | Other producers, an out-of-range index or an unresolved slot |
 | Row sum | On a direct load with separate scratch created by `tile.create`, up to 256 valid bytes per row need no scratch. Above 256 and below 512, the write covers the first 256 bytes per row and the incoming read is empty. | A missing live mask, a possibly rebound handle or a wider reduction without a verified scratch rule |
-| Mat load | A full, aligned ND partition writes all NZ groups for INT8, FP16 or BF16. The GM read stays unknown. | A blocked GM source needs its own lowering proof. With a partial group the logical payload leaves padding unresolved. |
+| Mat load | A full, aligned ND or canonical blocked NZ partition writes all NZ groups for INT8, FP16 or BF16. The GM read stays unknown. | Partial groups, invalid strides, uncertain partition dimensions or offsets outside the supported forms |
 | Mat extract and move | An aligned transfer reads the selected NZ groups and writes the full Left or Right tile. The INT8 Right path requires whole 32 × 32 transpose blocks. | A missing index, an unverified layout or rounding at a boundary |
-| MAD and FIX | A MAD writes complete 16 × 16 Acc boxes across the full row pitch. Accumulation reads that range, initialization reads nothing and an unbound predicate leaves the read unknown. An ordinary FIX store reads its own full Acc rectangle. | Partial boxes, promoted single rows, unsupported dtype combinations or K greater than 4095 |
+| MAD and FIX | MAD reads complete Left and Right operands and writes complete 16 × 16 Acc boxes across the full row pitch. Accumulation reads that range, initialization skips the old Acc read and an unbound predicate leaves the Acc read unknown. An ordinary FIX store reads its own full Acc rectangle. | Partial boxes, promoted single rows, unsupported dtype combinations or K greater than 4095 |
 
-For the ordinary ND case in `test_terminal_mat_slice_pairs`, the Mat read
-above and the 3072-byte refill are exact. The blocked GM variant lacks
-a verified load rule, so both Mat writes and the dependent transfers stay
-unknown. In `test_partial_box_column_write_preserves_live_suffix`,
-a single static update to a directly created Right descriptor can narrow
-the MAD write to 1024 bytes while FIX reads 2048. Use of the original
-Right descriptor stays unresolved across its update, so the seed MAD
-write remains unknown. A 16 × 32 INT32 result
-can likewise write 2048 bytes within a 4096-byte reservation. Allocation
-size alone does not establish a write.
+With local DSA-RP storage, `TLoadGm2L1Nd2nz` uses the full partition and
+Mat row pitch independently of a bare runtime GM index. For NZ, the
+analysis accepts dense rank-five strides and a single-batch partition
+`[1, C/C0, R/16, 16, C0]`, where C0 counts elements in a 32-byte line.
+The native `CheckNzFormat` checks the product of batch count, column blocks
+and C0. `TLoadGm2L1Nz2nz` iterates over batches. The analysis checks offsets,
+both shape tuples, fewer than 4096 bursts and at most 65535 rows. A wide
+GM gap uses individual bursts. The 96 × 64 INT8 load writes 6144 bytes in either layout.
 
-#### Vec descriptors for ordinary stores
+Both MAD forms read the same full inputs regardless of initialization.
+In `test_partial_box_column_write_preserves_live_suffix`, a static Right
+update narrows the MAD write to 1024 bytes while FIX reads 2048. The
+partial operand reads and the seed MAD write remain unknown.
 
-A store can read known bytes even when the producer's write is unknown.
-The descriptor establishes the read geometry. Initialization and release
-require separate evidence.
+#### Dense Vec instructions and store descriptors
+
+The descriptor establishes store geometry. Producer accesses require their
+own instruction proof, and release requires separate evidence.
 
 For full FP32 Vec `a[4,16]`, FP16 Vec `b[4,16]` and FP32 Vec `d[2,32]`
 from ordinary loads, vary the definition of `c` in this example.
@@ -528,30 +531,44 @@ return pl.store(c, [0, 0], out)
 | Definition or use | Local store read |
 | --- | --- |
 | Load or literal full, 4 × 16 FP32 | `[0,256)` |
-| `add(a,a)` or direct cast of b to FP32 | `[0,256)` on the result. Producer reads and write remain unknown. |
+| `add(a,a)` or direct cast of b to FP32 | `[0,256)` on the result. Add reads each input slot over 256 bytes. Cast reads 128 bytes. |
 | `c = a` or `reshape(d,[4,16])` | `[0,256)` on the shared base. The definition only establishes a descriptor. |
 | Slice 2 × 8 at (1,8) after copy or reshape to 4 × 16 | `(96,2,64,32)` covering `[96,128)` and `[160,192)` |
 | Copy or reshape of that pitched slice | Unknown |
 
-In `src/ir/transforms/dsa/access_footprint.cpp`, the additional proofs require
-native A2/A3 Tile IR and `GetFunctionMemoryPlanner(func) == MemoryPlanner::DsaRP`.
-This excludes per-function PTOAS delegation. `DefinitionIndex` records direct
-assignments in lexical order, including copies without operation sites. Calls
-must match both the expression and its binding. Conflicts propagate through
-ties, joins and loop backedges.
+These proofs require native A2/A3 Tile IR with effective DSA-RP planning.
+`DefinitionIndex` records direct assignments in lexical order, including copies.
+Calls must match both expression and binding. Conflicts propagate through ties,
+joins and loop backedges.
 
 `DeclaredWindow` requires a local unpinned `tile.alloc`, one unindexed slot,
-zero offset and a positive static rank-two plain Vec with full declared validity.
-The dense physical byte count, reference size and allocation extent must agree
-within Vec capacity. Pinning is checked on the allocation statement because
-InitMemRef clears the flag on the MemRef. Vec parameter bases are excluded
-even when InitMemRef emits an ordinary allocation for them.
+zero offset and a fully valid static rank-two plain Vec. Dense physical size,
+reference size and allocation extent must agree within Vec capacity.
+InitMemRef clears the MemRef pin flag and emits allocations for parameters,
+so the check uses the allocation statement and excludes Vec parameter bases.
 
-`SupportsDirectVecDestination` checks the native output paths for binary FP32
-add in `pto_ops_elementwise.cpp` and unary FP16 to FP32 cast in `pto_ops_cast.cpp`.
-Both require backend support, equal shapes, dense plain operands, known effects
-and one directly bound, untied payload result. Cast excludes explicit scratch
-and requires `PlanOpScratch` to return `NotRequired`.
+The native paths in `pto_ops_elementwise.cpp` include FP16 and FP32 add, sub,
+mul, minimum, maximum and abs, plus FP32 adds, subs and muls. Literal
+`tile.full` uses TEXPANDS for FP16, BF16, FP32, INT16 and INT32.
+The direct TCVT path in `pto_ops_cast.cpp` supports FP32 conversions to
+and from FP16 or BF16. It excludes explicit scratch and requires
+`PlanOpScratch` to return `NotRequired`.
+
+The proof checks backend support, equal shapes, dense operands, known effects
+and one directly bound, untied payload result. Rows must contain whole
+32-byte blocks and fit the 255-block repeat stride for producer access.
+An aligned store can still be exact when a cast reads a partial source block.
+The A2/A3 kernels in
+`TBinOp.hpp`, `TBinSOp.hpp`, `TUnaryOp.hpp` and `TCvt.hpp` use the destination's
+live rectangle. A changed destination invalidates all reads and writes.
+Each input needs a live local descriptor. TADDS and TSUBS also require
+matching live shapes for writes. A 4 × 16 FP32 load, add, FP16 cast and
+store use three local buffers of 256, 256 and 128 bytes.
+
+For a full aligned local ND transfer, an unbound scalar parameter or loop
+index can select the GM origin. `TLoadGm2ubNd2nd` and `TStoreUb2gmNd2nd`
+derive local bursts from the partition and tile geometry. Known offsets
+must fit the partition. Unresolved expressions and GM byte ranges stay unknown.
 
 A copy or reshape needs a certified dense non-slice parent with identical
 base, offset, dtype and byte count. A copy retains the native view root and
@@ -572,9 +589,7 @@ for invalidation. An unresolved mutation still invalidates all Vec descriptors.
 Only static geometry is cached. Each visit can resolve up to 16 dynamic
 links and evaluate up to 32 nodes per scalar expression.
 
-`test_dsa_operation_effects.py` compares the pre-allocation facts with addressed
-PTO. `dsa_access_footprint_test.cpp` exercises allocation mismatches, conflicting
-ties, long chains and repeated visits with different indices.
+Python tests compare pre-allocation facts with addressed PTO. Native tests cover conflicts, chains and visits.
 
 #### Consolidation with production
 
@@ -711,13 +726,10 @@ identities and run construction private to DSA-RP.
   for unresolved live width and any path without an equivalent contract.
   Preserve the source effect. No release or ordering inference is needed.
 
-**5. Validate boxed layouts separately.** In the same query, start with
-the INT8 Mat case above. Adapt the NZ group and tail arithmetic from
-`reuse_footprint.cpp:694–846`. Check the load, move and extract paths
-individually, including transpose, alignment and the destination layout.
-Then evaluate FIX reads and MAD writes using the boxed Acc geometry in
-`reuse_footprint.cpp:246–259,598–673`. Keep initialization predicates
-separate from byte geometry.
+**5. Validate boxed layouts separately.** Check ND and NZ loads, move
+and extract paths, including transpose and alignment. Evaluate FIX and
+MAD using the boxed Acc geometry in `reuse_footprint.cpp:246–259,598–673`.
+Keep initialization predicates separate from byte geometry.
 
 - **Gate.** Compare compact runs against independently enumerated bytes
   in small C++ cases. Verify stripe gaps, full groups, a partial tail,
