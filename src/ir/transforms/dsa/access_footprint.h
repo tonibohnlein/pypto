@@ -22,6 +22,7 @@
 
 #include "operation_effects.h"
 #include "pypto/ir/expr.h"
+#include "pypto/ir/function.h"
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
@@ -62,7 +63,9 @@ using AllocationExtents = std::unordered_map<const Var*, uint64_t>;
 AllocationExtents IndexAllocationExtents(const AllocationPlan& plan);
 
 struct VecWindow {
-  const Var* owner;
+  // The emitter's origin for subviews. Validity belongs to a descriptor,
+  // and physical storage belongs to the MemRef base.
+  const Var* native_root;
   std::array<uint64_t, 2> shape;
   std::array<uint64_t, 2> valid;
   uint64_t offset;
@@ -72,7 +75,7 @@ struct VecWindow {
 class FootprintAnalysis {
  public:
   // Use the same backend and function scope as CollectOperationSites.
-  FootprintAnalysis(const backend::Backend& backend, const StmtPtr& body,
+  FootprintAnalysis(const backend::Backend& backend, const FunctionPtr& function,
                     const std::vector<OperationSite>& sites, AllocationExtents extents);
 
   PhysicalAccess Describe(const OperationSite& site, const SlotEffects& slot, Direction direction,
@@ -82,6 +85,7 @@ class FootprintAnalysis {
   struct WindowDefinition {
     CallPtr call;
     BufferViewAnalysis::View native;
+    const Var* descriptor;
     std::optional<VecWindow> fixed;
   };
 
@@ -99,7 +103,7 @@ class FootprintAnalysis {
   std::unordered_map<const Var*, WindowDefinition> windows_;
   std::unordered_set<MemorySpace> mutable_spaces_;
   std::unordered_map<const Var*, size_t> descriptor_updates_;
-  std::unordered_set<const Var*> mutable_owners_;
+  std::unordered_set<const Var*> mutable_descriptors_;
   bool unresolved_vec_mutation_ = false;
   std::unordered_set<const Var*> uncertain_roots_;
 };

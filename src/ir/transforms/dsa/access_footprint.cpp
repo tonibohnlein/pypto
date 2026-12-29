@@ -26,7 +26,9 @@
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/op_rules.h"
 #include "pypto/core/dtype.h"
+#include "pypto/ir/cast_saturation.h"
 #include "pypto/ir/expr.h"
+#include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/memref.h"
@@ -41,6 +43,7 @@
 #include "pypto/ir/transforms/utils/buffer_view_analysis.h"
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
+#include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
@@ -77,8 +80,15 @@ class DefinitionIndex : public IRVisitor {
                   std::function<void(const ExprPtr&, const Var*)> record_alias)
       : definitions_(definitions), record_alias_(std::move(record_alias)) {}
 
+  std::vector<AssignStmtPtr> assignments;
+
  private:
+  // Only statements define bindings. A shared expression DAG must not
+  // expand into a traversal for each path to a leaf.
+  void VisitExpr(const ExprPtr&) override {}
+
   void VisitStmt_(const AssignStmtPtr& stmt) override {
+    assignments.push_back(stmt);
     definitions_.emplace(stmt->var_.get(), stmt->value_);
     if (AsVarLike(stmt->value_)) record_alias_(stmt->value_, stmt->var_.get());
   }
@@ -267,15 +277,9 @@ std::optional<uint64_t> CheckedOffset(const MemRefPtr& ref, uint64_t extent, con
   return origin;
 }
 
-std::optional<VecWindow> RootWindow(const backend::Backend& backend, const CallPtr& call,
-                                    const VarPtr& result, const AllocationExtents& extents,
-                                    const BufferViewAnalysis::View& view, const Scalars& scalars) {
-  const bool load = IsOp(call, "tile.load");
-  const bool create = IsOp(call, "tile.create");
-  if (!result || (!load && !create && !IsOp(call, "tile.full")) || !backend.GetOpInfo(call->op_->name_) ||
-      backend.CheckOpSupport(call).status != backend::OpSupportStatus::Supported) {
-    return std::nullopt;
-  }
+std::optional<VecWindow> StorageWindow(const backend::Backend& backend, const VarPtr& result,
+                                       const AllocationExtents& extents, const BufferViewAnalysis::View& view,
+                                       const Scalars& scalars) {
   const auto tile = As<TileType>(result->GetType());
   if (!PlainVec(tile)) return std::nullopt;
   const auto ref = GetTypeMemRef(tile).value_or(nullptr);
@@ -292,18 +296,187 @@ std::optional<VecWindow> RootWindow(const backend::Backend& backend, const CallP
   if (!shape || !valid || view.window || !view.row_bytes || !Fits(*valid, {0, 0}, *shape)) {
     return std::nullopt;
   }
+  return VecWindow{result.get(), *shape, *valid, *offset, static_cast<uint64_t>(*view.row_bytes)};
+}
+
+std::optional<VecWindow> RootWindow(const backend::Backend& backend, const CallPtr& call,
+                                    const VarPtr& result, const AllocationExtents& extents,
+                                    const BufferViewAnalysis::View& view, const Scalars& scalars) {
+  const bool load = IsOp(call, "tile.load");
+  const bool create = IsOp(call, "tile.create");
+  if (!result || (!load && !create && !IsOp(call, "tile.full")) || !backend.GetOpInfo(call->op_->name_) ||
+      backend.CheckOpSupport(call).status != backend::OpSupportStatus::Supported) {
+    return std::nullopt;
+  }
+  const auto window = StorageWindow(backend, result, extents, view, scalars);
+  if (!window) return std::nullopt;
+  const auto tile = As<TileType>(result->GetType());
+  const auto& shape = window->shape;
+  const auto& valid = window->valid;
   if (load) {
-    if (!OrdinaryLoad(call, tile, *shape, *valid, scalars)) return std::nullopt;
+    if (!OrdinaryLoad(call, tile, shape, valid, scalars)) return std::nullopt;
   } else if (create) {
     if (call->args_.size() != 1 || call->GetKwarg<DataType>("dtype", DataType{}) != tile->dtype_) {
       return std::nullopt;
     }
     const auto sizes = As<MakeTuple>(call->args_[0]);
     if (!sizes || StaticRectangle(sizes->elements_) != shape || valid != shape) return std::nullopt;
-  } else if (valid != shape || !LiteralFill(call, tile, *shape)) {
+  } else if (valid != shape || !LiteralFill(call, tile, shape)) {
     return std::nullopt;
   }
-  return VecWindow{result.get(), *shape, *valid, *offset, static_cast<uint64_t>(*view.row_bytes)};
+  return window;
+}
+
+bool SupportsDirectVecDestination(const backend::Backend& backend, const CallPtr& call,
+                                  const TileTypePtr& result, const BufferViewAnalysis& views) {
+  const bool add = IsOp(call, "tile.add");
+  if ((!add && !IsOp(call, "tile.cast")) || call->args_.size() != (add ? 2 : 1) ||
+      (add && !call->kwargs_.empty()) || !result || result->dtype_ != DataType::FP32) {
+    return false;
+  }
+  const auto* info = backend.GetOpInfo(call->op_->name_);
+  if (!info || !info->codegen_func ||
+      backend.CheckOpSupport(call).status != backend::OpSupportStatus::Supported) {
+    return false;
+  }
+  const auto matches = [&](const TileTypePtr& tile, DataType dtype) {
+    return PlainVec(tile) && tile->dtype_ == dtype && PhysicalShapesEqual(tile->shape_, result->shape_) &&
+           PhysicalShapesEqual(GetValidShape(tile), result->shape_);
+  };
+  if (!matches(As<TileType>(call->GetType()), DataType::FP32)) return false;
+  for (const auto& arg : call->args_) {
+    if (!AsVarLike(arg) || !matches(As<TileType>(arg->GetType()), add ? DataType::FP32 : DataType::FP16) ||
+        views.IsWindow(arg) || !views.HasDenseRowPitch(arg)) {
+      return false;
+    }
+  }
+  // The simple binary emitter binds tadd directly. tcvt only uses
+  // GenerateInsOutsClause when neither explicit nor implicit scratch is needed.
+  if (add) return true;
+  if (call->GetKwarg<DataType>("target_type", DataType{}) != DataType::FP32) return false;
+  const auto src = As<TileType>(call->args_[0]->GetType());
+  const backend::OpScratchRequest request{
+      src->dtype_, std::nullopt, DataType::FP32,
+      GetEmittedSaturationMode(call) == static_cast<int>(SaturationMode::kOn), src};
+  const auto plan = backend.PlanOpScratch(call->op_->name_, request);
+  return plan && plan->status == backend::OpScratchStatus::NotRequired;
+}
+
+// InitMemRef emits allocs for parameters too, and preserves pinning on
+// the allocation statement. Check both before trusting an addressed handle.
+std::unordered_set<const Var*> LocalVecBases(const FunctionPtr& function, const AllocationExtents& extents) {
+  std::unordered_set<const Var*> bases;
+  if (function->ir_stage_ != FunctionIRStage::Functional ||
+      GetFunctionMemoryPlanner(function) != MemoryPlanner::DsaRP) {
+    return bases;
+  }
+  const auto body = As<SeqStmts>(function->body_);
+  if (!body) return bases;
+  for (const auto& stmt : body->stmts_) {
+    const auto assign = As<AssignStmt>(stmt);
+    if (!assign) continue;
+    const auto alloc = As<Call>(assign->value_);
+    if (!IsOp(alloc, "tile.alloc") || alloc->args_.size() != 2 || GetPinnedAllocBase(stmt)) continue;
+    const auto space = As<ConstInt>(alloc->args_[0]);
+    const auto bytes = As<ConstInt>(alloc->args_[1]);
+    const auto extent = extents.find(assign->var_.get());
+    if (space && space->value_ == static_cast<int64_t>(MemorySpace::Vec) && bytes && bytes->value_ > 0 &&
+        extent != extents.end() && extent->second == static_cast<uint64_t>(bytes->value_)) {
+      bases.insert(assign->var_.get());
+    }
+  }
+  for (const auto& param : function->params_) {
+    const auto storage = StorageOf(param->GetType());
+    if (storage.space == MemorySpace::Vec) bases.erase(storage.base.get());
+  }
+  return bases;
+}
+
+bool LocalSingleSlot(const TileTypePtr& tile, const std::unordered_set<const Var*>& local_bases) {
+  const auto ref = GetTypeMemRef(tile).value_or(nullptr);
+  return ref && !ref->is_pinned_ && local_bases.count(ref->base_.get()) && ref->slot_count_ == 1 &&
+         !ref->slot_index_;
+}
+
+std::optional<VecWindow> DeclaredWindow(const backend::Backend& backend, const VarPtr& result,
+                                        const AllocationExtents& extents,
+                                        const BufferViewAnalysis::View& view,
+                                        const std::unordered_set<const Var*>& local_bases,
+                                        const Scalars& scalars) {
+  const auto tile = As<TileType>(result->GetType());
+  if (!LocalSingleSlot(tile, local_bases)) return std::nullopt;
+  const auto window = StorageWindow(backend, result, extents, view, scalars);
+  if (!window || !window->shape[0] || !window->shape[1] || window->offset != 0 ||
+      window->pitch != window->shape[1] * tile->dtype_.GetByte() ||
+      StaticRectangle(GetValidShape(tile)) != window->shape) {
+    return std::nullopt;
+  }
+  return window;
+}
+
+bool TiedToInput(const OperationSite& site) {
+  const auto& slots = site.effects.slots;
+  if (!site.result || slots.empty()) return false;
+  const auto& result = slots.back();
+  return result.is_result && result.index == 0 && result.binding == site.result &&
+         result.aliased_argument == 0;
+}
+
+// Both names need an addressed declaration. A copy retains the native
+// origin for subviews, while reshape starts a new row pitch at the same byte.
+std::optional<VecWindow> AliasWindow(const backend::Backend& backend, const VarPtr& source,
+                                     const VarPtr& result, const OperationSite* reshape,
+                                     const AllocationExtents& extents, const BufferViewAnalysis& views,
+                                     const std::unordered_set<const Var*>& local_bases,
+                                     const Scalars& scalars) {
+  const auto parent = DeclaredWindow(backend, source, extents, views.Get(source), local_bases, scalars);
+  const auto native = views.Get(result);
+  auto child = DeclaredWindow(backend, result, extents, native, local_bases, scalars);
+  if (!parent || !child) return std::nullopt;
+  const auto src = As<TileType>(source->GetType());
+  const auto dst = As<TileType>(result->GetType());
+  const auto from = GetDefinedMemRef(src);
+  const auto to = GetDefinedMemRef(dst);
+  if (src->dtype_ != dst->dtype_ || from->base_ != to->base_ || from->size_ != to->size_ ||
+      parent->offset != child->offset) {
+    return std::nullopt;
+  }
+  if (!reshape) {
+    if (parent->shape != child->shape || parent->pitch != child->pitch) return std::nullopt;
+    child->native_root = native.root.get();
+    return child;
+  }
+  const auto call = As<Call>(reshape->operation);
+  const auto requested = As<MakeTuple>(call->args_[1]);
+  const auto type = As<TileType>(call->GetType());
+  if (!TiedToInput(*reshape) || reshape->effects.may_have_unlisted_effects || !call->kwargs_.empty() ||
+      !backend.GetOpInfo(call->op_->name_) ||
+      backend.CheckOpSupport(call).status != backend::OpSupportStatus::Supported || !requested ||
+      StaticRectangle(requested->elements_) != child->shape || !PlainVec(type) ||
+      type->dtype_ != dst->dtype_ || StaticRectangle(type->shape_) != child->shape ||
+      StaticRectangle(GetValidShape(type)) != child->shape || native.root != result) {
+    return std::nullopt;
+  }
+  return child;
+}
+
+bool DirectPayloadResult(const OperationSite& site) {
+  const auto& effects = site.effects;
+  if (effects.may_have_unlisted_effects || effects.slots.empty()) return false;
+  const auto& output = effects.slots.back();
+  if (!output.is_result || output.index != 0 || output.binding != site.result || output.aliased_argument ||
+      output.role != Role::Payload || output.read.kind != Effect::Never ||
+      output.write.kind != Effect::Always) {
+    return false;
+  }
+  for (size_t i = 0; i + 1 < effects.slots.size(); ++i) {
+    const auto& input = effects.slots[i];
+    if (input.is_result || input.role != Role::Payload || input.read.kind != Effect::Always ||
+        input.write.kind != Effect::Never) {
+      return false;
+    }
+  }
+  return true;
 }
 
 std::optional<VecWindow> SliceWindow(const CallPtr& call, const VarPtr& result, const VecWindow& parent,
@@ -338,7 +511,7 @@ std::optional<VecWindow> SliceWindow(const CallPtr& call, const VarPtr& result, 
   const auto bytes = tile->dtype_.GetByte();
   const auto [row, col] = *origin;
   const auto offset = parent.offset + row * parent.pitch + col * bytes;
-  if (view.root.get() != parent.owner || view.slice != call ||
+  if (view.root.get() != parent.native_root || view.slice != call ||
       view.row_bytes != static_cast<int64_t>(parent.pitch)) {
     return std::nullopt;
   }
@@ -358,7 +531,7 @@ std::optional<VecWindow> SliceWindow(const CallPtr& call, const VarPtr& result, 
       (*stored != offset && *stored != *parent_stored + (row * parent.shape[1] + col) * bytes)) {
     return std::nullopt;
   }
-  return VecWindow{parent.owner, *shape, *valid, offset, parent.pitch};
+  return VecWindow{parent.native_root, *shape, *valid, offset, parent.pitch};
 }
 
 bool SupportedDmaType(DataType dtype) {
@@ -597,7 +770,7 @@ AllocationExtents IndexAllocationExtents(const AllocationPlan& plan) {
   return extents;
 }
 
-FootprintAnalysis::FootprintAnalysis(const backend::Backend& backend, const StmtPtr& body,
+FootprintAnalysis::FootprintAnalysis(const backend::Backend& backend, const FunctionPtr& function,
                                      const std::vector<OperationSite>& sites, AllocationExtents extents)
     : backend_(backend), extents_(std::move(extents)) {
   const auto* target = backend.GetExtension<backend::AscendTargetSpec>();
@@ -619,10 +792,13 @@ FootprintAnalysis::FootprintAnalysis(const backend::Backend& backend, const Stmt
     }
   };
   // SSA copies and control-flow forwarding have no OperationSite.
-  DefinitionIndex(definitions_, record_alias).VisitStmt(body);
+  DefinitionIndex index(definitions_, record_alias);
+  index.VisitStmt(function->body_);
+  std::unordered_map<const Var*, const OperationSite*> bound_sites;
   for (const auto& site : sites) {
     const auto call = As<Call>(site.operation);
     if (!call) continue;
+    if (site.result) bound_sites.emplace(site.result.get(), &site);
     for (const auto& slot : site.effects.slots) {
       if (!slot.aliased_argument || !slot.binding) continue;
       record_alias(call->args_[*slot.aliased_argument], slot.binding.get());
@@ -639,46 +815,100 @@ FootprintAnalysis::FootprintAnalysis(const backend::Backend& backend, const Stmt
   }
   if (!native_a2a3_) return;
 
-  // Sites follow lexical SSA order. A slice is accepted only with a
-  // previously certified parent, never from BufferViewAnalysis's fallback.
-  const BufferViewAnalysis views(body);
+  // A copy has no site. For calls, match both the assignment and its
+  // binding, since the same expression can occur in multiple statements.
+  const BufferViewAnalysis views(function->body_);
+  const auto local_bases = LocalVecBases(function, extents_);
   const VisitFacts empty;
-  for (const auto& site : sites) {
-    const auto call = As<Call>(site.operation);
-    if (!call) continue;
-    if (IsOp(call, "tile.set_validshape")) {
-      // Include mutations after the use, since they can reach the next
-      // visit. An unresolved alias or loop argument may name any Vec handle.
-      const auto input = AsVarLike(call->args_[0]);
-      const auto tile = As<TileType>(call->args_[0]->GetType());
-      if (!tile || !tile->memory_space_) {
-        mutable_spaces_.insert({MemorySpace::Mat, MemorySpace::Left, MemorySpace::Right, MemorySpace::Acc});
-      } else if (tile->memory_space_ != MemorySpace::Vec) {
-        const auto definition = definitions_.find(input.get());
-        const auto owner = definition == definitions_.end() ? nullptr : As<Call>(definition->second);
-        if (!owner || !IsOp(owner, "tile.create") || site.path.in_loop) {
-          mutable_spaces_.insert(*tile->memory_space_);
-        } else {
-          ++descriptor_updates_[input.get()];
-        }
-        continue;
-      }
-      const auto window = windows_.find(input.get());
-      if (window == windows_.end()) {
-        unresolved_vec_mutation_ = true;
-      } else {
-        mutable_owners_.insert(window->second.native.root.get());
-      }
+  for (const auto& stmt : index.assignments) {
+    const auto& result = stmt->var_;
+    const auto* key = result.get();
+    if (uncertain_roots_.count(key)) continue;
+    const auto call = As<Call>(stmt->value_);
+    const OperationSite* site = nullptr;
+    if (call) {
+      const auto found = bound_sites.find(key);
+      if (found == bound_sites.end() || found->second->operation != call) continue;
+      site = found->second;
     }
-    if (!site.result || uncertain_roots_.count(site.result.get())) continue;
-    if (!IsOp(call, "tile.load") && !IsOp(call, "tile.full") && !IsOp(call, "tile.create") &&
-        !IsOp(call, "tile.slice")) {
+    if (!As<TileType>(result->GetType())) continue;
+    const auto native = views.Get(result);
+    if (!native.root) continue;
+    if (!call || IsOp(call, "tile.reshape")) {
+      if (call && call->args_.size() != 2) continue;
+      const auto source = AsVarLike(call ? call->args_[0] : stmt->value_);
+      const auto parent = windows_.find(source.get());
+      if (parent == windows_.end() || !parent->second.fixed || parent->second.native.window) continue;
+      const auto window =
+          AliasWindow(backend_, source, result, site, extents_, views, local_bases, {definitions_, empty});
+      if (window && window->native_root == (call ? key : parent->second.fixed->native_root)) {
+        windows_.emplace(key, WindowDefinition{call, native, key, window});
+      }
       continue;
     }
-    const auto native = views.Get(site.result);
-    if (!native.root) continue;
-    auto& definition = windows_.emplace(site.result.get(), WindowDefinition{call, native, {}}).first->second;
-    definition.fixed = ResolveWindow(site.result, empty, 0);
+    const Var* descriptor = key;
+    if (IsOp(call, "tile.slice")) {
+      if (call->args_.empty()) continue;
+      const auto parent = windows_.find(AsVarLike(call->args_[0]).get());
+      if (parent == windows_.end()) continue;
+      descriptor = parent->second.descriptor;
+    } else if (!IsOp(call, "tile.load") && !IsOp(call, "tile.full") && !IsOp(call, "tile.create")) {
+      if (!SupportsDirectVecDestination(backend_, call, As<TileType>(result->GetType()), views) ||
+          !DirectPayloadResult(*site)) {
+        continue;
+      }
+      const auto window =
+          DeclaredWindow(backend_, result, extents_, native, local_bases, {definitions_, empty});
+      if (window) {
+        windows_.emplace(key, WindowDefinition{call, native, key, window});
+      }
+      continue;
+    }
+    auto& definition = windows_.emplace(key, WindowDefinition{call, native, descriptor, {}}).first->second;
+    definition.fixed = ResolveWindow(result, empty, 0);
+  }
+
+  // Collect mutations after indexing all definitions. A later update
+  // inside a loop can affect an earlier use on the next visit.
+  // Tied results identify the mutated descriptor only. They never supply
+  // a window for a later access, even if they declare full validity.
+  std::unordered_map<const Var*, const Var*> mutation_aliases;
+  for (const auto& site : sites) {
+    const auto call = As<Call>(site.operation);
+    if (!IsOp(call, "tile.set_validshape")) continue;
+    if (call->args_.empty()) {
+      unresolved_vec_mutation_ = true;
+      continue;
+    }
+    const auto input = AsVarLike(call->args_[0]);
+    const auto tile = As<TileType>(call->args_[0]->GetType());
+    if (!tile || !tile->memory_space_) {
+      mutable_spaces_.insert({MemorySpace::Mat, MemorySpace::Left, MemorySpace::Right, MemorySpace::Acc});
+    } else if (tile->memory_space_ != MemorySpace::Vec) {
+      const auto definition = definitions_.find(input.get());
+      const auto owner = definition == definitions_.end() ? nullptr : As<Call>(definition->second);
+      if (!owner || !IsOp(owner, "tile.create") || site.path.in_loop) {
+        mutable_spaces_.insert(*tile->memory_space_);
+      } else {
+        ++descriptor_updates_[input.get()];
+      }
+      continue;
+    }
+    const auto window = windows_.find(input.get());
+    const auto alias = mutation_aliases.find(input.get());
+    const auto* descriptor = window != windows_.end()          ? window->second.descriptor
+                             : alias != mutation_aliases.end() ? alias->second
+                                                               : nullptr;
+    if (!descriptor) {
+      unresolved_vec_mutation_ = true;
+    } else {
+      mutable_descriptors_.insert(descriptor);
+      if (TiedToInput(site) && !uncertain_roots_.count(site.result.get()) &&
+          LocalSingleSlot(tile, local_bases) &&
+          LocalSingleSlot(As<TileType>(site.result->GetType()), local_bases)) {
+        mutation_aliases.emplace(site.result.get(), descriptor);
+      }
+    }
   }
 }
 
@@ -693,6 +923,7 @@ std::optional<VecWindow> FootprintAnalysis::ResolveWindow(const VarPtr& value, c
   if (depth >= 16) return std::nullopt;
   const Scalars scalars{definitions_, visit};
   const auto& call = definition.call;
+  if (!call) return std::nullopt;
   if (!IsOp(call, "tile.slice")) {
     return RootWindow(backend_, call, value, extents_, definition.native, scalars);
   }
@@ -707,16 +938,15 @@ std::optional<std::vector<ByteRun>> FootprintAnalysis::RowSumScratch(const Opera
                                                                      Direction direction,
                                                                      const VisitFacts& visit) const {
   if (call->args_.size() != 2 || !site.result || unresolved_vec_mutation_ ||
-      mutable_owners_.count(site.result.get())) {
+      mutable_descriptors_.count(site.result.get())) {
     return std::nullopt;
   }
   const auto source = AsVarLike(call->args_[0]);
   const auto src = ResolveWindow(source, visit, 0);
   const auto tmp = ResolveWindow(scratch, visit, 0);
-  if (!src || !tmp || src->owner != source.get() || tmp->owner != scratch.get() ||
-      mutable_owners_.count(src->owner) || mutable_owners_.count(tmp->owner) ||
-      !IsOp(windows_.at(tmp->owner).call, "tile.create") ||
-      !IsOp(windows_.at(src->owner).call, "tile.load")) {
+  if (!src || !tmp || !IsOp(windows_.at(source.get()).call, "tile.load") ||
+      !IsOp(windows_.at(scratch.get()).call, "tile.create") || mutable_descriptors_.count(source.get()) ||
+      mutable_descriptors_.count(scratch.get())) {
     return std::nullopt;
   }
   // The target instruction has three separate handles. In particular,
@@ -886,17 +1116,18 @@ PhysicalAccess FootprintAnalysis::Describe(const OperationSite& site, const Slot
   const auto extent = extents_.find(access.storage.base.get());
   if (!window || extent == extents_.end()) return access;
   const auto& geometry = *window;
-  const bool root = geometry.owner == slot.binding.get();
-  const bool refill = root && slot.is_result && direction == Direction::Write &&
+  const auto& definition = windows_.at(slot.binding.get());
+  const bool load = IsOp(definition.call, "tile.load");
+  const bool refill = load && slot.is_result && direction == Direction::Write &&
                       geometry.valid == geometry.shape && site.effects.pipe == PipeType::MTE2 &&
-                      IsOp(call, "tile.load") &&
+                      call == definition.call &&
                       FitsPartition(call->args_[0], call->args_[1], tile, geometry.valid, scalars);
   if ((store && IsOp(call, "tile.store")) || refill) {
-    if (!unresolved_vec_mutation_ && !mutable_owners_.count(geometry.owner)) {
+    if (!unresolved_vec_mutation_ && !mutable_descriptors_.count(definition.descriptor)) {
       access.bytes = DmaRows(geometry, tile, extent->second);
     }
-  } else if (root && !slot.is_result && geometry.valid == geometry.shape &&
-             !IsOp(windows_.at(slot.binding.get()).call, "tile.create") &&
+  } else if ((load || IsOp(definition.call, "tile.full")) && !slot.is_result &&
+             geometry.valid == geometry.shape &&
              IsOp(call, direction == Direction::Read ? "tile.read" : "tile.write") &&
              backend::SupportsTileScalarAccess(backend_, call)) {
     // Scalar instructions flatten the physical root shape, independent

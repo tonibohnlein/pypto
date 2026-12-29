@@ -277,7 +277,7 @@ nb::list CollectDsaPhysicalAccessesForTesting(const ir::FunctionPtr& func) {
   const auto& backend = *backend::BackendConfig::GetBackend();
   const auto sites = ir::dsa_adapter::CollectOperationSites(func, backend);
   const FootprintAnalysis analysis(
-      backend, func->body_, sites,
+      backend, func, sites,
       ir::dsa_adapter::IndexAllocationExtents(ir::dsa_adapter::BuildDsaAllocationPlan(func)));
   nb::list records;
   for (size_t ordinal = 0; ordinal < sites.size(); ++ordinal) {

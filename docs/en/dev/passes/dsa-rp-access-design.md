@@ -493,8 +493,8 @@ The following table covers active directions. A disabled direction is empty.
 
 | Operation | Exact or empty when proved | Where evidence is missing |
 | --- | --- | --- |
-| Vec load and store | Full aligned refill writes and ordinary store reads, including pitched slices. A statically elided store reads nothing. | GM bytes, phased stores, uncertain padding or a mutable live descriptor |
-| Scalar Vec access | A selected lane of a dense owner, including a checked slot displacement | An out-of-range index or an unresolved slot |
+| Vec load and store | Direct full aligned load writes and ordinary store reads through certified descriptors, including pitched slices. A statically elided store reads nothing. | GM bytes, phased stores, uncertain padding or a mutable live descriptor |
+| Scalar Vec access | A selected lane of a direct dense load or literal full, including a checked slot displacement | Other producers, an out-of-range index or an unresolved slot |
 | Row sum | On a direct load with separate scratch created by `tile.create`, up to 256 valid bytes per row need no scratch. Above 256 and below 512, the write covers the first 256 bytes per row and the incoming read is empty. | A missing live mask, a possibly rebound handle or a wider reduction without a verified scratch rule |
 | Mat load | A full, aligned ND partition writes all NZ groups for INT8, FP16 or BF16. The GM read stays unknown. | A blocked GM source needs its own lowering proof. With a partial group the logical payload leaves padding unresolved. |
 | Mat extract and move | An aligned transfer reads the selected NZ groups and writes the full Left or Right tile. The INT8 Right path requires whole 32 × 32 transpose blocks. | A missing index, an unverified layout or rounding at a boundary |
@@ -510,6 +510,71 @@ Right descriptor stays unresolved across its update, so the seed MAD
 write remains unknown. A 16 × 32 INT32 result
 can likewise write 2048 bytes within a 4096-byte reservation. Allocation
 size alone does not establish a write.
+
+#### Vec descriptors for ordinary stores
+
+A store can read known bytes even when the producer's write is unknown.
+The descriptor establishes the read geometry. Initialization and release
+require separate evidence.
+
+For full FP32 Vec `a[4,16]`, FP16 Vec `b[4,16]` and FP32 Vec `d[2,32]`
+from ordinary loads, vary the definition of `c` in this example.
+
+```python
+c = pl.tile.add(a, a)
+return pl.store(c, [0, 0], out)
+```
+
+| Definition or use | Local store read |
+| --- | --- |
+| Load or literal full, 4 × 16 FP32 | `[0,256)` |
+| `add(a,a)` or direct cast of b to FP32 | `[0,256)` on the result. Producer reads and write remain unknown. |
+| `c = a` or `reshape(d,[4,16])` | `[0,256)` on the shared base. The definition only establishes a descriptor. |
+| Slice 2 × 8 at (1,8) after copy or reshape to 4 × 16 | `(96,2,64,32)` covering `[96,128)` and `[160,192)` |
+| Copy or reshape of that pitched slice | Unknown |
+
+In `src/ir/transforms/dsa/access_footprint.cpp`, the additional proofs require
+native A2/A3 Tile IR and `GetFunctionMemoryPlanner(func) == MemoryPlanner::DsaRP`.
+This excludes per-function PTOAS delegation. `DefinitionIndex` records direct
+assignments in lexical order, including copies without operation sites. Calls
+must match both the expression and its binding. Conflicts propagate through
+ties, joins and loop backedges.
+
+`DeclaredWindow` requires a local unpinned `tile.alloc`, one unindexed slot,
+zero offset and a positive static rank-two plain Vec with full declared validity.
+The dense physical byte count, reference size and allocation extent must agree
+within Vec capacity. Pinning is checked on the allocation statement because
+InitMemRef clears the flag on the MemRef. Vec parameter bases are excluded
+even when InitMemRef emits an ordinary allocation for them.
+
+`SupportsDirectVecDestination` checks the native output paths for binary FP32
+add in `pto_ops_elementwise.cpp` and unary FP16 to FP32 cast in `pto_ops_cast.cpp`.
+Both require backend support, equal shapes, dense plain operands, known effects
+and one directly bound, untied payload result. Cast excludes explicit scratch
+and requires `PlanOpScratch` to return `NotRequired`.
+
+A copy or reshape needs a certified dense non-slice parent with identical
+base, offset, dtype and byte count. A copy retains the native view root and
+pitch. A supported reshape checks the requested shape and starts a new view
+root with its own pitch, 64 bytes instead of 128 in the example. A slice
+inherits the parent's descriptor key and uses the native pitch, including
+the nested slice case above.
+
+For local `c = a`, addressed PTO declares two `pto.alloc_tile` handles at
+one address. Narrowing either to 2 × 16 leaves stores through the other exact.
+The changed handle and its slices have unknown live extents. A parameter
+copy instead uses one caller handle. Both reads stay unknown, as does a
+store of a loop-carried add on that parameter base.
+
+The analysis indexes mutations after definitions, including later loop updates.
+For eligible local single-slot handles, it follows `set_validshape` ties only
+for invalidation. An unresolved mutation still invalidates all Vec descriptors.
+Only static geometry is cached. Each visit can resolve up to 16 dynamic
+links and evaluate up to 32 nodes per scalar expression.
+
+`test_dsa_operation_effects.py` compares the pre-allocation facts with addressed
+PTO. `dsa_access_footprint_test.cpp` exercises allocation mismatches, conflicting
+ties, long chains and repeated visits with different indices.
 
 #### Consolidation with production
 

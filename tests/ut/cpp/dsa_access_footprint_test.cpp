@@ -32,6 +32,8 @@
 #include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/tile_view_semantics.h"
+#include "pypto/ir/transforms/pass_context.h"
+#include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/type.h"
 
 namespace {
@@ -106,7 +108,7 @@ void CheckScalarAccess(bool explicit_valid_shape) {
   const auto sites = adapter::CollectOperationSites(function, backend);
   assert(sites.size() == 4 && sites[2].effects.slots.size() == 2);
   const adapter::AllocationExtents extents{{base.get(), 1024}};
-  const adapter::FootprintAnalysis analysis(backend, body, sites, extents);
+  const adapter::FootprintAnalysis analysis(backend, function, sites, extents);
   const auto describe = [&](size_t site, size_t slot, Direction direction) {
     return analysis.Describe(sites.at(site), sites.at(site).effects.slots.at(slot), direction, {});
   };
@@ -179,7 +181,7 @@ void CheckAlternatingRows() {
   const auto& backend = pypto::backend::Backend910::Instance();
   const auto sites = adapter::CollectOperationSites(function, backend);
   const adapter::AllocationExtents extents{{base.get(), 128}};
-  const adapter::FootprintAnalysis analysis(backend, function->body_, sites, extents);
+  const adapter::FootprintAnalysis analysis(backend, function, sites, extents);
   const auto& site = sites.back();
   const auto describe = [&](const adapter::VisitFacts& facts) {
     return analysis.Describe(site, site.effects.slots.front(), Direction::Read, facts).bytes;
@@ -195,6 +197,135 @@ void CheckAlternatingRows() {
   const auto other = std::make_shared<ir::Var>("i", scalar, span);
   assert(!describe({{{other.get(), 1}}}));
   assert(!describe({{{i.get(), 0}, {row.get(), std::numeric_limits<int64_t>::max()}}}));
+}
+
+void CheckVecDeclarations() {
+  const auto base = std::make_shared<ir::Var>("base", ir::GetPtrType(), span);
+  const std::vector<int64_t> shape{4, 16};
+  const auto tensor = std::make_shared<ir::TensorType>(shape, DataType::FP32, std::nullopt);
+  const auto src = std::make_shared<ir::Var>("src", tensor, span);
+  const auto zero = Tuple(Index(0), Index(0));
+  const auto query = [&](const ir::MemRefPtr& ref, bool pinned, uint64_t extent) {
+    const auto type =
+        std::make_shared<ir::TileType>(shape, DataType::FP32, ref, std::nullopt, ir::MemorySpace::Vec);
+    auto root = std::make_shared<ir::Var>("root", type, span);
+    const auto load = Call("tile.load", type, {src, zero, Tuple(Index(4), Index(16))});
+    std::vector<ir::StmtPtr> stmts{ir::CreateAllocStatement(ref, ir::MemorySpace::Vec, pinned, extent),
+                                   Assign(root, load)};
+    // Static copies are certified in definition order. The dynamic walk
+    // limit must not truncate an arbitrarily long chain of fixed windows.
+    for (int i = 0; i < 64; ++i) {
+      const auto copy = std::make_shared<ir::Var>("copy" + std::to_string(i), type, span);
+      stmts.push_back(Assign(copy, root));
+      root = copy;
+    }
+    const auto store = Call("tile.store", tensor, {root, zero, src});
+    stmts.push_back(std::make_shared<ir::EvalStmt>(store, span));
+    const auto function = Kernel(stmts);
+    const auto& backend = pypto::backend::Backend910::Instance();
+    const auto sites = adapter::CollectOperationSites(function, backend);
+    const adapter::FootprintAnalysis analysis(backend, function, sites, {{base.get(), extent}});
+    const auto& site = sites.back();
+    return analysis.Describe(site, site.effects.slots.front(), Direction::Read, {}).bytes;
+  };
+  const auto ref = std::make_shared<ir::MemRef>(base, 0, 256, span);
+  const auto runs = query(ref, false, 256);
+  assert(runs && runs->size() == 1 && runs->front().offset == 0 && runs->front().width == 256);
+  // Pinning survives on the alloc statement even after InitMemRef clears the flag.
+  assert(!query(ref, true, 256));
+  assert(!query(ref, false, 512));
+  assert(!query(std::make_shared<ir::MemRef>(base, 32, 256, span), false, 256));
+  assert(!query(std::make_shared<ir::MemRef>(base, 0, 224, span), false, 224));
+  assert(!query(std::make_shared<ir::MemRef>(base, 0, 256, span, false, 1, Index(0)), false, 256));
+  assert(!query(std::make_shared<ir::MemRef>(base, 256, 256, span, false, 2, Index(1)), false, 512));
+}
+
+void CheckConflictingJoin() {
+  const auto tensor =
+      std::make_shared<ir::TensorType>(std::vector<int64_t>{4, 16}, DataType::FP32, std::nullopt);
+  const auto src = std::make_shared<ir::Var>("src", tensor, span);
+  adapter::AllocationExtents extents;
+  const auto tile = [&](const char* name) {
+    const auto base = std::make_shared<ir::Var>(name, ir::GetPtrType(), span);
+    extents.emplace(base.get(), 256);
+    const auto ref = std::make_shared<ir::MemRef>(base, 0, 256, span);
+    const auto type = std::make_shared<ir::TileType>(tensor->shape_, DataType::FP32, ref, std::nullopt,
+                                                     ir::MemorySpace::Vec);
+    return std::make_shared<ir::Var>(name, type, span);
+  };
+  const auto root = tile("root");
+  const auto conflict = tile("conflict");
+  const auto joined = std::make_shared<ir::Var>("joined", root->GetType(), span);
+  const auto copy = std::make_shared<ir::Var>("copy", root->GetType(), span);
+  const auto zero = Tuple(Index(0), Index(0));
+  const auto shape = Tuple(Index(4), Index(16));
+  const auto load = Call("tile.load", root->GetType(), {src, zero, shape});
+  const auto reshape = Call("tile.reshape", conflict->GetType(), {root, shape});
+  const auto arm = [&](const ir::VarPtr& value) {
+    return std::make_shared<ir::ControlFlowBody>(std::vector<ir::StmtPtr>{}, std::vector<ir::ExprPtr>{value},
+                                                 span);
+  };
+  const auto branch = std::make_shared<ir::IfStmt>(std::make_shared<ir::ConstBool>(true, span), arm(root),
+                                                   arm(conflict), std::vector<ir::VarPtr>{joined}, span);
+  const auto store = Call("tile.store", tensor, {copy, zero, src});
+  const auto function = Kernel({Assign(root, load), Assign(conflict, reshape), branch, Assign(copy, joined),
+                                std::make_shared<ir::EvalStmt>(store, span)});
+  const auto& backend = pypto::backend::Backend910::Instance();
+  const auto sites = adapter::CollectOperationSites(function, backend);
+  const adapter::FootprintAnalysis analysis(backend, function, sites, extents);
+  // The reshape tie disagrees with its declared base. Neither the join
+  // nor a copy of the join can restore a unique allocation identity.
+  const auto& tied = sites.at(1);
+  assert(tied.effects.slots.back().aliased_argument == 0);
+  assert(!analysis.Describe(tied, tied.effects.slots.back(), Direction::Write, {}).storage.base);
+  const auto& use = sites.back();
+  const auto read = analysis.Describe(use, use.effects.slots.front(), Direction::Read, {});
+  assert(!read.storage.base && !read.bytes);
+}
+
+void CheckDynamicSliceDepth() {
+  const auto row = std::make_shared<ir::Var>("row", std::make_shared<ir::ScalarType>(DataType::INDEX), span);
+  const auto base = std::make_shared<ir::Var>("base", ir::GetPtrType(), span);
+  const auto tensor =
+      std::make_shared<ir::TensorType>(std::vector<int64_t>{4, 16}, DataType::FP32, std::nullopt);
+  const auto src = std::make_shared<ir::Var>("src", tensor, span);
+  const auto ref = std::make_shared<ir::MemRef>(base, 0, 256, span);
+  const auto type =
+      std::make_shared<ir::TileType>(tensor->shape_, DataType::FP32, ref, std::nullopt, ir::MemorySpace::Vec);
+  const auto root = std::make_shared<ir::Var>("root", type, span);
+  const auto zero = Tuple(Index(0), Index(0));
+  std::vector<ir::StmtPtr> stmts{
+      Assign(root, Call("tile.load", type, {src, zero, Tuple(Index(4), Index(16))}))};
+  const auto leaf_ref = std::make_shared<ir::MemRef>(base, Scale(row, 64), 64, span);
+  const auto leaf_type = std::make_shared<ir::TileType>(std::vector<int64_t>{1, 16}, DataType::FP32, leaf_ref,
+                                                        std::nullopt, ir::MemorySpace::Vec);
+  auto parent = root;
+  for (int i = 0; i < 17; ++i) {
+    const auto leaf = std::make_shared<ir::Var>("slice" + std::to_string(i), leaf_type, span);
+    const auto slice = Call("tile.slice", leaf_type,
+                            {parent, Tuple(Index(1), Index(16)), i == 0 ? Tuple(row, Index(0)) : zero});
+    stmts.push_back(Assign(leaf, slice));
+    parent = leaf;
+    if (i >= 15) {
+      const auto store = Call("tile.store", tensor, {leaf, zero, src});
+      stmts.push_back(std::make_shared<ir::EvalStmt>(store, span));
+    }
+  }
+  const auto function = Kernel(stmts);
+  const auto& backend = pypto::backend::Backend910::Instance();
+  const auto sites = adapter::CollectOperationSites(function, backend);
+  const adapter::FootprintAnalysis analysis(backend, function, sites, {{base.get(), 256}});
+  const auto query = [&](const adapter::OperationSite& site, int64_t value) {
+    return analysis.Describe(site, site.effects.slots.front(), Direction::Read, {{{row.get(), value}}}).bytes;
+  };
+  // Sixteen dynamic links reach the cached load. A seventeenth would
+  // exceed the visit budget. Never cache a row observed on a prior visit.
+  for (int64_t value : {1, 3, 0, 1}) {
+    const auto runs = query(sites.at(sites.size() - 3), value);
+    assert(runs && runs->size() == 1 && runs->front().offset == static_cast<uint64_t>(value) * 64 &&
+           runs->front().width == 64);
+    assert(!query(sites.back(), value));
+  }
 }
 
 void CheckSlots() {
@@ -231,7 +362,7 @@ void CheckSlots() {
     const auto& backend = pypto::backend::Backend910::Instance();
     const auto sites = adapter::CollectOperationSites(function, backend);
     const adapter::AllocationExtents extents{{base.get(), 512}};
-    const adapter::FootprintAnalysis analysis(backend, function->body_, sites, extents);
+    const adapter::FootprintAnalysis analysis(backend, function, sites, extents);
     const auto& site = sites.back();
     return analysis.Describe(site, site.effects.slots.front(), Direction::Read, {{{i.get(), visit}}}).bytes;
   };
@@ -278,7 +409,7 @@ void CheckRowSumWidth() {
   const auto function = Kernel({Assign(input, load), Assign(tmp, create), Assign(result, sum)});
   const auto& backend = pypto::backend::Backend910::Instance();
   const auto sites = adapter::CollectOperationSites(function, backend);
-  const adapter::FootprintAnalysis analysis(backend, function->body_, sites, extents);
+  const adapter::FootprintAnalysis analysis(backend, function, sites, extents);
   const auto& site = sites.back();
   const auto& scratch = site.effects.slots.at(1);
   const auto query = [&](Direction direction, const adapter::VisitFacts& facts) {
@@ -326,7 +457,7 @@ void CheckNzTransfer(bool tail) {
   const auto function = Kernel({Assign(mat, load), Assign(right, extract)});
   const auto& backend = pypto::backend::Backend910::Instance();
   const auto sites = adapter::CollectOperationSites(function, backend);
-  const adapter::FootprintAnalysis analysis(backend, function->body_, sites, extents);
+  const adapter::FootprintAnalysis analysis(backend, function, sites, extents);
   const auto& site = sites.back();
   const auto query = [&](Direction direction, const adapter::VisitFacts& facts) {
     return analysis
@@ -395,7 +526,7 @@ void CheckMadGeometry(DataType dtype, int64_t k, int64_t valid_rows, int64_t val
               Assign(result, Call("tile.matmul_acc", acc->GetType(), {acc, lhs, rhs, pred}))});
   const auto& backend = pypto::backend::Backend910::Instance();
   const auto sites = adapter::CollectOperationSites(function, backend);
-  const adapter::FootprintAnalysis analysis(backend, function->body_, sites, extents);
+  const adapter::FootprintAnalysis analysis(backend, function, sites, extents);
   const auto& site = sites.back();
   const auto& slot = site.effects.slots.front();
   const auto query = [&](Direction direction, const adapter::VisitFacts& facts) {
@@ -431,7 +562,7 @@ void CheckMadPredicate() {
   const auto& backend = pypto::backend::Backend910::Instance();
   const auto sites = adapter::CollectOperationSites(function, backend);
   const adapter::AllocationExtents extents;
-  const adapter::FootprintAnalysis analysis(backend, function->body_, sites, extents);
+  const adapter::FootprintAnalysis analysis(backend, function, sites, extents);
   const auto& site = sites.front();
   const auto& slot = site.effects.slots.front();
   assert(slot.read.kind == adapter::Effect::If && slot.read.condition == pred && !slot.read.sense);
@@ -452,6 +583,13 @@ int main() {
   CheckScalarAccess(false);
   CheckScalarAccess(true);
   CheckAlternatingRows();
+  ir::PassContext context({}, ir::VerificationLevel::Basic, ir::DiagnosticPhase::None, {},
+                          ir::MemoryPlanner::DsaRP, false, ir::kDefaultRuntimeKind, false);
+  context.EnterContext();
+  CheckVecDeclarations();
+  CheckConflictingJoin();
+  CheckDynamicSliceDepth();
+  context.ExitContext();
   CheckSlots();
   CheckRowSumWidth();
   CheckNzTransfer(false);

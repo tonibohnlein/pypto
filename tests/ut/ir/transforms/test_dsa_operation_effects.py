@@ -11,9 +11,11 @@
 
 from __future__ import annotations
 
+import re
+
 import pypto.language as pl
 import pytest
-from pypto import DataType, ir, passes, testing
+from pypto import DataType, codegen, ir, passes, testing
 from pypto.backend import BackendType
 from pypto.ir.op import tile
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
@@ -52,13 +54,15 @@ def _slots(site: testing._DsaOperationSite) -> dict[tuple[bool, int], testing._D
 
 
 def _accesses(
-    function: ir.Function, site: testing._DsaOperationSite, *, enable_buffer_ir: bool = False
+    function: ir.Function,
+    site: testing._DsaOperationSite,
+    *,
+    enable_buffer_ir: bool = False,
+    memory_planner: passes.MemoryPlanner = passes.MemoryPlanner.DSA_RP,
 ) -> dict[tuple[bool, int, str], testing._DsaPhysicalAccess]:
     # The capture scope has exited. Use its lowering mode for both probes
     # instead of inheriting the test suite's outer verification context.
-    with passes.PassContext(
-        [], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=enable_buffer_ir
-    ):
+    with passes.PassContext([], memory_planner=memory_planner, enable_buffer_ir=enable_buffer_ir):
         return {
             (record["is_result"], record["index"], record["direction"]): record
             for record in testing._collect_dsa_physical_accesses(function)
@@ -348,6 +352,262 @@ class Before:
     assert refill["runs"] == ([(0, 1, 0, 1024)] if owner == "load" else None)
 
 
+def _addressed_vec_tiles(
+    final: ir.Function,
+) -> tuple[str, dict[str, int], dict[str, tuple[int, str, int, int]]]:
+    """Resolve local Vec handles with constant byte addresses and full shapes."""
+    pto = codegen.PTOCodegen().generate(ir.Program([final], final.name, final.span), emit_source_loc=False)
+    constants = {name: int(value) for name, value in re.findall(r"(%\S+) = arith.constant (\d+) :", pto)}
+    tiles = {}
+    for handle, addr, valid_row, valid_col, dtype, rows, cols in re.findall(
+        r"(%\S+) = pto.alloc_tile addr = (%\S+) valid_row = (%\S+) valid_col = (%\S+) : "
+        r"!pto.tile_buf<loc=vec, dtype=(\w+), rows=(\d+), cols=(\d+), .*?blayout=row_major, slayout=none_box",
+        pto,
+    ):
+        assert (constants[valid_row], constants[valid_col]) == (int(rows), int(cols))
+        if addr in constants:
+            tiles[handle] = (constants[addr], dtype, int(rows), int(cols))
+    return pto, constants, tiles
+
+
+@pytest.mark.parametrize(
+    ("producer", "use", "expected"),
+    [
+        ("load", "direct", [(0, 1, 0, 256)]),
+        ("full", "direct", [(0, 1, 0, 256)]),
+        ("add", "direct", [(0, 1, 0, 256)]),
+        ("cast", "direct", [(0, 1, 0, 256)]),
+        ("copy", "direct", [(0, 1, 0, 256)]),
+        ("reshape", "direct", [(0, 1, 0, 256)]),
+        ("copy", "slice", [(96, 2, 64, 32)]),
+        ("reshape", "slice", [(96, 2, 64, 32)]),
+        ("copy", "slice_copy", None),
+    ],
+)
+def test_vec_descriptor_store(
+    ascend_backend, producer: str, use: str, expected: list[tuple[int, int, int, int]] | None
+):
+    src_shape = [2, 32] if producer == "reshape" else [4, 16]
+    dtype = "FP16" if producer == "cast" else "FP32"
+    shape = [4, 16] if use == "direct" else [2, 8]
+    definition = {
+        "load": "pl.load(src, [0, 0], [4, 16])",
+        "full": "pl.tile.full([4, 16], pl.FP32, 1.0)",
+        "add": "pl.tile.add(a, a)",
+        "cast": "pl.tile.cast(a, pl.FP32)",
+        "copy": "a",
+        "reshape": "pl.tile.reshape(a, [4, 16])",
+    }[producer]
+    load = f"a = pl.load(src, [0, 0], {src_shape})" if producer not in ("load", "full") else ""
+    view = "part = pl.tile.slice(c, [2, 8], [1, 8])" if use != "direct" else ""
+    copy = "alias = part" if use == "slice_copy" else ""
+    source = {"direct": "c", "slice": "part", "slice_copy": "alias"}[use]
+    program = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def main(self, src: pl.Tensor[{src_shape}, pl.{dtype}],
+             out: pl.Out[pl.Tensor[{shape}, pl.FP32]]) -> pl.Tensor[{shape}, pl.FP32]:
+        {load}
+        c = {definition}
+        {view}
+        {copy}
+        return pl.store({source}, [0, 0], out)
+""")
+    function, sites, final = _at_allocation(program, enable_buffer_ir=False)
+    (store,) = sites[ir.get_op("tile.store").name]
+    read = _accesses(function, store)[False, 0, "read"]
+    assert read["space"] == ir.MemorySpace.Vec and read["runs"] == expected
+    assert read["base"] is not None
+    # Copies have no operation site. Their store still reads the original allocation.
+    owner = "load" if producer in ("copy", "reshape") else producer
+    (site,) = sites[ir.get_op(f"tile.{owner}").name]
+    access = _accesses(function, site)
+    write = access[True, 0, "write"]
+    assert write["base"] is not None
+    assert read["base"].same_as(write["base"])
+    assert write["runs"] == ([(0, 1, 0, 256)] if owner == "load" else None)
+    if producer in ("add", "cast"):
+        for index in range(2 if producer == "add" else 1):
+            assert access[False, index, "read"]["runs"] is None
+    for op in ("reshape", "slice"):
+        for descriptor in sites.get(ir.get_op(f"tile.{op}").name, []):
+            assert descriptor["aliases"] == {0: 0}
+            assert all(record["runs"] == [] for record in _accesses(function, descriptor).values())
+
+    pto, constants, tiles = _addressed_vec_tiles(final)
+    (stored,) = re.findall(r"pto.tstore ins\((%\S+) :", pto)
+    if use == "direct":
+        root = stored
+    else:
+        (subview,) = re.findall(r"(%\S+) = pto.subview (%\S+)\[(%\S+), (%\S+)\] sizes \[2, 8\]", pto)
+        handle, root, row, col = subview
+        assert (constants[row], constants[col]) == (1, 8)
+        if use == "slice":
+            assert stored == handle
+        else:
+            # A fresh 2 x 8 descriptor at the first byte loses the 64-byte row pitch.
+            assert stored != handle
+            assert tiles[stored] == (tiles[root][0] + 96, "f32", 2, 8)
+    assert tiles[root][1:] == ("f32", 4, 16)
+    opcode = {"add": "tadd", "cast": "tcvt", "full": "texpands", "load": "tload"}[owner]
+    (output,) = re.findall(rf"pto\.{opcode} .*?outs\((%\S+) :", pto)
+    if producer in ("copy", "reshape"):
+        assert output != root and tiles[output][0] == tiles[root][0]
+        assert tiles[output][1:] == ("f32", *src_shape)
+    else:
+        assert output == root
+
+
+@pytest.mark.parametrize("changed", ["a", "c"])
+def test_vec_copy_has_independent_validity(ascend_backend, changed: str):
+    program = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def main(self, src: pl.Tensor[[4, 16], pl.FP32],
+             out: pl.Out[pl.Tensor[[12, 16], pl.FP32]]) -> pl.Tensor[[12, 16], pl.FP32]:
+        a = pl.load(src, [0, 0], [4, 16])
+        c = a
+        left = pl.tile.slice(a, [2, 8], [1, 8])
+        right = pl.tile.slice(c, [2, 8], [1, 8])
+        pl.tile.set_validshape({changed}, 2, 16)
+        first = pl.store(a, [0, 0], out)
+        second = pl.store(c, [4, 0], first)
+        third = pl.store(left, [8, 0], second)
+        return pl.store(right, [10, 0], third)
+""")
+    function, sites, final = _at_allocation(program, enable_buffer_ir=False)
+    stores = sites[ir.get_op("tile.store").name]
+    reads = [_accesses(function, store)[False, 0, "read"] for store in stores]
+    base = reads[0]["base"]
+    assert base is not None
+    for read in reads:
+        assert read["base"] is not None and base.same_as(read["base"])
+    # Both slices share a native origin, but each inherits the validity
+    # key of the handle it was sliced from.
+    whole = [(0, 1, 0, 256)]
+    pitched = [(96, 2, 64, 32)]
+    expected = [None, whole, None, pitched] if changed == "a" else [whole, None, pitched, None]
+    assert [read["runs"] for read in reads] == expected
+
+    pto, constants, tiles = _addressed_vec_tiles(final)
+    a, c, left, right = re.findall(r"pto.tstore ins\((%\S+) :", pto)
+    assert a != c and tiles[a] == tiles[c] and tiles[a][1:] == ("f32", 4, 16)
+    assert re.findall(r"pto.tload .*?outs\((%\S+) :", pto) == [a]
+    assert re.findall(r"(%\S+) = pto.subview (%\S+)\[", pto) == [(left, a), (right, c)]
+    (update,) = re.findall(r"pto.set_validshape (%\S+), (%\S+), (%\S+) :", pto)
+    target, rows, cols = update
+    assert target == (a if changed == "a" else c)
+    assert (constants[rows], constants[cols]) == (2, 16)
+
+
+@pytest.mark.parametrize("changed", ["a", "c"])
+def test_vec_parameter_copy_shares_one_handle(ascend_backend, changed: str):
+    program = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def main(self, a: pl.Tile[[4, 16], pl.FP32, pl.Mem.Vec],
+             out: pl.Out[pl.Tensor[[8, 16], pl.FP32]]) -> pl.Tensor[[8, 16], pl.FP32]:
+        c = a
+        pl.tile.set_validshape({changed}, 2, 16)
+        first = pl.store(a, [0, 0], out)
+        return pl.store(c, [4, 0], first)
+""")
+    function, sites, final = _at_allocation(program, enable_buffer_ir=False)
+    for store in sites[ir.get_op("tile.store").name]:
+        assert _accesses(function, store)[False, 0, "read"]["runs"] is None
+    pto, constants, _ = _addressed_vec_tiles(final)
+    first, second = re.findall(r"pto.tstore ins\((%\S+) :", pto)
+    assert re.findall(r"(%\S+) = pto.alloc_tile addr = ", pto) == [first]
+    (update,) = re.findall(r"pto.set_validshape (%\S+), (%\S+), (%\S+) :", pto)
+    target, rows, cols = update
+    assert first == second == target
+    assert (constants[rows], constants[cols]) == (2, 16)
+
+
+def test_loop_add_on_vec_parameter_base_has_unknown_store(ascend_backend):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(
+            self, a: pl.Tile[[4, 16], pl.FP32, pl.Mem.Vec], out: pl.Out[pl.Tensor[[4, 16], pl.FP32]]
+        ) -> pl.Tensor[[4, 16], pl.FP32]:
+            for i, (carry,) in pl.range(2, init_values=(a,)):
+                result = pl.tile.add(carry, carry)
+                out = pl.store(result, [0, 0], out)
+                a = pl.yield_(result)
+            return out
+
+    # This checks only allocation facts. The native emitter currently
+    # produces invalid PTO for this parameter-backed loop.
+    function, sites, _ = _at_allocation(Before, enable_buffer_ir=False)
+    (add,) = sites[ir.get_op("tile.add").name]
+    (store,) = sites[ir.get_op("tile.store").name]
+    assert add["result"] is not None and store["operation"].args[0].same_as(add["result"])
+    param = function.params[0].type
+    assert isinstance(param, ir.TileType) and param.memref is not None
+    read = _accesses(function, store)[False, 0, "read"]
+    assert read["base"] is not None and read["base"].same_as(param.memref.base_)
+    assert read["runs"] is None
+
+
+@pytest.mark.parametrize(
+    ("ascend_backend", "enabled", "delegate"),
+    [
+        (BackendType.Ascend910, True, False),
+        (BackendType.Ascend950, False, False),
+        (BackendType.Ascend910, False, True),
+    ],
+    indirect=["ascend_backend"],
+)
+def test_vec_add_store_requires_addressed_native_tile_ir(ascend_backend, enabled: bool, delegate: bool):
+    attr = 'pl.func_attr({"ptoas_plan_memory": True})' if delegate else ""
+    program = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def main(self, src: pl.Tensor[[4, 16], pl.FP32],
+             out: pl.Out[pl.Tensor[[4, 16], pl.FP32]]) -> pl.Tensor[[4, 16], pl.FP32]:
+        {attr}
+        a = pl.load(src, [0, 0], [4, 16])
+        c = pl.tile.add(a, a)
+        return pl.store(c, [0, 0], out)
+""")
+    function, sites, _ = _at_allocation(program, enable_buffer_ir=enabled, selected=enabled)
+    assert function.attrs.get("ptoas_plan_memory", False) == delegate
+    (store,) = sites[ir.get_op("tile.store").name]
+    assert _accesses(function, store, enable_buffer_ir=enabled)[False, 0, "read"]["runs"] is None
+
+
+@pytest.mark.parametrize(
+    ("producer", "definition", "shape", "out_type"),
+    [
+        ("cast", "pl.tile.cast(a, pl.FP16)", [4, 16], "FP16"),
+        ("reshape", "pl.tile.reshape(pl.tile.slice(a, [2, 8], [1, 8]), [1, 16])", [1, 16], "FP32"),
+    ],
+)
+def test_unsupported_vec_descriptors_keep_store_unknown(
+    ascend_backend, producer: str, definition: str, shape: list[int], out_type: str
+):
+    program = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def main(self, src: pl.Tensor[[4, 16], pl.FP32],
+             out: pl.Out[pl.Tensor[{shape}, pl.{out_type}]]) -> pl.Tensor[{shape}, pl.{out_type}]:
+        a = pl.load(src, [0, 0], [4, 16])
+        c = {definition}
+        return pl.store(c, [0, 0], out)
+""")
+    function, sites, _ = _at_allocation(program, enable_buffer_ir=False)
+    (store,) = sites[ir.get_op("tile.store").name]
+    (site,) = sites[ir.get_op(f"tile.{producer}").name]
+    assert site["result"] is not None and store["operation"].args[0].same_as(site["result"])
+    assert _accesses(function, store)[False, 0, "read"]["runs"] is None
+
+
 @pytest.mark.parametrize("columns", [0, 6, 8])
 def test_store_requires_whole_blocks_or_proven_elision(ascend_backend, columns: int):
     program = pl.parse_program(f"""
@@ -433,6 +693,32 @@ def test_late_alias_update_reaches_next_store_visit(ascend_backend):
     assert _accesses(function, store)[False, 0, "read"]["runs"] is None
 
 
+def test_chained_validity_updates_require_local_dsa_descriptors(ascend_backend):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(
+            self, src: pl.Tensor[[4, 16], pl.FP32], out: pl.Out[pl.Tensor[[4, 16], pl.FP32]]
+        ) -> pl.Tensor[[4, 16], pl.FP32]:
+            a = pl.load(src, [0, 0], [4, 16])
+            b = pl.load(src, [0, 0], [4, 16])
+            c = pl.tile.set_validshape(a, 2, 16)
+            pl.tile.set_validshape(c, 1, 16)
+            return pl.store(b, [0, 0], out)
+
+    function, sites, _ = _at_allocation(Before, enable_buffer_ir=False)
+    (store,) = sites[ir.get_op("tile.store").name]
+    first, second = sites[ir.get_op("tile.set_validshape").name]
+    assert first["result"] is not None and second["operation"].args[0].same_as(first["result"])
+    # Only DSA-RP can follow the tied descriptor and spare the unrelated load.
+    for planner, expected in (
+        (passes.MemoryPlanner.DSA_RP, [(0, 1, 0, 256)]),
+        (passes.MemoryPlanner.PYPTO, None),
+    ):
+        read = _accesses(function, store, memory_planner=planner)[False, 0, "read"]
+        assert read["runs"] == expected
+
+
 def test_shared_storage_keeps_independent_descriptors(ascend_backend):
     @pl.program
     class Before:
@@ -499,6 +785,34 @@ class Before:
         assert slots[False, 1]["read"] == slots[False, 1]["write"] == "unknown"
         assert incoming == []
         assert writes == ([] if width == "64" else [(0, 2, 320, 256)])
+
+
+@pytest.mark.parametrize("producer", ["add", "copy", "workspace_copy"])
+def test_vec_descriptor_does_not_certify_scalar_or_scratch_accesses(ascend_backend, producer: str):
+    source = "pl.tile.add(a, a)" if producer == "add" else "a"
+    operands = "a, workspace" if producer == "workspace_copy" else "c, tmp"
+    program = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def main(self, src: pl.Tensor[[2, 80], pl.FP32],
+             out: pl.Out[pl.Tensor[[2, 80], pl.FP32]]) -> pl.Tensor[[2, 80], pl.FP32]:
+        a = pl.load(src, [0, 0], [2, 80])
+        c = {source}
+        tmp = pl.tile.create([2, 80], pl.FP32, target_memory=pl.Mem.Vec)
+        workspace = tmp
+        value = pl.read(c, [0, 0])
+        total = pl.tile.row_sum({operands})
+        return pl.store(c, [0, 0], out)
+""")
+    function, sites, _ = _at_allocation(program, enable_buffer_ir=False)
+    (store,) = sites[ir.get_op("tile.store").name]
+    (read,) = sites[ir.get_op("tile.read").name]
+    (total,) = sites[ir.get_op("tile.row_sum").name]
+    assert _accesses(function, store)[False, 0, "read"]["runs"] == [(0, 1, 0, 640)]
+    assert _accesses(function, read)[False, 0, "read"]["runs"] is None
+    scratch = _accesses(function, total)
+    assert scratch[False, 1, "read"]["runs"] is None and scratch[False, 1, "write"]["runs"] is None
 
 
 def test_selected_buffer_row_sum_keeps_declared_workspace_effects(ascend_backend):
