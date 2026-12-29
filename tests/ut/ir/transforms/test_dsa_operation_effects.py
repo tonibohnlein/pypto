@@ -1045,15 +1045,135 @@ class Before:
     assert slots[False, 0]["read"] == "always"
     assert slots[False, 1]["role"] == "workspace"
     access = _accesses(function, total, enable_buffer_ir=enabled)
-    assert access[False, 0, "read"]["runs"] is None
+    # The 2-element result does not occupy a complete 32-byte block.
+    assert access[True, 0, "write"]["runs"] is None
     incoming = access[False, 1, "read"]["runs"]
     writes = access[False, 1, "write"]["runs"]
     if ascend_backend == BackendType.Ascend950 or width == "width" or mutated:
+        assert access[False, 0, "read"]["runs"] is None
         assert incoming is None and writes is None
     else:
+        assert access[False, 0, "read"]["runs"] == ([(0, 2, 320, 256)] if width == "64" else [(0, 1, 0, 640)])
         assert slots[False, 1]["read"] == slots[False, 1]["write"] == "unknown"
         assert incoming == []
         assert writes == ([] if width == "64" else [(0, 2, 320, 256)])
+
+
+@pytest.mark.parametrize("op", ["row_sum", "row_max", "row_min"])
+@pytest.mark.parametrize(
+    ("dtype", "rows", "cols", "sum_segments"),
+    [
+        ("FP32", 8, 56, 0),
+        ("FP32", 8, 64, 0),
+        ("FP32", 8, 72, 1),
+        ("FP32", 8, 128, 1),
+        ("FP32", 8, 192, 1),
+        ("FP32", 8, 320, 2),
+        ("FP32", 8, 384, 3),
+        ("FP32", 4, 512, 4),
+        ("FP32", 8, 512, 4),
+        ("FP16", 16, 128, 0),
+        ("FP16", 16, 144, 1),
+        ("FP16", 16, 512, 2),
+    ],
+)
+def test_native_row_reduction_footprints(
+    ascend_backend, op: str, dtype: str, rows: int, cols: int, sum_segments: int
+):
+    program = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def main(self, dst: pl.Out[pl.Tensor[[{rows}, 1], pl.{dtype}]]) -> pl.Tensor[[{rows}, 1], pl.{dtype}]:
+        source = pl.tile.full([{rows}, {cols}], pl.{dtype}, 1.0)
+        tmp = pl.tile.create([{rows}, {cols}], pl.{dtype}, target_memory=pl.Mem.Vec)
+        result = pl.tile.{op}(source, tmp)
+        return pl.store(result, [0, 0], dst)
+""")
+    function, sites, final = _at_allocation(program, enable_buffer_ir=False)
+    (reduction,) = sites[ir.get_op(f"tile.{op}").name]
+    access = _accesses(function, reduction)
+    item_bytes = 4 if dtype == "FP32" else 2
+    pitch = cols * item_bytes
+    assert access[False, 0, "read"]["runs"] == [(0, 1, 0, rows * pitch)]
+    assert access[False, 1, "read"]["runs"] == []
+    # Max/min use one 256-byte segment in either traversal. Sum initializes
+    # one segment per pair of complete repeats, then folds the odd repeat.
+    segments = sum_segments if op == "row_sum" else min(sum_segments, 1)
+    assert access[False, 1, "write"]["runs"] == ([(0, rows, pitch, segments * 256)] if segments else [])
+    output_bytes = rows * item_bytes
+    assert access[True, 0, "write"]["runs"] == ([(0, 1, 0, output_bytes)] if output_bytes % 32 == 0 else None)
+    scratch = _slots(reduction)[False, 1]
+    assert scratch["read"] == scratch["write"] == ("never" if pitch <= 256 else "unknown")
+    pto, constants, tiles = _addressed_vec_tiles(final)
+    opcode = op.replace("_", "")
+    (instruction,) = [line for line in pto.splitlines() if f"pto.t{opcode} " in line]
+    (source, workspace) = re.findall(r"ins\((%\S+), (%\S+) :", instruction)[0]
+    (output,) = re.findall(r"outs\((%\S+) :", instruction)
+    assert re.findall(r"pto.tstore ins\((%\S+) :", pto) == [output]
+    assert f"rows={rows}, cols=1" in instruction and "blayout=col_major, slayout=none_box" in instruction
+    (addr,) = re.findall(rf"{output} = pto.alloc_tile addr = (%\S+)", pto)
+    assert tiles[source][2:] == tiles[workspace][2:] == (rows, cols)
+    assert len({tiles[source][0], tiles[workspace][0], constants[addr]}) == 3
+
+
+@pytest.mark.parametrize(
+    ("op", "rows", "cols"),
+    [
+        ("row_max", 64, 128),
+        ("row_min", 32, 256),
+        ("row_sum", 16, 512),
+        ("row_max", 8, 1024),
+        ("row_min", 255, 80),
+        ("row_sum", 8, 2048),
+    ],
+)
+def test_row_reduction_rejects_unproved_geometry(ascend_backend, op: str, rows: int, cols: int):
+    program = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def main(self, src: pl.Tensor[[{rows}, {cols}], pl.FP32],
+             dst: pl.Out[pl.Tensor[[{rows}, 1], pl.FP32]]) -> pl.Tensor[[{rows}, 1], pl.FP32]:
+        a = pl.load(src, [0, 0], [{rows}, {cols}])
+        tmp = pl.tile.create([{rows}, {cols}], pl.FP32, target_memory=pl.Mem.Vec)
+        result = pl.tile.{op}(a, tmp)
+        return pl.store(result, [0, 0], dst)
+""")
+    function, sites, _ = _at_allocation(program, enable_buffer_ir=False)
+    (reduction,) = sites[ir.get_op(f"tile.{op}").name]
+    access = _accesses(function, reduction)
+    # Specialized layouts and unsupported repeat or stride fields cannot
+    # inherit the generic pitched scratch proof.
+    assert access[False, 1, "read"]["runs"] is None and access[False, 1, "write"]["runs"] is None
+    assert access[False, 0, "read"]["runs"] is None and access[True, 0, "write"]["runs"] is None
+
+
+@pytest.mark.parametrize("mode", ["shared", "mutated_source", "mutated_scratch"])
+def test_row_reduction_requires_independent_live_handles(ascend_backend, mode: str):
+    scratch = "a" if mode == "shared" else "tmp"
+    update = {
+        "shared": "",
+        "mutated_source": "pl.tile.set_validshape(a, 4, 80)",
+        "mutated_scratch": "pl.tile.set_validshape(tmp, 4, 80)",
+    }[mode]
+    program = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def main(self, src: pl.Tensor[[8, 80], pl.FP32],
+             dst: pl.Out[pl.Tensor[[8, 1], pl.FP32]]) -> pl.Tensor[[8, 1], pl.FP32]:
+        a = pl.load(src, [0, 0], [8, 80])
+        tmp = pl.tile.create([8, 80], pl.FP32, target_memory=pl.Mem.Vec)
+        {update}
+        result = pl.tile.row_min(a, {scratch})
+        return pl.store(result, [0, 0], dst)
+""")
+    function, sites, _ = _at_allocation(program, enable_buffer_ir=False)
+    (reduction,) = sites[ir.get_op("tile.row_min").name]
+    access = _accesses(function, reduction)
+    assert access[False, 1, "read"]["runs"] is None and access[False, 1, "write"]["runs"] is None
+    assert access[False, 0, "read"]["runs"] is None and access[True, 0, "write"]["runs"] is None
 
 
 @pytest.mark.parametrize("producer", ["add", "copy", "workspace_copy"])
@@ -1082,6 +1202,7 @@ class Before:
     assert _accesses(function, read)[False, 0, "read"]["runs"] is None
     scratch = _accesses(function, total)
     assert scratch[False, 1, "read"]["runs"] is None and scratch[False, 1, "write"]["runs"] is None
+    assert scratch[False, 0, "read"]["runs"] is None
 
 
 def test_selected_buffer_row_sum_keeps_declared_workspace_effects(ascend_backend):
@@ -1104,6 +1225,7 @@ def test_selected_buffer_row_sum_keeps_declared_workspace_effects(ascend_backend
     access = _accesses(function, total, enable_buffer_ir=True)
     assert access[False, 1, "read"]["runs"] == []
     assert access[False, 1, "write"]["runs"] is None
+    assert access[False, 0, "read"]["runs"] is None and access[True, 0, "write"]["runs"] is None
 
 
 @pytest.mark.parametrize("dependent", [False, True])
@@ -1193,8 +1315,10 @@ def test_unsupported_scalar_forms_remain_unknown(ascend_backend):
         (BackendType.Ascend910, "FP32", 32, True, "always"),
         (BackendType.Ascend910, "FP16", 32, False, "always"),
         (BackendType.Ascend910, "FP32", 32, False, "never"),
+        (BackendType.Ascend910, "FP32", 64, False, "unknown"),
         (BackendType.Ascend910, "FP32", 64, True, "unknown"),
         (BackendType.Ascend950, "FP16", 32, True, "never"),
+        (BackendType.Ascend950, "FP16", 32, False, "never"),
     ],
     indirect=["ascend_backend"],
 )
@@ -1214,7 +1338,7 @@ class Before:
         return pl.store(gathered, [0, 0], out)
 """)
     selected = enabled and scratch_cols == 32 and ascend_backend == BackendType.Ascend910
-    _, sites, _ = _at_allocation(program, enable_buffer_ir=enabled, selected=selected)
+    function, sites, final = _at_allocation(program, enable_buffer_ir=enabled, selected=selected)
     (gather,) = sites[ir.get_op("tile.gather").name]
     slots = _slots(gather)
     scratch = slots[False, 2]
@@ -1225,6 +1349,28 @@ class Before:
         arg = slots[False, index]
         assert (arg["role"], arg["read"], arg["write"]) == ("payload", "always", "never")
     assert slots[True, 0]["write"] == "always"
+
+    access = _accesses(function, gather, enable_buffer_ir=enabled)
+    assert access[False, 0, "read"]["runs"] is None
+    assert access[False, 2, "read"]["runs"] == []
+    native = not enabled and ascend_backend == BackendType.Ascend910 and scratch_cols == 32
+    indices = [(0, 1, 0, 512)] if native else None
+    result = [(0, 1, 0, 256 if dtype == "FP16" else 512)] if native else None
+    assert access[False, 1, "read"]["runs"] == indices
+    assert access[False, 2, "write"]["runs"] == ([] if scratch_write == "never" else indices)
+    assert access[True, 0, "write"]["runs"] == result
+    (store,) = sites[ir.get_op("tile.store").name]
+    assert _accesses(function, store, enable_buffer_ir=enabled)[False, 0, "read"]["runs"] == result
+    if native:
+        pto, _, tiles = _addressed_vec_tiles(final)
+        ((table, idx, tmp, dst),) = re.findall(
+            r"pto.tgather ins\((%\S+), (%\S+), (%\S+) : .*?outs\((%\S+) :", pto
+        )
+        assert tiles[table][2:] == (8, 64)
+        assert tiles[idx][1:] == tiles[tmp][1:] == ("i32", 4, 32)
+        assert tiles[dst][2:] == (4, 32)
+        assert len({tiles[handle][0] for handle in (table, idx, tmp, dst)}) == 4
+        assert re.findall(r"pto.tstore ins\((%\S+) :", pto) == [dst]
 
 
 @pytest.mark.parametrize("base", ["zero", "loaded", "reused", "loop"])
@@ -1327,6 +1473,153 @@ class Before:
     assert isinstance(backing.type, ir.BufferType) and list(backing.type.shape) == [1, 8192]
     assert isinstance(index_dst.type, ir.BufferType) and list(index_dst.type.shape) == [8, 128]
     assert isinstance(count_dst.type, ir.BufferType) and list(count_dst.type.shape) == [1, 8]
+
+
+@pytest.mark.parametrize("mutated", [None, "row", "result"])
+def test_native_column_broadcast(ascend_backend, mutated: str | None):
+    update = f"pl.tile.set_validshape({mutated}, 1, 4)" if mutated else ""
+    program = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def main(self, a: pl.Tensor[[8, 8], pl.FP32], b: pl.Tensor[[1, 8], pl.FP32],
+             out: pl.Out[pl.Tensor[[8, 8], pl.FP32]]) -> pl.Tensor[[8, 8], pl.FP32]:
+        target = pl.load(a, [0, 0], [8, 8])
+        row = pl.load(b, [0, 0], [1, 8])
+        result = pl.tile.col_expand(target, row)
+        {update}
+        return pl.store(result, [0, 0], out)
+""")
+    function, sites, final = _at_allocation(program, enable_buffer_ir=False)
+    (expand,) = sites[ir.get_op("tile.col_expand").name]
+    access = _accesses(function, expand)
+    assert _slots(expand)[False, 0]["role"] == "descriptor"
+    assert access[False, 0, "read"]["runs"] == access[False, 0, "write"]["runs"] == []
+    assert access[False, 1, "read"]["runs"] == (None if mutated else [(0, 1, 0, 32)])
+    assert access[True, 0, "write"]["runs"] == (None if mutated else [(0, 1, 0, 256)])
+    if not mutated:
+        (store,) = sites[ir.get_op("tile.store").name]
+        assert _accesses(function, store)[False, 0, "read"]["runs"] == [(0, 1, 0, 256)]
+        pto, _, tiles = _addressed_vec_tiles(final)
+        ((row, dst),) = re.findall(r"pto.tcolexpand ins\((%\S+) : .*?outs\((%\S+) :", pto)
+        assert tiles[row][2:] == (1, 8) and tiles[dst][2:] == (8, 8)
+        assert re.findall(r"pto.tstore ins\((%\S+) :", pto) == [dst]
+        assert (
+            _accesses(function, expand, memory_planner=passes.MemoryPlanner.PYPTO)[True, 0, "write"]["runs"]
+            is None
+        )
+
+
+@pytest.mark.parametrize(
+    ("pattern", "rows", "cols", "view", "known"),
+    [
+        ("P0101", 4, 32, "root", True),
+        ("P1010", 1, 32, "pl.tile.slice(root, [1, 64], [0, 64])", True),
+        ("P1111", 1, 64, "root", True),
+        ("P0001", 1, 16, "root", True),
+        ("P1010", 1, 32, "pl.tile.slice(root, [1, 64], [0, 4])", False),
+        ("P0101", 1, 32, "pl.tile.slice(root, [1, 64], [0, 0], valid_shape=[1, 32])", False),
+    ],
+)
+def test_native_mask_gather_result(
+    ascend_backend, pattern: str, rows: int, cols: int, view: str, known: bool
+):
+    width = 64 if view == "root" else 128
+    program = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def main(self, a: pl.Tensor[[{rows}, {width}], pl.FP32],
+             out: pl.Out[pl.Tensor[[{rows}, {cols}], pl.INT32]]) -> pl.Tensor[[{rows}, {cols}], pl.INT32]:
+        root = pl.load(a, [0, 0], [{rows}, {width}])
+        source = {view}
+        result = pl.tile.gather_mask(source, pl.tile.MaskPattern.{pattern}, output_dtype=pl.INT32)
+        return pl.store(result, [0, 0], out)
+""")
+    function, sites, final = _at_allocation(program, enable_buffer_ir=False)
+    (gather,) = sites[ir.get_op("tile.gather_mask").name]
+    (store,) = sites[ir.get_op("tile.store").name]
+    access = _accesses(function, gather)
+    # VREDUCEv2 compaction does not prove which source bytes are fetched.
+    assert access[False, 0, "read"]["runs"] is None
+    expected = [(0, 1, 0, rows * cols * 4)] if known else None
+    assert access[True, 0, "write"]["runs"] == expected
+    assert _accesses(function, store)[False, 0, "read"]["runs"] == expected
+    if known:
+        pto, _, tiles = _addressed_vec_tiles(final)
+        ((source, dst),) = re.findall(r'pto.tgather ins\((%\S+), .*?"row"\) outs\((%\S+) :', pto)
+        assert f"#pto.mask_pattern<{pattern}>" in pto
+        assert tiles[dst][1:] == ("i32", rows, cols)
+        assert re.findall(r"pto.tstore ins\((%\S+) :", pto) == [dst]
+        if view != "root":
+            assert f"{source} = pto.subview" in pto
+
+
+@pytest.mark.parametrize(
+    ("rows", "cols", "mutation", "keep_source", "store_proved"),
+    [
+        ("4", 8, "", False, True),
+        ("3", 8, "", False, True),
+        ("3", 8, "", True, True),
+        ("0", 8, "", False, False),
+        ("4", 4, "", False, False),
+        ("n", 8, "", False, False),
+        ("4", 8, "pl.tile.set_validshape(a, 2, 8)", False, True),
+        ("4", 8, "pl.tile.set_validshape(result, 2, 8)", False, False),
+    ],
+)
+def test_native_fillpad_physical_access(
+    ascend_backend, rows: str, cols: int, mutation: str, keep_source: bool, store_proved: bool
+):
+    out_rows = 8 if keep_source else 4
+    tail = "return pl.store(a, [4, 0], written)" if keep_source else "return written"
+    program = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def main(self, x: pl.Tensor[[4, 8], pl.FP32], n: pl.Scalar[pl.INDEX],
+             out: pl.Out[pl.Tensor[[{out_rows}, 8], pl.FP32]]) -> pl.Tensor[[{out_rows}, 8], pl.FP32]:
+        a = pl.load(x, [0, 0], [4, 8], valid_shape=[{rows}, {cols}])
+        result = pl.tile.fillpad(a, pad_value=pl.PadValue.min)
+        {mutation}
+        written = pl.store(result, [0, 0], out)
+        {tail}
+""")
+    function, sites, final = _at_allocation(program, enable_buffer_ir=False)
+    (pad,) = sites[ir.get_op("tile.fillpad").name]
+    store = sites[ir.get_op("tile.store").name][0]
+    assert pad["may_have_unlisted_effects"] and pad["ordering"] == "unknown"
+    assert all(s["read"] == s["write"] == "unknown" for s in pad["slots"])
+    access = _accesses(function, pad)
+    # PTOAS selects the in-place variant after placement. The result
+    # descriptor independently establishes the ordinary store rectangle.
+    assert all(record["runs"] is None for record in access.values())
+    store_read = _accesses(function, store)[False, 0, "read"]["runs"]
+    assert store_read == ([(0, 1, 0, 128)] if store_proved else None)
+    if store_proved and not mutation:
+        pto = codegen.PTOCodegen().generate(
+            ir.Program([final], final.name, final.span), emit_source_loc=False
+        )
+        ((source, src_type, dst, dst_type),) = re.findall(
+            r"pto.tfillpad ins\((%\S+) : (!pto.tile_buf<[^>]+>)\) outs\((%\S+) : (!pto.tile_buf<[^>]+>)\)",
+            pto,
+        )
+        assert source != dst
+        assert re.findall(r"pto.tstore ins\((%\S+) :", pto) == ([dst, source] if keep_source else [dst])
+        constants = {name: int(value) for name, value in re.findall(r"(%\S+) = arith.constant (\d+) :", pto)}
+        addresses = []
+        for handle, annotation, valid_rows, pad_value in (
+            (source, src_type, int(rows), ir.PadValue.null),
+            (dst, dst_type, 4, ir.PadValue.min),
+        ):
+            ((addr, valid_row, valid_col, alloc_type),) = re.findall(
+                rf"{handle} = pto.alloc_tile addr = (%\S+) valid_row = (%\S+) valid_col = (%\S+) : (.+)", pto
+            )
+            addresses.append(constants[addr])
+            assert alloc_type == annotation and "rows=4, cols=8" in annotation
+            assert f"pad={pad_value.value}" in annotation
+            assert (constants[valid_row], constants[valid_col]) == (valid_rows, 8)
+        assert (addresses[0] != addresses[1]) == keep_source
 
 
 def test_native_masked_gather_and_scatter(ascend_backend):

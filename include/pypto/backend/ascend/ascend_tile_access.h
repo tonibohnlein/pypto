@@ -44,17 +44,19 @@ std::optional<bool> TileGatherWritesScratch(const Backend& backend, const ir::Ca
 bool IsUnusedRowReductionScratch(const AscendTargetSpec* target, const ir::CallPtr& call,
                                  std::optional<ir::PipeType> pipe);
 
-struct RowSumScratchGeometry {
+struct RowReductionScratchGeometry {
   uint64_t rows;  // Zero means no scratch access.
   uint64_t pitch_bytes;
   uint64_t width_bytes;
 };
 
-/// Native TROWSUM scratch writes for a proved live source mask. Rereads
+/// Native TROWSUM, TROWMAX and TROWMIN scratch writes for a proved live source mask. Rereads
 /// consume only the data written by this instruction.
-std::optional<RowSumScratchGeometry> GetRowSumScratchGeometry(const Backend& backend, const ir::CallPtr& call,
-                                                              std::optional<ir::PipeType> pipe,
-                                                              uint64_t valid_rows, uint64_t valid_cols);
+std::optional<RowReductionScratchGeometry> GetRowReductionScratchGeometry(const Backend& backend,
+                                                                          const ir::CallPtr& call,
+                                                                          std::optional<ir::PipeType> pipe,
+                                                                          uint64_t valid_rows,
+                                                                          uint64_t valid_cols);
 
 }  // namespace pypto::backend
 

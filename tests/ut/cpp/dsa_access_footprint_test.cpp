@@ -422,10 +422,13 @@ void CheckSlots() {
   assert(!query(Index(0), slot, 0, Index(240)));
 }
 
-void CheckRowSumWidth() {
+void CheckRowSumWidth(bool extended) {
   const auto width =
       std::make_shared<ir::Var>("width", std::make_shared<ir::ScalarType>(DataType::INDEX), span);
-  const auto shape = std::vector<int64_t>{2, 80};
+  const int64_t rows = extended ? 8 : 2;
+  const int64_t cols = extended ? 320 : 80;
+  const int64_t pitch = extended ? 384 : 80;
+  const auto shape = std::vector<int64_t>{rows, cols};
   const auto tensor = std::make_shared<ir::TensorType>(shape, DataType::FP32, std::nullopt);
   const auto src = std::make_shared<ir::Var>("src", tensor, span);
   adapter::AllocationExtents extents;
@@ -438,18 +441,25 @@ void CheckRowSumWidth() {
     return std::make_shared<ir::Var>(name, type, span);
   };
   ir::TileView mask;
-  mask.valid_shape = {Index(2), width};
+  mask.valid_shape = {Index(rows), width};
   const auto input = tile("input", shape, mask);
-  const auto tmp = tile("tmp", shape, {});
-  const auto result = tile("result", {2, 1}, {});
-  const auto sizes = Tuple(Index(2), Index(80));
+  const auto tmp = tile("tmp", {rows, pitch}, {});
+  const auto column =
+      ir::tile_view_semantics::GetImplicitTileView({Index(rows), Index(1)}, ir::MemorySpace::Vec);
+  const auto result = tile("result", {rows, 1}, column);
+  const auto sizes = Tuple(Index(rows), Index(cols));
   const auto load =
-      Call("tile.load", input->GetType(), {src, Tuple(Index(0), Index(0)), sizes, Tuple(Index(2), width)});
+      Call("tile.load", input->GetType(), {src, Tuple(Index(0), Index(0)), sizes, Tuple(Index(rows), width)});
   const auto create = std::make_shared<ir::Call>(
-      ir::OpRegistry::GetInstance().GetOp("tile.create"), std::vector<ir::ExprPtr>{sizes},
+      ir::OpRegistry::GetInstance().GetOp("tile.create"),
+      std::vector<ir::ExprPtr>{Tuple(Index(rows), Index(pitch))},
       std::vector<std::pair<std::string, std::any>>{{"dtype", DataType::FP32}}, tmp->GetType(), span);
   const auto sum = Call("tile.row_sum", result->GetType(), {input, tmp});
-  const auto function = Kernel({Assign(input, load), Assign(tmp, create), Assign(result, sum)});
+  const auto alloc = [](const ir::VarPtr& value) {
+    return ir::CreateAllocStatement(ir::GetTypeMemRef(value->GetType()).value(), ir::MemorySpace::Vec);
+  };
+  const auto function = Kernel({alloc(input), alloc(tmp), alloc(result), Assign(input, load),
+                                Assign(tmp, create), Assign(result, sum)});
   const auto& backend = pypto::backend::Backend910::Instance();
   const auto sites = adapter::CollectOperationSites(function, backend);
   const adapter::FootprintAnalysis analysis(backend, function, sites, extents);
@@ -466,9 +476,24 @@ void CheckRowSumWidth() {
   const auto writes = query(Direction::Write, wide);
   assert(writes && writes->size() == 1);
   const auto& run = writes->front();
-  assert(run.offset == 0 && run.count == 2 && run.pitch == 320 && run.width == 256);
+  assert(run.offset == 0 && run.count == static_cast<uint64_t>(rows) &&
+         run.pitch == static_cast<uint64_t>(pitch) * 4 && run.width == 256);
   assert(!query(Direction::Read, {}) && !query(Direction::Write, {}));
-  assert(!query(Direction::Write, {{{width.get(), 81}}}));
+  assert(!query(Direction::Write, {{{width.get(), cols + 1}}}));
+  if (!extended) return;
+  // The same declared workspace has its own pitch. Five complete
+  // repeats initialize two segments, not the entire row.
+  const adapter::VisitFacts full{{{width.get(), cols}}};
+  const auto tree = query(Direction::Write, full);
+  assert(tree && tree->size() == 1 && tree->front().count == 8 && tree->front().pitch == 1536 &&
+         tree->front().width == 512);
+  assert(query(Direction::Read, full).value().empty());
+  const auto read = analysis.Describe(site, site.effects.slots.front(), Direction::Read, narrow).bytes;
+  assert(read && read->size() == 1 && read->front().count == 8 && read->front().pitch == 1280 &&
+         read->front().width == 256);
+  const auto output = analysis.Describe(site, site.effects.slots.back(), Direction::Write, full).bytes;
+  assert(output && output->size() == 1 && output->front().width == 32);
+  assert(!analysis.Describe(site, site.effects.slots.back(), Direction::Write, {}).bytes);
 }
 
 ir::VarPtr Box(const char* name, ir::MemorySpace space, DataType dtype, int64_t rows, int64_t cols,
@@ -689,6 +714,7 @@ int main() {
   CheckConflictingJoin();
   CheckDynamicSliceDepth();
   CheckBlockedNzLoad();
+  CheckRowSumWidth(true);
   CheckMadGeometry(DataType::BF16, 16, 16, 16, 1024);
   CheckMadGeometry(DataType::FP16, 16, 16, 32, 2048);
   CheckMadGeometry(DataType::BF16, 16, 1, 16, std::nullopt);
@@ -697,7 +723,7 @@ int main() {
   CheckMadGeometry(DataType::FP16, 4096, 16, 16, std::nullopt);
   context.ExitContext();
   CheckSlots();
-  CheckRowSumWidth();
+  CheckRowSumWidth(false);
   CheckNzTransfer(false);
   CheckNzTransfer(true);
   CheckMadPredicate();

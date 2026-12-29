@@ -264,14 +264,18 @@ directions at allocation for the tested IR.
 **Workspace contents and physical use.** A workspace read describes
 consumption of the incoming contents. An instruction can write its own
 intermediate values and read them back without consuming those contents.
-The footprint query can refine an unknown scratch access at
-a particular visit. For plain native A2/A3 row sum, take a source and a
-scratch tile each with shape 2 × 80, FP32 elements, a row pitch of 80
-elements and both rows valid. With 80 valid source columns, the reduction uses scratch
-and touches the first 64 elements of each scratch row. The byte runs
-relative to scratch are `[0, 256)` and `[320, 576)`. With 64 valid
-columns, one repeat suffices and scratch is unused. Both cases retain
-the source read. This example requires the stated layout and live width.
+For 2 × 80 FP32 row sum, 80 valid columns write scratch bytes `[0, 256)`
+and `[320, 576)`. At 64 columns, one repeat suffices without scratch.
+
+On native A2/A3 DSA-RP Tile IR, `GetRowReductionScratchGeometry` checks
+the live rectangle, fewer than 255 active rows and pitches of at most
+255 whole 32-byte blocks. `TRowReduceOps.hpp` uses no scratch up to
+256 valid bytes per row. Above that, max and min fold into one 256-byte
+segment per row. Sum copies one segment below two repeats. For wider
+rows, `TRowSumOp::FillTmp` writes one segment per pair of complete repeats.
+An odd repeat, a masked tail and `TmpProc` reuse these segments.
+The four optimized FP32 shapes remain unknown (64 × 128, 32 × 256,
+16 × 512 and 8 × 1024).
 
 Require a matching target, instruction and descriptor contract before
 sharing a physical scratch rule across paths. Neither declared direction
@@ -495,8 +499,10 @@ The following table covers active directions. A disabled direction is empty.
 | --- | --- | --- |
 | Vec load and store | Direct full aligned load writes and ordinary store reads through certified descriptors, including pitched slices. A statically elided store reads nothing. | GM bytes, phased stores, uncertain padding or a mutable live descriptor |
 | Dense Vec instructions | Full literal fill writes, pointwise arithmetic and direct floating casts read and write the certified local tiles below. | Partial blocks, unsupported forms, scratch-backed casts and uncertain live extents |
+| Column broadcast and gather | TCOLEXPAND reads the row only. Row-axis mask gathers write the compact result, including checked aligned one-row slices. Indexed TGATHER reads INT32 indices and writes scratch only for 16-bit data. All three write full results. | Mask and indexed source bytes, partial geometry, aliasing or mutable descriptors |
+| TFILLPAD | A certified full padded destination supports an aligned store. For 4 × 8 FP32 with three valid source rows the store reads 128 bytes. | All producer accesses. PTOAS selects in-place mode when placement coalesces the two roots, skipping the row copy. |
 | Scalar Vec access | A selected lane of a direct dense load or literal full, including a checked slot displacement | Other producers, an out-of-range index or an unresolved slot |
-| Row sum | On a direct load with separate scratch created by `tile.create`, up to 256 valid bytes per row need no scratch. Above 256 and below 512, the write covers the first 256 bytes per row and the incoming read is empty. | A missing live mask, a possibly rebound handle or a wider reduction without a verified scratch rule |
+| Row sum, max and min | For FP16 and FP32, aligned source reads, compact DN column writes and pitched scratch writes can be exact. Incoming scratch reads are empty on the proved paths. | Unresolved masks, shared handles, optimized shapes and unsupported pitches or repeat counts |
 | Mat load | A full, aligned ND or canonical blocked NZ partition writes all NZ groups for INT8, FP16 or BF16. The GM read stays unknown. | Partial groups, invalid strides, uncertain partition dimensions or offsets outside the supported forms |
 | Mat extract and move | An aligned transfer reads the selected NZ groups and writes the full Left or Right tile. The INT8 Right path requires whole 32 × 32 transpose blocks. | A missing index, an unverified layout or rounding at a boundary |
 | MAD and FIX | MAD reads complete Left and Right operands and writes complete 16 × 16 Acc boxes across the full row pitch. Accumulation reads that range, initialization skips the old Acc read and an unbound predicate leaves the Acc read unknown. An ordinary FIX store reads its own full Acc rectangle. | Partial boxes, promoted single rows, unsupported dtype combinations or K greater than 4095 |
@@ -558,17 +564,14 @@ The proof checks backend support, equal shapes, dense operands, known effects
 and one directly bound, untied payload result. Rows must contain whole
 32-byte blocks and fit the 255-block repeat stride for producer access.
 An aligned store can still be exact when a cast reads a partial source block.
-The A2/A3 kernels in
 `TBinOp.hpp`, `TBinSOp.hpp`, `TUnaryOp.hpp` and `TCvt.hpp` use the destination's
-live rectangle. A changed destination invalidates all reads and writes.
-Each input needs a live local descriptor. TADDS and TSUBS also require
-matching live shapes for writes. A 4 × 16 FP32 load, add, FP16 cast and
-store use three local buffers of 256, 256 and 128 bytes.
+live rectangle. Changing it invalidates reads and writes. Inputs need live
+local descriptors. TADDS and TSUBS writes also require matching live shapes.
+A 4 × 16 FP32 load, add, FP16 cast and store use 256, 256 and 128 bytes.
 
-For a full aligned local ND transfer, an unbound scalar parameter or loop
-index can select the GM origin. `TLoadGm2ubNd2nd` and `TStoreUb2gmNd2nd`
-derive local bursts from the partition and tile geometry. Known offsets
-must fit the partition. Unresolved expressions and GM byte ranges stay unknown.
+For full aligned ND transfers, `TLoadGm2ubNd2nd` and `TStoreUb2gmNd2nd` derive
+local bursts independently of an unbound scalar parameter or loop index.
+Known offsets must fit. Unresolved expressions and GM byte ranges stay unknown.
 
 A copy or reshape needs a certified dense non-slice parent with identical
 base, offset, dtype and byte count. A copy retains the native view root and
@@ -589,7 +592,7 @@ for invalidation. An unresolved mutation still invalidates all Vec descriptors.
 Only static geometry is cached. Each visit can resolve up to 16 dynamic
 links and evaluate up to 32 nodes per scalar expression.
 
-Python tests compare pre-allocation facts with addressed PTO. Native tests cover conflicts, chains and visits.
+Separate pre-placement roots can share an address. TFILLPAD retains unknown operation effects.
 
 #### Consolidation with production
 
@@ -712,19 +715,15 @@ valid extent only from a proved current descriptor and supplied values.
   and unknown. Check the disabled read is empty before adding Acc
   geometry. An enabled read still needs its own byte proof.
 
-**4. Check internal workspace use.** Reuse the narrow reduction rule
-in `ascend_tile_access.cpp:144–170`. For native A2/A3 row sum, verify
-the actual reduction path, layout, dtype, scratch capacity, live mask
-and pitch before deriving row runs. Keep target-specific checks beside
-the existing helper in `include/pypto/backend/ascend/ascend_tile_access.h`
-and its source. Return instruction geometry to the pass. Keep allocation
-identities and run construction private to DSA-RP.
+**4. Check internal workspace use.** Require a direct load or literal fill,
+a separate `tile.create` workspace and an unpadded single-column result.
+Check the three local allocations and descriptor mutations independently.
+The source read uses the live row width and physical source pitch. The
+destination stride is one element, so a compact DN column writes adjacent
+elements. Require full blocks for source reads and result writes.
 
-- **Gate.** On the same physical 2 × 80 FP32 shape, verify no scratch
-  use at 64 valid columns and the two exact write ranges above at 80.
-  An internal reread cannot create an incoming read. Require unknown
-  for unresolved live width and any path without an equivalent contract.
-  Preserve the source effect. No release or ordering inference is needed.
+- **Gate.** Compare 4 × 512 and 8 × 512 FP32. Both have exact scratch
+  runs. The 16-byte result stays unknown and the 32-byte result is exact.
 
 **5. Validate boxed layouts separately.** Check ND and NZ loads, move
 and extract paths, including transpose and alignment. Evaluate FIX and

@@ -166,11 +166,14 @@ bool IsUnusedRowReductionScratch(const AscendTargetSpec* target, const ir::CallP
   return cols && *cols > 0 && static_cast<uint64_t>(*cols) <= kRepeatBytes / src->dtype_.GetByte();
 }
 
-std::optional<RowSumScratchGeometry> GetRowSumScratchGeometry(const Backend& backend, const ir::CallPtr& call,
-                                                              std::optional<ir::PipeType> pipe,
-                                                              uint64_t valid_rows, uint64_t valid_cols) {
-  if (!ir::IsOp(call, "tile.row_sum") || call->args_.size() != 2 || !call->kwargs_.empty() ||
-      pipe != ir::PipeType::V) {
+std::optional<RowReductionScratchGeometry> GetRowReductionScratchGeometry(const Backend& backend,
+                                                                          const ir::CallPtr& call,
+                                                                          std::optional<ir::PipeType> pipe,
+                                                                          uint64_t valid_rows,
+                                                                          uint64_t valid_cols) {
+  const bool sum = ir::IsOp(call, "tile.row_sum");
+  if ((!sum && !ir::IsOp(call, "tile.row_max") && !ir::IsOp(call, "tile.row_min")) ||
+      call->args_.size() != 2 || !call->kwargs_.empty() || pipe != ir::PipeType::V) {
     return std::nullopt;
   }
   const auto* target = SupportedTileTarget(backend, call);
@@ -201,19 +204,32 @@ std::optional<RowSumScratchGeometry> GetRowSumScratchGeometry(const Backend& bac
     return std::nullopt;
   }
   // TRowReduceInstr encodes row strides in 32-byte blocks and the final
-  // reduction has an 8-bit repeat count. Exclude the optimized FP32
-  // reductions and the multi-segment tree by staying below two repeats.
+  // reduction has an 8-bit repeat count.
   const auto bytes = src->dtype_.GetByte();
   constexpr uint64_t kBlockBytes = 32;
   constexpr uint64_t kMaxPitch = 255 * kBlockBytes;
   if (static_cast<uint64_t>(*tmp_cols) > kMaxPitch / bytes || *cols * bytes % kBlockBytes ||
-      *tmp_cols * bytes % kBlockBytes || valid_cols * bytes >= 2 * kRepeatBytes) {
+      *tmp_cols * bytes % kBlockBytes) {
     return std::nullopt;
   }
-  if (valid_cols * bytes <= kRepeatBytes) return RowSumScratchGeometry{};
-  // Between one and two repeats, TRowReduceInstr copies the first repeat
-  // into tmp. TRowSumOp's masked tail updates that segment in place.
-  return RowSumScratchGeometry{valid_rows, static_cast<uint64_t>(*tmp_cols) * bytes, kRepeatBytes};
+  const auto width = valid_cols * bytes;
+  if (width <= kRepeatBytes) return RowReductionScratchGeometry{};
+
+  // TryOptimizeFP32Reduce may use a compact scratch layout instead of
+  // the pitched general path. Leave those full shapes unresolved.
+  if (src->dtype_ == DataType::FP32 && valid_rows == static_cast<uint64_t>(*rows) &&
+      valid_cols == static_cast<uint64_t>(*cols) &&
+      ((*rows == 64 && *cols == 128) || (*rows == 32 && *cols == 256) || (*rows == 16 && *cols == 512) ||
+       (*rows == 8 && *cols == 1024))) {
+    return std::nullopt;
+  }
+  // Between one and two repeats the copy initializes one segment. Above
+  // that, max/min fold into the first segment in both traversals. Sum's
+  // FillTmp writes one segment per pair of full repeats. The odd repeat,
+  // masked tail and TmpProc update only those initialized segments.
+  const auto segments = sum && width >= 2 * kRepeatBytes ? width / (2 * kRepeatBytes) : 1;
+  return RowReductionScratchGeometry{valid_rows, static_cast<uint64_t>(*tmp_cols) * bytes,
+                                     segments * kRepeatBytes};
 }
 
 }  // namespace pypto::backend

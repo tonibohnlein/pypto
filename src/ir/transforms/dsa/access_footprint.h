@@ -92,9 +92,14 @@ class FootprintAnalysis {
   };
 
   std::optional<VecWindow> ResolveWindow(const VarPtr& value, const VisitFacts& visit, unsigned depth) const;
-  std::optional<std::vector<ByteRun>> RowSumScratch(const OperationSite& site, const CallPtr& call,
-                                                    const VarPtr& scratch, Direction direction,
-                                                    const VisitFacts& visit) const;
+  std::optional<VecWindow> SpecialVecWindow(const OperationSite& site, const CallPtr& call,
+                                            const BufferViewAnalysis::View& native) const;
+  std::optional<std::vector<ByteRun>> SpecialVecAccess(const OperationSite& site, const CallPtr& call,
+                                                       const SlotEffects& slot, Direction direction) const;
+  bool LiveDescriptor(const WindowDefinition& handle) const;
+  std::optional<std::vector<ByteRun>> RowReduction(const OperationSite& site, const CallPtr& call,
+                                                   const SlotEffects& slot, Direction direction,
+                                                   const VisitFacts& visit) const;
   std::optional<std::vector<ByteRun>> BoxedAccess(const OperationSite& site, const SlotEffects& slot,
                                                   Direction direction, const VisitFacts& visit) const;
 
