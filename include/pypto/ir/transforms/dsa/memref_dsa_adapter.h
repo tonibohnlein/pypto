@@ -12,6 +12,7 @@
 #ifndef PYPTO_IR_TRANSFORMS_DSA_MEMREF_DSA_ADAPTER_H_
 #define PYPTO_IR_TRANSFORMS_DSA_MEMREF_DSA_ADAPTER_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -47,8 +48,10 @@ struct PreparedProblem {
   // Dense space-local IDs index the representative tiles for diagnostics and writeback.
   std::vector<VarPtr> variable_by_buffer;
   std::vector<dsa::Separation> pipeline_pairs;
-  std::vector<dsa::Separation> pipeline_hazard_pairs;  // Eligible pairs with independent reuse hazards.
+  std::vector<dsa::ReusePenalty> pipeline_hazard_pairs;  // Independent evidence, for diagnostics only.
   std::set<int32_t> pipeline_groups;  // Owners of all eligible pairs, including disjoint placements.
+
+  [[nodiscard]] size_t CountPipelineHazards(const dsa::DsaSolution& solution) const;
 };
 
 using PreparedProblems = std::map<MemorySpace, PreparedProblem>;

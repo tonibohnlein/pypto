@@ -50,6 +50,7 @@
 #include "pypto/ir/transforms/utils/core_affinity.h"
 #include "pypto/ir/type.h"
 #include "src/ir/transforms/dsa/access_footprint.h"
+#include "src/ir/transforms/dsa/execution_analysis.h"
 #include "src/ir/transforms/dsa/operation_effects.h"
 
 namespace nb = nanobind;
@@ -307,6 +308,29 @@ nb::list CollectDsaPhysicalAccessesForTesting(const ir::FunctionPtr& func) {
   return records;
 }
 
+nb::list CompareDsaExecutionForTesting(
+    const ir::FunctionPtr& func, const std::vector<std::tuple<size_t, size_t, bool, size_t, size_t>>& pairs) {
+  ir::BufferIRFunctionScope buffer_scope(func);
+  using namespace ir::dsa_adapter;
+  const auto& backend = *backend::BackendConfig::GetBackend();
+  ExecutionControl control;
+  const auto sites = CollectOperationSites(func, backend, &control);
+  const FootprintAnalysis footprints(backend, func, sites,
+                                     IndexAllocationExtents(BuildDsaAllocationPlan(func)));
+  const ExecutionAnalysis analysis(backend, func, control, sites, footprints);
+  const auto access = [&](size_t site, size_t slot, Direction direction) -> AccessId {
+    CHECK(site < sites.size() && slot < sites[site].effects.slots.size()) << "Invalid site or slot ordinal";
+    return analysis.AccessFor(site, slot, direction);
+  };
+  nb::list results;
+  for (const auto& [src, src_slot, write, dst, dst_slot] : pairs) {
+    const auto order = analysis.Compare(access(src, src_slot, write ? Direction::Write : Direction::Read),
+                                        access(dst, dst_slot, Direction::Write));
+    results.append(order == Order::Exposed ? "exposed" : order == Order::Excluded ? "excluded" : "unknown");
+  }
+  return results;
+}
+
 /**
  * @brief Return DSA-RP recognizer output without running placement.
  *
@@ -330,6 +354,12 @@ nb::list RecognizeDsaReusePenaltiesForTesting(const ir::FunctionPtr& func) {
     edge["first_name"] = plan.intervals[penalty.first_interval].variable->name_hint_;
     edge["second_name"] = plan.intervals[penalty.second_interval].variable->name_hint_;
     edge["cost"] = penalty.cost;
+    nb::list windows;
+    for (const auto& window : penalty.windows) {
+      windows.append(
+          nb::make_tuple(window.first.begin, window.first.end, window.second.begin, window.second.end));
+    }
+    edge["windows"] = std::move(windows);
     result.append(std::move(edge));
   }
   return result;
@@ -476,6 +506,9 @@ void BindTesting(nb::module_& m) {
 
   testing.def("_collect_dsa_physical_accesses", &CollectDsaPhysicalAccessesForTesting, nb::arg("function"),
               "Return DSA-RP storage and exact byte runs per site, slot and direction.");
+
+  testing.def("_compare_dsa_execution", &CompareDsaExecutionForTesting, nb::arg("function"), nb::arg("pairs"),
+              "Compare old site, slot and write flag against incoming write site and slot before placement.");
 
   testing.def("recognize_dsa_reuse_penalties", &RecognizeDsaReusePenaltiesForTesting, nb::arg("function"),
               "Return recognized DSA-RP edges without running placement");

@@ -1,7 +1,7 @@
 # DSA-RP 的操作与存储访问
 
-**设计提案。** 当前[分配器](47-allocate_memory_addr.md)能识别整块分配之间的交接。
-建议识别器进一步回答一个问题。
+在 Ascend A2/A3 的 Tile IR 上，DSA-RP [分配器](47-allocate_memory_addr.md)
+能识别整块分配及局部字节之间的交接。
 
 **如果两个允许复用的分配对象共享字节，哪些原本可以重叠执行的操作可能需要相互等待？**
 
@@ -35,13 +35,15 @@ use(B, C)
 在 `5d2ba7a5` 的 `src/ir/transforms/dsa/reuse_penalty_recognizer.cpp` 中，
 收集器先查找分配区间，跳过没有映射操作数的调用，因而丢失 GM 和影响顺序的位置信息。
 新的 `CollectOperationSites` 先描述各静态位置，再查找区间。
-整缓冲区识别器将这些记录映射到已知的分配对象。私有测试接口中的物理访问查询使用相同的记录。
-惩罚选择仍沿用整缓冲区检查。以下草案说明两个查询如何配合。
+当前识别器和私有测试使用同一个物理访问查询。识别器在可行的执行中验证访问和顺序，
+再将精确字节窗口配对。以下草案展示共用的输入。
 
 ```cpp
-auto sites = CollectOperationSites(func, backend);
+ExecutionControl control;
+auto sites = CollectOperationSites(func, backend, &control);
 const auto root_extents = IndexAllocationExtents(plan);
 FootprintAnalysis footprints(backend, func, sites, root_extents);
+ExecutionAnalysis execution(backend, func, control, sites, footprints);
 
 // One slot of this site, under facts supplied for this visit
 const auto& site = sites[site_index];
@@ -170,7 +172,7 @@ auto access = footprints.Describe(site, site.effects.slots[slot_index], directio
 
 以下步骤说明操作收集器如何从原有的整缓冲区识别器中拆出。原收集器的源码行号对应
 `5d2ba7a5`。现有收集器在细化效应的同时保留操作的注册表依据，
-使现有识别器仍能要求完整窗口证明。仅凭已知角色或方向无法确定一个操作可以引入惩罚。
+使识别器能要求字节范围证明。仅凭已知角色或方向无法确定一个操作可以引入惩罚。
 
 在 `src/ir/transforms/dsa/` 中保留一个仅供本 pass 使用的查询，收集器在每个静态位置调用一次。
 使用 `allocate_memory_addr_pass.cpp:536` 已有的 `BufferIRFunctionScope`，
@@ -265,9 +267,8 @@ Ascend910 未提供这两种降低方式。`tile.matmul_mx_acc` 保留独立的�
 
 **迁移验收。** 在分配 pass 的上下文中使用 `testing._collect_dsa_operation_sites(function)`
 检查同一个收集器。在 `test_dsa_operation_effects.py` 中比较槽位信息，
-在 `test_dsa_reuse_penalty_recognizer.py` 中比较整对分配结果。内部测试接口使用相同的收集器。在覆盖范围查询边界保留对存储、
-拼接及绑定缩放提取的现有完整窗口检查。替换原收集器前逐一审查惩罚边的变化。
-这些步骤不增加求解器输入，不插入同步，也不改变惩罚策略。
+在 `test_dsa_reuse_penalty_recognizer.py` 中比较整对分配结果。即使执行查询缺少受支持的路由，
+收集器也保留拼接及绑定缩放提取。测试和识别使用相同的记录。求解器只接收已证实的交接。
 
 完整的[算子清单](#分配器入口的算子清单)按现有契约和所需的补充检查对上述规则进行分类。
 
@@ -313,7 +314,8 @@ struct PhysicalAccess {
 独立保留 `may_have_unlisted_effects`。
 
 调用方在 `VisitFacts` 中按 IR 对象身份提供本次执行的已知标量值。查询沿标量 SSA 定义解析，
-支持字面量、带检查的索引加法、乘法及正除数的向下取模。单次表达式求值最多访问 32 个节点，
+支持字面量、带检查的索引加法和乘法，以及正除数下的非负数向下取整除法和向下取模。
+单次表达式求值最多访问 32 个节点，
 最多沿视图链解析 16 个未缓存的窗口定义。达到限制后，无法解析的结果保持未知。
 每个函数只缓存一次静态几何信息。调用方选择执行，并负责路径可行性与放置。
 
@@ -490,13 +492,12 @@ TADDS 和 TSUBS 的写入还要求源和目标的实时有效形状一致。
 | `reuse_footprint.cpp:694–846` | 复用 NZ 组间距、完整组及独立尾部的计算。应用公式前，分别验证 Mat 加载、搬移、提取指令的契约和转置模式。 |
 | `reuse_access_analysis.cpp:1808` 和 `reuse_footprint.h:159–234` | 保留有效性检查。分配区间编号、遍历、特定配对证明和计价诊断均留在查询之外。 |
 
-#### 物理访问查询实施计划
+#### 物理访问查询实施顺序
 
 以 `d0d37c9e` 为起点，参考生产版 `a4bbcf94`。
-当前 `reuse_penalty_recognizer.cpp:144–170,212–228` 根据分配大小、有效范围和
-特定调用检查判断整窗口访问。新查询必须能区分同一分配上的四字节标量访问、整块读取和
-两个分离的行区间。在测试中将这些事实与当前识别器并列验证。保持现有惩罚边路径生效，
-避免正常编译时再做一次分析。识别器切换需要后续审查边的差异，超出本里程碑范围。
+原识别器检查分配大小、有效范围和特定调用。物理访问查询区分同一分配上的
+四字节标量访问、整块读取和两个分离的行区间。下列步骤早于执行索引的切换，
+当前路径为每个函数建立一次分析。
 
 **1. 用标量访问建立契约。** 在 `src/ir/transforms/dsa/access_footprint.h`
 与 `access_footprint.cpp` 中增加上述类型和单一查询。在 `CMakeLists.txt:201–205` 的
@@ -611,22 +612,22 @@ python -m pytest tests/ut/ir/transforms/test_dsa_*.py -n "$PYPTO_TEST_JOBS"
 ```
 
 最终验收时运行全部原生测试及 `tests/ut/ir/transforms/test_allocate_memory_addr_pass.py`，
-然后检查两种语言的文档。提出整分配对识别改动前，审查尚未支持的方向。
-合并整体重设计之前，将验证后的查询接入生产路径或删除未使用的路径。
-测试投影不得包含独立的识别逻辑。
+然后检查两种语言的文档。结合分配测试审查尚未支持的方向。
+测试投影与识别器使用同一份执行索引。
 
 ## 从访问事实到放置
 
 [复用识别的设计原则](dsa-rp-recognition-principles.md)说明如何判断风险是否会带来新的等待。
-按候选基址平移两个精确集合。在同一次可行执行中，交集非空可以证明共享字节，
-不相交可以排除这对访问的字节冲突。覆盖范围未知时，字节重叠情况未确定。
-部分重叠不能证明完全覆盖写。保留同一次执行中的区间配对。
-将无关迭代的区间交叉组合可能产生虚假风险。若展开超过限制，应完整跳过该证据。
-空的字节覆盖范围不产生证据。求解器中的空窗口列表会按两个完整分配计价。
+同一次执行中的未完成访问和首次覆盖写产生一对本地字节区间。应从新写入中
+扣除先前或同时读取的字节。保留间隙及独立读者。将无关迭代的区间交叉组合可能产生
+虚假风险。空的字节覆盖范围不产生证据。覆盖范围未知时，字节重叠情况未确定。
 
-[求解器](dsa-rp-design.md)已能在候选基址下测试成对窗口，每条记录只计一次代价。
-当前 `RecognizedReusePenalty` 和 `memref_dsa_adapter.cpp` 只传递整分配对。
-后续改动需在这一边界保留窗口。无需为每次放置重新运行同步分析。
+执行分析最多为一次局部访问展开 16 个区间，超限时不保留前缀。
+整根证据涵盖较窄的备选条件。否则每个分配对最多保留 16 对窗口。
+`RecognizedReusePenalty` 和 `memref_dsa_adapter.cpp` 使区间与缓冲区 ID 保持同一顺序。
+
+[求解器](dsa-rp-design.md)按候选基址平移成对窗口，任一对重叠时计入一次单位权重。
+求解器中的空窗口列表表示整分配计价。每个函数只执行一次同步分析。
 数据流偏好和时序校准与新增依赖的证据分别处理。
 
 ## 分配器入口的算子清单

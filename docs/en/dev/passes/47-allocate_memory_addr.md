@@ -61,6 +61,18 @@ from pypto.pypto_core import passes
 compile(program, memory_planner=passes.MemoryPlanner.DSA_RP)
 ```
 
+By default, compilation enables Buffer IR selection unless software
+pipelining is requested. Selection is per function. A function that stays
+on Tile IR can use the recognizer. A function selected for Buffer IR still
+uses DSA-RP placement, including hard constraints and pipeline policy, but
+has no ordinary reuse penalties from this analysis. To request Tile IR
+explicitly, pass the planner through the context.
+
+```python
+with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+    compile(program)
+```
+
 ## Algorithm
 
 1. Resolve AUTO reservations and exclude their ranges from ordinary placement.
@@ -104,36 +116,42 @@ operand contributes no payload read. A workspace declaration can
 describe a write without proving that the instruction touches the whole
 workspace.
 
-For example, `tile.matmul_acc` with `init_cond=True` skips the old
-accumulator read. The product can still cover only part of the accumulator.
-The whole-buffer recognizer retains the declared `ReadWrite` update for
-this handoff check. It requires separate evidence of a complete first write.
+On Ascend A2/A3 Tile IR the [execution analysis](dsa-rp-recognition-principles.md)
+indexes control flow, exact local byte accesses and supported completion
+dependencies once per function. The lifetime sweep considers both directions
+for distinct allocations in one space. It emits one unit-weight pair when
+a feasible execution leaves an old access pending at the other allocation's
+first overwrite on a compatible pipe. The witness pairs the old access
+with the bytes overwritten for the first time on this visit. A simultaneous
+read consumes its bytes before the write is tested. An explicit barrier,
+a proved signal and wait, or a required
+data dependency can already supply the order. The analysis can follow a
+handoff across a loop backedge or an exit.
 
-The current whole-buffer recognizer projects these facts onto placed
-tiles. It does not match signal and wait events, reason about individual
-loop visits or charge partial byte conflicts. Those questions belong
-to the proposed [reuse analysis](dsa-rp-recognition-principles.md).
+For example, `tile.matmul_acc` with `init_cond=True` skips the old accumulator
+read. A whole-allocation witness requires the first product to overwrite
+the entire accumulator before any read of it. A narrower product rules out
+that proof. Exact bytes written for the first time can still support a
+paired window.
 
-Recognition is conservative. It requires complete access information,
-full-allocation handoff endpoints, and a verified initial write. Same-pipe,
-partial-view, or uncertain cases receive no penalty. The active backend maps
-each supported executable call to a hardware pipe from its operation, resolved
-source/destination memory spaces, and the selected SoC's direct memory graph;
-an op-specific backend hook handles routes that are not uniquely inferable.
-Unsupported or ambiguous routes are skipped. The recognizer consumes that backend metadata
-and does not duplicate an architecture route table, invoke ptoas, or simulate
-its synchronization pass.
+Unsupported routes, unresolved execution, unknown byte coverage and budget
+exhaustion supply no witness. The recognizer does not run PTOAS. Pipeline-only
+hard pairs with a witnessed hazard are tracked separately for relaxation.
 
-The explicit pair model is output-sensitive. With `B` reusable buffers, a
-kernel can contain `Theta(B^2)` lifetime conflicts or candidate penalty pairs,
-so recognition and solver graph construction are quadratic in the worst case.
-This documented complexity exception is confined to the opt-in `DSA_RP`
-planner; the default planner is unchanged.
+Recognition takes `O(N log N + E)` for IR and allocation input size `N`.
+The sweep counts every examined pair of access endpoints in `E`, including
+rejections and multiple candidates for one allocation pair. With fixed
+access counts per buffer, `B` reusable buffers can yield `Theta(B^2)`
+candidate pairs or lifetime conflicts. The explicit solver graph can
+also be quadratic in `B`.
 
-The standalone solver accepts weighted penalties with paired byte windows
-relative to the two buffer bases. The current IR adapter emits only
-whole-buffer penalties. If any pair of windows overlaps after
-placement, the record contributes its weight once. Separate records add.
+The adapter passes paired half-open byte windows relative to the two
+allocation bases. The solver charges the unit weight once if any paired
+ranges overlap after translation. Each pair of ranges comes from one
+feasible execution. For example, a 32-byte fill can overlap the first
+or third row of a 128-byte allocation. At relative offsets 0, 32 and 64
+the two windows `[0, 32)` and `[64, 96)` give costs 1, 0 and 1.
+A whole-root witness subsumes narrower windows.
 An empty window list selects whole-buffer overlap.
 
 Construction enforces the model invariants. Each space starts with a positive
@@ -180,7 +198,9 @@ Each space solves for pipeline intent independently.
    error immediately. When released pairs actually overlap, `PH-DSA-001` reports
    the strict capacity proof or heuristic miss, the overlapping, released and
    eligible counts, all owning group IDs, and the number of overlaps with
-   independent reuse-hazard evidence.
+   independent reuse-hazard evidence. This last count tests the paired
+   windows at the chosen addresses. The relaxation weight still applies
+   to overlap of the whole buffers.
 
 > **Toolchain requirement:** `DSA_RP` relies on ptoas InsertSync recognizing
 > physical range overlap across distinct allocation roots. Use a modern ptoas
@@ -282,6 +302,7 @@ passes.def("allocate_memory_addr", &pass::AllocateMemoryAddr,
 **Tests**:
 `tests/ut/ir/transforms/test_allocate_memory_addr_pass.py`,
 `tests/ut/ir/transforms/test_dsa_reuse_penalty_recognizer.py`,
+`tests/ut/ir/transforms/test_dsa_execution.py`,
 `tests/ut/ir/transforms/test_memory_reuse.py`,
 `tests/ut/cpp/dsa_reuse_penalty_solver_test.cpp`, and
 `tests/ut/cpp/dsa_pipeline_adapter_test.cpp`

@@ -87,6 +87,8 @@ class DsaReusePenaltyEdge(TypedDict):
     first_name: str
     second_name: str
     cost: int
+    windows: list[tuple[int, int, int, int]]
+    """Paired half-open ranges in interval order. Empty denotes a whole-pair witness."""
 
 def raise_value_error(message: str) -> NoReturn:
     """Raise a ValueError from C++ for testing error handling"""
@@ -123,6 +125,15 @@ def _collect_dsa_operation_sites(function: Function) -> list[_DsaOperationSite]:
 
 def _collect_dsa_physical_accesses(function: Function) -> list[_DsaPhysicalAccess]:
     """Return exact (offset, count, pitch, width) runs per direction, or None for unknown bytes."""
+
+def _compare_dsa_execution(
+    function: Function, pairs: list[tuple[int, int, bool, int, int]]
+) -> list[Literal["exposed", "excluded", "unknown"]]:
+    """Compare old site, slot and write flag against incoming write site and slot.
+
+    Slots are ordinals within the site's slot list. Exposure requires a
+    feasible execution with a pending old access and a fresh incoming write.
+    """
 
 def recognize_dsa_reuse_penalties(function: Function) -> list[DsaReusePenaltyEdge]:
     """Return recognized DSA-RP edges without running placement."""

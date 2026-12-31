@@ -47,6 +47,7 @@
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
+#include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
 #include "src/ir/transforms/dsa/operation_effects.h"
@@ -83,6 +84,7 @@ class DefinitionIndex : public IRVisitor {
       : definitions_(definitions), record_alias_(std::move(record_alias)) {}
 
   std::vector<AssignStmtPtr> assignments;
+  std::vector<ForStmtPtr> counted_loops;
   std::unordered_set<const Var*> loop_indices;
 
  private:
@@ -108,7 +110,10 @@ class DefinitionIndex : public IRVisitor {
   }
 
   void VisitLoopStmt_(const LoopStmtPtr& stmt) override {
-    if (const auto loop = As<ForStmt>(stmt)) loop_indices.insert(loop->loop_var_.get());
+    if (const auto loop = As<ForStmt>(stmt)) {
+      counted_loops.push_back(loop);
+      loop_indices.insert(loop->loop_var_.get());
+    }
     IRVisitor::VisitLoopStmt_(stmt);
     for (size_t i = 0; i < stmt->iter_args_.size(); ++i) {
       const auto& carry = stmt->iter_args_[i];
@@ -163,6 +168,8 @@ struct Scalars {
         if (__builtin_add_overflow(*left, *right, &value)) return std::nullopt;
       } else if (As<Mul>(binary)) {
         if (__builtin_mul_overflow(*left, *right, &value)) return std::nullopt;
+      } else if (As<FloorDiv>(binary) && *left >= 0 && *right > 0) {
+        value = *left / *right;
       } else if (As<FloorMod>(binary) && *right > 0) {
         value = *left % *right;
         if (value < 0) value += *right;
@@ -748,6 +755,71 @@ std::optional<BoxedTile> DescribeBoxedTile(const backend::Backend& backend, cons
   return BoxedTile{definition, tile, *shape, *valid, extent->second};
 }
 
+// A direct MAD update can carry one Acc descriptor through a counted
+// loop. Verify every binding, including SSA copies of the tied result.
+// A bypass or an early exit cannot establish that update.
+void IndexAccCarries(const backend::Backend& backend, const std::vector<ForStmtPtr>& loops,
+                     const std::unordered_map<const Var*, const OperationSite*>& sites,
+                     const AllocationExtents& extents, const LocalBases& local_bases,
+                     const std::unordered_set<const Var*>& conflicts,
+                     std::unordered_map<const Var*, ExprPtr>& definitions) {
+  for (const auto& loop : loops) {
+    if (loop->kind_ != ForKind::Sequential || transform_utils::EvalConstTripCount(loop).value_or(0) <= 0)
+      continue;
+    std::unordered_set<const Var*> direct;
+    bool straight = true;
+    for (const auto& stmt : loop->body_->stmts_->stmts_) {
+      if (const auto assign = As<AssignStmt>(stmt))
+        direct.insert(assign->var_.get());
+      else if (!As<EvalStmt>(stmt))
+        straight = false;
+    }
+    if (!straight) continue;
+    for (size_t i = 0; i < loop->iter_args_.size(); ++i) {
+      const auto& carry = loop->iter_args_[i];
+      const auto init = AsVarLike(carry->initValue_);
+      const auto source = sites.find(init.get());
+      if (source == sites.end()) continue;
+      const auto owner = As<Call>(source->second->operation);
+      if (!IsOp(owner, "tile.create") && !IsOp(owner, "tile.matmul") && !IsOp(owner, "tile.matmul_acc")) {
+        continue;
+      }
+      const auto seed = DescribeBoxedTile(backend, init, owner, MemorySpace::Acc, extents);
+      if (!seed || seed->shape != seed->valid || !LocalSingleSlot(seed->tile, local_bases)) continue;
+      const auto matches = [&](const VarPtr& value) {
+        if (!value || conflicts.count(value.get())) return false;
+        const auto tile = DescribeBoxedTile(backend, value, owner, MemorySpace::Acc, extents);
+        if (!tile || tile->shape != seed->shape || tile->valid != seed->valid ||
+            tile->tile->dtype_ != seed->tile->dtype_ ||
+            GetDefinedMemRef(tile->tile)->base_ != GetDefinedMemRef(seed->tile)->base_)
+          return false;
+        const auto a = tile_view_semantics::GetEffectiveTileView(*tile->tile);
+        const auto b = tile_view_semantics::GetEffectiveTileView(*seed->tile);
+        return a.blayout == b.blayout && a.slayout == b.slayout && a.fractal == b.fractal;
+      };
+      const auto& result = loop->return_vars_[i];
+      if (!matches(carry) || !matches(result)) continue;
+      auto yielded = AsVarLike(loop->body_->yield_values_[i]);
+      for (unsigned depth = 0; depth < 16 && yielded && direct.count(yielded.get()) && matches(yielded);
+           ++depth) {
+        const auto writer = sites.find(yielded.get());
+        if (writer != sites.end()) {
+          const auto update = As<Call>(writer->second->operation);
+          if (IsOp(update, "tile.matmul_acc") && TiedToInput(*writer->second) && !update->args_.empty() &&
+              update->args_[0] == carry) {
+            definitions.emplace(carry.get(), owner);
+            definitions.emplace(result.get(), update);
+          }
+          break;
+        }
+        const auto copy = definitions.find(yielded.get());
+        if (copy == definitions.end()) break;
+        yielded = AsVarLike(copy->second);
+      }
+    }
+  }
+}
+
 // Each NZ column group contains one 32-byte line for every physical row.
 // A logical tail alone cannot establish padding access. All products are
 // bounded by the validated physical size and the in-bounds window.
@@ -991,6 +1063,8 @@ FootprintAnalysis::FootprintAnalysis(const backend::Backend& backend, const Func
   const BufferViewAnalysis views(function->body_);
   if (dsa_rp_) {
     local_bases_ = IndexLocalBases(function, extents_);
+    IndexAccCarries(backend_, index.counted_loops, bound_sites, extents_, local_bases_, uncertain_roots_,
+                    definitions_);
     runtime_origins_ = std::move(index.loop_indices);
     for (const auto& param : function->params_) {
       const auto type = As<ScalarType>(param->GetType());
@@ -1469,10 +1543,32 @@ std::optional<std::vector<ByteRun>> FootprintAnalysis::BoxedAccess(const Operati
   return ExactRuns(input.extent, {{0, 1, 0, input.extent}});
 }
 
+bool FootprintAnalysis::LocalDeclaration(const TileTypePtr& tile) const {
+  return dsa_rp_ && tile && LocalSingleSlot(tile, local_bases_);
+}
+
+std::optional<uint64_t> FootprintAnalysis::LocalExtent(const TileTypePtr& tile) const {
+  if (!LocalDeclaration(tile)) return std::nullopt;
+  const auto found = extents_.find(GetDefinedMemRef(tile)->base_.get());
+  if (found == extents_.end()) return std::nullopt;
+  return found->second;
+}
+
+bool FootprintAnalysis::WholeLocal(const TileTypePtr& tile, const PhysicalAccess& access) const {
+  if (!access.storage.base || !access.bytes || access.bytes->size() != 1) return false;
+  const auto& run = access.bytes->front();
+  return run.offset == 0 && run.count == 1 && LocalExtent(tile) == run.width;
+}
+
+StorageRef FootprintAnalysis::Storage(const OperationSite& site, const SlotEffects& slot) const {
+  auto storage = StorageOf(SlotType(site, slot));
+  if (uncertain_roots_.count(slot.binding.get())) storage.base.reset();
+  return storage;
+}
+
 PhysicalAccess FootprintAnalysis::Describe(const OperationSite& site, const SlotEffects& slot,
                                            Direction direction, const VisitFacts& visit) const {
-  PhysicalAccess access{StorageOf(SlotType(site, slot)), std::nullopt};
-  if (uncertain_roots_.count(slot.binding.get())) access.storage.base.reset();
+  PhysicalAccess access{Storage(site, slot), std::nullopt};
   const auto& effect = direction == Direction::Read ? slot.read : slot.write;
   const Scalars scalars{definitions_, visit};
   if (effect.kind == Effect::Unknown && native_a2a3_ && slot.role == Role::Workspace && !slot.is_result &&

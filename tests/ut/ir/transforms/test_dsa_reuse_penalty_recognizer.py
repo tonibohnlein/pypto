@@ -19,19 +19,20 @@ from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 
 
 def _plan_with_dsa_rp(program):
-    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP):
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
         initialized = passes.init_mem_ref()(program)
         return passes.allocate_memory_addr()(initialized)
 
 
 def _recognized_edges(program) -> set[tuple[str, str, int]]:
     """Inspect recognizer output before placement or solver tie-breaking."""
-    initialized = passes.init_mem_ref()(program)
-    function = next(iter(initialized.functions.values()))
-    return {
-        (edge["first_name"], edge["second_name"], edge["cost"])
-        for edge in testing.recognize_dsa_reuse_penalties(function)
-    }
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        initialized = passes.init_mem_ref()(program)
+        function = next(iter(initialized.functions.values()))
+        return {
+            (edge["first_name"], edge["second_name"], edge["cost"])
+            for edge in testing.recognize_dsa_reuse_penalties(function)
+        }
 
 
 def _recognized_pairs(program) -> set[frozenset[str]]:
@@ -51,6 +52,16 @@ def _find_call(program, op_name: str) -> ir.Call:
     _CallCollector().visit_stmt(function.body)
     assert len(calls) == 1
     return calls[0]
+
+
+def _move_pipe(program) -> int | None:
+    function = next(iter(program.functions.values()))
+    move = next(
+        site
+        for site in testing._collect_dsa_operation_sites(function)
+        if site["result"] is not None and site["result"].name_hint == "_moved"
+    )
+    return move["pipe"]
 
 
 def _tile_ranges(program) -> dict[str, tuple[int, int]]:
@@ -751,7 +762,6 @@ def test_dsa_rp_recognizes_cross_pipe_war(ascend_backend):
             return pl.store(next_value, [0, 0], output)
 
     assert _recognized_edges(Before) == {
-        ("prior", "_consumed", 1),
         ("prior", "next_value", 1),
         ("_consumed", "next_value", 1),
     }
@@ -906,9 +916,9 @@ def test_dsa_rp_vec_to_vec_tile_move_uses_vector_resource(ascend_backend):
             next_value = pl.load(input_b, [0, 0], [32, 32], target_memory=pl.Mem.Vec)
             return pl.store(next_value, [0, 0], output)
 
-    assert frozenset(("_moved", "next_value")) in _recognized_pairs(Before)
-    ranges = _tile_ranges(_plan_with_dsa_rp(Before))
-    assert not _overlap(ranges["_moved"], ranges["next_value"])
+    # A same-space move has a known execution resource but no whole-byte proof.
+    assert _move_pipe(Before) == int(ir.PipeType.V)
+    assert frozenset(("_moved", "next_value")) not in _recognized_pairs(Before)
 
 
 def test_dsa_rp_acc_to_acc_tile_move_uses_vector_resource(ascend_backend):
@@ -932,9 +942,8 @@ def test_dsa_rp_acc_to_acc_tile_move_uses_vector_resource(ascend_backend):
             next_value = pl.matmul(lhs_l0, rhs_l0)
             return pl.store(next_value, [0, 0], output)
 
-    assert frozenset(("_moved", "next_value")) in _recognized_pairs(Before)
-    ranges = _tile_ranges(_plan_with_dsa_rp(Before))
-    assert not _overlap(ranges["_moved"], ranges["next_value"])
+    assert _move_pipe(Before) == int(ir.PipeType.V)
+    assert frozenset(("_moved", "next_value")) not in _recognized_pairs(Before)
 
 
 def test_dsa_rp_same_address_tile_move_remains_execution_access(ascend_backend):
@@ -1000,11 +1009,13 @@ def test_dsa_rp_same_address_tile_move_remains_execution_access(ascend_backend):
     )
     function = ir.Function("main", [input_a, input_b], [], body, span, type=ir.FunctionType.InCore)
 
-    edges = {
-        (edge["first_name"], edge["second_name"], edge["cost"])
-        for edge in testing.recognize_dsa_reuse_penalties(function)
-    }
-    assert edges == {("source", "next_value", 1)}
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        _, move, _ = testing._collect_dsa_operation_sites(function)
+        assert move["pipe"] == int(ir.PipeType.V)
+        assert [slot["read"] for slot in move["slots"]] == ["always", "never"]
+        assert [slot["write"] for slot in move["slots"]] == ["never", "always"]
+        # Hand-built one-argument loads lack any proven DMA window.
+        assert not testing.recognize_dsa_reuse_penalties(function)
 
 
 def test_dsa_rp_same_base_different_offset_tile_move_is_not_elided():
@@ -1068,7 +1079,7 @@ def test_dsa_rp_same_base_different_offset_tile_move_is_not_elided():
         span,
     )
 
-    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP):
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
         allocated = passes.allocate_memory_addr()(program)
     ranges = _tile_ranges(allocated)
 
@@ -1096,7 +1107,7 @@ def test_dsa_rp_tile_create_is_not_an_execution_write():
 
 
 def test_dsa_rp_tile_assemble_is_an_execution_write():
-    """A whole-allocation assemble write is visible to hazard recognition."""
+    """Assemble writes its target, but has no certified whole-byte handoff."""
 
     @pl.program
     class Before:
@@ -1124,7 +1135,8 @@ def test_dsa_rp_tile_assemble_is_an_execution_write():
     assert assemble["aliases"] == {0: 0}
     assert [s["write"] for s in assemble["slots"]] == ["always", "never", "never"]
     assert assemble["slots"][0]["read"] == "unknown"
-    assert not _overlap(ranges["_assembled"], ranges["next_value"])
+    assert frozenset(("target", "next_value")) not in _recognized_pairs(Before)
+    assert _overlap(ranges["_assembled"], ranges["next_value"])
 
 
 def test_dsa_rp_partial_assemble_poisons_touched_allocations():
@@ -1277,7 +1289,7 @@ def test_dsa_rp_recognizes_nested_cross_pipe_handoff(ascend_backend):
     assert not _overlap(ranges["prior"], ranges["_next_value"])
 
 
-def test_dsa_rp_recognizes_true_distance_one_handoff():
+def test_dsa_rp_recognizes_true_distance_one_handoff(ascend_backend):
     """A later outbound read can gate an earlier Vector write next iteration."""
 
     @pl.program
@@ -1295,6 +1307,7 @@ def test_dsa_rp_recognizes_true_distance_one_handoff():
             result = pl.tile.full([64, 64], dtype=pl.FP32, value=2.0)
             return pl.store(result, [0, 0], output)
 
+    assert frozenset(("_first", "second")) in _recognized_pairs(Before)
     ranges = _tile_ranges(_plan_with_dsa_rp(Before))
     assert not _overlap(ranges["_first"], ranges["second"])
 
@@ -1324,8 +1337,8 @@ def test_dsa_rp_rejects_mutually_exclusive_branch_handoff():
     assert _overlap(ranges["branch_prior"], ranges["_branch_next"])
 
 
-def test_dsa_rp_keeps_logically_ordered_cross_pipe_handoff():
-    """SSA reachability does not prove completion order across pipes."""
+def test_dsa_rp_gm_raw_orders_same_window_reload():
+    """The same GM payload requires completion of the outbound store before reload."""
 
     @pl.program
     class Before:
@@ -1341,8 +1354,9 @@ def test_dsa_rp_keeps_logically_ordered_cross_pipe_handoff():
             next_value = pl.load(updated, [0, 0], [64, 64], target_memory=pl.Mem.Vec)
             return pl.store(next_value, [0, 0], output)
 
+    assert frozenset(("prior", "next_value")) not in _recognized_pairs(Before)
     ranges = _tile_ranges(_plan_with_dsa_rp(Before))
-    assert not _overlap(ranges["prior"], ranges["next_value"])
+    assert _overlap(ranges["prior"], ranges["next_value"])
 
 
 @pytest.mark.parametrize("op_name", ["tile.create", "tensor.view"])
@@ -1403,17 +1417,16 @@ def test_dsa_rp_tracks_tmov_x2zz_write_workspace(ascend_backend):
         ("payload", "never", "always"),
     ]
     pairs = _recognized_pairs(Before)
-    ranges = _tile_ranges(_plan_with_dsa_rp(Before))
+    # A declared scratch write does not establish a native whole-window transfer.
     for prior in ("source", "temporary"):
-        assert frozenset((prior, "_later")) in pairs
-        assert not _overlap(ranges[prior], ranges["_later"])
+        assert frozenset((prior, "_later")) not in pairs
 
 
 @pytest.mark.parametrize("valid_columns", [24, 32])
-def test_dsa_rp_accumulator_init_does_not_prove_a_whole_write(ascend_backend, valid_columns: int):
+def test_dsa_rp_accumulator_init_needs_a_full_product(ascend_backend, valid_columns: int):
     # The result retains the accumulator's full [16, 32] descriptor even
-    # when the initializing product writes only [16, 24]. Neither form has
-    # a whole-window proof for the first update in the legacy pair model.
+    # when the initializing product writes only [16, 24]. The full product
+    # can overwrite the allocation without an old Acc read.
     program = pl.parse_program(f"""
 @pl.program
 class Before:
@@ -1442,11 +1455,11 @@ class Before:
     )
     assert update["slots"][0]["read"] == "never"
     assert update["slots"][0]["write"] == "always"
-    assert frozenset(("prior", "acc")) not in _recognized_pairs(program)
+    assert (frozenset(("prior", "acc")) in _recognized_pairs(program)) is (valid_columns == 32)
 
 
-def test_matmul_acc_functional_access_does_not_poison_allocation(ascend_backend):
-    """A full-access accumulator op preserves later edge recognition for its Acc allocation."""
+def test_matmul_acc_followed_by_unproved_assemble(ascend_backend):
+    """An unknown assemble has no proven Acc release to the next MAD."""
 
     @pl.program
     class Before:
@@ -1469,7 +1482,9 @@ def test_matmul_acc_functional_access_does_not_poison_allocation(ascend_backend)
             later_acc = pl.matmul(lhs_l0, rhs_l0)
             return pl.store(later_acc, [0, 0], output)
 
-    assert frozenset(("acc", "later_acc")) in _recognized_pairs(Before)
+    assert testing.get_execution_memory_access_evidence("tile.matmul_acc") == "functional"
+    assert testing.get_execution_memory_access_evidence("tile.assemble") == "unknown"
+    assert frozenset(("acc", "later_acc")) not in _recognized_pairs(Before)
 
 
 def test_dsa_rp_places_on_chip_tile_parameter(ascend_backend):
@@ -1545,8 +1560,8 @@ def test_dsa_rp_scopes_reuse_penalties_to_their_memory_space(ascend_backend):
     assert ranges["_first"] == ranges["second"]
 
 
-def test_dsa_rp_recognizes_l0_to_l1_route(ascend_backend):
-    """A full Acc-to-Mat assemble is separated from a later inbound load."""
+def test_dsa_rp_l0_to_l1_assemble_requires_transfer_proof(ascend_backend):
+    """An Acc-to-Mat assemble needs separate native transfer evidence."""
 
     @pl.program
     class Before:
@@ -1569,19 +1584,18 @@ def test_dsa_rp_recognizes_l0_to_l1_route(ascend_backend):
             _later = pl.load(later_input, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
             return pl.store(source, [0, 0], output)
 
-    # Assemble writes the target allocation in place, so the edge is keyed by
-    # that allocation's representative rather than the SSA result name.
-    assert frozenset(("target", "_later")) in _recognized_pairs(Before)
+    assert testing.get_execution_memory_access_evidence("tile.assemble") == "unknown"
+    assert frozenset(("target", "_later")) not in _recognized_pairs(Before)
     ranges = _tile_ranges(_plan_with_dsa_rp(Before))
-    assert not _overlap(ranges["_assembled"], ranges["_later"])
+    assert _overlap(ranges["_assembled"], ranges["_later"])
 
 
 @pytest.mark.parametrize(
-    ("ascend_backend", "expect_edge"),
+    ("ascend_backend", "has_fix_route"),
     [(BackendType.Ascend910, False), (BackendType.Ascend950, True)],
     indirect=["ascend_backend"],
 )
-def test_dsa_rp_uses_backend_memory_graph_for_acc_to_vec_route(ascend_backend, expect_edge):
+def test_dsa_rp_uses_backend_memory_graph_for_acc_to_vec_route(ascend_backend, has_fix_route):
     """Acc-to-Vec is an A5 FIX route; A2/A3 must conservatively skip it."""
 
     @pl.program
@@ -1605,7 +1619,8 @@ def test_dsa_rp_uses_backend_memory_graph_for_acc_to_vec_route(ascend_backend, e
             return pl.store(later, [0, 0], output)
 
     pair = frozenset(("_moved", "_consumed"))
-    assert (pair in _recognized_pairs(Before)) is expect_edge
+    assert (_move_pipe(Before) == int(ir.PipeType.FIX)) is has_fix_route
+    assert pair not in _recognized_pairs(Before)
 
 
 @pytest.mark.parametrize("consume_view", [False, True])
@@ -1644,10 +1659,12 @@ def test_dsa_rp_reinterpret_view_is_metadata_only(consume_view):
     program = ConsumeView if consume_view else IgnoreView
     ranges = _tile_ranges(_plan_with_dsa_rp(program))
     assert ("_consumed" in ranges) is consume_view
-    assert _overlap(ranges["prior"], ranges["next_value"]) is not consume_view
+    # Neither a metadata view nor an unsupported INT32 add proves a whole native read.
+    assert frozenset(("prior", "next_value")) not in _recognized_pairs(program)
+    assert _overlap(ranges["prior"], ranges["next_value"])
 
 
-def test_dsa_rp_unit_edges_and_placement_are_deterministic():
+def test_dsa_rp_unit_edges_and_placement_are_deterministic(ascend_backend):
     """Equivalent recognized relations receive equal priority deterministically."""
 
     @pl.program
@@ -1673,9 +1690,12 @@ def test_dsa_rp_unit_edges_and_placement_are_deterministic():
     second = _plan_with_dsa_rp(Before)
     ir.assert_structural_equal(first, second)
 
+    edges = _recognized_edges(Before)
+    assert edges == _recognized_edges(Before)
     ranges = _tile_ranges(first)
     for prior in ("prior_a", "prior_b"):
         for later in ("_later_a", "later_b"):
+            assert (prior, later, 1) in edges
             assert not _overlap(ranges[prior], ranges[later])
 
 

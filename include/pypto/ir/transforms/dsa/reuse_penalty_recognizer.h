@@ -19,6 +19,7 @@
 
 #include "pypto/ir/function.h"
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
+#include "pypto/ir/transforms/dsa/dsa_reuse_penalty_solver.h"
 
 namespace pypto {
 namespace backend {
@@ -37,28 +38,30 @@ struct RecognizedReusePenalty {
   size_t first_interval;
   size_t second_interval;
   uint64_t cost;
+  /// Empty denotes a proved whole-pair handoff. Otherwise each alternative
+  /// keeps both ranges from one execution, in the same order as the IDs.
+  std::vector<dsa::PairedReuseWindow> windows{};
 };
 
 /**
  * @brief Recognize the compiler's built-in DSA reuse-penalty policy.
  *
- * The recognizer emits one unit-weight relation per buffer pair for which
- * physical reuse can introduce a cross-pipe WAR or WAW handoff. It requires
- * a complete access set, full-allocation handoff endpoints, and a verified
- * initial write. Same-pipe, partial-view, structurally ambiguous, and
- * uncertain handoffs remain unpenalized.
+ * On native Ascend A2/A3 Tile IR with DSA-RP, emit one unit-weight relation
+ * per lifetime-compatible pair with a witnessed cross-pipe WAR or WAW.
+ * One feasible execution must leave the earlier access pending at a first
+ * overwrite of bytes in the other allocation, after dependencies and waits.
+ * Either lifetime order may supply the earlier access, including across visits.
+ * A pair charges once if any of its translated windows intersects.
  *
- * The active backend supplies execution-pipe classification for supported
- * operation and direct-memory-route combinations. The recognizer does not
- * invoke or simulate ptoas, and skips calls whose backend pipe or physical
- * access contract is unknown.
+ * Unsupported targets, unresolved coverage and unproved handoffs supply
+ * no witness. The recognizer does not invoke or simulate ptoas.
  *
  * When requested, retain independent hazard evidence for pipeline-only hard
  * pairs separately. These pairs still receive no recognizer penalty.
  */
 [[nodiscard]] std::vector<RecognizedReusePenalty> RecognizeReusePenalties(
     const FunctionPtr& func, const AllocationPlan& allocation_plan, const backend::Backend& backend,
-    std::vector<std::pair<size_t, size_t>>* pipeline_hazards = nullptr);
+    std::vector<RecognizedReusePenalty>* pipeline_hazards = nullptr);
 
 }  // namespace dsa_adapter
 }  // namespace ir

@@ -202,7 +202,10 @@ set(PYPTO_SOURCES
     src/ir/transforms/dsa/dsa_reuse_penalty_solver.cpp
     src/ir/transforms/dsa/memref_dsa_adapter.cpp
     src/ir/transforms/dsa/access_footprint.cpp
+    src/ir/transforms/dsa/execution_analysis.cpp
     src/ir/transforms/dsa/execution_control.cpp
+    src/ir/transforms/dsa/execution_native.cpp
+    src/ir/transforms/dsa/loop_partition.cpp
     src/ir/transforms/dsa/operation_effects.cpp
     src/ir/transforms/dsa/reuse_penalty_recognizer.cpp
     src/ir/transforms/allocate_memory_addr_pass.cpp

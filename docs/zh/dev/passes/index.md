@@ -106,6 +106,8 @@ PyPTO IR 变换的参考文档，按阅读顺序组织。实际执行顺序请�
 | [共享 Pass 工具函数](utils.md) | `include/pypto/ir/transforms/utils/` 中的可复用工具 |
 | [DSA-RP 设计](dsa-rp-design.md) | 如何将函数中的分配对象划分为独立的放置问题 |
 | [DSA-RP 复用识别的设计原则](dsa-rp-recognition-principles.md) | 如何识别可选存储复用带来的额外顺序约束 |
+| [DSA-RP 执行状态实施计划](dsa-rp-execution-state-plan.md) | 如何保留完整屏障的完成保证并测量循环中的精度损失 |
+| [DSA-RP 执行分析实施包](dsa-rp-execution-implementation.md) | 如何实现和验证五项执行状态修订 |
 | [DSA-RP 访问设计](dsa-rp-access-design.md) | 操作语义与物理存储访问接口提案 |
 | [Loop-Carried Compiler Dependency 压缩](loop-carried-dep-compression.md) | 循环携带依赖边的压缩方式 |
 

@@ -1404,6 +1404,10 @@ class TestSlots:
                 )
                 s1: pl.Tile[[64, 64], pl.FP32, pl.Mem.Vec] = pl.tile.add(m0, x)
                 s2: pl.Tile[[64, 64], pl.FP32, pl.Mem.Vec] = pl.tile.add(m1, y)
+                # Same-issue reads and writes no longer incur a reuse penalty.
+                # Keep x and y live across both adds to isolate the reservation test.
+                _x = pl.tile.read(x, [0, 0])
+                _y = pl.tile.read(y, [0, 0])
                 r1: pl.Tensor[[64, 64], pl.FP32] = pl.tile.store(s1, [0, 0], o1)
                 r2: pl.Tensor[[64, 64], pl.FP32] = pl.tile.store(s2, [0, 0], o2)
                 return r1, r2

@@ -59,6 +59,28 @@ dsa::Interval ConvertLifetime(const LifetimeInterval& lifetime) {
 
 }  // namespace
 
+size_t PreparedProblem::CountPipelineHazards(const dsa::DsaSolution& solution) const {
+  // The relaxed policy counts whole buffers. Independent evidence is
+  // narrower: at least one paired window must overlap at these addresses.
+  const auto active = [&](const dsa::ReusePenalty& penalty) {
+    const auto* first = strict_problem.Find(penalty.first);
+    const auto* second = strict_problem.Find(penalty.second);
+    const auto* a = solution.Find(penalty.first);
+    const auto* b = solution.Find(penalty.second);
+    if (!first || !second || !a || !b || *a > std::numeric_limits<uint64_t>::max() - first->size ||
+        *b > std::numeric_limits<uint64_t>::max() - second->size)
+      return false;
+    const auto overlaps = [&](dsa::AddressRange x, dsa::AddressRange y) {
+      return x.begin < x.end && x.end <= first->size && y.begin < y.end && y.end <= second->size &&
+             *a + x.begin < *b + y.end && *b + y.begin < *a + x.end;
+    };
+    if (penalty.windows.empty()) return overlaps({0, first->size}, {0, second->size});
+    return std::any_of(penalty.windows.begin(), penalty.windows.end(),
+                       [&](const auto& pair) { return overlaps(pair.first, pair.second); });
+  };
+  return std::count_if(pipeline_hazard_pairs.begin(), pipeline_hazard_pairs.end(), active);
+}
+
 PreparedProblems BuildProblems(const FunctionPtr& func, const AllocationPlan& allocation_plan,
                                const MemoryAllocatorPolicy& policy,
                                const std::unordered_map<MemorySpace, uint64_t>& reserved_end_by_space,
@@ -131,11 +153,27 @@ PreparedProblems BuildProblems(const FunctionPtr& func, const AllocationPlan& al
     return SpacePair{space, std::minmax(*buffer_by_interval[i], *buffer_by_interval[j])};
   };
 
-  std::vector<std::pair<size_t, size_t>> pipeline_hazards;
+  std::vector<RecognizedReusePenalty> pipeline_hazards;
   const std::vector<RecognizedReusePenalty> recognized =
       backend != nullptr ? RecognizeReusePenalties(func, allocation_plan, *backend, &pipeline_hazards)
                          : std::vector<RecognizedReusePenalty>{};
-  std::sort(pipeline_hazards.begin(), pipeline_hazards.end());
+  const auto translate = [&](const std::vector<RecognizedReusePenalty>& source) {
+    std::map<SpacePair, dsa::ReusePenalty> result;
+    for (const auto& penalty : source) {
+      const auto pair = local_pair(penalty.first_interval, penalty.second_interval);
+      if (!pair) continue;
+      const auto& [first, second] = pair->second;
+      auto windows = penalty.windows;
+      if (*buffer_by_interval[penalty.first_interval] != first) {
+        for (auto& window : windows) std::swap(window.first, window.second);
+      }
+      const auto inserted =
+          result.emplace(*pair, dsa::ReusePenalty{first, second, penalty.cost, std::move(windows)});
+      INTERNAL_CHECK(inserted.second) << "Duplicate DSA-RP reuse relation";
+    }
+    return result;
+  };
+  const auto hazards = translate(pipeline_hazards);
 
   // The plan lists each interval pair once in canonical order, and local
   // numbering preserves interval order within each memory space.
@@ -154,27 +192,18 @@ PreparedProblems BuildProblems(const FunctionPtr& func, const AllocationPlan& al
     // turn it into a soft edge during relaxation.
     if (separation.IsPipelineOnly() && !first.lifetime.Overlaps(second.lifetime)) {
       INTERNAL_CHECK(!separation.pipeline_owners.empty()) << "DSA-RP pipeline separation has no stage owner";
-      const bool has_hazard = std::binary_search(pipeline_hazards.begin(), pipeline_hazards.end(),
-                                                 std::pair{separation.first, separation.second});
+      const auto hazard = hazards.find(*local);
       const dsa::Separation eligible{pair.first, pair.second};
       prepared.pipeline_pairs.push_back(eligible);
-      if (has_hazard) prepared.pipeline_hazard_pairs.push_back(eligible);
+      if (hazard != hazards.end()) prepared.pipeline_hazard_pairs.push_back(hazard->second);
       prepared.pipeline_groups.insert(separation.pipeline_owners.begin(), separation.pipeline_owners.end());
     }
   }
 
-  std::map<SpacePair, uint64_t> penalty_weights;
-  for (const RecognizedReusePenalty& penalty : recognized) {
-    const auto pair = local_pair(penalty.first_interval, penalty.second_interval);
-    if (!pair) continue;
-    auto& weight = penalty_weights[*pair];
-    weight = SaturatingAdd(weight, penalty.cost);
-  }
-  for (const auto& [key, weight] : penalty_weights) {
+  for (const auto& [key, penalty] : translate(recognized)) {
     const auto& [space, pair] = key;
-    if (weight != 0) {
-      INTERNAL_CHECK_SPAN(
-          problems.at(space).strict_problem.AddReusePenalty({pair.first, pair.second, weight}), func->span_)
+    if (penalty.weight != 0) {
+      INTERNAL_CHECK_SPAN(problems.at(space).strict_problem.AddReusePenalty(penalty), func->span_)
           << "Invalid DSA-RP penalty in " << MemorySpaceToString(space) << " between buffers " << pair.first
           << " and " << pair.second;
     }

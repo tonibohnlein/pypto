@@ -6554,13 +6554,13 @@ class TestStorageLayoutReuse:
         """DSA-RP does not add a hard edge solely for ND/NZ representations."""
 
         Before = self._build_nd_nz_program()
-        initialized = passes.init_mem_ref()(Before)
-        function = next(iter(initialized.functions.values()))
-        edges = {
-            (edge["first_name"], edge["second_name"], edge["cost"])
-            for edge in testing.recognize_dsa_reuse_penalties(function)
-        }
-        assert ("tile_nd", "tile_nz", 1) in edges
+        with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+            initialized = passes.init_mem_ref()(Before)
+            function = next(iter(initialized.functions.values()))
+            # The NZ Vec layout lacks a certified local DMA footprint.
+            assert not testing.recognize_dsa_reuse_penalties(function)
+            ranges = _collect_allocated_tile_ranges(passes.allocate_memory_addr()(initialized))
+            assert ranges["tile_nd"] == ranges["tile_nz"]
 
     def test_same_nz_family_different_fractal_vec_tiles_can_reuse(self):
         """Same NZ family (col_major) with fractal-only difference may coalesce."""
@@ -6735,7 +6735,9 @@ class TestAscend910LoadTpopHazard:
                 for edge in testing.recognize_dsa_reuse_penalties(function)
             }
             hazardous = ascend_backend == BackendType.Ascend910 and split
-            assert (frozenset(("down_prev", "down_next")) not in soft_pairs) == hazardous
+            # The load and add share an operand, and TPOP is opaque to
+            # whole-root recognition. Target separations remain hard.
+            assert frozenset(("down_prev", "down_next")) not in soft_pairs
             if planner == passes.MemoryPlanner.PYPTO:
                 prepared = passes.memory_reuse()(prepared)
                 bases = _collect_tile_memref_bases(prepared)
@@ -6772,9 +6774,8 @@ class TestAscend910LoadTpopHazard:
         with ThreadPoolExecutor(max_workers=1) as executor:
             soft_pairs = executor.submit(analyze_without_context).result()
         assert passes.PassContext.current() is outer
-        assert (frozenset(("down_prev", "down_next")) not in soft_pairs) == (
-            ascend_backend == BackendType.Ascend910
-        )
+        # Without an active DSA-RP planner, the recognizer supplies no soft edge.
+        assert frozenset(("down_prev", "down_next")) not in soft_pairs
 
     @staticmethod
     def _build_program():
@@ -8052,6 +8053,8 @@ class TestCapacityGatedReuse:
     def _two_stage_matmuls(
         a_shape: tuple[int, int] = (32, 32),
         b_shape: tuple[int, int] = (32, 32),
+        *,
+        prefetch: bool = False,
     ) -> ir.Program:
         """Two matmuls whose Left and Right operand pairs are cross-stage pipeline
         clones (``pipeline_membership`` ``"0:0"`` vs ``"0:1"`` — same group, distinct
@@ -8104,7 +8107,27 @@ class TestCapacityGatedReuse:
                 out1 = pl.store(m1, [0, 0], out1)
                 return out1
 
-        return Before
+        if not prefetch:
+            return Before
+        # Move only the two second-stage loads before the first GM store.
+        function = next(iter(Before.functions.values()))
+        stmts = ir.flatten_to_stmts(function.body)
+        store = next(
+            i
+            for i, stmt in enumerate(stmts)
+            if isinstance(stmt, ir.AssignStmt) and stmt.var.name_hint == "out0"
+        )
+        stmts.insert(store + 2, stmts.pop(store))
+        body = ir.SeqStmts(stmts, function.span)
+        kernel = ir.Function(
+            function.name,
+            list(zip(function.params, function.param_directions, strict=True)),
+            function.return_types,
+            body,
+            function.span,
+            type=function.func_type,
+        )
+        return ir.Program([kernel], Before.name, Before.span)
 
     @staticmethod
     def _retag_stage_ordinals(program: ir.Program, memberships: tuple[str, ...]) -> ir.Program:
@@ -8190,7 +8213,10 @@ class TestCapacityGatedReuse:
 
     @pytest.mark.parametrize(("m", "n", "tight"), [(16, 192, "Right"), (192, 16, "Left")])
     @pytest.mark.parametrize("nested", [False, True])
-    def test_dsa_rp_relaxes_only_the_space_with_a_capacity_proof(self, tmp_path, m, n, tight, nested):
+    @pytest.mark.parametrize("prefetch", [False, True])
+    def test_dsa_rp_relaxes_only_the_space_with_a_capacity_proof(
+        self, tmp_path, m, n, tight, nested, prefetch
+    ):
         """Only the space with two 48 KiB operands can drop its pipeline separation.
 
         Left and Right have the same stage tags and local buffer IDs. Both 4 KiB
@@ -8199,7 +8225,7 @@ class TestCapacityGatedReuse:
         """
         backend.reset_for_testing()
         backend.set_backend_type(BackendType.Ascend910)
-        Before = self._two_stage_matmuls(a_shape=(m, 128), b_shape=(128, n))
+        Before = self._two_stage_matmuls(a_shape=(m, 128), b_shape=(128, n), prefetch=prefetch)
         if nested:
             Before = self._retag_stage_ordinals(Before, ("9:7;4:1", "4:5;9:2"))
 
@@ -8208,7 +8234,28 @@ class TestCapacityGatedReuse:
             memory_planner=passes.MemoryPlanner.DSA_RP,
             enable_buffer_ir=False,
         ):
-            After = passes.allocate_memory_addr()(passes.init_mem_ref()(Before))
+            initialized = passes.init_mem_ref()(Before)
+            fn = next(iter(initialized.functions.values()))
+            sites = testing._collect_dsa_operation_sites(fn)
+            mad = next(site for site in sites if site["operation"].op.name == ir.get_op("tile.matmul").name)
+            refill = next(
+                site
+                for site in sites
+                if site["result"] is not None
+                and site["result"].name_hint == ("l1" if tight == "Left" else "r1")
+            )
+            # A store to out0 before the next loads may alias a1 or b1.
+            # Prefetching both operands removes this unresolved dependency.
+            assert testing._compare_dsa_execution(
+                fn, [(mad["site"], int(tight == "Right"), False, refill["site"], 1)]
+            ) == ["exposed" if prefetch else "unknown"]
+            soft_pairs = {
+                frozenset((edge["first_name"], edge["second_name"]))
+                for edge in testing.recognize_dsa_reuse_penalties(fn)
+            }
+            assert frozenset(("l0", "l1")) not in soft_pairs
+            assert frozenset(("r0", "r1")) not in soft_pairs
+            After = passes.allocate_memory_addr()(initialized)
 
         offsets = self._collect_offsets(After, ("l0", "l1", "r0", "r1"))
         assert (offsets["l0"] == offsets["l1"]) == (tight == "Left")
@@ -8217,7 +8264,7 @@ class TestCapacityGatedReuse:
         assert text.count("PH-DSA-001") == 1
         assert "proved that the requested pipeline separations cannot fit" in text
         assert f"in {tight}. 1 of 1 relaxed pair(s) reuse physical storage" in text
-        assert "(1 eligible, 1 overlaps with independent reuse-hazard evidence" in text
+        assert f"(1 eligible, {int(prefetch)} overlaps with independent reuse-hazard evidence" in text
         assert f"relaxed pipeline groups {'4, 9' if nested else '0'})." in text
         assert "pipeline_membership" not in ir.python_print(After)
 

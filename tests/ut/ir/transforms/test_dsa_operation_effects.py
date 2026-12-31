@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import re
+from textwrap import indent
 
 import pypto.language as pl
 import pytest
@@ -186,6 +187,303 @@ def test_scalar_write_without_binding_and_partial_view(ascend_backend):
         assert _accesses(function, update, enable_buffer_ir=True)[False, 0, "write"]["runs"] is None
 
 
+def _compare(
+    function: ir.Function,
+    old: testing._DsaOperationSite,
+    new: testing._DsaOperationSite,
+    *,
+    slot: int = 0,
+    write: bool = False,
+) -> str:
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        (order,) = testing._compare_dsa_execution(
+            function, [(old["site"], slot, write, new["site"], len(new["slots"]) - 1)]
+        )
+    return order
+
+
+_STORE_CASES = {
+    "direct": ("excluded",),
+    "overlap": ("excluded",),
+    "disjoint": ("unknown",),
+    "independent": ("exposed",),
+    "alias": ("unknown",),
+    "dynamic_store": ("unknown",),
+    "wrong_receiver": ("exposed",),
+    "fence": ("excluded",),
+}
+
+
+@pytest.mark.parametrize("mode", _STORE_CASES)
+def test_store_completion_order_and_penalty(ascend_backend, mode: str) -> None:
+    args = "a: pl.Tensor[[8,32],pl.FP16]"
+    two_stores = mode not in ("independent", "wrong_receiver")
+    if two_stores:
+        args += ", b: pl.Tensor[[16,32],pl.FP32]"
+    if mode == "alias":
+        args += ", alias: pl.Tensor[[24,32],pl.FP32]"
+    if mode == "dynamic_store":
+        args += ", n: pl.Scalar[pl.INDEX]"
+    args += ", scratch: pl.InOut[pl.Tensor[[24,32],pl.FP32]]"
+    args += ", out: pl.Out[pl.Tensor[[8,32],pl.FP32]]"
+    second = {"direct": "4", "overlap": "4", "dynamic_store": "n % 9"}.get(mode, "8")
+    other = "other = pl.load(b,[0,0],[16,32])" if two_stores else ""
+    store = f"stored = pl.store(other,[{second},0],first)" if two_stores else ""
+    result = "stored" if two_stores else "first"
+    row = 0 if mode == "direct" else 8
+    source = "alias" if mode == "alias" else result
+    wait = {
+        "wrong_receiver": """pl.system.set_flag(pl.PipeType.V,pl.PipeType.MTE3,0)
+pl.system.wait_flag(pl.PipeType.V,pl.PipeType.MTE3,0)""",
+        "fence": "pl.system.barrier(pipe=pl.PipeType.ALL)",
+    }.get(mode, "")
+    body = f"""{other}
+x = pl.load(a,[0,0],[8,32])
+y = pl.tile.cast(x,pl.FP32)
+first = pl.store(y,[0,0],scratch)
+{store}
+{wait}
+z = pl.load({source},[{row},0],[8,32])
+return {result}, pl.store(pl.add(y,z),[0,0],out)"""
+    function = pl.parse(f"@pl.function(type=pl.FunctionType.AIV)\ndef main({args}):\n" + indent(body, "    "))
+    assert isinstance(function, ir.Function)
+    program = ir.Program([function], "main", function.span)
+    lowered, sites, _ = _at_allocation(program, enable_buffer_ir=False)
+    (cast,) = sites[ir.get_op("tile.cast").name]
+    reload = sites[ir.get_op("tile.load").name][-1]
+    order = _compare(lowered, cast, reload)
+    if mode == "overlap":
+        # Ordering the overlapping writes need not release the entire first store.
+        first = sites[ir.get_op("tile.store").name][0]
+        assert _compare(lowered, first, reload) == "exposed"
+
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        costs = [
+            edge["cost"]
+            for edge in testing.recognize_dsa_reuse_penalties(lowered)
+            if (edge["first_name"].split("__ssa")[0], edge["second_name"].split("__ssa")[0]) == ("x", "z")
+        ]
+    expected = _STORE_CASES[mode]
+    assert (order, costs) in [(answer, [1] if answer == "exposed" else []) for answer in expected]
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [
+        ("direct", "exposed"),
+        ("fenced", "excluded"),
+        ("index", "excluded"),
+        ("unrelated", "exposed"),
+        ("partial", "unknown"),
+        ("scoped", "excluded"),
+        ("wrong_receiver", "exposed"),
+        ("late", "exposed"),
+        ("opaque", "unknown"),
+    ],
+)
+def test_vector_read_before_refill(ascend_backend, mode: str, expected: str):
+    prelude = "other = pl.load(y, [0, 0], [7, 48])" if mode == "unrelated" else ""
+    index = "idx" if mode in ("index", "unrelated") else "0"
+    payload = "other" if mode == "unrelated" else "b"
+    receiver = "MTE3" if mode == "wrong_receiver" else "MTE2"
+    signal = f"pl.system.set_flag(pl.PipeType.V, pl.PipeType.{receiver}, 0)"
+    wait = f"pl.system.wait_flag(pl.PipeType.V, pl.PipeType.{receiver}, 0)"
+    before = signal if mode == "late" else ""
+    between = {
+        "index": f"v = pl.tile.read({payload}, [0, 0])\n        idx = pl.cast(v > 0.0, pl.INDEX)",
+        "unrelated": f"v = pl.tile.read({payload}, [0, 0])\n        idx = pl.cast(v > 0.0, pl.INDEX)",
+        "fenced": "pl.system.barrier(pipe=pl.PipeType.ALL)",
+        "scoped": f"{signal}\n        {wait}",
+        "wrong_receiver": f"{signal}\n        {wait}",
+        "late": wait,
+        "opaque": "padded = pl.tile.fillpad(b)",
+    }.get(mode, "")
+    value = "padded" if mode == "opaque" else "b"
+    valid = ", valid_shape=[6, 48]" if mode == "partial" else ""
+    program = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def main(self, x: pl.Tensor[[7, 48], pl.BF16], y: pl.Tensor[[8, 48], pl.BF16],
+             out: pl.Out[pl.Tensor[[7, 48], pl.FP32]]) -> pl.Tensor[[7, 48], pl.FP32]:
+        {prelude}
+        a = pl.load(x, [0, 0], [7, 48]{valid})
+        {before}
+        b = pl.tile.cast(a, pl.FP32)
+        {between}
+        c = pl.load(y, [{index}, 0], [7, 48])
+        d = pl.tile.cast(c, pl.FP32)
+        z = pl.add({value}, d)
+        return pl.store(z, [0, 0], out)
+""")
+    function, sites, _ = _at_allocation(program, enable_buffer_ir=False)
+    cast = sites[ir.get_op("tile.cast").name][0]
+    refill = sites[ir.get_op("tile.load").name][-1]
+    assert _compare(function, cast, refill) == expected
+    if index == "idx":
+        assert _accesses(function, refill)[True, 0, "write"]["runs"] is None
+
+
+@pytest.mark.parametrize(
+    ("source", "row", "expected"),
+    [
+        ("scratch", 0, "excluded"),
+        ("stored", 4, "excluded"),
+        ("stored", 8, "exposed"),
+        ("other", 0, "unknown"),
+    ],
+)
+def test_gm_completion_requires_proven_window(ascend_backend, source: str, row: int, expected: str):
+    program = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def main(self, a: pl.Tensor[[8, 32], pl.FP32], other: pl.Tensor[[16, 32], pl.FP32],
+             scratch: pl.InOut[pl.Tensor[[16, 32], pl.FP32]], out: pl.Out[pl.Tensor[[8, 32], pl.FP32]]
+    ) -> tuple[pl.Tensor[[16, 32], pl.FP32], pl.Tensor[[8, 32], pl.FP32]]:
+        x = pl.load(a, [0, 0], [8, 32])
+        stored = pl.store(x, [0, 0], scratch)
+        y = pl.load({source}, [{row}, 0], [8, 32])
+        return stored, pl.store(y, [0, 0], out)
+""")
+    function, sites, _ = _at_allocation(program, enable_buffer_ir=False)
+    store = sites[ir.get_op("tile.store").name][0]
+    refill = sites[ir.get_op("tile.load").name][-1]
+    assert _compare(function, store, refill) == expected
+    assert _accesses(function, refill)[False, 0, "read"]["runs"] is None
+
+
+@pytest.mark.parametrize(("wait", "expected"), [("none", "unknown"), ("explicit", "excluded")])
+def test_inferred_wait_only_orders_its_reload(ascend_backend, wait: str, expected: str) -> None:
+    signal = (
+        "pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 0)\n"
+        "        pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 0)"
+    )
+    program = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def main(self, a: pl.Tensor[[8, 32], pl.FP16], scratch: pl.InOut[pl.Tensor[[16, 32], pl.FP32]],
+             out: pl.Out[pl.Tensor[[8, 32], pl.FP32]]
+    ) -> tuple[pl.Tensor[[16, 32], pl.FP32], pl.Tensor[[8, 32], pl.FP32]]:
+        x = pl.load(a, [0, 0], [8, 32])
+        y = pl.tile.cast(x, pl.FP32)
+        stored = pl.store(y, [0, 0], scratch)
+        {signal if wait == "explicit" else ""}
+        first = pl.load(stored, [0, 0], [8, 32])
+        second = pl.load(stored, [8, 0], [8, 32])
+        return stored, pl.store(pl.add(first, second), [0, 0], out)
+""")
+    function, sites, _ = _at_allocation(program, enable_buffer_ir=False)
+    (cast,) = sites[ir.get_op("tile.cast").name]
+    _, first, second = sites[ir.get_op("tile.load").name]
+    assert _compare(function, cast, first) == "excluded"
+    assert _compare(function, cast, second) == expected
+
+
+@pytest.mark.parametrize("wait", ["none", "store", "transitive", "all"])
+def test_two_readers_and_transitive_completion(ascend_backend, wait: str):
+    source = "y" if wait == "transitive" else "x"
+    scratch_dtype = "FP16" if wait == "transitive" else "FP32"
+    reload = "pl.tile.cast(z, pl.FP32)" if wait == "transitive" else "z"
+    between = {
+        "none": "",
+        "store": "pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.MTE2, 0)\n"
+        "        pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.MTE2, 0)",
+        "transitive": "pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.MTE2, 0)\n"
+        "        pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.MTE2, 0)",
+        "all": "pl.system.barrier(pipe=pl.PipeType.ALL)",
+    }[wait]
+    program = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def main(self, a: pl.Tensor[[8, 32], pl.FP32], scratch: pl.InOut[pl.Tensor[[16, 32], pl.{scratch_dtype}]],
+             out: pl.Out[pl.Tensor[[8, 32], pl.FP32]]
+    ) -> tuple[pl.Tensor[[16, 32], pl.{scratch_dtype}], pl.Tensor[[8, 32], pl.FP32]]:
+        x = pl.load(a, [0, 0], [8, 32])
+        y = pl.tile.cast(x, pl.FP16)
+        stored = pl.store({source}, [0, 0], scratch)
+        {between}
+        z = pl.load(stored, [8, 0], [8, 32])
+        return stored, pl.store(pl.add({reload}, pl.tile.cast(y, pl.FP32)), [0, 0], out)
+""")
+    function, sites, _ = _at_allocation(program, enable_buffer_ir=False)
+    cast = sites[ir.get_op("tile.cast").name][0]
+    store = sites[ir.get_op("tile.store").name][0]
+    refill = sites[ir.get_op("tile.load").name][-1]
+    assert _compare(function, cast, refill) == ("excluded" if wait in ("all", "transitive") else "exposed")
+    assert _compare(function, store, refill) == ("exposed" if wait == "none" else "excluded")
+
+
+@pytest.mark.parametrize("mode", ["prefix", "relay", "after_signal", "gm_raw"])
+def test_scoped_completion_relay(ascend_backend, mode: str):
+    relay = (
+        "pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)\n"
+        "        pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)"
+    )
+    prerequisite = {
+        "prefix": "first = pl.store(y, [0, 0], scratch)",
+        "relay": relay,
+        "gm_raw": relay,
+        "after_signal": "",
+    }[mode]
+    target = "first" if mode == "prefix" else "scratch"
+    signal = "pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.MTE2, 1)"
+    before = signal if mode == "after_signal" else ""
+    after = "" if mode in ("after_signal", "gm_raw") else signal
+    wait = "" if mode == "gm_raw" else "pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.MTE2, 1)"
+    row = 8 if mode == "gm_raw" else 16
+    store = "y" if mode == "after_signal" else "other"
+    program = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def main(self, a: pl.Tensor[[8, 32], pl.FP16], b: pl.Tensor[[8, 32], pl.FP32],
+             scratch: pl.InOut[pl.Tensor[[24, 32], pl.FP32]], out: pl.Out[pl.Tensor[[8, 32], pl.FP32]]
+    ) -> tuple[pl.Tensor[[24, 32], pl.FP32], pl.Tensor[[8, 32], pl.FP32]]:
+        other = pl.load(b, [0, 0], [8, 32])
+        x = pl.load(a, [0, 0], [8, 32])
+        y = pl.tile.cast(x, pl.FP32)
+        {prerequisite}
+        {before}
+        stored = pl.store({store}, [8, 0], {target})
+        {after}
+        {wait}
+        z = pl.load(stored, [{row}, 0], [8, 32])
+        return stored, pl.store(pl.add(y, z), [0, 0], out)
+""")
+    function, sites, _ = _at_allocation(program, enable_buffer_ir=False)
+    cast = sites[ir.get_op("tile.cast").name][0]
+    refill = sites[ir.get_op("tile.load").name][-1]
+    assert _compare(function, cast, refill) == ("exposed" if mode == "after_signal" else "excluded")
+
+
+@pytest.mark.parametrize("cols", [64, 128])
+def test_native_reduction_scratch_is_not_a_payload_dependency(ascend_backend, cols: int):
+    program = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def main(self, a: pl.Tensor[[16, {cols}], pl.FP32],
+             out: pl.Out[pl.Tensor[[16, 1], pl.FP32]]) -> pl.Tensor[[16, 1], pl.FP32]:
+        x = pl.load(a, [0, 0], [8, {cols}])
+        tmp = pl.tile.create([8, {cols}], pl.FP32, target_memory=pl.Mem.Vec)
+        total = pl.tile.row_sum(x, tmp)
+        y = pl.load(a, [8, 0], [8, {cols}])
+        other = pl.tile.row_sum(y, tmp)
+        first = pl.store(total, [0, 0], out)
+        return pl.store(other, [8, 0], first)
+""")
+    function, sites, _ = _at_allocation(program, enable_buffer_ir=False)
+    total = sites[ir.get_op("tile.row_sum").name][0]
+    refill = sites[ir.get_op("tile.load").name][-1]
+    assert _compare(function, total, refill) == "exposed"
+    scratch = _accesses(function, total)
+    assert scratch[False, 1, "read"]["runs"] == []
+    assert scratch[False, 1, "write"]["runs"] == ([] if cols == 64 else [(0, 8, 512, 256)])
+
+
 @pytest.mark.parametrize("fenced", [False, True])
 def test_matrix_operand_refill_retains_accesses_and_barrier(ascend_backend, fenced: bool):
     fence = "pl.system.barrier(pipe=pl.PipeType.ALL)" if fenced else ""
@@ -235,6 +533,8 @@ class Before:
         access = _accesses(function, refill)
         assert access[False, 0, "read"]["runs"] == [(0, 1, 0, 1024)]
         assert access[True, 0, "write"]["runs"] == [(0, 1, 0, 1024)]
+        assert _compare(function, first, refill, slot=index) == ("excluded" if fenced else "exposed")
+    assert _compare(function, stores[0], second) == ("excluded" if fenced else "exposed")
     # A full barrier changes ordering evidence, not the operand directions.
     barriers = sites.get(ir.get_op("system.bar_all").name, [])
     assert len(barriers) == int(fenced)
@@ -320,6 +620,100 @@ class Before:
     acc = _accesses(function, update)
     assert acc[False, 0, "read"]["runs"] is None
     assert acc[False, 0, "write"]["runs"] == [(0, 1, 0, 8192)]
+
+
+def test_native_execution_rejects_malformed_load_before_dispatch(ascend_backend):
+    span = ir.Span.unknown()
+    src = ir.Var("src", ir.TensorType([8, 32], DataType.FP32), span)
+    base = ir.Var("base", ir.PtrType(), span)
+    tile_type = ir.TileType([8, 32], DataType.FP32, ir.MemRef(base, 0, 1024, span), None, ir.MemorySpace.Vec)
+    x = ir.Var("x", tile_type, span)
+    load = ir.Call(ir.Op("tile.load"), [src], tile_type, span)
+    body = ir.SeqStmts([ir.AssignStmt(x, load, span), ir.ReturnStmt(span)], span)
+    function = ir.Function("main", [src], [], body, span, type=ir.FunctionType.InCore)
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        assert testing._compare_dsa_execution(function, [(0, 1, True, 0, 1)]) == ["unknown"]
+
+
+@pytest.mark.parametrize(("trips", "expected"), [(0, None), (2, [(0, 1, 0, 1024)])])
+def test_accumulator_store_needs_a_proven_loop_update(ascend_backend, trips: int, expected):
+    function = pl.parse(f"""@pl.function(type=pl.FunctionType.AIC)
+def main(a: pl.Tensor[[16,16],pl.FP16], b: pl.Tensor[[16,16],pl.FP16],
+         out: pl.InOut[pl.Tensor[[16,16],pl.FP32]]) -> pl.Tensor[[16,16],pl.FP32]:
+    x = pl.load(a,[0,0],[16,16],target_memory=pl.Mem.Mat)
+    y = pl.load(b,[0,0],[16,16],target_memory=pl.Mem.Mat)
+    lhs = pl.tile.move(x,target_memory=pl.Mem.Left)
+    rhs = pl.tile.move(y,target_memory=pl.Mem.Right)
+    old = pl.tile.create([16,16],pl.FP32,target_memory=pl.Mem.Acc)
+    for z in pl.range({trips}):
+        prior = pl.tile.matmul_acc(old,lhs,rhs,init_cond=z == 0)
+        old = prior
+    return pl.store(old,[0,0],out)
+""")
+    assert isinstance(function, ir.Function)
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        program = passes.convert_to_ssa()(ir.Program([function], "main", function.span))
+        program = passes.init_mem_ref()(program)
+        lowered = next(iter(program.functions.values()))
+        store = next(
+            site
+            for site in testing._collect_dsa_operation_sites(lowered)
+            if site["operation"].op.name == ir.get_op("tile.store").name
+        )
+        assert _accesses(lowered, store)[False, 0, "read"]["runs"] == expected
+
+
+@pytest.mark.parametrize(("initializer", "expected"), [(3, "exposed"), (5, "excluded")])
+def test_fix_to_first_mad_needs_initializing_visit(ascend_backend, initializer: int, expected: str):
+    program = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIC)
+    def main(self, a: pl.Tensor[[16, 16], pl.FP16], b: pl.Tensor[[16, 16], pl.FP16],
+             out: pl.InOut[pl.Tensor[[32, 16], pl.FP32]]) -> pl.Tensor[[32, 16], pl.FP32]:
+        x = pl.load(a, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
+        y = pl.load(b, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
+        lhs = pl.tile.move(x, target_memory=pl.Mem.Left)
+        rhs = pl.tile.move(y, target_memory=pl.Mem.Right)
+        prior = pl.tile.matmul(lhs, rhs)
+        drained = pl.store(prior, [0, 0], out)
+        seed = pl.tile.create([16, 16], pl.FP32, target_memory=pl.Mem.Acc)
+        for k in pl.range(3, 9, 2):
+            updated = pl.tile.matmul_acc(seed, lhs, rhs, init_cond=k == {initializer})
+            result = pl.store(updated, [16, 0], drained)
+        return result
+""")
+    function, sites, _ = _at_allocation(program, enable_buffer_ir=False)
+    drain = sites[ir.get_op("tile.store").name][0]
+    (mad,) = sites[ir.get_op("tile.matmul_acc").name]
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        assert testing._compare_dsa_execution(function, [(drain["site"], 0, False, mad["site"], 0)]) == [
+            expected
+        ]
+
+
+@pytest.mark.parametrize(("jump", "expected"), [("break", "excluded"), ("continue", "exposed")])
+def test_loop_break_skips_refill(ascend_backend, jump: str, expected: str):
+    program = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def main(self, out: pl.InOut[pl.Tensor[[16, 32], pl.FP32]]) -> pl.Tensor[[16, 32], pl.FP32]:
+        for i in pl.range(3, 9, 2):
+            if i == 5:
+                {jump}
+            if i == 3:
+                x = pl.tile.full([8, 32], pl.FP32, 1.0)
+                out = pl.store(x, [0, 0], out)
+            if i == 7:
+                z = pl.tile.full([8, 32], pl.FP32, 2.0)
+                out = pl.store(z, [8, 0], out)
+        return out
+""")
+    function, sites, _ = _at_allocation(program, enable_buffer_ir=False)
+    store = sites[ir.get_op("tile.store").name][0]
+    refill = sites[ir.get_op("tile.full").name][-1]
+    assert _compare(function, store, refill) == expected
 
 
 def test_partial_mat_load_does_not_claim_padding(ascend_backend):

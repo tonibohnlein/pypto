@@ -56,6 +56,16 @@ from pypto.pypto_core import passes
 compile(program, memory_planner=passes.MemoryPlanner.DSA_RP)
 ```
 
+编译时默认启用 Buffer IR 选择，显式请求软件流水线时除外。选择按函数进行。
+保留 Tile IR 的函数可以使用识别器。选用 Buffer IR 的函数仍执行 DSA-RP 放置，
+应用硬约束和流水线策略，但此分析不生成普通复用惩罚。
+如需显式使用 Tile IR，通过上下文指定规划器。
+
+```python
+with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+    compile(program)
+```
+
 ## 算法
 
 1. 解析 AUTO 预留区的基址，并将预留范围从普通放置中排除。
@@ -89,28 +99,33 @@ buffer，带有字节大小、对齐和保守的半开生命周期。问题包�
 仅作描述符使用的操作数不读取实际数据。即使工作区声明包含写效应，
 也无法据此证明指令访问了整个工作区。
 
+在 Ascend A2/A3 的 Tile IR 上，[执行分析](dsa-rp-recognition-principles.md)
+为每个函数建立一次索引，记录控制流、精确的本地字节访问和受支持的完成依赖。
+生命周期扫描在同一空间的不同分配之间检查两个方向。若某次可行执行中，
+一条流水线上的旧访问在另一条兼容流水线首次覆盖写另一分配时仍可能未完成，
+则为此分配对生成一条单位权重软边。证据将旧访问与本次首次覆盖写的字节配对。
+同一次发射中的读取先占用相应字节，再检查写入。
+显式屏障、已证实的信号与等待或必要的数据依赖可能已经提供所需顺序。
+分析可以跨循环回边或出口判断交接。
+
 例如，`tile.matmul_acc` 在 `init_cond=True` 时跳过对累加器旧值的读取。
-乘积仍可能只覆盖累加器的一部分。整缓冲区识别器在检查这种交接时保留算子声明的
-`ReadWrite` 更新，要求有独立证据证明首次写入覆盖整个缓冲区。
+整分配证据要求首次乘积在读取累加器之前覆盖整个累加器。
+乘积较窄时无法证明整分配覆盖写，但仍可用已证实首次写入的字节构造成对窗口。
 
-现有的整缓冲区识别器将上述信息映射到参与放置的 tile。
-信号与等待事件的匹配、单次循环迭代分析以及局部字节冲突的计费，
-均属于拟议的[复用分析](dsa-rp-recognition-principles.md)。
+不支持的路由、未确定的执行、未知的字节覆盖范围及预算耗尽均无法提供证据。
+识别器不运行 PTOAS。仅由流水线要求产生的硬分离对若有风险证据，
+则单独记录，供放宽策略使用。
 
-识别规则是保守的：它要求完整访问信息、覆盖整个分配的 handoff 端点，以及经验证的
-首次写入。相同 pipe、部分 view 或不确定情形不加惩罚。当前 backend 根据算子、已解析的
-源/目标 memory space 和所选 SoC 的直接 memory graph，将每个受支持的可执行 call
-映射到硬件 pipe；不能唯一推导的 route 由算子专属的 backend hook 处理。不受支持或
-有歧义的 route 会被跳过。recognizer 只消费这些 backend 元数据，不在 IR
-transform 中重复维护架构 route 表，也不调用或模拟 ptoas 的同步 pass。
+对于大小为 `N` 的 IR 和分配输入，识别复杂度为 `O(N log N + E)`。
+`E` 计入扫描检查过的每一对访问端点，包括被排除的候选及同一分配对的多个候选。
+每个缓冲区的访问次数固定时，`B` 个可复用缓冲区可能产生 `Theta(B^2)` 个候选对
+或生命周期冲突。显式求解器图的大小也可能与 `B` 的平方成正比。
 
-显式 pair 模型是 output-sensitive 的：对于 `B` 个可复用 buffer，一个 kernel 最坏可包含
-`Theta(B^2)` 个生命周期冲突或候选 penalty pair，因此 recognizer 与 solver graph 构造
-最坏为二次复杂度。该复杂度例外仅限 opt-in 的 `DSA_RP` planner；默认 planner 不变。
-
-独立求解器支持相对于两个 buffer 基址指定成对字节窗口的带权惩罚。当前 IR 适配器
-只生成整缓冲区惩罚。放置后只要有一对窗口重叠，
-该记录就计入一次权重。不同记录的代价相加。窗口列表为空时使用完整 buffer 的重叠范围。
+适配器传递相对于两个分配基址的成对半开字节窗口。平移后只要有一对区间重叠，
+求解器就计入一次单位权重。每对区间来自同一次可行执行。例如，32 字节的填充
+可能与 128 字节分配的第一行或第三行重叠。窗口为 `[0, 32)` 和 `[64, 96)` 时，
+填充相对偏移为 0、32 和 64 的代价分别为 1、0 和 1。
+整根证据涵盖较窄的窗口。窗口列表为空时使用完整缓冲区的重叠范围。
 
 构造过程保证模型不变量。每个空间的容量必须为正，先添加 buffer 再添加关系。
 几何信息无效、端点未知、字节窗口无效或总权重溢出时，插入操作失败且问题保持不变。
@@ -145,7 +160,8 @@ transform 中重复维护架构 route 表，也不调用或模拟 ptoas 的同�
 4. 分配器根据所选问题验证放置，所有空间均成功后才回写地址。验证失败时立即报告
    内部错误。若已放宽的对实际重叠，`PH-DSA-001` 报告严格求解的容量证明或启发式
    未命中、重叠对数、已放宽对数、可放宽对数、所有所属组 ID，以及有独立复用风险
-   证据的重叠对数。
+   证据的重叠对数。最后一项在选定地址上检查成对窗口。
+   流水线放宽权重仍按整缓冲区重叠计算。
 
 > **工具链要求：** `DSA_RP` 依赖 ptoas InsertSync 识别不同分配根之间的物理范围
 > 重叠。应使用包含 tile-native 内存规划器及其跨根本地范围重叠分析的现代 ptoas
@@ -187,8 +203,8 @@ tile_b: Tile[[64, 64], FP32, MemRef(mem_vec_1, -1, 16384)] = tile.add(tile_a, ..
 
 ```python
 # SeqStmts [
-mem_vec_0: Ptr = tile.alloc(Vec, 16384)  # 声明保持不变
-mem_vec_1: Ptr = tile.alloc(Vec, 16384)  # 声明保持不变
+mem_vec_0: Ptr = tile.alloc(Vec, 16384)  # unchanged declaration
+mem_vec_1: Ptr = tile.alloc(Vec, 16384)  # unchanged declaration
 tile_a: Tile[[64, 64], FP32, MemRef(mem_vec_0, 0, 16384)] = tile.load(...)
 tile_b: Tile[[64, 64], FP32, MemRef(mem_vec_1, 16384, 16384)] = tile.add(tile_a, ...)
 # ]
@@ -241,6 +257,7 @@ passes.def("allocate_memory_addr", &pass::AllocateMemoryAddr,
 **测试**：
 `tests/ut/ir/transforms/test_allocate_memory_addr_pass.py`、
 `tests/ut/ir/transforms/test_dsa_reuse_penalty_recognizer.py`、
+`tests/ut/ir/transforms/test_dsa_execution.py`、
 `tests/ut/ir/transforms/test_memory_reuse.py`、
 `tests/ut/cpp/dsa_reuse_penalty_solver_test.cpp` 和
 `tests/ut/cpp/dsa_pipeline_adapter_test.cpp`

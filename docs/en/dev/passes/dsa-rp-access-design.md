@@ -1,7 +1,7 @@
 # Operation and storage access for DSA-RP
 
-**Design proposal.** The current [allocator](47-allocate_memory_addr.md) recognizes
-whole-allocation handoffs. The proposed recognizer asks one additional question.
+The [allocator](47-allocate_memory_addr.md) recognizes whole-allocation
+and partial handoffs on Ascend A2/A3 Tile IR with DSA-RP.
 
 **If two legally reusable allocations share bytes, which operations may have
 to wait for each other that could otherwise overlap?**
@@ -39,15 +39,16 @@ At `5d2ba7a5`, the collector in `src/ir/transforms/dsa/reuse_penalty_recognizer.
 first looked up allocation intervals. Calls without mapped operands were
 dropped, losing information about GM and ordering sites. The new
 `CollectOperationSites` describes each site before looking up intervals.
-The whole-buffer recognizer projects those records onto the allocations
-it knows about. The physical query consumes the same records in the
-private testing interface. Penalty selection still uses the existing
-whole-buffer checks. This sketch shows how the two queries fit together.
+The active recognizer uses the same physical query as the private tests.
+It pairs exact byte windows only after proving access and order on
+a feasible visit. The following sketch shows the shared inputs.
 
 ```cpp
-auto sites = CollectOperationSites(func, backend);
+ExecutionControl control;
+auto sites = CollectOperationSites(func, backend, &control);
 const auto root_extents = IndexAllocationExtents(plan);
 FootprintAnalysis footprints(backend, func, sites, root_extents);
+ExecutionAnalysis execution(backend, func, control, sites, footprints);
 
 // One slot of this site, under facts supplied for this visit
 const auto& site = sites[site_index];
@@ -212,7 +213,7 @@ The steps below describe how the operation collector was separated from
 the original whole-buffer recognizer. Source line references to the old
 collector use `5d2ba7a5`. The current collector keeps an operation's
 registry evidence alongside its refined effects so the existing recognizer
-can still require a whole-window proof. A supported role or a known
+can require a byte proof. A supported role or a known
 direction by itself cannot make an operation eligible for a penalty.
 
 Keep one pass-private query in `src/ir/transforms/dsa/`, called once
@@ -334,11 +335,9 @@ separate read-write accumulator contract without `init_cond`.
 `testing._collect_dsa_operation_sites(function)` under the allocation
 pass context. Compare slot facts in `test_dsa_operation_effects.py` and
 whole-pair results in `test_dsa_reuse_penalty_recognizer.py`.
-Use the same collector for any internal testing view. Keep the existing
-whole-window checks for stores, assembly and bound extracts at the
-footprint boundary. Review edge changes individually before replacing
-the existing collector. No new solver inputs, synchronization insertion
-or penalty policy are part of these steps.
+The collector keeps assembly and bound extracts visible even when the
+execution query lacks a supported route. The same records feed tests and
+recognition. The solver receives only proven handoffs.
 
 The [operator inventory](#operator-inventory-at-the-allocation-boundary)
 groups all Tile names by the evidence and additional checks they need.
@@ -390,8 +389,8 @@ earlier accesses. Preserve `may_have_unlisted_effects` independently.
 
 The caller supplies known scalar values in `VisitFacts`, keyed by IR
 identity for one occurrence. The query follows scalar SSA definitions
-and handles literals, checked index addition, multiplication and floor
-modulo with a positive divisor. It limits one expression evaluation to
+and handles literals, checked index addition and multiplication, floor
+division of nonnegative inputs and floor modulo, both with positive divisors. It limits one expression evaluation to
 32 nodes and follows at most 16 uncached window definitions. Reaching
 a limit leaves that result unknown. Static geometry is cached once per
 function. The caller chooses visits and retains responsibility for path
@@ -612,16 +611,13 @@ execution analysis here.
 | `reuse_footprint.cpp:694–846` | Recover NZ group pitch, complete groups and a separate tail. Verify each Mat load, move or extract contract and transpose mode before using the formula. |
 | `reuse_access_analysis.cpp:1808` and `reuse_footprint.h:159–234` | Retain the validity questions. Leave interval IDs, traversal, special pair proofs and pricing diagnostics outside the query. |
 
-#### Implementation plan for the physical access query
+#### Implementation sequence for the physical access query
 
 Start from `d0d37c9e` with production at `a4bbcf94` as a reference.
-The existing `reuse_penalty_recognizer.cpp:144–170,212–228` tests whole windows
-using allocation size, validity and special call checks. The new query
-must distinguish a four-byte scalar lane, a full read and two separated
-rows on the same allocation. Validate those facts alongside the current
-recognizer in tests. Keep the existing edge path active and avoid a second
-analysis in normal compilation. Switching the recognizer over requires
-a later review of edge differences and is outside this milestone.
+The former recognizer checked allocation size, validity and special
+calls. The physical query distinguishes a four-byte scalar lane, a full
+read and two separated rows. These steps predate the switch to the
+execution index. The active path builds one analysis per function.
 
 **1. Establish the contract with a scalar access.** In
 `src/ir/transforms/dsa/access_footprint.h` and `access_footprint.cpp`
@@ -784,29 +780,29 @@ python -m pytest tests/ut/ir/transforms/test_dsa_*.py -n "$PYPTO_TEST_JOBS"
 
 At the final gate run all native tests and
 `tests/ut/ir/transforms/test_allocate_memory_addr_pass.py`, then check
-both translations. Review unsupported directions before proposing any
-change to whole-pair recognition. Before merging the larger redesign,
-connect the validated query to a production consumer or remove unused
-paths. Keep test projections free of independent recognition logic.
+both translations. Review unsupported directions against the allocation
+tests. Test projections use the same execution index as the recognizer.
 
 ## From access facts to placement
 
 The [reuse recognition principles](dsa-rp-recognition-principles.md)
 describe how to test whether a hazard would introduce a new wait.
-Translate the two exact sets by their candidate bases. Intersection
-proves shared bytes on a feasible visit. Disjoint sets rule out a byte
-conflict for that pair. An unknown footprint leaves byte overlap
-unresolved. A partial overlap cannot establish
-a full overwrite. Preserve paired windows from the same execution together.
-Crossing ranges from unrelated iterations can invent a hazard. If expanding
-a witness exceeds the bound, skip it in full. An empty footprint yields
-no witness. An empty solver window list means whole-allocation pricing.
+An outstanding access and a first overwrite on one execution yield
+paired local byte ranges. Subtract earlier and simultaneous reads from
+the incoming write. Keep gaps and independent readers. Crossing ranges
+from unrelated visits can invent a hazard. An empty footprint yields
+no witness. An unknown footprint leaves overlap unresolved.
 
-The [solver](dsa-rp-design.md) already tests paired windows at candidate
-bases and charges a record once. The current `RecognizedReusePenalty` and
-`memref_dsa_adapter.cpp` carry only whole pairs. A later change must preserve
-the windows through that boundary. No per-placement rerun of synchronization
-analysis is needed. Stream preferences and timing calibration are separate
+The execution analysis expands at most 16 ranges for a partial access.
+An over-budget expansion supplies no prefix. A whole-pair witness
+subsumes narrower alternatives. Otherwise retain at most 16 paired
+windows per allocation pair. `RecognizedReusePenalty` and
+`memref_dsa_adapter.cpp` keep ranges in the same order as their buffer IDs.
+
+The [solver](dsa-rp-design.md) translates the paired windows at candidate
+bases and charges one unit if any pair overlaps. An empty solver window
+list means whole-allocation pricing. Synchronization analysis runs once
+per function. Stream preferences and timing calibration are separate
 from the evidence for a new dependency.
 
 ## Operator inventory at the allocation boundary

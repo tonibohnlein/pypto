@@ -449,8 +449,7 @@ dsa::DsaSolution SolveDsaSpace(const FunctionPtr& func, MemorySpace space,
   const size_t active_pipeline_pairs =
       relaxed ? dsa::CountOverlappingPairs(solved_problem, *result.solution, prepared.pipeline_pairs) : 0;
   if (active_pipeline_pairs != 0) {
-    const size_t active_hazards =
-        dsa::CountOverlappingPairs(solved_problem, *result.solution, prepared.pipeline_hazard_pairs);
+    const size_t active_hazards = prepared.CountPipelineHazards(*result.solution);
     std::ostringstream message;
     message << (strict_status == dsa::SolveStatus::kNoFit
                     ? "DSA-RP proved that the requested pipeline separations cannot fit for '"

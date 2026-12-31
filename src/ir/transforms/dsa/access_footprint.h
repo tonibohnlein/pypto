@@ -78,8 +78,15 @@ class FootprintAnalysis {
   FootprintAnalysis(const backend::Backend& backend, const FunctionPtr& function,
                     const std::vector<OperationSite>& sites, AllocationExtents extents);
 
+  // Same alias-checked storage as Describe, without evaluating byte geometry.
+  StorageRef Storage(const OperationSite& site, const SlotEffects& slot) const;
   PhysicalAccess Describe(const OperationSite& site, const SlotEffects& slot, Direction direction,
                           const VisitFacts& visit) const;
+
+  bool WholeLocal(const TileTypePtr& tile, const PhysicalAccess& access) const;
+  std::optional<uint64_t> LocalExtent(const TileTypePtr& tile) const;
+  bool LocalDeclaration(const TileTypePtr& tile) const;
+  bool NativeDsaRP() const { return dsa_rp_; }
 
  private:
   struct WindowDefinition {
