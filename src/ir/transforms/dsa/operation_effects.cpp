@@ -13,6 +13,7 @@
 
 #include <cstddef>
 #include <map>
+#include <optional>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -24,13 +25,13 @@
 #include "pypto/backend/common/buffer_axis_recipes.h"
 #include "pypto/backend/common/buffer_indexed_recipes.h"
 #include "pypto/backend/common/buffer_transpose_recipe.h"
+#include "pypto/core/logging.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/stmt.h"
-#include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/utils/core_affinity.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
@@ -42,24 +43,6 @@ namespace pypto::ir::dsa_adapter {
 namespace {
 
 using TupleResultElements = std::unordered_map<const Var*, std::map<int, VarPtr>>;
-
-class TupleResultCollector : public IRVisitor {
- public:
-  const TupleResultElements& Elements() const { return elements_; }
-
- protected:
-  void VisitStmt_(const AssignStmtPtr& op) override {
-    if (const auto get_item = As<TupleGetItemExpr>(op->value_)) {
-      if (const VarPtr tuple = AsVarLike(get_item->tuple_); tuple && get_item->index_ >= 0) {
-        elements_[tuple.get()][get_item->index_] = op->var_;
-      }
-    }
-    IRVisitor::VisitStmt_(op);
-  }
-
- private:
-  TupleResultElements elements_;
-};
 
 // A matched operand pattern establishes roles, not execution evidence.
 enum class Signature { Unknown, Ordinary, Synchronization, Transfer };
@@ -421,95 +404,25 @@ OperationEffects DescribeOperation(const ExprPtr& operation, const std::vector<V
   return effects;
 }
 
-class SiteCollector : public IRVisitor {
- public:
-  SiteCollector(const TupleResultElements& tuple_results, const backend::Backend& backend, bool use_buffer_ir,
-                bool buffer_selected)
-      : tuple_results_(tuple_results),
-        backend_(backend),
-        use_buffer_ir_(use_buffer_ir),
-        buffer_selected_(buffer_selected) {}
-
-  std::vector<OperationSite> Collect(const StmtPtr& body) {
-    VisitStmt(body);
-    return std::move(sites_);
+std::vector<VarPtr> ResolveCallResults(const OperationSite& site, const TupleResultElements& tuple_results) {
+  const auto tuple = As<TupleType>(site.operation->GetType());
+  if (!tuple) return {site.result};
+  // Unprojected fields still have effects. A null binding means that
+  // storage is unresolved, not that the field has disappeared.
+  std::vector<VarPtr> results(tuple->types_.size());
+  if (!site.result) return results;
+  const auto found = tuple_results.find(site.result.get());
+  if (found == tuple_results.end()) return results;
+  for (const auto& [index, element] : found->second) {
+    if (static_cast<size_t>(index) < results.size()) results[index] = element;
   }
-
- protected:
-  void VisitStmt_(const AssignStmtPtr& op) override {
-    RecordSite(op->value_, op->var_);
-    ++global_order_;
-  }
-
-  void VisitStmt_(const EvalStmtPtr& op) override {
-    RecordSite(op->expr_, nullptr);
-    ++global_order_;
-  }
-
-  void VisitStmt_(const ReturnStmtPtr& op) override {
-    for (const ExprPtr& value : op->value_) {
-      RecordSite(value, nullptr);
-    }
-    ++global_order_;
-  }
-
-  void VisitStmt_(const IfStmtPtr& op) override {
-    const StructuredPath parent = current_path_;
-    current_path_ = {next_path_id_++, parent.in_loop};
-    VisitControlFlowBody(op->then_body_);
-    current_path_ = parent;
-    if (op->HasElse()) {
-      current_path_ = {next_path_id_++, parent.in_loop};
-      VisitControlFlowBody(op->else_body_);
-      current_path_ = parent;
-    }
-  }
-
-  void VisitLoopStmt_(const LoopStmtPtr& op) override {
-    const StructuredPath parent = current_path_;
-    current_path_ = {next_path_id_++, true};
-    VisitControlFlowBody(op->body_);
-    current_path_ = parent;
-  }
-
- private:
-  std::vector<VarPtr> ResolveCallResults(const ExprPtr& operation, const VarPtr& result) const {
-    const auto tuple = As<TupleType>(operation->GetType());
-    if (!tuple) return {result};
-    // Unprojected fields still have effects. A null binding means that
-    // storage is unresolved, not that the field has disappeared.
-    std::vector<VarPtr> results(tuple->types_.size());
-    if (!result) return results;
-    const auto found = tuple_results_.find(result.get());
-    if (found == tuple_results_.end()) return results;
-    for (const auto& [index, element] : found->second) {
-      if (static_cast<size_t>(index) < results.size()) results[index] = element;
-    }
-    return results;
-  }
-
-  void RecordSite(const ExprPtr& operation, const VarPtr& result) {
-    if (!As<Call>(operation) && !As<Submit>(operation)) return;
-    sites_.push_back({operation, result, global_order_, current_path_,
-                      DescribeOperation(operation, ResolveCallResults(operation, result), backend_,
-                                        use_buffer_ir_, buffer_selected_)});
-  }
-
-  const TupleResultElements& tuple_results_;
-  const backend::Backend& backend_;
-  const bool use_buffer_ir_;
-  const bool buffer_selected_;
-  std::vector<OperationSite> sites_;
-  size_t global_order_ = 0;
-  size_t next_path_id_ = 1;
-  StructuredPath current_path_;
-};
+  return results;
+}
 
 }  // namespace
 
-std::vector<OperationSite> CollectOperationSites(const FunctionPtr& func, const backend::Backend& backend) {
-  TupleResultCollector tuple_result_collector;
-  tuple_result_collector.VisitStmt(func->body_);
+std::vector<OperationSite> CollectOperationSites(const FunctionPtr& func, const backend::Backend& backend,
+                                                 ExecutionControl* control) {
   // Allocation has already selected the function's lowering. Read that
   // scope once, before traversing the original Tile operations.
   const auto* context = PassContext::Current();
@@ -517,8 +430,27 @@ std::vector<OperationSite> CollectOperationSites(const FunctionPtr& func, const 
   // An enabled scope can also cover an unselected function. Only explicit
   // selection certifies exclusive zero-base scatter and canonical projections.
   const bool buffer_selected = use_buffer_ir && func->GetAttr<bool>(kAttrBufferIrSelected, false);
-  return SiteCollector(tuple_result_collector.Elements(), backend, use_buffer_ir, buffer_selected)
-      .Collect(func->body_);
+  TupleResultElements tuple_results;
+  std::vector<OperationSite> sites;
+  WalkExecutionControl(func, control, [&](const ExprPtr& value, const VarPtr& result, size_t global_order,
+                                          StructuredPath path, std::optional<size_t> site) {
+    if (site) {
+      INTERNAL_CHECK_SPAN(*site == sites.size(), value->span_) << "Out-of-order operation site " << *site;
+      sites.push_back({value, result, global_order, path, {}});
+      return;
+    }
+    const auto item = As<TupleGetItemExpr>(value);
+    if (!result || !item || item->index_ < 0) return;
+    if (const auto tuple = AsVarLike(item->tuple_)) tuple_results[tuple.get()][item->index_] = result;
+  });
+
+  // A projection may occur after its call. Resolve all tuple fields once
+  // the lexical walk has indexed their bindings.
+  for (auto& site : sites) {
+    site.effects = DescribeOperation(site.operation, ResolveCallResults(site, tuple_results), backend,
+                                     use_buffer_ir, buffer_selected);
+  }
+  return sites;
 }
 
 }  // namespace pypto::ir::dsa_adapter

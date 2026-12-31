@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include "execution_control.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/op_registry.h"
@@ -70,17 +71,6 @@ struct OperationEffects {
   ExecutionMemoryAccessEvidence evidence = ExecutionMemoryAccessEvidence::Unknown;
 };
 
-struct StructuredPath {
-  size_t id = 0;
-  bool in_loop = false;
-
-  bool operator==(const StructuredPath& other) const { return id == other.id; }
-
-  bool operator!=(const StructuredPath& other) const { return !(*this == other); }
-
-  bool operator<(const StructuredPath& other) const { return id < other.id; }
-};
-
 struct OperationSite {
   ExprPtr operation;  // Keep the original Call or Submit, including scalar inputs and dependencies.
   VarPtr result;
@@ -89,7 +79,8 @@ struct OperationSite {
   OperationEffects effects;
 };
 
-std::vector<OperationSite> CollectOperationSites(const FunctionPtr& func, const backend::Backend& backend);
+std::vector<OperationSite> CollectOperationSites(const FunctionPtr& func, const backend::Backend& backend,
+                                                 ExecutionControl* control = nullptr);
 
 }  // namespace ir::dsa_adapter
 }  // namespace pypto

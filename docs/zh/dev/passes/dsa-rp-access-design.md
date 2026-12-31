@@ -66,8 +66,11 @@ auto access = footprints.Describe(site, site.effects.slots[slot_index], directio
 
 #### 每个静态位置只查询一次
 
-`src/ir/transforms/dsa/operation_effects.cpp` 访问分配器入口处扁平语句中的调用和异步提交。
-每个位置保留原始操作和可选的 SSA 结果。绑定到参数的结果字段也保留自身绑定和参数索引，
+`src/ir/transforms/dsa/execution_control.cpp` 中的 `WalkExecutionControl` 按词法顺序为调用和异步提交
+编号，包括不可达代码。它可以在一次遍历中构建控制流图并报告各个位置。
+`BuildExecutionControl` 可以在没有后端的情况下单独构图。
+`operation_effects.cpp` 在遍历结束后解析元组字段，并使用原始操作和可选的 SSA 结果描述每个位置。
+绑定到参数的结果字段也保留自身绑定和参数索引，
 用于查询。该字段的读写方向均为 `Never`，更新由其对应参数记录。
 `operation_effects.h` 中的 `SlotEffects` 按位置标识参数或结果字段，保留其角色、绑定及读写方向。
 `OperationEffects` 记录槽位、可选的流水线、顺序、可能存在的未列出效应及原始注册表证据。
@@ -287,7 +290,7 @@ Pass 私有的覆盖范围分析（`FootprintAnalysis`）。复用 `operation_ef
 `OperationSite` 与 `SlotEffects`。两个静态位置可能共享语句编号，两个参数也可能引用同一个值。
 用收集到的具体位置及其参数或结果字段标识一次出现。按需查询读或写，无需第二张访问表。
 两个查询使用相同的后端、Pass 上下文和函数降低选择，见
-`CollectOperationSites`（`operation_effects.cpp:510–521`）。
+`CollectOperationSites`（`operation_effects.cpp`）。
 仅凭方向相同无法判断使用 Tile 还是 Buffer 降低方式。
 
 ```cpp

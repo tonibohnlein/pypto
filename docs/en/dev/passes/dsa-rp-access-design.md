@@ -74,10 +74,13 @@ No allocation pair, placement, loop visit or predecessor state is needed.
 
 #### One answer per site
 
-The implementation in `src/ir/transforms/dsa/operation_effects.cpp`
-visits calls and submissions in the flattened statement form seen by
-the allocator. The site keeps the original operation and optional SSA
-result. A tied field also retains its binding and argument index for
+`WalkExecutionControl` in `src/ir/transforms/dsa/execution_control.cpp`
+numbers calls and submissions in lexical order, including unreachable
+code. It can build the graph and report occurrences in one traversal.
+`BuildExecutionControl` builds the graph alone without a backend.
+`operation_effects.cpp` resolves tuple fields after the walk and describes
+each site using its original operation and optional SSA result.
+A tied field also retains its binding and argument index for
 lookup, with both directions set to `Never` on the field. Its argument
 owns the update. Each `SlotEffects` record in `operation_effects.h`
 identifies an argument or result field by position and retains its role,
@@ -362,7 +365,7 @@ can share a statement number. Two arguments can name the same value.
 Identify the occurrence by its site and argument position or result field.
 Project read and write on demand. No second access table is needed.
 Use the same backend, pass context and function selection as
-`CollectOperationSites` (`operation_effects.cpp:510–521`). Matching
+`CollectOperationSites` (`operation_effects.cpp`). Matching
 directions alone cannot identify the Tile or Buffer lowering.
 
 ```cpp
