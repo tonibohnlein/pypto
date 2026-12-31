@@ -26,10 +26,12 @@
 
 #include <any>
 #include <cassert>
+#include <chrono>
 #include <cstddef>
 #include <optional>
 #include <string>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -48,8 +50,10 @@
 #include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
 #include "pypto/ir/transforms/utils/buffer_ir_selection.h"
 #include "pypto/ir/transforms/utils/core_affinity.h"
+#include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/type.h"
 #include "src/ir/transforms/dsa/access_footprint.h"
+#include "src/ir/transforms/dsa/execution_dataflow.h"
 #include "src/ir/transforms/dsa/operation_effects.h"
 
 namespace nb = nanobind;
@@ -270,6 +274,27 @@ nb::list CollectDsaOperationSitesForTesting(const ir::FunctionPtr& func) {
   return sites;
 }
 
+static nb::dict PhysicalRecord(size_t site, const ir::dsa_adapter::SlotEffects& slot,
+                               ir::dsa_adapter::Direction direction,
+                               const ir::dsa_adapter::PhysicalAccess& access) {
+  nb::dict record;
+  record["site"] = site;
+  record["is_result"] = slot.is_result;
+  record["index"] = slot.index;
+  record["direction"] = direction == ir::dsa_adapter::Direction::Read ? "read" : "write";
+  record["space"] = access.storage.space;
+  record["base"] = access.storage.base;
+  record["runs"] = nb::none();
+  if (access.bytes) {
+    nb::list runs;
+    for (const auto& run : *access.bytes) {
+      runs.append(nb::make_tuple(run.offset, run.count, run.pitch, run.width));
+    }
+    record["runs"] = std::move(runs);
+  }
+  return record;
+}
+
 nb::list CollectDsaPhysicalAccessesForTesting(const ir::FunctionPtr& func) {
   ir::BufferIRFunctionScope buffer_scope(func);
   using ir::dsa_adapter::Direction;
@@ -285,26 +310,78 @@ nb::list CollectDsaPhysicalAccessesForTesting(const ir::FunctionPtr& func) {
     for (const auto& slot : site.effects.slots) {
       for (const auto direction : {Direction::Read, Direction::Write}) {
         const auto access = analysis.Describe(site, slot, direction, {});
-        nb::dict record;
-        record["site"] = ordinal;
-        record["is_result"] = slot.is_result;
-        record["index"] = slot.index;
-        record["direction"] = direction == Direction::Read ? "read" : "write";
-        record["space"] = access.storage.space;
-        record["base"] = access.storage.base;
-        record["runs"] = nb::none();
-        if (access.bytes) {
-          nb::list runs;
-          for (const auto& run : *access.bytes) {
-            runs.append(nb::make_tuple(run.offset, run.count, run.pitch, run.width));
-          }
-          record["runs"] = std::move(runs);
-        }
-        records.append(std::move(record));
+        records.append(PhysicalRecord(ordinal, slot, direction, access));
       }
     }
   }
   return records;
+}
+
+// Keep allocator eligibility and pair enumeration outside the fixed-point
+// computation. Pack pending IDs into bytes to bound diagnostic output.
+nb::dict CollectDsaPendingAccessesForTesting(const ir::FunctionPtr& func) {
+  namespace dsa = ir::dsa_adapter;
+  ir::BufferIRFunctionScope buffer_scope(func);
+  const auto plan = dsa::BuildDsaAllocationPlan(func);
+  const auto input = dsa::IndexExecution(func, *backend::BackendConfig::GetBackend(), plan);
+  nb::dict report;
+  report["opaque_edges"] = input.opaque_edges;
+  report["unlisted_sites"] = input.unlisted_sites;
+  report["submits"] = input.submits;
+  std::unordered_map<const ir::Var*, size_t> roots;
+  nb::list intervals;
+  for (const auto& interval : plan.intervals) {
+    auto ref = ir::GetTypeMemRef(interval.variable->GetType());
+    if (ref && *ref && (*ref)->base_) roots.emplace((*ref)->base_.get(), nb::len(intervals));
+    intervals.append(nb::make_tuple(interval.def_point, interval.last_use_point));
+  }
+  report["intervals"] = intervals;
+  nb::list excluded;
+  for (const auto& sep : plan.separations) excluded.append(nb::make_tuple(sep.first, sep.second));
+  report["excluded"] = excluded;
+  nb::list accesses;
+  for (const auto& a : input.accesses) {
+    const auto& effects = input.sites[a.site].effects;
+    auto record = PhysicalRecord(a.site, effects.slots[a.slot], a.direction, a.physical);
+    record["interval"] = nb::none();
+    auto root = roots.find(a.physical.storage.base.get());
+    if (root != roots.end()) record["interval"] = root->second;
+    accesses.append(record);
+  }
+  report["accesses"] = accesses;
+  for (auto mode : {dsa::Baseline::Issues, dsa::Baseline::Direct, dsa::Baseline::Synchronized}) {
+    nb::dict result;
+    nb::dict pending;
+    const auto start = std::chrono::steady_clock::now();
+    const auto stats = dsa::AnalyzeExecution(
+        input,
+        [&](size_t site, const dsa::PendingView& view) {
+          if (input.first[site] == input.first[site + 1]) return;
+          std::string bits((input.accesses.size() + 7) / 8, '\0');
+          for (size_t id = 0; id < input.accesses.size(); ++id) {
+            if (view.Contains(input.sites[site].effects.pipe, id)) bits[id / 8] |= 1U << (id % 8);
+          }
+          pending[nb::int_(site)] = nb::bytes(bits.data(), bits.size());
+        },
+        mode);
+    result["elapsed_us"] =
+        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start)
+            .count();
+    result["pending"] = pending;
+    result["over_budget"] = stats.over_budget;
+    result["state_bytes"] = stats.state_bytes;
+    result["reachable_sites"] = stats.reachable_sites;
+    result["updates"] = stats.updates;
+    result["merges"] = stats.merges;
+    result["direct"] = stats.direct;
+    result["barriers"] = stats.barriers;
+    result["waits"] = stats.waits;
+    result["unsupported_ordering"] = stats.unsupported_ordering;
+    report[mode == dsa::Baseline::Issues   ? "issues"
+           : mode == dsa::Baseline::Direct ? "direct"
+                                           : "synchronized"] = result;
+  }
+  return report;
 }
 
 /**
@@ -477,6 +554,8 @@ void BindTesting(nb::module_& m) {
   testing.def("_collect_dsa_physical_accesses", &CollectDsaPhysicalAccessesForTesting, nb::arg("function"),
               "Return DSA-RP storage and exact byte runs per site, slot and direction.");
 
+  testing.def("_collect_dsa_pending_accesses", &CollectDsaPendingAccessesForTesting, nb::arg("function"),
+              "Compare pre-issue MAY sets at allocation. Each bit indexes a physical access.");
   testing.def("recognize_dsa_reuse_penalties", &RecognizeDsaReusePenaltiesForTesting, nb::arg("function"),
               "Return recognized DSA-RP edges without running placement");
 

@@ -280,6 +280,55 @@ starts hard. On relaxation it receives the configured penalty (default 10).
 Record independent hazard evidence separately for diagnostics. Do not
 also charge the ordinary unit weight for that same pipeline-only pair.
 
+## Diagnostic prototype before address assignment
+
+The private testing hook `_collect_dsa_pending_accesses` runs on one
+function captured before `AllocateMemoryAddr` with the DSA-RP planner.
+It leaves the IR, recognizer, penalties and allocator unchanged. It asks a
+weaker question than the placement proposal above. Which earlier accesses
+might still be using storage when this pipe issues? For example, a read
+under `p` can survive the join and reach a refill guarded by `!p`. The two
+operations cannot actually execute together on that path.
+
+`execution_dataflow.cpp` uses one bit per site, slot and direction. It
+unions reachable predecessor rows until stable, then observes each site
+once after applying guaranteed handoffs and before adding all its effects.
+It compares three runs with identical access IDs.
+
+| Run | Completion credit |
+| --- | --- |
+| `issues` | None. This gives an upper bound for the indexed effects. |
+| `direct` | A2A3 automatic synchronization for a root-level Vec load and its unconditional V consumer with matching exact footprints and no possible intervening overwrite. |
+| `synchronized` | Also scoped barriers and uniquely matched static pipeline flags on a single AIC or AIV worker. |
+
+A signal saves the accesses that may survive a source drain, including
+the effect of earlier waits. New issues enter every saved row. A wait
+intersects the receiving pipe with the saved row. A missing signal supplies
+all bits, giving no credit. Reused slots, dynamic aliases and loop flags
+limit matching. Unlisted effects disable flag matching. Explicit flags
+disable inferred automatic handoffs. Unknown footprints retain possible
+accesses. Opaque schedules and submissions make coverage incomplete.
+
+The hook returns little-endian bit masks indexed by access ID. Its
+64 MiB limit covers dense solver rows per run. A budget failure yields
+`over_budget` and no observations. State can grow quadratically with
+static program size. The offline benchmark reports solve and observation
+time together, excluding indexing and pair enumeration. It counts unique
+same-space allocation pairs after filtering lifetime interference and all
+strict separations. WAR and WAW count individual witnesses. These numbers
+are insufficient to establish feasible byte overlap or predict stalls.
+
+To reproduce the measurements, set `LIB` to a pypto-lib checkout. Run each
+entry in a separate process from the built PyPTO tree.
+
+```bash
+export PYTHONPATH="$PWD/python:$LIB:$PYTHONPATH"
+probe=tests/benchmarks/dsa_execution_dataflow.py
+PYTHONPATH="$PYTHONPATH:$LIB/examples/intermediate" python "$probe" rms_norm rms_norm
+PYTHONPATH="$PYTHONPATH:$LIB/models/deepseek_v4_flash_dspark" python "$probe" hc_head hc_head_test
+PYTHONPATH="$PYTHONPATH:$LIB/models/deepseek_v4_1_flash" python "$probe" expert_shared l2_expert_shared --target a5
+```
+
 ## First implementation boundary
 
 Start in `src/ir/transforms/dsa/reuse_penalty_recognizer.cpp` with

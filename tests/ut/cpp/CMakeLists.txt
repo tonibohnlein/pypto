@@ -42,6 +42,12 @@ target_link_libraries(pypto_dsa_execution_test PRIVATE pypto_native_objects)
 target_compile_options(pypto_dsa_execution_test PRIVATE -UNDEBUG)
 add_test(NAME pypto_dsa_execution_test COMMAND pypto_dsa_execution_test)
 
+add_executable(pypto_dsa_execution_dataflow_test dsa_execution_dataflow_test.cpp)
+target_include_directories(pypto_dsa_execution_dataflow_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(pypto_dsa_execution_dataflow_test PRIVATE pypto_native_objects)
+target_compile_options(pypto_dsa_execution_dataflow_test PRIVATE -UNDEBUG)
+add_test(NAME pypto_dsa_execution_dataflow_test COMMAND pypto_dsa_execution_dataflow_test)
+
 add_executable(pypto_structural_comparison_arena_test structural_comparison_arena_test.cpp)
 target_include_directories(pypto_structural_comparison_arena_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 # Keep assert-based checks enabled in release builds as well.

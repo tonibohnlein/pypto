@@ -218,6 +218,46 @@ MTE2 上有 `I(1) → I(4)` 和 `F(1) → F(4)`。实际数据要求
 放宽后使用配置的惩罚（默认 10）。将独立的风险证据单独记录用于诊断。
 同一仅由流水线要求分离的分配对不再额外收取普通单位权重。
 
+## 地址分配前的诊断原型
+
+私有测试接口 `_collect_dsa_pending_accesses` 分析 DSA-RP 规划器在
+`AllocateMemoryAddr` 前捕获的单个函数。它保持 IR、识别器、惩罚和分配器不变。
+与上文的放置方案相比，原型只问该流水线发射时哪些较早的访问仍可能占用存储。
+例如，在 `p` 下的读取经过汇合点后，可能到达由 `!p` 保护的重新填充操作。
+这两个操作实际上无法在该路径上同时执行。
+
+`execution_dataflow.cpp` 为每个操作位置、槽位和方向的组合分配一位。
+对可达前驱的各行取并集直至稳定，然后对每个位置观察一次。观察发生在应用有保证的
+同步之后、同时加入当前操作的所有效果之前。三次分析使用相同的访问 ID。
+
+| 分析 | 计入的完成保证 |
+| --- | --- |
+| `issues` | 无。给出已索引效果的上界。 |
+| `direct` | A2A3 自动同步。根序列上的 Vec 加载及其无条件 V 消费者必须具有相同的精确访问范围，且中间不存在可能的覆盖写入。 |
+| `synchronized` | 另外计入单个 AIC 或 AIV 上具有明确作用域的屏障和唯一匹配的静态流水线标志。 |
+
+发信号操作保存源流水线排空后仍可能未完成的访问，其中包含之前等待的效果。
+新发射的访问加入所有已保存的行。等待时将接收流水线的行与保存的行取交集。
+缺少信号的路径提供全一位集，因此无法证明完成。槽位复用、动态别名和循环中的标志
+限制匹配。未列出的效果会禁用标志匹配。显式标志会禁用自动同步推断。
+未知访问范围仍保留可能的访问。不透明调度和任务提交会使覆盖不完整。
+
+接口返回按访问 ID 索引的小端位掩码。每次分析的稠密求解器行上限为 64 MiB。
+超出限制时返回 `over_budget`，不产生观察结果。状态大小可能随静态程序大小呈平方增长。
+离线基准报告求解及观察的合计时间，不含索引和枚举分配对的时间。
+它排除生命周期干涉及所有严格分离约束后，统计同一存储空间内的唯一分配对。
+WAR 和 WAW 分别统计具体访问组合。这些数字不足以证明字节重叠可行或预测停顿。
+
+要复现测量，请将 `LIB` 设为 pypto-lib 检出目录，从已构建的 PyPTO 树中用独立进程运行各入口。
+
+```bash
+export PYTHONPATH="$PWD/python:$LIB:$PYTHONPATH"
+probe=tests/benchmarks/dsa_execution_dataflow.py
+PYTHONPATH="$PYTHONPATH:$LIB/examples/intermediate" python "$probe" rms_norm rms_norm
+PYTHONPATH="$PYTHONPATH:$LIB/models/deepseek_v4_flash_dspark" python "$probe" hc_head hc_head_test
+PYTHONPATH="$PYTHONPATH:$LIB/models/deepseek_v4_1_flash" python "$probe" expert_shared l2_expert_shared --target a5
+```
+
 ## 首次实现的边界
 
 先在 `src/ir/transforms/dsa/reuse_penalty_recognizer.cpp` 中处理直线代码上的整缓冲区

@@ -79,6 +79,36 @@ class _DsaPhysicalAccess(TypedDict):
     base: Var | None
     runs: list[tuple[int, int, int, int]] | None
 
+class _DsaIndexedAccess(_DsaPhysicalAccess):
+    interval: int | None
+
+class _DsaPendingRun(TypedDict):
+    pending: dict[int, bytes]
+    over_budget: bool
+    elapsed_us: int
+    state_bytes: int
+    reachable_sites: int
+    updates: int
+    merges: int
+    direct: int
+    barriers: int
+    waits: int
+    unsupported_ordering: int
+
+class _DsaExecutionReport(TypedDict):
+    opaque_edges: int
+    unlisted_sites: int
+    submits: int
+    intervals: list[tuple[int, int]]
+    excluded: list[tuple[int, int]]
+    accesses: list[_DsaIndexedAccess]
+    issues: _DsaPendingRun
+    direct: _DsaPendingRun
+    synchronized: _DsaPendingRun
+
+def _collect_dsa_pending_accesses(function: Function) -> _DsaExecutionReport:
+    """Compare pre-issue sets by site. Bit i (little-endian) indexes accesses[i]."""
+
 class DsaReusePenaltyEdge(TypedDict):
     """One internal pre-solver DSA-RP recognizer result."""
 
